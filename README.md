@@ -13,7 +13,7 @@ It is at its very beginning: the kernels' foundation is measured, no model runs 
 |---|---|
 | Kernels written as SPIR-V from Rust (`diffuse-spirv`) | the matrix product, by subgroup and by workgroup; attention in one kernel |
 | Vulkan device, buffers, pipelines, recorded runs (`diffuse-vk`) | first version, with a capability probe |
-| Weight files (`diffuse-weights`) | in progress |
+| Weight files (`diffuse-weights`) | safetensors read through a map or by several threads |
 | Tokenizers (`diffuse-text`) | Qwen3, id for id with the reference |
 | Transformer kernels (norms, gated MLP, the pieces around attention) | not started |
 | VAE kernels (convolutions, group norm) | not started |

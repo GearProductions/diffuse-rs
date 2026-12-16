@@ -5,6 +5,7 @@
 //! with every number type the driver offers, the 16-bit "brain" floats and the 8-bit floats included, which no
 //! shading language front end written in Rust emits today.
 
+pub mod attention;
 mod build;
 pub mod gemm;
 

@@ -57,7 +57,7 @@ descriptions; nothing is built for it.
 
 | Crate | What it is |
 |---|---|
-| `diffuse-spirv` | The kernels. `Kb` builds one compute kernel (buffers, counted loops, cooperative matrices); `gemm` is the product. No GPU needed to build or test a kernel's module. |
+| `diffuse-spirv` | The kernels. `Kb` builds one compute kernel (buffers, counted loops, cooperative matrices, helper functions); `gemm` is the product, `attention` the attention. No GPU needed to build or test a kernel's module. |
 | `diffuse-vk` | The device: capabilities, buffers in the card's memory, pipelines from kernels, runs of recorded steps. |
 | `diffuse-weights` | safetensors files: every tensor's place known from the header, bytes through a memory map or read by several threads at the disk's speed. |
 | `diffuse-text` | Tokenizers (Qwen3's byte-level BPE first) and the prompt forms the models expect. |
@@ -67,15 +67,32 @@ descriptions; nothing is built for it.
 - `diffuse-core`: a tensor's description (type, shape, place in a buffer) and the plan of a model: the list of
   kernels with their buffers, made once for a model at a size, with every buffer placed by when it is last read.
 - Kernels, in the order the first model needs them: the linear layer with what follows it fused (gate, residual,
-  conversion); LayerNorm and RMS norm with shift and scale; attention (queries and keys normed and rotated as
-  they load, scores, softmax and the product with the values in one kernel, by blocks of queries, using the
-  second extension's reductions and per-element functions); for the VAE, convolutions as products over
-  gathered patches, group norm, upsampling.
+  conversion); LayerNorm and RMS norm with shift and scale; queries and keys normed and rotated (RoPE) as the
+  attention loads them; masks; for the VAE, convolutions as products over gathered patches, group norm,
+  upsampling.
 - `diffuse-models`: a model as Rust code that lays out its plan (FLUX.2 Klein 4B first: its text encoder,
   transformer and VAE, each checked against the reference implementation's activations on the same input).
 - `diffuse-cli`: `diffuse` the command; then the library's public face, and a Gear add-on helper around it.
 - Loading: weights read by several threads into memory the GPU copies from, in the order the model first uses
   them; what does not fit the card said before anything is loaded.
+
+## Attention
+
+`softmax(scale x Q Kt) V` is one kernel (`diffuse-spirv/src/attention.rs`). A workgroup of 256 threads takes 128
+queries of one head and walks the keys 64 at a time. The scores (a product), the weights (`exp`, per element),
+their sums by query (a reduction) and the weights times the values (a second product) stay in cooperative
+matrices from the first load to the last store: nothing of size queries x keys reaches memory, and no thread
+loops over numbers. It is the scheme of "flash" attention, written with the matrix units' own operations.
+
+- **Any scores:** a running largest score by query, and what was summed before it grew scaled down, so one pass
+  over the keys is enough.
+- **Bounded scores:** when the model norms its queries and keys, the scores cannot pass `scale x |q| x |k|`,
+  known when the weights load. Under 70 the largest score is not needed (every `exp` and sum fits a float) and
+  the kernel is two products and an `exp`: the speed of the bare product. Exact, like the other.
+- One number a query (a sum, a largest score) is a matrix whose rows repeat it, 32 columns wide: the extension
+  has no vectors, and its per-element functions take matrices of one type.
+
+What a thread can hold bounds the block (`BENCH.md`): 64 of the result's sums and 32 scores a thread.
 
 ## Checking
 

@@ -3,6 +3,65 @@
 Speed is measured, not quoted. One section per date; keep the history. Each number says its machine, driver,
 sizes and command, and sits beside its reference taken on the same machine the same day.
 
+## 17 December 2026 (attention in one kernel)
+
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB), driver 595.79, Windows, the GPU otherwise idle
+(checked before every run). One attention of the size of FLUX.2 Klein's at 1024 x 1024: 24 heads, 4608 tokens
+(4096 of image, 512 of text) of 128 numbers, queries, keys and values given, 260.9 GFLOP (two products of
+tokens x tokens x 128 a head). Random numbers in -1 to 1 and a scale of `4 / sqrt(128)`, which gives weights as
+uneven as a model's. `cargo run --release -p diffuse-vk --example attn_bench -- --reps 100 --tile 256,128,64
+--narrow 32 [--bounded] [--elem f16]`: 100 attentions in one submission; 48 rows of the result (6144 numbers)
+compared with a softmax made on the CPU in doubles.
+
+The reference: PyTorch 2.10.0+cu130, the same sizes and scale, best of 5 runs of 20, taken minutes apart.
+
+| | ms an attention | TFLOPS | Error (rms; worst) of results of rms 0.0195 |
+|---|---:|---:|---|
+| PyTorch `scaled_dot_product_attention`, bf16; half | 2.183; 2.221 | 119.5; 117.5 | |
+| PyTorch product, `softmax`, product, bf16; half | 4.672; 4.694 | 55.9; 55.6 | |
+| diffuse-rs, bf16, scores bounded | 1.113; 1.110 | 234.4; 235.0 | 0.00005; 0.00024 |
+| diffuse-rs, half, scores bounded | 1.117 | 233.5 | 0.00001; 0.00003 |
+| diffuse-rs, bf16, any scores | 1.282; 1.297 | 203.5; 201.2 | 0.00004; 0.00032 |
+| diffuse-rs, bf16, any scores, the usual scale (`--sharp 1`) | 1.484 | 175.8 | 0.00002; 0.0001 (of 0.009) |
+| diffuse-rs, half, any scores | 2.044 | 127.7 | 0.00001; 0.00004 |
+
+- With bounded scores the kernel runs at the speed of the bare product (235 TFLOPS against 237): the softmax
+  costs nothing measurable, and an attention takes half of PyTorch's time (1.97 times as fast).
+- "Scores bounded" is exact, not an approximation: when the model norms its queries and keys, as the current
+  image models do, `|score| <= scale x |q| x |k|` is known when the weights load, and under 70 the softmax needs
+  no largest score (`exp` of a score and the sums fit a float). Here the bound is 45.
+- For any scores (a running largest score, and what was summed rescaled when it grows) it is 1.5 to 1.7 times as
+  fast as PyTorch in bf16. Its time moved between runs of the same kernel (1.28 to 1.48 ms; 1.47 on a run of 5),
+  and in halves it was no faster than PyTorch (2.04 ms): not understood yet.
+- The errors are the rounding of the result to 16 bits (a bf16 holds 8 bits of mantissa).
+
+What the kernel may hold (each tiling tried alone, 5 attentions; `threads: queries x keys` a block):
+
+| Tiling | Per-query numbers held in | ms, scores bounded | ms, any scores |
+|---|---|---:|---:|
+| 256: 128 x 64 | 32 columns | 1.111 | 1.468 |
+| 256: 128 x 32 | 32 | 1.122 | |
+| 256: 128 x 64 | 64 | 1.361 | |
+| 256: 64 x 64 | 32 | 1.589 | |
+| 256: 128 x 128 | 32 | 11.671 | |
+| 128: 64 x 64 | 32 | 1.257 | 1.570 |
+| 128: 64 x 64 | 16 | | 2.063 |
+| 128: 64 x 64 | 64 (as many as the scores) | 1.322 | 5.386 |
+| 128: 64 x 32 | 32 | 1.220 | |
+| 128: 32 x 64 | 32 | 1.644 | |
+| 128: 128 x 64 | 32 | 28.982 | 13.911 |
+| 128: 64 x 128 | 32 | 17.717 | |
+| 128: 128 x 128 | 32 | 5.024 | |
+| 64: 64 x 64 | 32 | 20.620 | |
+
+- The bound is the same as the product's: a thread's share of each matrix of sums. Half a query's 128 sums a
+  thread (64 numbers) and a quarter of a block of scores (32) run at full speed; twice either falls off the
+  cliff (5 to 29 ms). Nothing was lost or wrong past the bound, only slow.
+- The largest score and the weights' sum are one number a query, held as a matrix whose rows repeat it. Held as
+  wide as the scores they cost 3.4 times the time (5.39 ms against 1.57); 32 columns is the best, 16 is slower.
+- Reading the queries again at every block of keys (`--reload`) instead of holding them: slower with narrow
+  per-query matrices (1.35 against 1.11 ms).
+
 ## 16 December 2026 (the matrix product on the tensor cores)
 
 RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB), driver 595.79, Windows, the GPU otherwise idle.

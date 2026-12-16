@@ -93,7 +93,23 @@ pub struct Kb {
     t_u32: Word,
     wg_id: Option<Word>,
     local_id: Option<Word>,
+    helpers: Vec<Helper>,
 }
+
+/// A function of the kernel beside `main` (what a reduction or a per-element operation calls), written out when
+/// the kernel is finished: its id, result type, parameter types and body.
+struct Helper {
+    id: Word,
+    ret: Word,
+    params: Vec<Word>,
+    body: Body,
+}
+
+/// A helper's body: given the builder and the parameters, it returns the result.
+type Body = Box<dyn FnOnce(&mut Kb, &[Word]) -> Word>;
+
+#[path = "ops.rs"]
+mod ops;
 
 impl Kb {
     /// A kernel whose workgroups are `local` threads on a line. Cooperative matrices are held by a subgroup, so a
@@ -126,6 +142,7 @@ impl Kb {
             t_u32,
             wg_id: None,
             local_id: None,
+            helpers: Vec::new(),
         };
         kb.cap(Capability::Shader);
         kb.cap(Capability::VulkanMemoryModel);
@@ -397,6 +414,20 @@ impl Kb {
     pub fn finish(mut self) -> Kernel {
         self.b.ret().unwrap();
         self.b.end_function().unwrap();
+        // The helper functions, after `main` in the building and before it in the module (a function is defined
+        // before it is named by an instruction).
+        let helpers = std::mem::take(&mut self.helpers);
+        let count = helpers.len();
+        for h in helpers {
+            let fn_ty = self.b.type_function(h.ret, h.params.clone());
+            self.b.begin_function(h.ret, Some(h.id), FunctionControl::NONE, fn_ty).unwrap();
+            let params: Vec<Word> = h.params.iter().map(|&t| self.b.function_parameter(t).unwrap()).collect();
+            self.b.begin_block(None).unwrap();
+            let result = (h.body)(&mut self, &params);
+            self.b.ret_value(result).unwrap();
+            self.b.end_function().unwrap();
+        }
+        assert!(self.helpers.is_empty(), "a helper function cannot declare another");
         let (main, interface) = (self.main, std::mem::take(&mut self.interface));
         self.b.entry_point(ExecutionModel::GLCompute, main, "main", interface);
         for c in std::mem::take(&mut self.caps) {
@@ -410,6 +441,8 @@ impl Kb {
         let mut module = self.b.module();
         let first = &mut module.functions[0].blocks[0].instructions;
         first.splice(0..0, vars);
+        module.functions.rotate_left(1);
+        debug_assert_eq!(module.functions.len(), count + 1);
         use rspirv::binary::Assemble;
         Kernel { words: module.assemble(), buffers, needs }
     }

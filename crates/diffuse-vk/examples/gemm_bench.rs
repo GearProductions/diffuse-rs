@@ -105,9 +105,10 @@ fn main() -> Result<()> {
             continue;
         }
         if let (Some(a), Some(b), Some(acc)) = (elem(c.a), elem(c.b), elem(c.c))
-            && !kinds.contains(&(a, b, acc, c.k)) {
-                kinds.push((a, b, acc, c.k));
-            }
+            && !kinds.contains(&(a, b, acc, c.k))
+        {
+            kinds.push((a, b, acc, c.k));
+        }
     }
     if kinds.is_empty() {
         println!("the driver lists no float product of 16 x 16 tiles: nothing to measure");
@@ -126,9 +127,10 @@ fn main() -> Result<()> {
     for (ea, ew, eacc, kt) in kinds {
         let label = format!("{ea:?} * {ew:?} + {eacc:?}");
         if let Some(o) = &only
-            && !label.to_lowercase().contains(&o.to_lowercase()) {
-                continue;
-            }
+            && !label.to_lowercase().contains(&o.to_lowercase())
+        {
+            continue;
+        }
         let (a_bytes, a_vals) = fill(ea, (m * k) as usize, &mut rng);
         let (w_bytes, w_vals) = fill(ew, (n * k) as usize, &mut rng);
         // The results are written in the type of the sums when it is a float or a half, in halves otherwise.

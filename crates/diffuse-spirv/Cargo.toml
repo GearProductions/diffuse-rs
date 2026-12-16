@@ -1,0 +1,15 @@
+[package]
+name = "diffuse-spirv"
+description = "The kernels of diffuse-rs, written out as SPIR-V from Rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rspirv.workspace = true
+
+[lints]
+workspace = true

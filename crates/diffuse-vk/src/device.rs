@@ -1,0 +1,429 @@
+//! Opening the GPU and reading what it can do.
+
+use anyhow::{Context, Result, anyhow, bail};
+use ash::vk;
+use std::ffi::{CStr, c_void};
+
+/// A number type of the matrix units, as the driver names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Number {
+    F16,
+    F32,
+    Bf16,
+    F8E4M3,
+    F8E5M2,
+    I8,
+    U8,
+    I32,
+    U32,
+    /// A type this engine has no use for yet, by the driver's number.
+    Other(i32),
+}
+
+impl Number {
+    fn from_raw(v: i32) -> Number {
+        match v {
+            0 => Number::F16,
+            1 => Number::F32,
+            3 => Number::I8,
+            5 => Number::I32,
+            7 => Number::U8,
+            9 => Number::U32,
+            1000141000 => Number::Bf16,
+            1000491002 => Number::F8E4M3,
+            1000491003 => Number::F8E5M2,
+            v => Number::Other(v),
+        }
+    }
+}
+
+/// One product the matrix units do: `m` x `k` of `a` times `k` x `n` of `b`, added to `m` x `n` of `c`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoopKind {
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub a: Number,
+    pub b: Number,
+    pub c: Number,
+    pub result: Number,
+    /// Held by a subgroup; otherwise by the whole workgroup.
+    pub subgroup: bool,
+}
+
+/// A product of matrices of sizes chosen by the kernel (NVIDIA's second extension): any multiples of the three
+/// granularities, up to `Caps::coop_max_side`. Held by the workgroup, which then has `threads` threads, the driver
+/// staging the loads through the workgroup's shared memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlexKind {
+    pub m_step: u32,
+    pub n_step: u32,
+    pub k_step: u32,
+    pub a: Number,
+    pub b: Number,
+    pub c: Number,
+    pub result: Number,
+    pub subgroup: bool,
+    /// The workgroup's size these matrices ask for (0 for a subgroup's).
+    pub threads: u32,
+}
+
+/// What of NVIDIA's second cooperative matrix extension the driver offers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Coop2 {
+    pub workgroup_scope: bool,
+    pub flexible: bool,
+    pub reductions: bool,
+    pub conversions: bool,
+    pub per_element: bool,
+    pub tensor_addressing: bool,
+    pub block_loads: bool,
+}
+
+/// What the device offers.
+#[derive(Clone, Debug, Default)]
+pub struct Caps {
+    pub name: String,
+    pub driver: String,
+    /// Bytes of the card's own memory.
+    pub vram: u64,
+    pub discrete: bool,
+    pub subgroup: u32,
+    pub f16: bool,
+    pub storage16: bool,
+    pub storage8: bool,
+    /// Cooperative matrices at all.
+    pub coop: bool,
+    pub coop_bf16: bool,
+    pub coop_f8: bool,
+    /// Every product the driver lists.
+    pub coop_kinds: Vec<CoopKind>,
+    pub coop2: Coop2,
+    /// Products of matrices of chosen sizes.
+    pub flex_kinds: Vec<FlexKind>,
+    /// The longest side of such a matrix, the largest workgroup that may hold one, and the shared memory the driver
+    /// keeps for itself when one does.
+    pub coop_max_side: u32,
+    pub coop_max_threads: u32,
+    pub coop_reserved_shared: u32,
+    /// The largest range one binding of a storage buffer may cover.
+    pub max_binding: u64,
+}
+
+impl Caps {
+    /// Whether the matrix units multiply 16 x 16 tiles of `a` by `b` into `c`.
+    pub fn multiplies(&self, a: Number, b: Number, c: Number) -> bool {
+        self.coop_kinds.iter().any(|k| k.subgroup && k.m == 16 && k.n == 16 && k.k == 16 && k.a == a && k.b == b && k.c == c && k.result == c)
+    }
+}
+
+// Two feature structures newer than the bindings (`VK_KHR_shader_bfloat16`, `VK_EXT_shader_float8`).
+#[repr(C)]
+struct Bf16Features {
+    s_type: vk::StructureType,
+    p_next: *mut c_void,
+    ty: vk::Bool32,
+    dot: vk::Bool32,
+    coop: vk::Bool32,
+}
+#[repr(C)]
+struct F8Features {
+    s_type: vk::StructureType,
+    p_next: *mut c_void,
+    ty: vk::Bool32,
+    coop: vk::Bool32,
+}
+#[repr(C)]
+struct Coop2Features {
+    s_type: vk::StructureType,
+    p_next: *mut c_void,
+    workgroup_scope: vk::Bool32,
+    flexible: vk::Bool32,
+    reductions: vk::Bool32,
+    conversions: vk::Bool32,
+    per_element: vk::Bool32,
+    tensor_addressing: vk::Bool32,
+    block_loads: vk::Bool32,
+}
+#[repr(C)]
+struct Coop2Props {
+    s_type: vk::StructureType,
+    p_next: *mut c_void,
+    max_threads: u32,
+    max_side: u32,
+    reserved_shared: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FlexProps {
+    s_type: vk::StructureType,
+    p_next: *mut c_void,
+    m: u32,
+    n: u32,
+    k: u32,
+    a: i32,
+    b: i32,
+    c: i32,
+    result: i32,
+    saturating: vk::Bool32,
+    scope: i32,
+    threads: u32,
+}
+type FlexFn = unsafe extern "system" fn(vk::PhysicalDevice, *mut u32, *mut FlexProps) -> vk::Result;
+const COOP2_STYPE: i32 = 1000593000;
+const FLEX_STYPE: i32 = 1000593001;
+const COOP2_PROPS_STYPE: i32 = 1000593002;
+const EXT_COOP2: &CStr = c"VK_NV_cooperative_matrix2";
+const BF16_STYPE: i32 = 1000141000;
+const F8_STYPE: i32 = 1000567000;
+const EXT_BF16: &CStr = c"VK_KHR_shader_bfloat16";
+const EXT_F8: &CStr = c"VK_EXT_shader_float8";
+
+/// An open GPU: one device, one queue.
+pub struct Gpu {
+    pub caps: Caps,
+    pub(crate) _entry: ash::Entry,
+    pub(crate) instance: ash::Instance,
+    pub(crate) pdev: vk::PhysicalDevice,
+    pub(crate) device: ash::Device,
+    pub(crate) push: ash::khr::push_descriptor::Device,
+    pub(crate) queue: vk::Queue,
+    pub(crate) pool: vk::CommandPool,
+    pub(crate) mem_props: vk::PhysicalDeviceMemoryProperties,
+}
+
+impl Gpu {
+    /// Opens the GPU with the most memory of its own (a discrete card before an integrated one). `DIFFUSE_GPU` picks
+    /// another by its place in the driver's list.
+    pub fn open() -> Result<Gpu> {
+        unsafe { Gpu::open_inner() }
+    }
+
+    unsafe fn open_inner() -> Result<Gpu> {
+        unsafe {
+            let entry = ash::Entry::load().context("no Vulkan on this machine (vulkan-1.dll comes with the display driver)")?;
+            let app = vk::ApplicationInfo::default().application_name(c"diffuse-rs").api_version(vk::API_VERSION_1_3);
+            let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)?;
+            let pdevs = instance.enumerate_physical_devices()?;
+            let own_memory = |p: vk::PhysicalDevice| {
+                let m = instance.get_physical_device_memory_properties(p);
+                m.memory_heaps[..m.memory_heap_count as usize]
+                    .iter()
+                    .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+                    .map(|h| h.size)
+                    .max()
+                    .unwrap_or(0)
+            };
+            let pdev = match std::env::var("DIFFUSE_GPU").ok().and_then(|s| s.parse::<usize>().ok()) {
+                Some(i) => *pdevs.get(i).ok_or_else(|| anyhow!("DIFFUSE_GPU={i}, but the driver lists {} devices", pdevs.len()))?,
+                None => *pdevs
+                    .iter()
+                    .max_by_key(|&&p| {
+                        let discrete = instance.get_physical_device_properties(p).device_type == vk::PhysicalDeviceType::DISCRETE_GPU;
+                        (discrete, own_memory(p))
+                    })
+                    .ok_or_else(|| anyhow!("the driver lists no device"))?,
+            };
+            let props = instance.get_physical_device_properties(pdev);
+            if vk::api_version_minor(props.api_version) < 3 && vk::api_version_major(props.api_version) == 1 {
+                bail!("the device speaks Vulkan 1.{}, the engine needs 1.3: update the display driver", vk::api_version_minor(props.api_version));
+            }
+            let exts = instance.enumerate_device_extension_properties(pdev)?;
+            let has = |name: &CStr| exts.iter().any(|e| e.extension_name_as_c_str() == Ok(name));
+
+            // What the device supports, of what the kernels may use.
+            let mut have11 = vk::PhysicalDeviceVulkan11Features::default();
+            let mut have12 = vk::PhysicalDeviceVulkan12Features::default();
+            let mut have13 = vk::PhysicalDeviceVulkan13Features::default();
+            let mut have_coop = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
+            let mut have_bf16 =
+                Bf16Features { s_type: vk::StructureType::from_raw(BF16_STYPE), p_next: std::ptr::null_mut(), ty: 0, dot: 0, coop: 0 };
+            let mut have_f8 = F8Features { s_type: vk::StructureType::from_raw(F8_STYPE), p_next: std::ptr::null_mut(), ty: 0, coop: 0 };
+            let mut have = vk::PhysicalDeviceFeatures2::default().push_next(&mut have11).push_next(&mut have12).push_next(&mut have13);
+            if has(ash::khr::cooperative_matrix::NAME) {
+                have = have.push_next(&mut have_coop);
+            }
+            // (The two structures the bindings do not know are linked in by hand, at the head of the chain.)
+            if has(EXT_BF16) {
+                have_bf16.p_next = have.p_next;
+                have.p_next = (&raw mut have_bf16).cast();
+            }
+            if has(EXT_F8) {
+                have_f8.p_next = have.p_next;
+                have.p_next = (&raw mut have_f8).cast();
+            }
+            let mut have_coop2: Coop2Features = std::mem::zeroed();
+            have_coop2.s_type = vk::StructureType::from_raw(COOP2_STYPE);
+            if has(EXT_COOP2) {
+                have_coop2.p_next = have.p_next;
+                have.p_next = (&raw mut have_coop2).cast();
+            }
+            instance.get_physical_device_features2(pdev, &mut have);
+            let have_core = have.features;
+
+            let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
+            let mut driver = vk::PhysicalDeviceDriverProperties::default();
+            let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup).push_next(&mut driver);
+            let mut coop2_props: Coop2Props = std::mem::zeroed();
+            coop2_props.s_type = vk::StructureType::from_raw(COOP2_PROPS_STYPE);
+            if has(EXT_COOP2) {
+                coop2_props.p_next = props2.p_next;
+                props2.p_next = (&raw mut coop2_props).cast();
+            }
+            instance.get_physical_device_properties2(pdev, &mut props2);
+
+            let coop = have_coop.cooperative_matrix == vk::TRUE;
+            let mut coop_kinds = Vec::new();
+            if coop {
+                let cm = ash::khr::cooperative_matrix::Instance::new(&entry, &instance);
+                for k in cm.get_physical_device_cooperative_matrix_properties(pdev)? {
+                    coop_kinds.push(CoopKind {
+                        m: k.m_size,
+                        n: k.n_size,
+                        k: k.k_size,
+                        a: Number::from_raw(k.a_type.as_raw()),
+                        b: Number::from_raw(k.b_type.as_raw()),
+                        c: Number::from_raw(k.c_type.as_raw()),
+                        result: Number::from_raw(k.result_type.as_raw()),
+                        subgroup: k.scope == vk::ScopeKHR::SUBGROUP,
+                    });
+                }
+            }
+            let coop2 = Coop2 {
+                workgroup_scope: have_coop2.workgroup_scope == vk::TRUE,
+                flexible: have_coop2.flexible == vk::TRUE,
+                reductions: have_coop2.reductions == vk::TRUE,
+                conversions: have_coop2.conversions == vk::TRUE,
+                per_element: have_coop2.per_element == vk::TRUE,
+                tensor_addressing: have_coop2.tensor_addressing == vk::TRUE,
+                block_loads: have_coop2.block_loads == vk::TRUE,
+            };
+            let mut flex_kinds = Vec::new();
+            if coop && coop2.flexible {
+                // (A function newer than the bindings: asked of the loader by name.)
+                let f = entry.get_instance_proc_addr(instance.handle(), c"vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV".as_ptr());
+                if let Some(f) = f {
+                    let f: FlexFn = std::mem::transmute(f);
+                    let mut count = 0u32;
+                    if f(pdev, &mut count, std::ptr::null_mut()) == vk::Result::SUCCESS && count > 0 {
+                        let mut blank: FlexProps = std::mem::zeroed();
+                        blank.s_type = vk::StructureType::from_raw(FLEX_STYPE);
+                        let mut list = vec![blank; count as usize];
+                        let r = f(pdev, &mut count, list.as_mut_ptr());
+                        if r == vk::Result::SUCCESS || r == vk::Result::INCOMPLETE {
+                            for k in &list[..count as usize] {
+                                flex_kinds.push(FlexKind {
+                                    m_step: k.m,
+                                    n_step: k.n,
+                                    k_step: k.k,
+                                    a: Number::from_raw(k.a),
+                                    b: Number::from_raw(k.b),
+                                    c: Number::from_raw(k.c),
+                                    result: Number::from_raw(k.result),
+                                    subgroup: k.scope == vk::ScopeKHR::SUBGROUP.as_raw(),
+                                    threads: k.threads,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            let caps = Caps {
+                name: props.device_name_as_c_str().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+                driver: driver.driver_info_as_c_str().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+                vram: own_memory(pdev),
+                discrete: props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU,
+                subgroup: subgroup.subgroup_size,
+                f16: have12.shader_float16 == vk::TRUE,
+                storage16: have11.storage_buffer16_bit_access == vk::TRUE,
+                storage8: have12.storage_buffer8_bit_access == vk::TRUE,
+                coop,
+                coop_bf16: coop && have_bf16.ty == vk::TRUE && have_bf16.coop == vk::TRUE,
+                coop_f8: coop && have_f8.ty == vk::TRUE && have_f8.coop == vk::TRUE,
+                coop_kinds,
+                coop2,
+                flex_kinds,
+                coop_max_side: coop2_props.max_side,
+                coop_max_threads: coop2_props.max_threads,
+                coop_reserved_shared: coop2_props.reserved_shared,
+                max_binding: props.limits.max_storage_buffer_range as u64,
+            };
+            if !has(ash::khr::push_descriptor::NAME) {
+                bail!("{}: the driver lacks VK_KHR_push_descriptor", caps.name);
+            }
+
+            // The device: what was found above, asked for by name.
+            let families = instance.get_physical_device_queue_family_properties(pdev);
+            let family = families
+                .iter()
+                .position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE))
+                .ok_or_else(|| anyhow!("{}: no compute queue", caps.name))? as u32;
+            let core = vk::PhysicalDeviceFeatures::default().shader_int16(have_core.shader_int16 == vk::TRUE).shader_int64(have_core.shader_int64 == vk::TRUE);
+            let mut want11 = vk::PhysicalDeviceVulkan11Features::default()
+                .storage_buffer16_bit_access(caps.storage16)
+                .uniform_and_storage_buffer16_bit_access(have11.uniform_and_storage_buffer16_bit_access == vk::TRUE);
+            let mut want12 = vk::PhysicalDeviceVulkan12Features::default()
+                .shader_float16(caps.f16)
+                .shader_int8(have12.shader_int8 == vk::TRUE)
+                .storage_buffer8_bit_access(caps.storage8)
+                .uniform_and_storage_buffer8_bit_access(have12.uniform_and_storage_buffer8_bit_access == vk::TRUE)
+                .vulkan_memory_model(have12.vulkan_memory_model == vk::TRUE)
+                .timeline_semaphore(have12.timeline_semaphore == vk::TRUE)
+                .host_query_reset(have12.host_query_reset == vk::TRUE);
+            let mut want13 = vk::PhysicalDeviceVulkan13Features::default()
+                .synchronization2(have13.synchronization2 == vk::TRUE)
+                .subgroup_size_control(have13.subgroup_size_control == vk::TRUE)
+                .compute_full_subgroups(have13.compute_full_subgroups == vk::TRUE)
+                .maintenance4(have13.maintenance4 == vk::TRUE);
+            let mut want_coop = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
+            let mut want_bf16 =
+                Bf16Features { s_type: vk::StructureType::from_raw(BF16_STYPE), p_next: std::ptr::null_mut(), ty: 1, dot: 0, coop: 1 };
+            let mut want_f8 = F8Features { s_type: vk::StructureType::from_raw(F8_STYPE), p_next: std::ptr::null_mut(), ty: 1, coop: 1 };
+            let mut want = vk::PhysicalDeviceFeatures2::default().features(core).push_next(&mut want11).push_next(&mut want12).push_next(&mut want13);
+            let mut ext_names = vec![ash::khr::push_descriptor::NAME.as_ptr()];
+            if caps.coop {
+                want = want.push_next(&mut want_coop);
+                ext_names.push(ash::khr::cooperative_matrix::NAME.as_ptr());
+            }
+            if caps.coop_bf16 {
+                want_bf16.p_next = want.p_next;
+                want.p_next = (&raw mut want_bf16).cast();
+                ext_names.push(EXT_BF16.as_ptr());
+            }
+            if caps.coop_f8 {
+                want_f8.p_next = want.p_next;
+                want.p_next = (&raw mut want_f8).cast();
+                ext_names.push(EXT_F8.as_ptr());
+            }
+            let mut want_coop2 = Coop2Features { p_next: std::ptr::null_mut(), ..have_coop2 };
+            if caps.coop && has(EXT_COOP2) {
+                want_coop2.p_next = want.p_next;
+                want.p_next = (&raw mut want_coop2).cast();
+                ext_names.push(EXT_COOP2.as_ptr());
+            }
+            let priorities = [1.0f32];
+            let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
+            let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&ext_names).push_next(&mut want);
+            let device = instance.create_device(pdev, &info, None).with_context(|| format!("{}: the device did not open", caps.name))?;
+            let queue = device.get_device_queue(family, 0);
+            let pool = device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )?;
+            let push = ash::khr::push_descriptor::Device::new(&instance, &device);
+            let mem_props = instance.get_physical_device_memory_properties(pdev);
+            Ok(Gpu { caps, _entry: entry, instance, pdev, device, push, queue, pool, mem_props })
+        }
+    }
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            self.device.destroy_command_pool(self.pool, None);
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}

@@ -1,0 +1,50 @@
+[workspace]
+resolver = "3"
+members = ["crates/diffuse-spirv", "crates/diffuse-vk"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "LicenseRef-Proprietary"
+publish = false
+repository = "https://github.com/GearProductions/diffuse-rs"
+rust-version = "1.99"
+
+[workspace.dependencies]
+diffuse-spirv = { path = "crates/diffuse-spirv" }
+
+
+anyhow = "1"
+# Vulkan, loaded from the driver at run time: nothing to install beside the display driver.
+ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
+bytemuck = { version = "1.25", features = ["derive"] }
+half = { version = "2.7", features = ["bytemuck"] }
+# SPIR-V written from Rust: the kernels need instructions no shading language front end in Rust emits yet
+# (bfloat16 and 8-bit float matrices on the tensor cores).
+rspirv = "0.13"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+debug = 1
+panic = "unwind"
+
+# What CI builds: release without the link-time pass and the debug info, which are most of a build's time.
+[profile.ci]
+inherits = "release"
+lto = false
+debug = 0
+codegen-units = 16
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[workspace.lints.clippy]
+# Kernels and tensor code index several arrays by one counter: the loop says so better than zipped iterators.
+needless_range_loop = "allow"
+# A kernel's geometry is many numbers; a struct per call site would only rename them.
+too_many_arguments = "allow"

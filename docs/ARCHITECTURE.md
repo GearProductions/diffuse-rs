@@ -1,0 +1,85 @@
+# Architecture
+
+How diffuse-rs is built and why. What exists is said as fact; what does not exist yet is under "Next" in each
+part, so that a reader never takes a plan for the engine.
+
+## The idea
+
+A diffusion model at inference is a short, fixed program: a few dozen blocks of the same few operations, run
+a few dozen times on tensors whose sizes are known before the first step. A general framework pays for
+generality at every operation (a dispatch, an allocation, a kernel written for any shape). An engine that
+knows the whole program ahead can write each kernel for its exact sizes, fuse what a framework runs as five
+operations, plan every buffer once, and record the whole step as one list of GPU commands.
+
+Almost all of the time is matrix products on the tensor cores, and PyTorch's are already at the hardware's
+limit for 16-bit numbers (`RESEARCH.md`). So the engine's speed comes from three places, in this order:
+
+1. products as fast as the card allows, in every number type it multiplies (measured: `BENCH.md`);
+2. everything between the products fused into them or into few passes over memory, nothing allocated or
+   decided while a step runs;
+3. modes that change the result, offered by name: 8-bit products, cached steps, distilled weights.
+
+## Pure Rust, through the display driver
+
+The GPU is driven through Vulkan (`ash`), loaded from the driver at run time. Kernels are SPIR-V modules built
+in Rust (`rspirv`), with no shading language and no compiler outside the binary. That is the only way from
+Rust today to the tensor cores with bf16 and 8-bit floats: no shading-language front end written in Rust emits
+those instructions. It also means a kernel is generated for one layer of one model at one size, with its sizes
+as constants.
+
+Three ways a product is held, by what the driver offers:
+
+- **by workgroup** (`VK_NV_cooperative_matrix2`, NVIDIA): a tile of chosen sides (128 x 128 here) held by 128
+  threads; the driver cuts it into the units' own tiles and stages the loads through shared memory. The fast
+  path: 237 TFLOPS in bf16.
+- **by subgroup** (`VK_KHR_cooperative_matrix`: NVIDIA, AMD, Intel): tiles of 16 x 16 held by 32 threads, the
+  kernel does the blocking. 89 TFLOPS in bf16 on the same card.
+- **plain**: no matrix units. Not written yet.
+
+The device (`diffuse-vk`) reads what the card multiplies (`Caps`) and a kernel says what it needs (`Needs`), so
+a kernel is refused by name before the driver sees it. Sizes a driver accepts but cannot hold are a hazard
+(`BENCH.md`): the bounds are measured and kept in one place.
+
+The CUDA driver interface was the alternative (`RESEARCH.md`). It reaches the 4-bit products Vulkan does not,
+on NVIDIA only, with kernels in PTX. It stays possible as a second backend behind the same kernels'
+descriptions; nothing is built for it.
+
+## Number types
+
+- **Exact mode** (the default): weights as the files hold them (bf16), activations in bf16, sums in floats,
+  the pieces the reference computes in floats (norms, RoPE, the softmax's sums, the VAE) computed in floats.
+  Results comparable to the reference's up to rounding.
+- **8-bit mode** (approximate): both operands of a product in 8-bit floats. The weights are converted once at
+  load with a scale per output; the activations as they are written by the kernel before. Measured at 1.7
+  times the bf16 product; its effect on images is not measured yet, and it is not offered until it is.
+
+## The crates
+
+| Crate | What it is |
+|---|---|
+| `diffuse-spirv` | The kernels. `Kb` builds one compute kernel (buffers, counted loops, cooperative matrices); `gemm` is the product. No GPU needed to build or test a kernel's module. |
+| `diffuse-vk` | The device: capabilities, buffers in the card's memory, pipelines from kernels, runs of recorded steps. |
+| `diffuse-weights` | safetensors files: every tensor's place known from the header, bytes through a memory map or read by several threads at the disk's speed. |
+| `diffuse-text` | Tokenizers (Qwen3's byte-level BPE first) and the prompt forms the models expect. |
+
+### Next
+
+- `diffuse-core`: a tensor's description (type, shape, place in a buffer) and the plan of a model: the list of
+  kernels with their buffers, made once for a model at a size, with every buffer placed by when it is last read.
+- Kernels, in the order the first model needs them: the linear layer with what follows it fused (gate, residual,
+  conversion); LayerNorm and RMS norm with shift and scale; attention (queries and keys normed and rotated as
+  they load, scores, softmax and the product with the values in one kernel, by blocks of queries, using the
+  second extension's reductions and per-element functions); for the VAE, convolutions as products over
+  gathered patches, group norm, upsampling.
+- `diffuse-models`: a model as Rust code that lays out its plan (FLUX.2 Klein 4B first: its text encoder,
+  transformer and VAE, each checked against the reference implementation's activations on the same input).
+- `diffuse-cli`: `diffuse` the command; then the library's public face, and a Gear add-on helper around it.
+- Loading: weights read by several threads into memory the GPU copies from, in the order the model first uses
+  them; what does not fit the card said before anything is loaded.
+
+## Checking
+
+A kernel is checked three times: its module assembles (a unit test, no GPU); its results match a CPU
+computation in doubles (the benchmarks do this on every run); and a model's activations match the reference
+implementation's on the same input, block by block (to come with the first model). Speed is taken on the test
+machine only, with the reference taken beside it.

@@ -158,7 +158,8 @@ mod tests {
 
     #[test]
     fn a_workgroup_s_tile_asks_for_the_second_extension() {
-        let g = Gemm { m: 256, n: 256, k: 64, a: Elem::Bf16, w: Elem::Bf16, acc: Elem::F32, out: Elem::F32, tiling: Tiling::workgroup(256, 128, 64, 32) };
+        let g =
+            Gemm { m: 256, n: 256, k: 64, a: Elem::Bf16, w: Elem::Bf16, acc: Elem::F32, out: Elem::F32, tiling: Tiling::workgroup(256, 128, 64, 32) };
         let k = g.kernel();
         assert!(k.needs.coop && k.needs.bf16 && k.needs.coop2);
         assert_eq!(g.groups(), [4, 2, 1]);

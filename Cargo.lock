@@ -63,6 +63,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "diffuse-text"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+]
+
+[[package]]
 name = "diffuse-vk"
 version = "0.1.0"
 dependencies = [
@@ -71,6 +78,13 @@ dependencies = [
  "bytemuck",
  "diffuse-spirv",
  "half",
+]
+
+[[package]]
+name = "diffuse-weights"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
 ]
 
 [[package]]

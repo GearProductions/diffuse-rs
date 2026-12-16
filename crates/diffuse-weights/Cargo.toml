@@ -1,0 +1,15 @@
+[package]
+name = "diffuse-weights"
+description = "Weight files as diffuse-rs reads them: safetensors opened without a copy, read at the disk's speed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+
+[lints]
+workspace = true

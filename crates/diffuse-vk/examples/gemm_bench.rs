@@ -104,17 +104,16 @@ fn main() -> Result<()> {
         if !(c.subgroup && c.m == 16 && c.n == 16 && c.c == c.result && k % c.k == 0) {
             continue;
         }
-        if let (Some(a), Some(b), Some(acc)) = (elem(c.a), elem(c.b), elem(c.c)) {
-            if !kinds.contains(&(a, b, acc, c.k)) {
+        if let (Some(a), Some(b), Some(acc)) = (elem(c.a), elem(c.b), elem(c.c))
+            && !kinds.contains(&(a, b, acc, c.k)) {
                 kinds.push((a, b, acc, c.k));
             }
-        }
     }
     if kinds.is_empty() {
         println!("the driver lists no float product of 16 x 16 tiles: nothing to measure");
         return Ok(());
     }
-    println!("{:<28} {:<20} {:>8} {:>7}   {}", "A * W + sums", "tiles", "ms", "TFLOPS", "error against doubles (rms, worst; the results' rms)");
+    println!("{:<28} {:<20} {:>8} {:>7}   error against doubles (rms, worst; the results' rms)", "A * W + sums", "tiles", "ms", "TFLOPS");
     // `--workgroup` leaves the subgroup's tilings out; `--tile threads,rows,cols,depth` runs one workgroup tiling.
     let by_workgroup_only = args.iter().any(|a| a == "--workgroup");
     let sides: Vec<u32> = args
@@ -126,11 +125,10 @@ fn main() -> Result<()> {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     for (ea, ew, eacc, kt) in kinds {
         let label = format!("{ea:?} * {ew:?} + {eacc:?}");
-        if let Some(o) = &only {
-            if !label.to_lowercase().contains(&o.to_lowercase()) {
+        if let Some(o) = &only
+            && !label.to_lowercase().contains(&o.to_lowercase()) {
                 continue;
             }
-        }
         let (a_bytes, a_vals) = fill(ea, (m * k) as usize, &mut rng);
         let (w_bytes, w_vals) = fill(ew, (n * k) as usize, &mut rng);
         // The results are written in the type of the sums when it is a float or a half, in halves otherwise.

@@ -301,7 +301,8 @@ impl Gpu {
             let mut flex_kinds = Vec::new();
             if coop && coop2.flexible {
                 // (A function newer than the bindings: asked of the loader by name.)
-                let f = entry.get_instance_proc_addr(instance.handle(), c"vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV".as_ptr());
+                let f =
+                    entry.get_instance_proc_addr(instance.handle(), c"vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV".as_ptr());
                 if let Some(f) = f {
                     let f: FlexFn = std::mem::transmute(f);
                     let mut count = 0u32;
@@ -358,7 +359,9 @@ impl Gpu {
                 .iter()
                 .position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE))
                 .ok_or_else(|| anyhow!("{}: no compute queue", caps.name))? as u32;
-            let core = vk::PhysicalDeviceFeatures::default().shader_int16(have_core.shader_int16 == vk::TRUE).shader_int64(have_core.shader_int64 == vk::TRUE);
+            let core = vk::PhysicalDeviceFeatures::default()
+                .shader_int16(have_core.shader_int16 == vk::TRUE)
+                .shader_int64(have_core.shader_int64 == vk::TRUE);
             let mut want11 = vk::PhysicalDeviceVulkan11Features::default()
                 .storage_buffer16_bit_access(caps.storage16)
                 .uniform_and_storage_buffer16_bit_access(have11.uniform_and_storage_buffer16_bit_access == vk::TRUE);

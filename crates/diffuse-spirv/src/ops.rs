@@ -4,7 +4,7 @@
 use super::{Helper, Kb};
 use crate::Elem;
 use rspirv::dr::{InsertPoint, Instruction, Operand};
-use rspirv::spirv::{Capability, CooperativeMatrixReduce, Op, Word};
+use rspirv::spirv::{Capability, CooperativeMatrixReduce, GroupOperation, Op, Word};
 
 impl Kb {
     fn f32(&mut self) -> Word {
@@ -44,6 +44,42 @@ impl Kb {
     pub fn fselect(&mut self, cond: Word, a: Word, b: Word) -> Word {
         let t = self.f32();
         self.b.select(t, None, cond, a, b).unwrap()
+    }
+
+    pub fn inv_sqrt(&mut self, a: Word) -> Word {
+        // GLSL.std.450 InverseSqrt.
+        let t = self.f32();
+        self.b.ext_inst(t, None, self.glsl, 32, [Operand::IdRef(a)]).unwrap()
+    }
+    /// An unsigned integer as a float.
+    pub fn u2f(&mut self, a: Word) -> Word {
+        let t = self.f32();
+        self.b.convert_u_to_f(t, None, a).unwrap()
+    }
+
+    /// One number of a buffer, as a float whatever the buffer holds.
+    pub fn load(&mut self, buf: crate::Buf, index: Word) -> Word {
+        let (t, f) = (self.ty(buf.elem), self.f32());
+        let ptr = self.at(buf, index);
+        let v = self.b.load(t, None, ptr, None, []).unwrap();
+        if buf.elem == Elem::F32 { v } else { self.b.f_convert(f, None, v).unwrap() }
+    }
+    /// A float written to a buffer, rounded to what the buffer holds.
+    pub fn store(&mut self, buf: crate::Buf, index: Word, value: Word) {
+        let t = self.ty(buf.elem);
+        let ptr = self.at(buf, index);
+        let v = if buf.elem == Elem::F32 { value } else { self.b.f_convert(t, None, value).unwrap() };
+        self.b.store(ptr, v, None, []).unwrap();
+    }
+
+    /// The sum of `a` over the threads of the subgroup, given to each of them. The kernel's workgroup must be one
+    /// subgroup (`Kb::new` with the subgroup's size), which the device checks.
+    pub fn subgroup_add(&mut self, a: Word) -> Word {
+        self.cap(Capability::GroupNonUniform);
+        self.cap(Capability::GroupNonUniformArithmetic);
+        self.needs.subgroup = true;
+        let (t, scope) = (self.f32(), self.cu(3));
+        self.b.group_non_uniform_f_add(t, None, scope, GroupOperation::Reduce, a, None).unwrap()
     }
 
     /// A function beside `main`, of result type `ret` and parameter types `params`: `body` is given the parameters

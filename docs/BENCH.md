@@ -3,6 +3,84 @@
 Speed is measured, not quoted. One section per date; keep the history. Each number says its machine, driver,
 sizes and command, and sits beside its reference taken on the same machine the same day.
 
+**Fresh or settled.** The test machine's card (a Max-Q, limited to 300 W) runs about 17 % faster for the first
+0.15 s of work after resting, then settles (found on 17 December: 40 runs of 10 blocks one after the other took
+6.45, 6.73, 7.50, 7.58, 7.62, 7.69, 7.76, then 7.78 to 7.83 ms a block). A time is *settled* when it is taken
+after 1.5 s of the same work, *fresh* when it is the first run after a rest. A comparison uses the same kind on
+both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
+their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
+
+## 17 December 2026 (a whole block of FLUX.2 Klein)
+
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB), driver 595.79, Windows, the GPU otherwise idle
+(checked before every run). The single-stream block of FLUX.2 Klein 4B with random weights, 4608 tokens of 3072
+(a 1024 x 1024 image with its 512 text tokens), bf16, 1392 GFLOP of products: the norm with the timestep's
+shift and scale, the first layer (3072 to 27648), queries and keys normed and turned (RoPE), attention, the
+gated activation, the second layer (12288 to 3072), the sum with the input. Seven kernels in one submission:
+`cargo run --release -p diffuse-vk --example block_bench -- --reps 10 [--bounded]`. With `--tokens 256` the
+same chain is compared with the block computed on the CPU in doubles: error 0.0013 (worst 0.016) of results of
+rms 1.87, the rounding to bf16, with either softmax.
+
+The reference: PyTorch 2.10.0+cu130, the block written from the published model (`layer_norm`, `linear`, the
+norms and RoPE in floats, `scaled_dot_product_attention`, `silu`), the same sizes, timed the same way; its
+kernels are timed inside the settled block, the device waited for after each.
+
+| ms | diffuse-rs, any scores | diffuse-rs, scores bounded | PyTorch |
+|---|---:|---:|---:|
+| **The block, settled** | **7.79** | **7.66** | **8.40** |
+| The block, fresh | 6.46 | 6.28 | 7.78 |
+| norm, shift and scale | 0.04 | 0.05 | 0.16 |
+| first layer, 3072 to 27648 | 4.50 | 4.62 | 2.85 |
+| queries and keys, norm and RoPE | 0.10 | 0.13 | 1.33 |
+| attention | 1.50 | 1.23 | 2.53 |
+| gated activation (PyTorch: and joining it to the attention's result) | 0.22 | 0.21 | 0.47 |
+| second layer, 12288 to 3072 | 1.56 | 1.58 | 1.36 |
+| sum with the input | 0.03 | 0.05 | 0.06 |
+
+- The block is 8 to 10 % faster than PyTorch settled, 20 to 24 % fresh. That is the first measure of a real
+  block and it is a small lead, not a revolution yet.
+- The kernels between the products are 2 to 13 times as fast (0.4 ms in all against 2.0), and attention 1.7 to
+  2 times. They write
+  each number once, where it is next read: queries, keys and values are read by the attention from the first
+  layer's rows, and its result is written into the second layer's input.
+- The products are where it loses: 6.1 ms against 4.2. Settled, PyTorch's run at 275 TFLOPS and these at 175
+  to 225; fresh, the gap was 10 % (the first section below). This is now most of the block's time and the first
+  thing to win back.
+
+The product of the first layer alone (4608 x 3072 times 27648 outputs, 783 GFLOP, results in floats, fresh,
+`gemm_bench --m 4608 --n 27648 --k 3072 --reps 20 --workgroup --only bf16 --tile ...`):
+
+| Threads: tiles a workgroup, of rows x outputs x depth | ms | TFLOPS |
+|---|---:|---:|
+| 128: one of 128 x 128 x 64 | 3.45 | 227 |
+| 128: 1 x 2 of 128 x 64 x 64 | 3.38 | 231 |
+| 128: 2 x 2 of 64 x 64 x 64 | 3.66 | 214 |
+| 256: 1 x 4 of 128 x 64 x 64 | 3.97 | 197 |
+| 128: one of 128 x 64 x 64 | 4.78 | 164 |
+| 256: one of 128 x 128 x 64 | 4.98 | 157 |
+| 128: one of 128 x 128 x 32 | 5.50 | 142 |
+| 128: one of 64 x 128 x 64 | 5.59 | 140 |
+| 256: 2 x 2 of 128 x 64 x 64 | 5.50 | 142 |
+| 256: 2 x 1 of 128 x 128 x 64 | 6.08 | 129 |
+| 256: 1 x 2 of 128 x 128 x 64 | 8.56 | 92 |
+| 128: 1 x 2 of 128 x 128 x 64 | 25.7 | 30 |
+| 256: 2 x 2 of 128 x 128 x 64 | 34.5 | 23 |
+
+- Several tiles in a workgroup, sharing their loads, win nothing: what bounds a workgroup is the sums its
+  threads hold in all (128 floats a thread at 128 threads), however they are cut.
+- Written as bf16 instead of floats (as the block does) the same product took 4.2 to 4.4 ms alone, and 4.5 to
+  4.6 settled in the block.
+- The second layer alone (12288 deep, 3072 outputs, fresh): 1.375 ms, 253 TFLOPS.
+
+The kernels between the products alone (`--example rows_check -- --reps 50`, 4608 tokens, each checked against
+the CPU on 48 rows or 400 heads; errors of 0.17 % of the results' size, the rounding to bf16):
+
+| | ms | GB/s read and written |
+|---|---:|---:|
+| norm, shift and scale (3072 a token) | 0.037 | 1512 |
+| gated activation (18432 to 9216 a token) | 0.171 | 1486 |
+| queries and keys, norm and RoPE (in place, 6144 a token) | 0.073 | 1557 |
+
 ## 17 December 2026 (attention in one kernel)
 
 RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB), driver 595.79, Windows, the GPU otherwise idle

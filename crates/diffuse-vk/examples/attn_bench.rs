@@ -74,7 +74,25 @@ fn main() -> Result<()> {
     let flag = |name: &str| std::env::args().any(|a| a == name);
     let (narrow, bounded, reload) = (arg("--narrow", keys), flag("--bounded"), flag("--reload"));
 
-    let a = Attention { heads, tokens, dim, elem, scale, out_stride: heads * dim, out_offset: 0, threads, rows, keys, narrow, bounded, reload };
+    let a = Attention {
+        heads,
+        tokens,
+        dim,
+        elem,
+        scale,
+        stride: heads * dim,
+        q_at: 0,
+        k_at: 0,
+        v_at: 0,
+        out_stride: heads * dim,
+        out_offset: 0,
+        threads,
+        rows,
+        keys,
+        narrow,
+        bounded,
+        reload,
+    };
     // `--spv file` writes the kernel for a validator and stops before any device is opened.
     if let Some(path) = text("--spv") {
         std::fs::write(&path, bytemuck::cast_slice::<u32, u8>(&a.kernel().words))?;
@@ -95,7 +113,7 @@ fn main() -> Result<()> {
     let (mut v_bytes, v_vals) = fill(elem, count, &mut rng);
     // The padding a block of keys past the last token reads: ones, so that a key wrongly used would show.
     let one = if elem == Elem::F16 { half::f16::from_f32(1.0).to_bits() } else { half::bf16::from_f32(1.0).to_bits() };
-    for _ in 0..keys * dim {
+    for _ in 0..keys * heads * dim {
         k_bytes.extend_from_slice(&one.to_le_bytes());
         v_bytes.extend_from_slice(&one.to_le_bytes());
     }
@@ -125,7 +143,7 @@ fn main() -> Result<()> {
             3 => (heads as usize - 1, t - 1),
             _ => ((rng.next() % heads as u64) as usize, (rng.next() % tokens as u64) as usize),
         };
-        let at = |token: usize| (head * t + token) * d;
+        let at = |token: usize| (token * heads as usize + head) * d;
         let query = &q_vals[at(row)..at(row) + d];
         let scores: Vec<f64> = (0..t).map(|j| scale as f64 * (0..d).map(|x| query[x] * k_vals[at(j) + x]).sum::<f64>()).collect();
         let largest = scores.iter().cloned().fold(f64::MIN, f64::max);

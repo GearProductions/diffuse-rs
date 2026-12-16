@@ -57,7 +57,7 @@ descriptions; nothing is built for it.
 
 | Crate | What it is |
 |---|---|
-| `diffuse-spirv` | The kernels. `Kb` builds one compute kernel (buffers, counted loops, cooperative matrices, helper functions); `gemm` is the product, `attention` the attention. No GPU needed to build or test a kernel's module. |
+| `diffuse-spirv` | The kernels. `Kb` builds one compute kernel (buffers, counted loops, cooperative matrices, helper functions); `gemm` is the product, `attention` the attention, `rows` what lies between them (norms, RoPE, the gated activation, sums). No GPU needed to build or test a kernel's module. |
 | `diffuse-vk` | The device: capabilities, buffers in the card's memory, pipelines from kernels, runs of recorded steps. |
 | `diffuse-weights` | safetensors files: every tensor's place known from the header, bytes through a memory map or read by several threads at the disk's speed. |
 | `diffuse-text` | Tokenizers (Qwen3's byte-level BPE first) and the prompt forms the models expect. |
@@ -66,10 +66,11 @@ descriptions; nothing is built for it.
 
 - `diffuse-core`: a tensor's description (type, shape, place in a buffer) and the plan of a model: the list of
   kernels with their buffers, made once for a model at a size, with every buffer placed by when it is last read.
-- Kernels, in the order the first model needs them: the linear layer with what follows it fused (gate, residual,
-  conversion); LayerNorm and RMS norm with shift and scale; queries and keys normed and rotated (RoPE) as the
-  attention loads them; masks; for the VAE, convolutions as products over gathered patches, group norm,
-  upsampling.
+- The product, settled, is the block's slowest part against PyTorch (`BENCH.md`): a newer driver's cooperative
+  matrices, the store of 16-bit results, and what follows a product fused into it are to be tried.
+- Kernels still to write for the first model: the two-stream block's (the same pieces, text and image apart),
+  masks and a last block of keys that is not whole, the timestep's embedding; for the VAE, convolutions as
+  products over gathered patches, group norm, upsampling.
 - `diffuse-models`: a model as Rust code that lays out its plan (FLUX.2 Klein 4B first: its text encoder,
   transformer and VAE, each checked against the reference implementation's activations on the same input).
 - `diffuse-cli`: `diffuse` the command; then the library's public face, and a Gear add-on helper around it.

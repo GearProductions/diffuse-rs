@@ -133,7 +133,7 @@ impl Kb {
             interface: Vec::new(),
             vars: Vec::new(),
             buffers: 0,
-            needs: Needs::default(),
+            needs: Needs { threads: local, ..Needs::default() },
             elems: HashMap::new(),
             consts: HashMap::new(),
             caps: Vec::new(),

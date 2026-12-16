@@ -17,9 +17,11 @@ use crate::{CoopUse, Elem, Kb, Kernel, Layout, Scope};
 /// infinity less an infinity is not a number.)
 const NEVER: f32 = -1.0e30;
 
-/// An attention's sizes. Queries, keys and values are `heads` x `tokens` x `dim`, head after head, a token's
-/// `dim` numbers together; keys and values must be followed by `keys` tokens of padding (their numbers are read,
-/// never used). The result is `tokens` rows of `out_stride` numbers, a head's `dim` at `out_offset + head * dim`.
+/// An attention's sizes. Queries, keys and values are read where the layer before wrote them: a token's row is
+/// `stride` numbers, a head's `dim` queries at `q_at + head * dim` of it, its keys and values likewise at `k_at`
+/// and `v_at` (of the same buffer or of three). When `tokens` is not a multiple of `keys`, the keys' and values'
+/// buffers go on for `keys` rows past the last token (numbers read, never used). The result is `tokens` rows of
+/// `out_stride` numbers, a head's `dim` at `out_offset + head * dim`.
 #[derive(Clone, Copy, Debug)]
 pub struct Attention {
     pub heads: u32,
@@ -30,6 +32,10 @@ pub struct Attention {
     pub elem: Elem,
     /// What the scores are multiplied by: `1 / sqrt(dim)`.
     pub scale: f32,
+    pub stride: u32,
+    pub q_at: u32,
+    pub k_at: u32,
+    pub v_at: u32,
     pub out_stride: u32,
     pub out_offset: u32,
     /// Threads of a workgroup, queries of a block, keys of a block.
@@ -109,11 +115,12 @@ impl Attention {
         let q0 = kb.mul(wx, rows);
         let q0 = kb.umin(q0, last);
         let (n, dim) = (kb.cu(a.tokens), kb.cu(a.dim));
-        let head_at = kb.mul(head, n);
-        let head_at = kb.mul(head_at, dim);
-        let q_off = kb.mul(q0, dim);
-        let q_at = kb.add(head_at, q_off);
-        let held = if a.reload { None } else { Some(kb.coop_load(t_q, q, q_at, dim, Layout::RowMajor)) };
+        let (in_stride, head_off) = (kb.cu(a.stride), kb.mul(head, dim));
+        let (q_first, k_first, v_first) = (kb.cu(a.q_at), kb.cu(a.k_at), kb.cu(a.v_at));
+        let q_at = kb.mul(q0, in_stride);
+        let q_at = kb.add(q_at, q_first);
+        let q_at = kb.add(q_at, head_off);
+        let held = if a.reload { None } else { Some(kb.coop_load(t_q, q, q_at, in_stride, Layout::RowMajor)) };
 
         // A row's number spread over a matrix of other columns (every element of a row is that number already).
         let spread = move |kb: &mut Kb, to: u32, from: u32, m: u32| if to == from { m } else { kb.coop_reduce_rows(to, m, f_max) };
@@ -129,11 +136,12 @@ impl Attention {
 
         let (from, step) = (kb.cu(0), kb.cu(a.keys));
         kb.for_range(from, n, step, |kb, k0| {
-            let k_off = kb.mul(k0, dim);
-            let at = kb.add(head_at, k_off);
-            let queries = held.unwrap_or_else(|| kb.coop_load(t_q, q, q_at, dim, Layout::RowMajor));
-            // (Number d of key c is at `c * dim + d`: the tile's columns are the keys.)
-            let keys = kb.coop_load(t_k, k, at, dim, Layout::ColumnMajor);
+            let row = kb.mul(k0, in_stride);
+            let row = kb.add(row, head_off);
+            let (k_at, v_at) = (kb.add(row, k_first), kb.add(row, v_first));
+            let queries = held.unwrap_or_else(|| kb.coop_load(t_q, q, q_at, in_stride, Layout::RowMajor));
+            // (Number d of key c is at `c * stride + d`: the tile's columns are the keys.)
+            let keys = kb.coop_load(t_k, k, k_at, in_stride, Layout::ColumnMajor);
             let scores = kb.coop_mul_add(t_s, queries, keys, no_scores);
             let mut s = kb.get(sums);
             let weights = if a.bounded {
@@ -163,7 +171,7 @@ impl Attention {
                 weights
             };
             let weights = kb.coop_to_operand(t_p, weights);
-            let values = kb.coop_load(t_v, v, at, dim, Layout::RowMajor);
+            let values = kb.coop_load(t_v, v, v_at, in_stride, Layout::RowMajor);
             let s = kb.coop_mul_add(t_o, weights, values, s);
             kb.set(sums, s);
         });
@@ -196,7 +204,11 @@ mod tests {
             dim: 128,
             elem: Elem::Bf16,
             scale: 128f32.powf(-0.5),
-            out_stride: 3072,
+            stride: 27648,
+            q_at: 0,
+            k_at: 3072,
+            v_at: 6144,
+            out_stride: 12288,
             out_offset: 0,
             threads: 128,
             rows: 128,

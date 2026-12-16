@@ -16,7 +16,8 @@ through Vulkan, with kernels it writes itself as SPIR-V. Read `docs/ARCHITECTURE
   driver ships (Vulkan) is the only thing called. A new dependency is a pure-Rust crate, and few of them.
 - **Measured, not quoted.** A speed goes into `docs/BENCH.md` with its date, machine, driver, sizes and the
   command that took it, next to the reference it is compared with, taken on the same machine the same day.
-  Nothing else compiles or runs on the GPU while timing. A kernel is only fast if its results are right: every
+  Nothing else compiles or runs on the GPU while timing. A card runs faster for a moment after resting: a time
+  is settled (after 1.5 s of the same work) or says it is fresh, and both sides of a comparison are the same kind. A kernel is only fast if its results are right: every
   benchmark checks its output against a reference computed another way.
 - **Exact or approximate, said plainly.** A mode that changes the image (8-bit weights, step caching, fewer
   steps) is named as such wherever it is offered and wherever its speed is shown. The default is exact: the

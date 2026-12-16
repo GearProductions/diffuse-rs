@@ -145,6 +145,13 @@ fn main() -> Result<()> {
                 tilings.push((format!("{tm} x {tn}"), Tiling::subgroup(tm, tn, kt)));
             }
         }
+        // `--tile threads,rows,cols,depth,tm,tn`: a workgroup holding `tm` x `tn` such tiles, which share their loads.
+        if let [threads, rows, cols, depth, tm, tn] = sides[..] {
+            tilings.push((
+                format!("{threads}: {tm} x {tn} of {rows} x {cols} x {depth}"),
+                Tiling { tm, tn, ..Tiling::workgroup(threads, rows, cols, depth) },
+            ));
+        }
         if gpu.caps.coop2.workgroup_scope && gpu.caps.coop2.flexible {
             for threads in [64, 128, 256] {
                 for (rows, cols) in [(64, 64), (128, 64), (64, 128), (128, 128), (256, 128), (128, 256), (256, 256)] {
@@ -199,7 +206,7 @@ fn main() -> Result<()> {
             use std::io::Write;
             std::io::stdout().flush().ok();
             let verdict = if rms.is_finite() && rms < 0.05 * ref_rms { "" } else { "   WRONG" };
-            println!("{label:<28} {name:<20} {ms:>8.3} {tflops:>7.1}   {rms:.4}, {worst:.4}; {ref_rms:.2}{verdict}");
+            println!("{label:<28} {name:<34} {ms:>8.3} {tflops:>7.1}   {rms:.4}, {worst:.4}; {ref_rms:.2}{verdict}");
             gpu.free_pipeline(pipeline);
         }
         gpu.free(a);

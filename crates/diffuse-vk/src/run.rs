@@ -141,6 +141,9 @@ impl Gpu {
         if kernel.needs.coop2 && !(c.coop2.workgroup_scope && c.coop2.flexible) {
             bail!("{}: this kernel holds its matrices by workgroup, which the driver does not offer", c.name);
         }
+        if kernel.needs.subgroup && kernel.needs.threads != c.subgroup {
+            bail!("{}: this kernel sums over a subgroup of {} threads, and the device's are of {}", c.name, kernel.needs.threads, c.subgroup);
+        }
         unsafe {
             let module = self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&kernel.words), None)?;
             let bindings: Vec<_> = (0..kernel.buffers)
@@ -158,7 +161,11 @@ impl Gpu {
             )?;
             let sets = [set_layout];
             let layout = self.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets), None)?;
-            let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+            let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+            if kernel.needs.subgroup {
+                // The workgroup is then one whole subgroup, never two halves.
+                stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+            }
             let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
             let pipeline = self
                 .device

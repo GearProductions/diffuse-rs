@@ -8,6 +8,7 @@
 pub mod attention;
 mod build;
 pub mod gemm;
+pub mod rows;
 
 pub use build::{Buf, CoopUse, Elem, Kb, Layout, Scope, Var};
 
@@ -30,4 +31,8 @@ pub struct Needs {
     pub f8: bool,
     /// Matrices held by a workgroup, of chosen sides (NVIDIA's second cooperative matrix extension).
     pub coop2: bool,
+    /// Sums over a subgroup: the kernel's workgroup must be exactly one subgroup.
+    pub subgroup: bool,
+    /// Threads of a workgroup.
+    pub threads: u32,
 }

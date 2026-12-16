@@ -15,7 +15,7 @@ It is at its very beginning: the kernels' foundation is measured, no model runs 
 | Vulkan device, buffers, pipelines, recorded runs (`diffuse-vk`) | first version, with a capability probe |
 | Weight files (`diffuse-weights`) | safetensors read through a map or by several threads |
 | Tokenizers (`diffuse-text`) | Qwen3, id for id with the reference |
-| Transformer kernels (norms, gated MLP, the pieces around attention) | not started |
+| The kernels between the products (norm with shift and scale, QK norm and RoPE, gated activation, sum) | written; a whole block runs and matches the CPU |
 | VAE kernels (convolutions, group norm) | not started |
 | A first model end to end (FLUX.2 Klein 4B) | not started |
 
@@ -41,9 +41,19 @@ One attention of the size of FLUX.2 Klein's at 1024 x 1024 (24 heads, 4608 token
 | diffuse-rs, any scores | 1.28 to 1.48 |
 | diffuse-rs, scores the model bounds (normed queries and keys) | 1.11 |
 
-At equal precision the product is at 90 % of PyTorch's, which is at the card's limit for 16-bit numbers; the
-8-bit products are what PyTorch does not do on this path. Attention, fused into one kernel that never leaves
-the matrix units, takes half of PyTorch's time. `docs/BENCH.md` has every number and how it was taken.
+One whole block of FLUX.2 Klein (its single-stream block, random weights, 4608 tokens, bf16), the card settled
+at its power limit:
+
+| | ms |
+|---|---:|
+| PyTorch 2.10 | 8.40 |
+| diffuse-rs | 7.66 to 7.79 |
+
+A whole block is 8 to 10 % faster than PyTorch's today. Attention, fused into one kernel that never leaves the
+matrix units, takes half to 60 % of PyTorch's time, and the kernels between the products a fifth; the 16-bit product
+itself is still behind PyTorch's once the card has settled (4.5 ms against 2.85 for the block's first layer),
+and is the next thing to win. The 8-bit products are what PyTorch does not do on this path. `docs/BENCH.md` has
+every number and how it was taken.
 
 ## Build and run
 
@@ -52,6 +62,7 @@ cargo build --release
 cargo run --release -p diffuse-vk --example probe        # what this machine's GPU offers; computes nothing
 cargo run --release -p diffuse-vk --example gemm_bench   # loads the GPU fully for a few seconds
 cargo run --release -p diffuse-vk --example attn_bench   # the same
+cargo run --release -p diffuse-vk --example block_bench  # the same: a whole transformer block
 ```
 
 Windows first. Vulkan 1.3; the fast path needs a GPU whose driver offers cooperative matrices (NVIDIA RTX 20

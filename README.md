@@ -11,18 +11,20 @@ It is at its very beginning: the kernels' foundation is measured, no model runs 
 
 | Piece | State |
 |---|---|
-| Kernels written as SPIR-V from Rust (`diffuse-spirv`) | the matrix product, by subgroup and by workgroup |
+| Kernels written as SPIR-V from Rust (`diffuse-spirv`) | the matrix product, by subgroup and by workgroup; attention in one kernel |
 | Vulkan device, buffers, pipelines, recorded runs (`diffuse-vk`) | first version, with a capability probe |
 | Weight files (`diffuse-weights`) | in progress |
-| Tokenizers (`diffuse-text`) | in progress (Qwen3) |
-| Transformer kernels (norms, attention, gated MLP) | not started |
+| Tokenizers (`diffuse-text`) | Qwen3, id for id with the reference |
+| Transformer kernels (norms, gated MLP, the pieces around attention) | not started |
 | VAE kernels (convolutions, group norm) | not started |
 | A first model end to end (FLUX.2 Klein 4B) | not started |
 
 ## Measured
 
-One product of the size of a transformer layer's (4096 tokens x 3072, times 3072 x 3072 outputs), RTX PRO 6000
-Blackwell Max-Q, 16 December 2026. Every result checked against sums made on the CPU in doubles.
+RTX PRO 6000 Blackwell Max-Q, 16 and 17 December 2026. Every result checked against sums made on the CPU in
+doubles.
+
+One product of the size of a transformer layer's (4096 tokens x 3072, times 3072 x 3072 outputs):
 
 | | TFLOPS |
 |---|---:|
@@ -31,8 +33,17 @@ Blackwell Max-Q, 16 December 2026. Every result checked against sums made on the
 | diffuse-rs, 8-bit floats with float sums | 438 |
 | diffuse-rs, 8-bit floats with half sums | 455 to 462 |
 
+One attention of the size of FLUX.2 Klein's at 1024 x 1024 (24 heads, 4608 tokens of 128), bf16:
+
+| | ms |
+|---|---:|
+| PyTorch 2.10, `scaled_dot_product_attention` | 2.18 |
+| diffuse-rs, any scores | 1.28 to 1.48 |
+| diffuse-rs, scores the model bounds (normed queries and keys) | 1.11 |
+
 At equal precision the product is at 90 % of PyTorch's, which is at the card's limit for 16-bit numbers; the
-8-bit products are what PyTorch does not do on this path. `docs/BENCH.md` has every number and how it was taken.
+8-bit products are what PyTorch does not do on this path. Attention, fused into one kernel that never leaves
+the matrix units, takes half of PyTorch's time. `docs/BENCH.md` has every number and how it was taken.
 
 ## Build and run
 
@@ -40,6 +51,7 @@ At equal precision the product is at 90 % of PyTorch's, which is at the card's l
 cargo build --release
 cargo run --release -p diffuse-vk --example probe        # what this machine's GPU offers; computes nothing
 cargo run --release -p diffuse-vk --example gemm_bench   # loads the GPU fully for a few seconds
+cargo run --release -p diffuse-vk --example attn_bench   # the same
 ```
 
 Windows first. Vulkan 1.3; the fast path needs a GPU whose driver offers cooperative matrices (NVIDIA RTX 20

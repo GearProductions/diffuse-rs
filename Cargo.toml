@@ -20,9 +20,14 @@ anyhow = "1"
 ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
 bytemuck = { version = "1.25", features = ["derive"] }
 half = { version = "2.7", features = ["bytemuck"] }
+memmap2 = "0.9"
 # SPIR-V written from Rust: the kernels need instructions no shading language front end in Rust emits yet
 # (bfloat16 and 8-bit float matrices on the tensor cores).
 rspirv = "0.13"
+serde_json = "1"
+# What a tokenizer's rules are written in: composed characters (NFC), and which characters are letters or numbers.
+unicode-normalization = "0.1"
+unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 
 [profile.release]
 opt-level = 3

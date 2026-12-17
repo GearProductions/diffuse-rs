@@ -1,0 +1,9 @@
+/target
+/out
+# Weights and generated media never enter the repository.
+*.safetensors
+*.gguf
+*.ckpt
+*.pt
+/models
+.claude/

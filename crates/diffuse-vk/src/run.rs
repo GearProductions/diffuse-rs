@@ -1,0 +1,237 @@
+//! Buffers, pipelines, and runs of recorded steps.
+
+use crate::Gpu;
+use anyhow::{Context, Result, anyhow, bail};
+use ash::vk;
+use diffuse_spirv::Kernel;
+use std::time::{Duration, Instant};
+
+/// A buffer in the card's own memory.
+pub struct Buffer {
+    pub(crate) buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    pub size: u64,
+}
+
+/// A kernel compiled by the driver.
+pub struct Pipeline {
+    module: vk::ShaderModule,
+    set_layout: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    buffers: u32,
+}
+
+/// One dispatch of a run: a kernel, the buffers it binds in order, and its workgroups.
+pub struct Step<'a> {
+    pub pipeline: &'a Pipeline,
+    pub buffers: &'a [&'a Buffer],
+    pub groups: [u32; 3],
+}
+
+impl Gpu {
+    fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Result<u32> {
+        (0..self.mem_props.memory_type_count)
+            .find(|&i| bits & (1 << i) != 0 && self.mem_props.memory_types[i as usize].property_flags.contains(flags))
+            .ok_or_else(|| anyhow!("no memory of the kind asked (flags {:#x})", flags.as_raw()))
+    }
+
+    unsafe fn raw_buffer(&self, size: u64, usage: vk::BufferUsageFlags, flags: vk::MemoryPropertyFlags) -> Result<Buffer> {
+        unsafe {
+            let buffer = self.device.create_buffer(&vk::BufferCreateInfo::default().size(size.max(4)).usage(usage), None)?;
+            let req = self.device.get_buffer_memory_requirements(buffer);
+            let alloc = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(self.memory_type(req.memory_type_bits, flags)?);
+            let memory = self.device.allocate_memory(&alloc, None).with_context(|| format!("{} MB of GPU memory", size >> 20))?;
+            self.device.bind_buffer_memory(buffer, memory, 0)?;
+            Ok(Buffer { buffer, memory, size })
+        }
+    }
+
+    /// A buffer of `size` bytes in the card's memory, for kernels to read and write.
+    pub fn buffer(&self, size: u64) -> Result<Buffer> {
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        unsafe { self.raw_buffer(size, usage, vk::MemoryPropertyFlags::DEVICE_LOCAL) }
+    }
+
+    /// Frees a buffer.
+    pub fn free(&self, b: Buffer) {
+        unsafe {
+            self.device.destroy_buffer(b.buffer, None);
+            self.device.free_memory(b.memory, None);
+        }
+    }
+
+    /// Runs commands on the queue and waits for them.
+    unsafe fn submit(&self, record: impl FnOnce(vk::CommandBuffer)) -> Result<Duration> {
+        unsafe {
+            let cmd = self.device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default().command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1),
+            )?[0];
+            self.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            record(cmd);
+            self.device.end_command_buffer(cmd)?;
+            let fence = self.device.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            let cmds = [cmd];
+            let start = Instant::now();
+            self.device.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], fence)?;
+            let waited = self.device.wait_for_fences(&[fence], true, u64::MAX);
+            let took = start.elapsed();
+            self.device.destroy_fence(fence, None);
+            self.device.free_command_buffers(self.pool, &cmds);
+            waited.context("the GPU did not finish the run (a kernel the driver rejected resets the device)")?;
+            Ok(took)
+        }
+    }
+
+    /// Writes bytes into a buffer, from `offset`.
+    pub fn upload(&self, to: &Buffer, offset: u64, bytes: &[u8]) -> Result<()> {
+        if offset + bytes.len() as u64 > to.size {
+            bail!("{} bytes at {offset} do not fit a buffer of {}", bytes.len(), to.size);
+        }
+        unsafe {
+            let stage = self.raw_buffer(
+                bytes.len() as u64,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?;
+            let at = self.device.map_memory(stage.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?;
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), at.cast::<u8>(), bytes.len());
+            self.device.unmap_memory(stage.memory);
+            let region = [vk::BufferCopy::default().dst_offset(offset).size(bytes.len() as u64)];
+            self.submit(|cmd| self.device.cmd_copy_buffer(cmd, stage.buffer, to.buffer, &region))?;
+            self.free(stage);
+        }
+        Ok(())
+    }
+
+    /// Reads `len` bytes of a buffer, from `offset`.
+    pub fn download(&self, from: &Buffer, offset: u64, len: u64) -> Result<Vec<u8>> {
+        if offset + len > from.size {
+            bail!("{len} bytes at {offset} are past a buffer of {}", from.size);
+        }
+        unsafe {
+            let stage = self.raw_buffer(
+                len,
+                vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?;
+            let region = [vk::BufferCopy::default().src_offset(offset).size(len)];
+            self.submit(|cmd| self.device.cmd_copy_buffer(cmd, from.buffer, stage.buffer, &region))?;
+            let at = self.device.map_memory(stage.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?;
+            let mut out = vec![0u8; len as usize];
+            std::ptr::copy_nonoverlapping(at.cast::<u8>(), out.as_mut_ptr(), len as usize);
+            self.device.unmap_memory(stage.memory);
+            self.free(stage);
+            Ok(out)
+        }
+    }
+
+    /// Hands a kernel to the driver. A kernel that needs what the device lacks is refused here, by name.
+    pub fn pipeline(&self, kernel: &Kernel) -> Result<Pipeline> {
+        let c = &self.caps;
+        if kernel.needs.coop && !c.coop {
+            bail!("{}: this kernel uses the matrix units, which the device does not offer", c.name);
+        }
+        if kernel.needs.bf16 && !c.coop_bf16 {
+            bail!("{}: this kernel multiplies bf16 on the matrix units, which the driver does not offer", c.name);
+        }
+        if kernel.needs.f8 && !c.coop_f8 {
+            bail!("{}: this kernel multiplies 8-bit floats on the matrix units, which the driver does not offer", c.name);
+        }
+        if kernel.needs.coop2 && !(c.coop2.workgroup_scope && c.coop2.flexible) {
+            bail!("{}: this kernel holds its matrices by workgroup, which the driver does not offer", c.name);
+        }
+        if kernel.needs.subgroup && kernel.needs.threads != c.subgroup {
+            bail!("{}: this kernel sums over a subgroup of {} threads, and the device's are of {}", c.name, kernel.needs.threads, c.subgroup);
+        }
+        unsafe {
+            let module = self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&kernel.words), None)?;
+            let bindings: Vec<_> = (0..kernel.buffers)
+                .map(|i| {
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(i)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                })
+                .collect();
+            let set_layout = self.device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR).bindings(&bindings),
+                None,
+            )?;
+            let sets = [set_layout];
+            let layout = self.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets), None)?;
+            let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+            if kernel.needs.subgroup {
+                // The workgroup is then one whole subgroup, never two halves.
+                stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+            }
+            let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
+            let pipeline = self
+                .device
+                .create_compute_pipelines(vk::PipelineCache::null(), &info, None)
+                .map_err(|(_, e)| anyhow!("the driver refused the kernel: {e}"))?[0];
+            Ok(Pipeline { module, set_layout, layout, pipeline, buffers: kernel.buffers })
+        }
+    }
+
+    pub fn free_pipeline(&self, p: Pipeline) {
+        unsafe {
+            self.device.destroy_pipeline(p.pipeline, None);
+            self.device.destroy_pipeline_layout(p.layout, None);
+            self.device.destroy_descriptor_set_layout(p.set_layout, None);
+            self.device.destroy_shader_module(p.module, None);
+        }
+    }
+
+    /// Runs the steps in order, `times` over, as one submission, and waits. The time is the whole submission's, by
+    /// the clock of this machine.
+    pub fn run(&self, steps: &[Step], times: u32) -> Result<Duration> {
+        for s in steps {
+            if s.buffers.len() as u32 != s.pipeline.buffers {
+                bail!("a kernel of {} buffers was given {}", s.pipeline.buffers, s.buffers.len());
+            }
+        }
+        unsafe {
+            self.submit(|cmd| {
+                for _ in 0..times {
+                    for s in steps {
+                        self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, s.pipeline.pipeline);
+                        let infos: Vec<_> =
+                            s.buffers.iter().map(|b| [vk::DescriptorBufferInfo::default().buffer(b.buffer).range(vk::WHOLE_SIZE)]).collect();
+                        let writes: Vec<_> = infos
+                            .iter()
+                            .enumerate()
+                            .map(|(i, info)| {
+                                vk::WriteDescriptorSet::default()
+                                    .dst_binding(i as u32)
+                                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                                    .buffer_info(info)
+                            })
+                            .collect();
+                        self.push.cmd_push_descriptor_set(cmd, vk::PipelineBindPoint::COMPUTE, s.pipeline.layout, 0, &writes);
+                        self.device.cmd_dispatch(cmd, s.groups[0], s.groups[1], s.groups[2]);
+                        // What a step wrote, the next may read.
+                        let barrier = [vk::MemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+                        self.device.cmd_pipeline_barrier(
+                            cmd,
+                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::DependencyFlags::empty(),
+                            &barrier,
+                            &[],
+                            &[],
+                        );
+                    }
+                }
+            })
+        }
+    }
+
+    /// The device's raw handle, for what this crate does not wrap yet.
+    pub fn physical(&self) -> vk::PhysicalDevice {
+        self.pdev
+    }
+}

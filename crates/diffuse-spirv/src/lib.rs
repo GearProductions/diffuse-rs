@@ -1,0 +1,38 @@
+//! The kernels of diffuse-rs, written out as SPIR-V from Rust.
+//!
+//! No shading language sits in between: a kernel is built instruction by instruction, with its sizes written in as
+//! constants, and handed to the driver as it is. That is what lets a kernel use the matrix units (the tensor cores)
+//! with every number type the driver offers, the 16-bit "brain" floats and the 8-bit floats included, which no
+//! shading language front end written in Rust emits today.
+
+pub mod attention;
+mod build;
+pub mod gemm;
+pub mod rows;
+
+pub use build::{Buf, CoopUse, Elem, Kb, Layout, Scope, Var};
+
+/// A kernel ready for the driver.
+#[derive(Clone, Debug)]
+pub struct Kernel {
+    /// The SPIR-V module. Its entry point is `main`.
+    pub words: Vec<u32>,
+    /// How many storage buffers it binds (set 0, bindings 0 to this, in order).
+    pub buffers: u32,
+    /// What it asks of the device.
+    pub needs: Needs,
+}
+
+/// What a kernel asks of the device, for the device to refuse it by name instead of by a crash in the driver.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Needs {
+    pub coop: bool,
+    pub bf16: bool,
+    pub f8: bool,
+    /// Matrices held by a workgroup, of chosen sides (NVIDIA's second cooperative matrix extension).
+    pub coop2: bool,
+    /// Sums over a subgroup: the kernel's workgroup must be exactly one subgroup.
+    pub subgroup: bool,
+    /// Threads of a workgroup.
+    pub threads: u32,
+}

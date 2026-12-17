@@ -1,0 +1,3 @@
+# The build folder lives outside the checkout (the checkout is in a synced folder). CARGO_TARGET_DIR overrides it.
+[build]
+target-dir = "C:/diffuse-rs-target"

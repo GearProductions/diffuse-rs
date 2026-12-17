@@ -1,0 +1,241 @@
+# Benchmarks
+
+Speed is measured, not quoted. One section per date; keep the history. Each number says its machine, driver,
+sizes and command, and sits beside its reference taken on the same machine the same day.
+
+**Fresh or settled.** The test machine's card (a Max-Q, limited to 300 W) runs about 17 % faster for the first
+0.15 s of work after resting, then settles (found on 17 December: 40 runs of 10 blocks one after the other took
+6.45, 6.73, 7.50, 7.58, 7.62, 7.69, 7.76, then 7.78 to 7.83 ms a block). A time is *settled* when it is taken
+after 1.5 s of the same work, *fresh* when it is the first run after a rest. A comparison uses the same kind on
+both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
+their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
+
+## 17 December 2026 (driver 621.61 against 595.79)
+
+The same machine, the same day, the same script before and after its driver was changed from 595.79 to NVIDIA's
+Vulkan developer beta 621.61 (of 11 December 2026; the notes of its branch say "Improve cooperative matrix
+performance and correctness"). Each benchmark alone, the GPU checked free before it, settled unless said; several
+numbers in a cell are several runs.
+
+| ms | 595.79 | 621.61 |
+|---|---:|---:|
+| The block, any scores (`block_bench --reps 10`) | 7.81; 8.06 | 7.88; 8.08; 7.90; 8.16 |
+| The block, scores bounded (`--bounded`) | 7.67 | 7.91; 7.99; 7.69 |
+| The block, fresh | 6.27 to 6.56 | 6.65 to 6.78 |
+| PyTorch 2.10.0+cu130, the same block, settled | 8.40 | 8.30 |
+| The first layer in the block | 4.49; 4.64; 4.70 | 4.73 to 4.95; 4.56 |
+| The second layer in the block | 1.55 to 1.60 | 1.47 to 1.69; 1.02 once |
+| Attention alone, any scores (`attn_bench --tile 256,128,64 --narrow 32`) | 2.129 | 1.085 |
+| Attention alone, scores bounded | 1.085 | 1.023 |
+| The product 4096 x 3072 x 3072 (`gemm_bench --only bf16 --tile 128,128,128,64`) | 0.329 (235 TFLOPS) | 0.345 (224 TFLOPS) |
+| norm, shift and scale (`rows_check --reps 50`) | 0.036 | 0.029 |
+| gated activation | 0.172 | 0.164 |
+| queries and keys, norm and RoPE | 0.070 | 0.066 |
+
+- Every result is as right as before: the same errors against the CPU, to the last digit shown.
+- The new driver does not multiply faster. The block is where it was, and so is its weak point, the first
+  layer's product.
+- Against PyTorch on the same driver the block is 2 to 7 % faster settled (7.69 to 8.16 ms against 8.30), run
+  to run: the lead is small and the runs' spread is as wide as the lead.
+- Attention with any scores now runs at the speed of the bounded kind (240 TFLOPS). On 595.79 it had taken 1.28
+  to 2.13 ms from one run to the next, never explained; that spread is gone.
+- The first two blocks run after the install took 26.5 and 18.9 ms fresh (the driver filling its caches); the
+  times above are from the runs after.
+- New and not understood on 621.61: the chain that stops after the queries' and keys' kernel (norm, first layer,
+  that kernel) takes 66 ms longer than the same chain followed by the attention, in every run. The block is not
+  affected, but its split by kernel, taken as differences between chains, is unusable for those two rows.
+- Not understood on either driver: the first layer's product alone, timed after the slow subgroup tilings of the
+  same `gemm_bench` run, took 8.4 ms (595.79) and 9.7 ms (621.61), against 3.45 ms fresh on its own the day
+  before and 4.5 to 4.9 ms settled inside the block.
+- The bound on a tile is tighter than first written. A sweep of the workgroup tiles on the first layer's product
+  lost the device at 256 threads on 256 x 256 (which had run 12 ms on the smaller product, 36 times the best).
+  With 256 sums a thread every tile ran 7 to 35 times slower than the best; 64 threads with more than 256 bytes
+  of staged operands each ran 3 to 34 times slower. A tile fits when a thread's share is at most 128 sums and
+  256 bytes of staged operands; `gemm_bench` now sweeps only those.
+
+## 17 December 2026 (a whole block of FLUX.2 Klein)
+
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB), driver 595.79, Windows, the GPU otherwise idle
+(checked before every run). The single-stream block of FLUX.2 Klein 4B with random weights, 4608 tokens of 3072
+(a 1024 x 1024 image with its 512 text tokens), bf16, 1392 GFLOP of products: the norm with the timestep's
+shift and scale, the first layer (3072 to 27648), queries and keys normed and turned (RoPE), attention, the
+gated activation, the second layer (12288 to 3072), the sum with the input. Seven kernels in one submission:
+`cargo run --release -p diffuse-vk --example block_bench -- --reps 10 [--bounded]`. With `--tokens 256` the
+same chain is compared with the block computed on the CPU in doubles: error 0.0013 (worst 0.016) of results of
+rms 1.87, the rounding to bf16, with either softmax.
+
+The reference: PyTorch 2.10.0+cu130, the block written from the published model (`layer_norm`, `linear`, the
+norms and RoPE in floats, `scaled_dot_product_attention`, `silu`), the same sizes, timed the same way; its
+kernels are timed inside the settled block, the device waited for after each.
+
+| ms | diffuse-rs, any scores | diffuse-rs, scores bounded | PyTorch |
+|---|---:|---:|---:|
+| **The block, settled** | **7.79** | **7.66** | **8.40** |
+| The block, fresh | 6.46 | 6.28 | 7.78 |
+| norm, shift and scale | 0.04 | 0.05 | 0.16 |
+| first layer, 3072 to 27648 | 4.50 | 4.62 | 2.85 |
+| queries and keys, norm and RoPE | 0.10 | 0.13 | 1.33 |
+| attention | 1.50 | 1.23 | 2.53 |
+| gated activation (PyTorch: and joining it to the attention's result) | 0.22 | 0.21 | 0.47 |
+| second layer, 12288 to 3072 | 1.56 | 1.58 | 1.36 |
+| sum with the input | 0.03 | 0.05 | 0.06 |
+
+- The block is 8 to 10 % faster than PyTorch settled, 20 to 24 % fresh. That is the first measure of a real
+  block and it is a small lead, not a revolution yet.
+- The kernels between the products are 2 to 13 times as fast (0.4 ms in all against 2.0), and attention 1.7 to
+  2 times. They write
+  each number once, where it is next read: queries, keys and values are read by the attention from the first
+  layer's rows, and its result is written into the second layer's input.
+- The products are where it loses: 6.1 ms against 4.2. Settled, PyTorch's run at 275 TFLOPS and these at 175
+  to 225; fresh, the gap was 10 % (the first section below). This is now most of the block's time and the first
+  thing to win back.
+
+The product of the first layer alone (4608 x 3072 times 27648 outputs, 783 GFLOP, results in floats, fresh,
+`gemm_bench --m 4608 --n 27648 --k 3072 --reps 20 --workgroup --only bf16 --tile ...`):
+
+| Threads: tiles a workgroup, of rows x outputs x depth | ms | TFLOPS |
+|---|---:|---:|
+| 128: one of 128 x 128 x 64 | 3.45 | 227 |
+| 128: 1 x 2 of 128 x 64 x 64 | 3.38 | 231 |
+| 128: 2 x 2 of 64 x 64 x 64 | 3.66 | 214 |
+| 256: 1 x 4 of 128 x 64 x 64 | 3.97 | 197 |
+| 128: one of 128 x 64 x 64 | 4.78 | 164 |
+| 256: one of 128 x 128 x 64 | 4.98 | 157 |
+| 128: one of 128 x 128 x 32 | 5.50 | 142 |
+| 128: one of 64 x 128 x 64 | 5.59 | 140 |
+| 256: 2 x 2 of 128 x 64 x 64 | 5.50 | 142 |
+| 256: 2 x 1 of 128 x 128 x 64 | 6.08 | 129 |
+| 256: 1 x 2 of 128 x 128 x 64 | 8.56 | 92 |
+| 128: 1 x 2 of 128 x 128 x 64 | 25.7 | 30 |
+| 256: 2 x 2 of 128 x 128 x 64 | 34.5 | 23 |
+
+- Several tiles in a workgroup, sharing their loads, win nothing: what bounds a workgroup is the sums its
+  threads hold in all (128 floats a thread at 128 threads), however they are cut.
+- Written as bf16 instead of floats (as the block does) the same product took 4.2 to 4.4 ms alone, and 4.5 to
+  4.6 settled in the block.
+- The second layer alone (12288 deep, 3072 outputs, fresh): 1.375 ms, 253 TFLOPS.
+
+The kernels between the products alone (`--example rows_check -- --reps 50`, 4608 tokens, each checked against
+the CPU on 48 rows or 400 heads; errors of 0.17 % of the results' size, the rounding to bf16):
+
+| | ms | GB/s read and written |
+|---|---:|---:|
+| norm, shift and scale (3072 a token) | 0.037 | 1512 |
+| gated activation (18432 to 9216 a token) | 0.171 | 1486 |
+| queries and keys, norm and RoPE (in place, 6144 a token) | 0.073 | 1557 |
+
+## 17 December 2026 (attention in one kernel)
+
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB), driver 595.79, Windows, the GPU otherwise idle
+(checked before every run). One attention of the size of FLUX.2 Klein's at 1024 x 1024: 24 heads, 4608 tokens
+(4096 of image, 512 of text) of 128 numbers, queries, keys and values given, 260.9 GFLOP (two products of
+tokens x tokens x 128 a head). Random numbers in -1 to 1 and a scale of `4 / sqrt(128)`, which gives weights as
+uneven as a model's. `cargo run --release -p diffuse-vk --example attn_bench -- --reps 100 --tile 256,128,64
+--narrow 32 [--bounded] [--elem f16]`: 100 attentions in one submission; 48 rows of the result (6144 numbers)
+compared with a softmax made on the CPU in doubles.
+
+The reference: PyTorch 2.10.0+cu130, the same sizes and scale, best of 5 runs of 20, taken minutes apart.
+
+| | ms an attention | TFLOPS | Error (rms; worst) of results of rms 0.0195 |
+|---|---:|---:|---|
+| PyTorch `scaled_dot_product_attention`, bf16; half | 2.183; 2.221 | 119.5; 117.5 | |
+| PyTorch product, `softmax`, product, bf16; half | 4.672; 4.694 | 55.9; 55.6 | |
+| diffuse-rs, bf16, scores bounded | 1.113; 1.110 | 234.4; 235.0 | 0.00005; 0.00024 |
+| diffuse-rs, half, scores bounded | 1.117 | 233.5 | 0.00001; 0.00003 |
+| diffuse-rs, bf16, any scores | 1.282; 1.297 | 203.5; 201.2 | 0.00004; 0.00032 |
+| diffuse-rs, bf16, any scores, the usual scale (`--sharp 1`) | 1.484 | 175.8 | 0.00002; 0.0001 (of 0.009) |
+| diffuse-rs, half, any scores | 2.044 | 127.7 | 0.00001; 0.00004 |
+
+- With bounded scores the kernel runs at the speed of the bare product (235 TFLOPS against 237): the softmax
+  costs nothing measurable, and an attention takes half of PyTorch's time (1.97 times as fast).
+- "Scores bounded" is exact, not an approximation: when the model norms its queries and keys, as the current
+  image models do, `|score| <= scale x |q| x |k|` is known when the weights load, and under 70 the softmax needs
+  no largest score (`exp` of a score and the sums fit a float). Here the bound is 45.
+- For any scores (a running largest score, and what was summed rescaled when it grows) it is 1.5 to 1.7 times as
+  fast as PyTorch in bf16. Its time moved between runs of the same kernel (1.28 to 1.48 ms; 1.47 on a run of 5),
+  and in halves it was no faster than PyTorch (2.04 ms): not understood yet.
+- The errors are the rounding of the result to 16 bits (a bf16 holds 8 bits of mantissa).
+
+What the kernel may hold (each tiling tried alone, 5 attentions; `threads: queries x keys` a block):
+
+| Tiling | Per-query numbers held in | ms, scores bounded | ms, any scores |
+|---|---|---:|---:|
+| 256: 128 x 64 | 32 columns | 1.111 | 1.468 |
+| 256: 128 x 32 | 32 | 1.122 | |
+| 256: 128 x 64 | 64 | 1.361 | |
+| 256: 64 x 64 | 32 | 1.589 | |
+| 256: 128 x 128 | 32 | 11.671 | |
+| 128: 64 x 64 | 32 | 1.257 | 1.570 |
+| 128: 64 x 64 | 16 | | 2.063 |
+| 128: 64 x 64 | 64 (as many as the scores) | 1.322 | 5.386 |
+| 128: 64 x 32 | 32 | 1.220 | |
+| 128: 32 x 64 | 32 | 1.644 | |
+| 128: 128 x 64 | 32 | 28.982 | 13.911 |
+| 128: 64 x 128 | 32 | 17.717 | |
+| 128: 128 x 128 | 32 | 5.024 | |
+| 64: 64 x 64 | 32 | 20.620 | |
+
+- The bound is the same as the product's: a thread's share of each matrix of sums. Half a query's 128 sums a
+  thread (64 numbers) and a quarter of a block of scores (32) run at full speed; twice either falls off the
+  cliff (5 to 29 ms). Nothing was lost or wrong past the bound, only slow.
+- The largest score and the weights' sum are one number a query, held as a matrix whose rows repeat it. Held as
+  wide as the scores they cost 3.4 times the time (5.39 ms against 1.57); 32 columns is the best, 16 is slower.
+- Reading the queries again at every block of keys (`--reload`) instead of holding them: slower with narrow
+  per-query matrices (1.35 against 1.11 ms).
+
+## 16 December 2026 (the matrix product on the tensor cores)
+
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB), driver 595.79, Windows, the GPU otherwise idle.
+One product of the size of a transformer layer's: `A` 4096 x 3072 (tokens x width) times `W` 3072 x 3072
+(outputs x width, as the weight files hold it), 77.3 GFLOP. `cargo run --release -p diffuse-vk --example
+gemm_bench -- --reps 200 --workgroup --only <kind> --tile <threads,rows,cols,depth>`: 200 products in one
+submission, timed by the machine's clock around the submission; 400 results of each run compared with sums
+made on the CPU in doubles (the four corners and 396 places at random).
+
+The reference: PyTorch 2.10.0+cu130 (CUDA 13.0), an installation already on the machine, the same sizes, best
+of 5 runs of 200 products.
+
+| | ms a product | TFLOPS |
+|---|---:|---:|
+| PyTorch `linear`, half | 0.299 | 258.6 |
+| PyTorch `linear`, bf16 | 0.295 | 262.1 |
+| PyTorch `a @ w.t()`, half; bf16 | 0.328; 0.322 | 235.9; 239.8 |
+| PyTorch `linear`, float; float with TF32 | 1.778; 0.647 | 43.5; 119.4 |
+
+diffuse-rs, the best tiling of each kind (two runs each):
+
+| Numbers (A x W, sums) | Tiling | ms a product | TFLOPS | Error (rms; worst) of results of rms 18 (10 for 8-bit) |
+|---|---|---:|---:|---|
+| bf16 x bf16, float | workgroup of 128, tile 128 x 128, 64 deep | 0.326 | 237.5; 236.1 | 0.0001; 0.0002 |
+| half x half, float | the same | 0.335 | 230.6; 230.4 | 0.0001; 0.0002 |
+| half x half, half | workgroup of 128, tile 128 x 128, 32 deep | 0.320 | 241.2; 238.8 | 0.038; 0.28 |
+| 8-bit x 8-bit, half | workgroup of 128, tile 128 x 128, 64 deep | 0.170 | 454.9; 461.9 | 0.016; 0.07 |
+| 8-bit x 8-bit, float | workgroup of 128, tile 128 x 128, 128 deep | 0.177 | 437.7; 437.9 | 0; 0 |
+
+- At equal precision (bf16, sums in floats) the product is at 90 % of PyTorch's `linear`. PyTorch's is at
+  the card's limit for 16-bit numbers; what is left is in how the driver stages the loads.
+- 8-bit floats (4 bits of exponent, 3 of mantissa: the "fp8" of scaled 8-bit weight files) multiply 1.7 times
+  as fast as PyTorch's bf16. Both operands must be 8-bit: the driver lists no product of halves by 8-bit
+  numbers, so the activations are converted too. That changes the result and is an approximate mode.
+- Sums kept in halves lose precision over a long row (an error of 0.2 % of the results' size here) for 4 %
+  more speed in halves: not worth having. With 8-bit operands the half sums are 5 % faster.
+
+What a kernel may hold, found by a sweep of 49 tilings a kind (`--workgroup`, 20 products each):
+
+- By subgroup (32 threads, tiles of 16 x 16, what every GPU with cooperative matrices offers), the best is
+  4 x 4 tiles with float sums (89 TFLOPS in bf16 and in halves; 136 in 8-bit) or 4 x 8 with half sums (135 in
+  halves, 142 in 8-bit). One tile a subgroup: 35 (44 in 8-bit). With more tiles than the registers hold (32 of
+  float sums, 64 of half sums in halves) the product falls to 6 to 8 TFLOPS, 37 in one case.
+- By workgroup (NVIDIA's second extension: the driver cuts a tile of chosen sides into the units' own and
+  stages the loads through shared memory), 128 threads and a tile of 128 x 128 is the best in every kind; 256
+  threads on the same tile 7 % slower, 64 threads on 64 x 128 (in halves) 10 % slower.
+- (Tightened on 17 December to 128 sums and 256 bytes of staged operands a thread: see the first section.)
+  A tile fits when a thread's share of the sums is at most 256 numbers and the staged operands
+  (`(rows + cols) x depth` numbers) at most 40 KB. Past either bound the kernels ran 10 to 30 times slower
+  (9 TFLOPS), and the largest tried (64 threads, 256 x 256, 128 deep) lost the device. `gemm_bench` leaves
+  those out.
+
+What the driver lists on this card (`--example probe`): products of 16 x 16 tiles of halves (sums in halves or
+floats), bf16 (floats), 8-bit floats of both layouts (halves or floats, 32 deep), 8-bit integers (32-bit sums,
+32 deep); by workgroup of 32 to 256 threads with sides up to 1024; reductions, conversions between uses,
+per-element functions, tensor addressing and block loads, all offered. One binding covers 4 GB at most.

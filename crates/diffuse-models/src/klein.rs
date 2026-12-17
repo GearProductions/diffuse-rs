@@ -27,13 +27,13 @@ pub struct Loading {
 }
 
 /// A plan on the card, freed when dropped.
-struct Held<'a> {
-    gpu: &'a Gpu,
+pub(crate) struct Held<'a> {
+    pub(crate) gpu: &'a Gpu,
     loaded: Option<Loaded>,
 }
 
 impl<'a> Held<'a> {
-    fn new(gpu: &'a Gpu, plan: Plan) -> Result<Self> {
+    pub(crate) fn new(gpu: &'a Gpu, plan: Plan) -> Result<Self> {
         Ok(Held { gpu, loaded: Some(gpu.load(plan)?) })
     }
 }
@@ -53,34 +53,58 @@ impl Drop for Held<'_> {
     }
 }
 
-/// The text encoder on the card: the 27 layers of Qwen3-4B whose states Klein reads.
+/// The text encoder on the card: the layers of Qwen3-4B whose states a model reads (Klein's 27, Z-Image's 35).
 pub struct TextEncoder<'a> {
     held: Held<'a>,
     file: &'a WeightFile,
     tokenizer: Tokenizer,
+    states: &'static [u32],
     pub loading: Loading,
 }
 
 impl<'a> TextEncoder<'a> {
+    /// Klein's text encoder.
     pub fn load(gpu: &'a Gpu, file: &'a WeightFile, threads: usize) -> Result<Self> {
+        Self::load_for(gpu, file, threads, Qwen3::KLEIN)
+    }
+
+    /// The encoder for the states a model reads (`Qwen3::KLEIN`, `Qwen3::Z_IMAGE`).
+    pub fn load_for(gpu: &'a Gpu, file: &'a WeightFile, threads: usize, states: &'static [u32]) -> Result<Self> {
         let start = Instant::now();
         let mut bound = 0f32;
-        for (queries, keys) in Qwen3::attention_scales(Qwen3::LAYERS) {
+        let layout = Qwen3 { tokens: TEXT, bounded: false, states };
+        for (queries, keys) in Qwen3::attention_scales(layout.layers()) {
             let block = SingleBlock::klein(128, false);
             bound = bound.max(block.score_bound(&Qwen3::numbers(file.bytes(&queries)?), &Qwen3::numbers(file.bytes(&keys)?)));
         }
-        let held = Held::new(gpu, Qwen3 { tokens: TEXT, bounded: bound < SingleBlock::BOUNDED_UNDER, states: Qwen3::KLEIN }.plan())?;
+        let held = Held::new(gpu, Qwen3 { bounded: bound < SingleBlock::BOUNDED_UNDER, ..layout }.plan())?;
         let weights = load::weights(gpu, &held, file, threads)?;
         let turns: Vec<u8> = Qwen3::turns(TEXT).iter().flat_map(|v| v.to_le_bytes()).collect();
         gpu.fill(&held, "turns", &turns)?;
         let tokenizer = Tokenizer::qwen3()?;
         let loading = Loading { ready: start.elapsed(), compiling: held.compiling, weights: weights.took };
-        Ok(TextEncoder { held, file, tokenizer, loading })
+        Ok(TextEncoder { held, file, tokenizer, states, loading })
+    }
+
+    /// The states Z-Image reads of a prompt: its own tokens (the prompt in Z-Image's template, at most `TEXT`),
+    /// each the state after layer 35, 2560 numbers in bf16. Of an encoder loaded for `Qwen3::Z_IMAGE`.
+    pub fn z_image(&self, prompt: &str) -> Result<Vec<u8>> {
+        ensure!(self.states == Qwen3::Z_IMAGE, "the encoder is not laid out for Z-Image's states");
+        let (gpu, loaded) = (self.held.gpu, &*self.held);
+        let (ids, mask) = self.tokenizer.pad_to(self.tokenizer.encode_z_image(prompt), TEXT as usize);
+        let count = mask.iter().sum::<u32>();
+        gpu.fill(loaded, "embeddings", &Qwen3::embeddings(&ids, self.file.bytes("model.embed_tokens.weight")?))?;
+        gpu.fill(loaded, "prompt", &count.to_le_bytes())?;
+        gpu.run_plan(loaded, 0..loaded.plan.calls.len(), 1)?;
+        let mut states = gpu.read(loaded, &format!("states.{}", Qwen3::Z_IMAGE[0]))?;
+        states.truncate(count as usize * Qwen3::WIDTH as usize * 2);
+        Ok(states)
     }
 
     /// The states Klein reads of each prompt, one prompt after the other: `TEXT` tokens of 7680 numbers in bf16
     /// each.
     pub fn states(&self, prompts: &[&str]) -> Result<Vec<u8>> {
+        ensure!(self.states == Qwen3::KLEIN, "the encoder is not laid out for Klein's states");
         let (gpu, loaded, mut all) = (self.held.gpu, &*self.held, Vec::new());
         for prompt in prompts {
             let (ids, mask) = self.tokenizer.encode_klein(prompt, TEXT as usize);
@@ -242,7 +266,7 @@ pub struct Decoder<'a> {
 
 impl<'a> Decoder<'a> {
     pub fn load(gpu: &'a Gpu, file: &WeightFile, rows: u32, cols: u32) -> Result<Self> {
-        let (start, layout) = (Instant::now(), flux2_vae::Decoder { rows, cols });
+        let (start, layout) = (Instant::now(), flux2_vae::Decoder::flux2(rows, cols));
         let plan = layout.plan();
         let (weights, written) = (plan.bytes(Kind::Weight), plan.bytes(Kind::Scratch) + plan.bytes(Kind::Output));
         let held = Held::new(gpu, plan)?;

@@ -4,6 +4,12 @@
 
 ### Features
 
+- Command: `diffuse image --model z-image` makes Z-Image's pictures from a prompt (its published folder beside
+  ComfyUI's Qwen3-4B): 28 s for a 512 x 512 picture of 50 guided steps on a Quadro RTX 6000, loading included,
+  against diffusers' 192 s; 1024 x 1024 in 114 s.
+- Models: FLUX.1's decoder (16 channels, the latents' fixed scale and shift; `Decoder::flux1`), from f32 or bf16
+  files: 106 ms at 512 x 512 against diffusers' 392. Qwen3-4B gives Z-Image's prompt states (layer 35, the
+  prompt's own tokens; `TextEncoder::z_image`): 67 ms against 566.
 - Models: Z-Image's transformer (`zimage::ZImage`, Tongyi-MAI/Z-Image, Apache-2.0) and its guided sampling,
   checked against diffusers' own: on a Quadro RTX 6000 a guided pass at 512 x 512 takes 455 ms against
   PyTorch's 3503, and 4 guided steps 1.77 s against 14.49. `zimage_pass` runs it from the published shards.

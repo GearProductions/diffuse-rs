@@ -1,7 +1,7 @@
 //! `diffuse`, the command.
 //!
-//!   diffuse image "a prompt" -o picture.png [--models <folder>] [--model klein] [--size 1024x1024] [--steps 4]
-//!                 [--guidance 4] [--seed 1] [--count 1] [--threads 8]
+//!   diffuse image "a prompt" -o picture.png [--models <folder>] [--model klein|klein-base|z-image]
+//!                 [--size 1024x1024] [--steps 4] [--guidance 4] [--seed 1] [--count 1] [--threads 8]
 //!
 //! With `--count 4` the pictures are of seeds 1 to 4, written as picture-1.png to picture-4.png: each model is
 //! loaded once for all of them.
@@ -10,33 +10,45 @@
 //!
 //! The models' files are looked for by name under `--models` (or the `DIFFUSE_MODELS` variable: one folder, or
 //! several written as a `PATH` is), in each folder and the folders inside it: a ComfyUI `models` folder is laid
-//! out right. Without `--model`, the first model
-//! whose files are all there is the one run.
+//! out right. A model published as a folder of folders (Z-Image: `Z-Image/transformer`, its weights in shards) is
+//! looked for by its folder's name the same way. Without `--model`, the first model whose files are all there is
+//! the one run.
 
 use anyhow::{Context, Result, bail, ensure};
 use diffuse_models::flux2::Klein;
 use diffuse_models::klein;
+use diffuse_models::qwen3::Qwen3;
+use diffuse_models::zimage_pipeline;
 use diffuse_vk::Gpu;
 use diffuse_weights::WeightFile;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// A model the command runs: its name here and its makers', its files (what each is, and its name as its
-/// makers ship it), and its makers' sampling: the steps, and the guidance, which a model distilled to sample
-/// without one does not take.
+/// makers ship it: a file, or a folder of a file's shards), and its makers' sampling: the steps, and the guidance,
+/// which a model distilled to sample without one does not take.
 struct Model {
     name: &'static str,
     title: &'static str,
+    family: Family,
     files: [(&'static str, &'static str); 3],
     steps: u32,
     guidance: Option<f32>,
 }
 
+/// Which pipeline runs a model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Family {
+    Klein,
+    ZImage,
+}
+
 /// The fastest first: it is the one run when no `--model` is given and its files are there.
-const MODELS: [Model; 2] = [
+const MODELS: [Model; 3] = [
     Model {
         name: "klein",
         title: "FLUX.2 Klein 4B",
+        family: Family::Klein,
         files: [("text encoder", "qwen_3_4b.safetensors"), ("transformer", "flux-2-klein-4b.safetensors"), ("autoencoder", "flux2-vae.safetensors")],
         steps: 4,
         guidance: None,
@@ -44,6 +56,7 @@ const MODELS: [Model; 2] = [
     Model {
         name: "klein-base",
         title: "FLUX.2 Klein 4B (base)",
+        family: Family::Klein,
         files: [
             ("text encoder", "qwen_3_4b.safetensors"),
             ("transformer", "flux-2-klein-base-4b.safetensors"),
@@ -52,9 +65,22 @@ const MODELS: [Model; 2] = [
         steps: 50,
         guidance: Some(4.0),
     },
+    // (Tongyi-MAI/Z-Image as published; its text encoder is Qwen3-4B, the same file as Klein's.)
+    Model {
+        name: "z-image",
+        title: "Z-Image",
+        family: Family::ZImage,
+        files: [
+            ("text encoder", "qwen_3_4b.safetensors"),
+            ("transformer", "Z-Image/transformer"),
+            ("autoencoder", "Z-Image/vae/diffusion_pytorch_model.safetensors"),
+        ],
+        steps: zimage_pipeline::STEPS,
+        guidance: Some(zimage_pipeline::GUIDANCE),
+    },
 ];
 
-const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base] [--size 1024x1024] [--steps 4] [--guidance 4] [--seed 1] [--count 1]
+const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base|z-image] [--size 1024x1024] [--steps 4] [--guidance 4] [--seed 1] [--count 1]
 diffuse models [--models <folder>]
 diffuse gpu";
 
@@ -95,10 +121,11 @@ fn shown(folders: &[PathBuf]) -> String {
     folders.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(", ")
 }
 
-/// The file of that name in `folder` or in a folder inside it (so many deep at most), the first found.
+/// The file (or the folder, for a name of several parts) of that name in `folder` or in a folder inside it (so
+/// many deep at most), the first found.
 fn find(folder: &Path, name: &str, depth: u32) -> Option<PathBuf> {
     let here = folder.join(name);
-    if here.is_file() {
+    if here.is_file() || (name.contains('/') && here.is_dir()) {
         return Some(here);
     }
     if depth == 0 {
@@ -197,24 +224,31 @@ fn image(words: &Words) -> Result<()> {
             None
         }
     };
-    let files = paths.iter().map(WeightFile::open).collect::<Result<Vec<_>>>()?;
+    let files = paths.iter().map(|path| opened(path)).collect::<Result<Vec<_>>>()?;
     // (The pictures' files are opened before anything is computed: a path that cannot be written is said now.)
     let mut outs = Vec::new();
     for path in numbered(out, count) {
         outs.push((std::fs::File::create(&path).with_context(|| format!("{} cannot be written", path.display()))?, path));
     }
 
-    let (start, gpu, (rows, cols)) = (Instant::now(), Gpu::open()?, (height / 16, width / 16));
+    let (rows, cols) = (height / 16, width / 16);
+    if model.family == Family::ZImage {
+        ensure!((rows * cols).is_multiple_of(32), "Z-Image's pictures are a multiple of 32 squares of 16 pixels: {width}x{height} is not");
+    }
+    let (start, gpu) = (Instant::now(), Gpu::open()?);
     eprintln!("{}, on {} (driver {})", model.title, gpu.caps.name, gpu.caps.driver);
+    if model.family == Family::ZImage {
+        return z_image(&gpu, &files, prompt, (rows, cols), steps, guidance.unwrap_or(zimage_pipeline::GUIDANCE), (seed, threads), outs, start);
+    }
     // A guided step's two passes: the empty prompt's states first, then the prompt's.
     let prompts: &[&str] = if guidance.is_some() { &["", prompt] } else { &[prompt] };
     // Each model is on the card once for all the pictures, and freed before the next is loaded: the most held at
     // once is the transformer.
-    let context = klein::TextEncoder::load(&gpu, &files[0], threads)?.states(prompts)?;
+    let context = klein::TextEncoder::load(&gpu, &files[0][0], threads)?.states(prompts)?;
     eprintln!("the prompt read: {:.1} s", start.elapsed().as_secs_f64());
     let mut latents = Vec::new();
     {
-        let transformer = klein::Transformer::load(&gpu, &files[1], rows, cols, steps, guidance.is_some(), threads)?;
+        let transformer = klein::Transformer::load(&gpu, &files[1][0], rows, cols, steps, guidance.is_some(), threads)?;
         let schedule = Klein::schedule(steps, rows * cols);
         for picture in 0..count as u64 {
             let noise = klein::noise(seed + picture, (rows * cols * Klein::LATENT) as usize);
@@ -223,14 +257,70 @@ fn image(words: &Words) -> Result<()> {
             latents.push(sampled.latents);
         }
     }
-    let decoder = klein::Decoder::load(&gpu, &files[2], rows, cols)?;
+    let decoder = klein::Decoder::load(&gpu, &files[2][0], rows, cols)?;
     for (latents, (file, path)) in latents.iter().zip(outs) {
-        let decoded = decoder.decode(latents)?;
-        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), decoded.width, decoded.height);
-        encoder.set_color(png::ColorType::Rgb);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.write_header()?.write_image_data(&decoded.rgb)?;
-        eprintln!("{}: {} x {}", path.display(), decoded.width, decoded.height);
+        written(decoder.decode(latents)?, file, &path)?;
+    }
+    eprintln!("{:.1} s in all", start.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// A model's file, or each of its shards in a folder (in the order of their names).
+fn opened(path: &Path) -> Result<Vec<WeightFile>> {
+    if !path.is_dir() {
+        return Ok(vec![WeightFile::open(path)?]);
+    }
+    let mut shards: Vec<PathBuf> =
+        std::fs::read_dir(path)?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|e| e == "safetensors")).collect();
+    shards.sort();
+    ensure!(!shards.is_empty(), "{} holds no .safetensors file", path.display());
+    shards.iter().map(WeightFile::open).collect()
+}
+
+/// A picture written as a PNG.
+fn written(decoded: klein::Decoded, file: std::fs::File, path: &Path) -> Result<()> {
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), decoded.width, decoded.height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header()?.write_image_data(&decoded.rgb)?;
+    eprintln!("{}: {} x {}", path.display(), decoded.width, decoded.height);
+    Ok(())
+}
+
+/// Z-Image's pictures: the prompt's states and the empty prompt's, the guided samplings, the decodings. Each model
+/// is on the card once for all the pictures, and freed before the next is loaded.
+#[allow(clippy::too_many_arguments)]
+fn z_image(
+    gpu: &Gpu,
+    files: &[Vec<WeightFile>],
+    prompt: &str,
+    (rows, cols): (u32, u32),
+    steps: u32,
+    guidance: f32,
+    (seed, threads): (u64, usize),
+    outs: Vec<(std::fs::File, PathBuf)>,
+    start: Instant,
+) -> Result<()> {
+    let (empty, states) = {
+        let encoder = klein::TextEncoder::load_for(gpu, &files[0][0], threads, Qwen3::Z_IMAGE)?;
+        (encoder.z_image("")?, encoder.z_image(prompt)?)
+    };
+    let tokens = |states: &[u8]| (states.len() / (2 * Qwen3::WIDTH as usize)) as u32;
+    eprintln!("the prompt read ({} tokens): {:.1} s", tokens(&states), start.elapsed().as_secs_f64());
+    let mut latents = Vec::new();
+    {
+        let transformer = zimage_pipeline::Transformer::load(gpu, &files[1], rows, cols, [tokens(&empty), tokens(&states)], steps, threads)?;
+        eprintln!("the transformer ready: {:.1} s", transformer.loading.ready.as_secs_f64());
+        for picture in 0..outs.len() as u64 {
+            let noise = klein::noise(seed + picture, (16 * 4 * rows * cols) as usize);
+            let sampled = transformer.sample([&empty, &states], &noise, guidance)?;
+            eprintln!("seed {}: {steps} guided steps in {:.2} s ({})", seed + picture, sampled.took.as_secs_f64(), sampled.slow_steps());
+            latents.push(sampled.latents);
+        }
+    }
+    let decoder = zimage_pipeline::Decoder::load(gpu, &files[2][0], rows, cols)?;
+    for (latents, (file, path)) in latents.iter().zip(outs) {
+        written(decoder.decode(latents)?, file, &path)?;
     }
     eprintln!("{:.1} s in all", start.elapsed().as_secs_f64());
     Ok(())

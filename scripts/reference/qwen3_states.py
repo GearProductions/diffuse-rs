@@ -3,7 +3,9 @@
 # the chat template without thinking, padded to 512 tokens, the states after layers 9, 18 and 27 joined). Writes
 # the ids, the states and the same in f32 to a safetensors file for the qwen3_states example to compare with,
 # and times the encoder. Not part of the engine: it needs PyTorch, transformers and safetensors.
-#   python qwen3_states.py <qwen_3_4b.safetensors> <the tokenizer's folder> <out.safetensors> [prompt]
+#   python qwen3_states.py <qwen_3_4b.safetensors> <the tokenizer's folder> <out.safetensors> [prompt] [z-image]
+# With `z-image`, as Z-Image's pipeline calls it instead (diffusers' pipeline_z_image.py): the template with
+# thinking, the state after layer 35 alone (`hidden_states[-2]`), of which Z-Image reads the prompt's tokens.
 # The tokenizer's folder is Qwen/Qwen3-4B's own (its chat template is what wraps the prompt): not this
 # repository's assets, whose tokenizer_config.json carries an older model's template beside the same vocabulary.
 import statistics, sys, time, torch
@@ -12,10 +14,11 @@ from transformers import AutoTokenizer, Qwen3Config, Qwen3Model
 
 weights, tokenizer_dir, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
 prompt = sys.argv[4] if len(sys.argv) > 4 else "A red fox asleep on a mossy stone wall at dawn, mist in the valley behind, 85 mm photograph"
-dt, dev, LAYERS, LENGTH = torch.bfloat16, "cuda", [9, 18, 27], 512
+z_image = len(sys.argv) > 5 and sys.argv[5] == "z-image"
+dt, dev, LAYERS, LENGTH = torch.bfloat16, "cuda", [35] if z_image else [9, 18, 27], 512
 
 tokenizer = AutoTokenizer.from_pretrained(tokenizer_dir)
-text = tokenizer.apply_chat_template([{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True, enable_thinking=False)
+text = tokenizer.apply_chat_template([{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True, enable_thinking=z_image)
 inputs = tokenizer(text, return_tensors="pt", padding="max_length", truncation=True, max_length=LENGTH)
 ids, mask = inputs["input_ids"].to(dev), inputs["attention_mask"].to(dev)
 
@@ -69,9 +72,9 @@ with torch.no_grad():
 count = int(mask.sum().item())
 size = exact.pow(2).mean().sqrt().item()
 err = (out.float() - exact).pow(2).mean().sqrt().item()
-print(f"Qwen3-4B as FLUX.2 Klein's text encoder, {count} tokens of prompt in {LENGTH}, transformers {__import__('transformers').__version__}, torch {torch.__version__}")
+print(f"Qwen3-4B as {'Z-Image' if z_image else 'FLUX.2 Klein'}'s text encoder, {count} tokens of prompt in {LENGTH}, transformers {__import__('transformers').__version__}, torch {torch.__version__}")
 print(f"loading: {loaded:.2f} s for the weights to the card")
-print(f"the encoder: {whole:.2f} ms settled, as the pipeline runs it: all 36 layers, of which the states need 27")
+print(f"the encoder: {whole:.2f} ms settled, as the pipeline runs it: all 36 layers, of which the states need {max(LAYERS)}")
 print(f"memory: {held / 2**20:.0f} MB of weights, {(peak - held) / 2**20:.0f} MB more at the peak, {reserved / 2**20:.0f} MB held by PyTorch")
 print(f"states rms {size:.4f}; PyTorch in bf16 against f32: error {err:.5f}")
-save_file({"ids": ids[0].cpu(), "mask": mask[0].cpu(), "states": out.cpu(), "exact": exact.cpu()}, out_path, metadata={"prompt": prompt})
+save_file({"ids": ids[0].cpu(), "mask": mask[0].cpu(), "states": out.cpu(), "exact": exact.cpu()}, out_path, metadata={"prompt": prompt, "model": "z-image" if z_image else "klein"})

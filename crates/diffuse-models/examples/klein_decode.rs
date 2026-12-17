@@ -1,11 +1,13 @@
-//! FLUX.2's decoder on latents, against the reference:
+//! FLUX.2's decoder on latents, or FLUX.1's (Z-Image's) when the reference file says `model: flux1`, against the
+//! reference:
 //! `cargo run --release -p diffuse-models --example klein_decode -- <flux2-vae.safetensors> <reference.safetensors>
 //! [--reps 5] [--png picture.png]`.
 //!
 //! The reference file is written by PyTorch (`scripts/reference/klein_decode.py`): the latent tokens a sampling
 //! ended with, the picture the published decoder makes of them in bf16, and the same in f32. This loads the
 //! decoder's plan and weights, decodes the same tokens, says how far the picture is from the f32 one and how long
-//! it took, and writes it as a PNG when asked. It loads the GPU for a few seconds and holds about 1.6 GB of its
+//! it took, and writes it as a PNG when asked. FLUX.1's reference (`scripts/reference/zimage_decode.py`) gives the
+//! latents as pixels, which the decoder packs into its tokens. It loads the GPU for a few seconds and holds about 1.6 GB of its
 //! memory: not for a machine whose GPU drives a display.
 
 use anyhow::{Context, Result, ensure};
@@ -35,11 +37,16 @@ fn main() -> Result<()> {
     let meta = |name: &str| -> Result<u32> {
         Ok(reference.metadata().get(name).with_context(|| format!("the reference file does not say its {name}"))?.parse()?)
     };
-    let decoder = Decoder { rows: meta("rows")?, cols: meta("cols")? };
-    let tokens = reference.bytes("tokens")?;
+    let flux1 = reference.metadata().get("model").is_some_and(|m| m == "flux1");
+    let decoder = if flux1 { Decoder::flux1(meta("rows")?, meta("cols")?) } else { Decoder::flux2(meta("rows")?, meta("cols")?) };
+    let tokens: Vec<u8> = match flux1 {
+        true => decoder.tokens(&f32s(reference.bytes("latents")?)).iter().flat_map(|v| v.to_le_bytes()).collect(),
+        false => reference.bytes("tokens")?.to_vec(),
+    };
+    let numbers = 4 * decoder.channels();
     ensure!(
-        tokens.len() as u32 == decoder.rows * decoder.cols * 128 * 4,
-        "the reference's tokens are not {} x {} of 128 floats",
+        tokens.len() as u32 == decoder.rows * decoder.cols * numbers * 4,
+        "the reference's tokens are not {} x {} of {numbers} floats",
         decoder.rows,
         decoder.cols
     );
@@ -51,7 +58,8 @@ fn main() -> Result<()> {
     let picture = decoder.picture();
     let (flops, held, written) = (plan.flops(), plan.bytes(Kind::Weight), plan.bytes(Kind::Scratch) + plan.bytes(Kind::Output));
     println!(
-        "FLUX.2's decoder, {} x {} tokens to {} x {} pixels: {} runs of {} kernels, {:.1} TFLOP",
+        "FLUX.{}'s decoder, {} x {} tokens to {} x {} pixels: {} runs of {} kernels, {:.1} TFLOP",
+        if flux1 { 1 } else { 2 },
         decoder.rows,
         decoder.cols,
         picture.height,
@@ -71,7 +79,7 @@ fn main() -> Result<()> {
             held >> 20,
             written >> 20
         );
-        gpu.fill(&loaded, "tokens", tokens)?;
+        gpu.fill(&loaded, "tokens", &tokens)?;
         let all = 0..loaded.plan.calls.len();
         let first = gpu.run_plan(&loaded, all.clone(), 1)?.as_secs_f64();
         let times: Vec<f64> = (0..reps).map(|_| gpu.run_plan(&loaded, all.clone(), 1).map(|t| t.as_secs_f64() * 1e3)).collect::<Result<_>>()?;

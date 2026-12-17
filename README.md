@@ -47,13 +47,14 @@ at its power limit:
 | | ms | memory the block writes | memory held in all |
 |---|---:|---:|---:|
 | PyTorch 2.10 | 8.39 | 594 MB at its peak | 1136 MB reserved |
-| diffuse-rs | 6.60 to 6.72 | 432 MB | 695 MB |
+| diffuse-rs | 6.53 to 6.60 | 243 MB | 506 MB |
 
-A whole block takes four fifths of PyTorch's time today, in three quarters of its memory. Attention, fused into
-one kernel that never leaves the matrix units, takes half of PyTorch's time, and the kernels between the
-products a fifth. The 16-bit product itself is still behind PyTorch's once the card has settled (3.4 ms against
-2.8 for the block's first layer, 1.7 against 1.35 for the second) and is the next thing to win. The 8-bit
-products are what PyTorch does not do on this path. `docs/BENCH.md` has every number and how it was taken.
+A whole block takes 78 % of PyTorch's time today and writes 41 % of the memory. Attention, fused into one
+kernel that never leaves the matrix units, takes half of PyTorch's time; the MLP's activation is computed inside
+the first layer's product and the block's sum inside the second's, so their inputs are never written. The 16-bit
+product itself is still behind PyTorch's once the card has settled (3.5 ms against 2.8 for the block's first
+layer, 1.7 against 1.35 for the second) and is the next thing to win. The 8-bit products are what PyTorch does
+not do on this path. `docs/BENCH.md` has every number and how it was taken.
 
 ## Build and run
 

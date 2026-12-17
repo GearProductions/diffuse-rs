@@ -103,7 +103,19 @@ impl Attention {
             let d = kb.fsub(p[2], p[3]);
             kb.exp(d)
         });
-        let f_div = kb.func(f32t, &[u32t, u32t, f32t, f32t], |kb, p| kb.fdiv(p[2], p[3]));
+        // The same as a weight: the nearest number the product's operand holds (`Kb::nearest`), so that the total
+        // is of the weights the values are multiplied by.
+        let elem = a.elem;
+        let f_weight_less = kb.func(f32t, &[u32t, u32t, f32t, f32t], move |kb, p| {
+            let d = kb.fsub(p[2], p[3]);
+            let weight = kb.exp(d);
+            kb.nearest(elem, weight)
+        });
+        // The result: a sum over its total, as the nearest number the result's buffer holds.
+        let f_div = kb.func(f32t, &[u32t, u32t, f32t, f32t], move |kb, p| {
+            let v = kb.fdiv(p[2], p[3]);
+            kb.nearest(elem, v)
+        });
         // Whether a query does not see a key: the key is past the last, or (causal) after the query's token.
         // (row, column, the block's first key, the block's first query, the number of keys).
         let (scale, causal) = (a.scale, a.causal);
@@ -130,6 +142,7 @@ impl Attention {
             let (zero, by) = (kb.cf(0.0), kb.cf(scale));
             let scaled = kb.fmul(p[2], by);
             let weight = kb.exp(scaled);
+            let weight = kb.nearest(elem, weight);
             kb.fselect(unseen, zero, weight)
         });
 
@@ -233,7 +246,7 @@ impl Attention {
                 // What was summed under a smaller largest score is scaled down to the new one.
                 let shrink = kb.coop_map(t_n, before, f_exp_less, &[now]);
                 let now_wide = spread(kb, t_s, t_n, now);
-                let weights = kb.coop_map(t_s, scores, f_exp_less, &[now_wide]);
+                let weights = kb.coop_map(t_s, scores, f_weight_less, &[now_wide]);
                 let block_total = kb.coop_reduce_rows(t_n, weights, f_add);
                 let t = kb.get(total);
                 let t = kb.coop_fmul(t_n, t, shrink);

@@ -37,4 +37,11 @@ pub struct Needs {
     pub subgroup: bool,
     /// Threads of a workgroup.
     pub threads: u32,
+    /// The kernel writes bf16 and can round to it itself: it has the setting `ROUNDS`.
+    pub rounds: bool,
 }
+
+/// The number of a kernel's one setting given when a device takes it (a specialization constant, true or false):
+/// whether the kernel rounds a float to the nearest bf16 itself before converting it. True unless told: a device
+/// says false where it has measured that its driver's conversion gives the nearest already.
+pub const ROUNDS: u32 = 0;

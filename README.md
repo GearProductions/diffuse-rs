@@ -64,8 +64,22 @@ The decoder, latents to a 1024 x 1024 picture:
 `diffuse image` with the distilled model writes a first 1024 x 1024 picture 7.9 s after the command starts
 (models read from the disk included) and three in 10.4 s (`--count 3`).
 
-**Open**, all three on the one machine and driver tried (621.61), so not yet known to be the engine's or the
-driver's:
+On a second machine, a Quadro RTX 6000 (2018's generation, 24 GB, driver 581.42), the same kernels as they
+are, 17 December 2026. The distilled model's 4 steps at 1024 x 1024, PyTorch in bf16 as the pipeline is
+published and in halves, the type that generation is usually run in:
+
+| | the 4 steps | the card's memory |
+|---|---:|---:|
+| PyTorch 2.10, bf16 | 20.7 to 21.0 s | 20.1 GB at most in tensors (it keeps both models) |
+| PyTorch 2.10, halves | 2.65 to 2.78 s | 15.8 GB at most in tensors |
+| diffuse-rs, bf16 | 2.15 to 2.20 s | 7.7 GB by the driver's count |
+
+`diffuse image` writes its first picture there 7.7 s after the command starts. That card's driver cuts a float
+to bf16 where the other gives the nearest, which made the text encoder wrong; the engine measures it when it
+opens a device and has the kernels round where the driver does not (4 % of a step on that card).
+
+**Open**, all three on the first machine (driver 621.61) and none of them seen on the second in 22 s of
+sampling in one program, so they are that card's or that driver's rather than the engine's way of working:
 
 - The driver adds 6.0 GB of the card to the process a few seconds into any sustained work, whatever the model,
   and keeps it until the program ends. Twice it added a second block (20 GB held, more than PyTorch's 18.5).

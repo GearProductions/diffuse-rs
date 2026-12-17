@@ -115,6 +115,10 @@ pub struct Caps {
     pub max_binding: u64,
     /// A binding may start at any multiple of this many bytes of its buffer.
     pub offset_align: u64,
+    /// Whether the driver's own conversion of a float to bf16 gives the nearest bf16, for a number alone and for
+    /// a product's results: measured when the device is opened (`Gpu::driver_rounds`). Where it does not, or
+    /// where there is no bf16 to measure, the kernels round before they convert.
+    pub bf16_nearest: bool,
 }
 
 impl Caps {
@@ -209,6 +213,9 @@ pub struct Gpu {
     /// The most dispatches in one submission (0: a whole run), from the variable DIFFUSE_SUBMIT. A way to look,
     /// not a setting: with 1, each dispatch is timed alone and `take_slow` names the ones that stalled.
     pub(crate) per_submit: usize,
+    /// Whether the kernels round to bf16 themselves (their setting `diffuse_spirv::ROUNDS`): where the driver's
+    /// conversion does not give the nearest.
+    pub(crate) kernels_round: bool,
     pub(crate) slow: std::sync::Mutex<Vec<(usize, std::time::Duration)>>,
     /// Bytes of the card's own memory in this device's buffers now, and the most there has been at once.
     pub(crate) held: AtomicU64,
@@ -382,6 +389,7 @@ impl Gpu {
                 coop_reserved_shared: coop2_props.reserved_shared,
                 max_binding: props.limits.max_storage_buffer_range as u64,
                 offset_align: props.limits.min_storage_buffer_offset_alignment.max(1),
+                bf16_nearest: false,
             };
             if !has(ash::khr::push_descriptor::NAME) {
                 bail!("{}: the driver lacks VK_KHR_push_descriptor", caps.name);
@@ -467,7 +475,7 @@ impl Gpu {
                 Err(_) => device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)?,
             };
             let kernels_kept = device.get_pipeline_cache_data(kernels).map(|d| d.len()).unwrap_or(0);
-            Ok(Gpu {
+            let mut gpu = Gpu {
                 caps,
                 _entry: entry,
                 instance,
@@ -486,7 +494,17 @@ impl Gpu {
                 slow: Default::default(),
                 held: AtomicU64::new(0),
                 most: AtomicU64::new(0),
-            })
+                kernels_round: false,
+            };
+            // How the driver rounds is measured with the kernels' own rounding off, then decides it. (A way to
+            // look, not a setting: DIFFUSE_ROUND=kernel or =driver says who rounds whatever was measured.)
+            gpu.caps.bf16_nearest = gpu.driver_rounds()?;
+            gpu.kernels_round = match std::env::var("DIFFUSE_ROUND").as_deref() {
+                Ok("kernel") => true,
+                Ok("driver") => false,
+                _ => !gpu.caps.bf16_nearest,
+            };
+            Ok(gpu)
         }
     }
 }

@@ -19,6 +19,10 @@ fn main() -> anyhow::Result<()> {
         None => println!("the driver does not say what a process holds of the card's memory"),
     }
     println!("matrix units: {}; bf16 {}; 8-bit floats {}", c.coop, c.coop_bf16, c.coop_f8);
+    if c.coop_bf16 {
+        let how = if c.bf16_nearest { "gives the nearest" } else { "does not give the nearest (the kernels round before it)" };
+        println!("a float to bf16: the driver's conversion {how}");
+    }
     for k in &c.coop_kinds {
         println!(
             "  {:>2} x {:>2} x {:>2}  {:?} * {:?} + {:?} -> {:?}{}",

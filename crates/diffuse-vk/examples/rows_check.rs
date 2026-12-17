@@ -8,6 +8,7 @@
 
 use anyhow::Result;
 use diffuse_spirv::Elem;
+use diffuse_spirv::gemm::{Gemm, Tiling};
 use diffuse_spirv::rows::{Gated, Guided, Norm, QkRope, Side};
 use diffuse_vk::{Gpu, Step};
 
@@ -251,14 +252,54 @@ fn main() -> Result<()> {
         let ms = time(&steps)?;
         gpu.upload(&s, 0, &floats(&state))?;
         gpu.run(&steps, 1)?;
-        let moved = gpu.download(&s, 0, 4 * n as u64)?;
-        let mut diff = Diff::default();
+        let (moved, rounded) = (gpu.download(&s, 0, 4 * n as u64)?, gpu.download(&next, 0, 2 * n as u64)?);
+        let (mut diff, mut unrounded) = (Diff::default(), 0);
         for (i, got) in moved.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).enumerate() {
             diff.add(got as f64, state[i] as f64 + by as f64 * bf16(&predictions, i));
+            unrounded += (bf16(&rounded, i) != half::bf16::from_f32(got).to_f64()) as usize;
         }
         diff.line("plain step", ms, (n * 12) as f64);
+        if unrounded > 0 {
+            println!("{unrounded} numbers of the next input are not the state rounded   WRONG");
+        }
         gpu.free_pipeline(pipeline);
         for b in [p, s, next, step] {
+            gpu.free(b);
+        }
+    }
+    // How a product's results are rounded. Each output's weights are one number and zeros, so a result is one
+    // product of two bf16, which a float holds whole: what is written must be that float's nearest bf16. (A
+    // driver's own conversion may cut toward zero instead; the kernels round before it for that reason.)
+    if gpu.caps.coop2.workgroup_scope && gpu.caps.coop2.flexible {
+        let (m, n, k) = (256u32, 256u32, 128u32);
+        let a = bf16s((m * k) as usize, 2.0, &mut rng);
+        let mut weights = vec![0u8; (n * k * 2) as usize];
+        for j in 0..n as usize {
+            let at = 2 * (j * k as usize + j % k as usize);
+            weights[at..at + 2].copy_from_slice(&half::bf16::from_f32(2.0 * rng.unit()).to_bits().to_le_bytes());
+        }
+        let g = Gemm::new(m, n, k, Elem::Bf16, Tiling::workgroup(128, 128, 128, 64));
+        let (ab, wb, cb) = (gpu.buffer(a.len() as u64)?, gpu.buffer(weights.len() as u64)?, gpu.buffer((m * n * 2) as u64)?);
+        gpu.upload(&ab, 0, &a)?;
+        gpu.upload(&wb, 0, &weights)?;
+        let pipeline = gpu.pipeline(&g.kernel())?;
+        gpu.run(&[Step { pipeline: &pipeline, buffers: &[&ab, &wb, &cb], groups: g.groups(), offsets: &[] }], 1)?;
+        let c = gpu.download(&cb, 0, (m * n * 2) as u64)?;
+        let (mut nearest, mut cut) = (0usize, 0usize);
+        for i in 0..m as usize {
+            for j in 0..n as usize {
+                let at = j % k as usize;
+                let exact = (bf16(&a, i * k as usize + at) * bf16(&weights, j * k as usize + at)) as f32;
+                let got = bf16(&c, i * n as usize + j);
+                nearest += (got == half::bf16::from_f32(exact).to_f64()) as usize;
+                cut += (got == f32::from_bits(exact.to_bits() & 0xFFFF_0000) as f64) as usize;
+            }
+        }
+        let all = (m * n) as usize;
+        let verdict = if nearest == all { "" } else { "   WRONG" };
+        println!("a product's results: {nearest} of {all} are the nearest bf16 ({cut} are the float cut toward zero){verdict}");
+        gpu.free_pipeline(pipeline);
+        for b in [ab, wb, cb] {
             gpu.free(b);
         }
     }

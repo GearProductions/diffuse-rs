@@ -274,9 +274,33 @@ impl Gpu {
                 }
             }
         }
+        // The whole run is one submission, unless DIFFUSE_SUBMIT=n cuts it into submissions of n dispatches to
+        // time them apart (cutting changes neither the usual speed nor the stalls: docs/BENCH.md, 17 December).
+        let all: Vec<&Step> = (0..times).flat_map(|_| steps.iter()).collect();
+        let most = if self.per_submit == 0 { all.len().max(1) } else { self.per_submit };
+        let mut took = Duration::ZERO;
+        for (part, some) in all.chunks(most).enumerate() {
+            let one = self.run_part(some)?;
+            // (Cut, a submission that took 30 ms or more is kept, by where in the run it starts.)
+            if self.per_submit != 0 && one >= Duration::from_millis(30) {
+                self.slow.lock().unwrap_or_else(|e| e.into_inner()).push((part * most, one));
+            }
+            took += one;
+        }
+        Ok(took)
+    }
+
+    /// With runs cut by DIFFUSE_SUBMIT, the submissions that took 30 ms or more since this was last asked: the
+    /// dispatch each started at, counted from its run's first, and its time.
+    pub fn take_slow(&self) -> Vec<(usize, Duration)> {
+        std::mem::take(&mut *self.slow.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Some dispatches as one submission.
+    fn run_part(&self, steps: &[&Step]) -> Result<Duration> {
         unsafe {
             self.submit(|cmd| {
-                for _ in 0..times {
+                {
                     for s in steps {
                         self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, s.pipeline.pipeline);
                         let infos: Vec<_> = s

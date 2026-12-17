@@ -10,7 +10,7 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
-## 17 December 2026 (a picture from a prompt; the distilled model; memory measured; three resets)
+## 17 December 2026 (a picture from a prompt; the distilled model; memory measured; stalls and four resets)
 
 The same machine and driver (621.61) as the sections below, the card to itself for every run (a guard waits
 for a free card before each; nothing reads the card's sensors while a run is timed). Prompt: "A red fox asleep
@@ -102,12 +102,36 @@ rest between. Not slowed, the 30 steps take 5.10 to 5.25 s. One such program too
 and 10.74 s, with no other program on the card (looked at right after: none, the card at 51 degrees), and the
 next one 8.88 and 5.25 s before it was reset. Both had two of the driver's blocks from their tenth or eleventh step on. The
 samplings of 23.96 and 26.2 s set aside above and below (a script reading sensors, another session's job) may
-have been this instead. Whether a slowed run is slow in every step or stalls in a few is the next thing to
-read: `Sampled::steps` now keeps each step's time and `card_memory` and `klein_sample` say the slow ones.
+have been this instead.
 
-**Three resets.** Two samplings of the base model (50 guided steps) ended with the driver resetting the card's
-engine, at 06:31:30 and 06:58:05, and so did the slowed program above at 07:27:42, in its third sampling of
-the distilled model (`nvlddmkm` event 153, "Error occurred on GPUID", with Windows' live kernel event 141, an
+**What a slowed run is: stalls.** With each step timed (`Sampled::steps`), then each dispatch
+(`DIFFUSE_SUBMIT=1` makes every dispatch its own submission and `card_memory` names those of 30 ms and more):
+
+- The usual step keeps its time (161 to 164 ms); a few steps in a row take far longer and come back in stairs:
+  1206 then 271 ms; 1440; 897; 1763, 607, 816, 364; 1256, 971, 801, 625, 438. Five of the six programs whose
+  steps were timed had such an episode in their first sampling, 1 to 2 s after the driver's blocks came; some
+  had more later.
+- In an episode every product on the matrix units is 10 to 40 times slower, whatever the layer, and the times
+  come down in stairs from one block to the next: the MLP's first layer (3.4 ms as a rule) 131, 130, 96, 95,
+  75, 75, 45, 46, 45 ms; the second 63, 62, 62, 46, 47, 46, 46, 37 ms. The kernels between the products do
+  not show among the slow ones.
+- The card is not holding itself back: read five times a second through an episode, its clock stayed at 2250
+  to 2310 MHz, its use at 95 to 100 %, its power at 300 to 316 W (the limit is 300), 46 to 47 degrees, and no
+  reason for a lower clock but the power limit's (no thermal, hardware or power-brake slowdown). Outside an
+  episode the same trace reads 2000 MHz, 60 to 71 % and 240 to 285 W. So in an episode the card works at full
+  power and the products advance a thirtieth as fast.
+- No other program uses the card meanwhile (Windows' counters: this program on the 3D engine at 80 to 109 %,
+  nothing else), and its memory does not move (dedicated and shared as before).
+- The same sampling, the same numbers, a second time in the same program most often has no episode: it is
+  not the data.
+- Tried, and without effect on the blocks or the stalls: the resident ComfyUI stopped (13 MB on the card
+  instead of 546); a step cut into submissions of 8 dispatches, or of 1 (the usual step goes from 161 to 162
+  and to 191 to 198 ms); the queue asked for at high priority (`VK_KHR_global_priority`); the compute-only
+  queue family.
+
+**Four resets.** Two samplings of the base model (50 guided steps) ended with the driver resetting the card's
+engine, at 06:31:30 and 06:58:05, and so did two programs sampling the distilled model over and over, at
+07:27:42 and 07:48:34, each in its third sampling (`nvlddmkm` event 153, "Error occurred on GPUID", with Windows' live kernel event 141, an
 engine that did not answer in time). The run stops with "the GPU did not finish the run"; the
 machine, the desktop and the other programs on the card carry on, and every run after each reset was right.
 
@@ -118,10 +142,12 @@ machine, the desktop and the other programs on the card carry on, and every run 
 - The first reset came beside the script reading the sensors every second, the second with nothing beside it.
 - The log holds the same event at 23:46 and 02:08 the night before and at 05:11 (the moment another session's
   job came onto the card beside a run); what was running at the first two was not noted.
-- Not known: whether a kernel stalls, or the driver fails to take the card from a long compute run for another
-  program; nor whether the blocks, the slowed runs and the resets are one thing. An engine that does not answer
-  for 2 s is reset, so a slowed run with one step stalled that long would be one. Runs on that machine stopped
-  at the third reset. Next: the same runs on another machine with the same card, and on the driver before.
+- Windows resets an engine that does not answer for 2 s, and the stalls above reach 1.8 s for a step: a reset
+  is most likely a stall that lasted longer. The blocks come first, the stalls after them, the resets in
+  programs that had both; what the driver does in a stall is not known. The kernels that lost the device in
+  the sweeps of 16 and 17 December (below) ran "10 to 30 times slower" first: the same figure.
+- Not tried, because they change the machine: the driver before (595.79), Windows' hardware GPU scheduling,
+  another machine with the same card. Runs of more than a few seconds on this one stopped at the fourth reset.
 
 ## 17 December 2026 (a whole sampling: 50 guided steps in 17 to 19 s against PyTorch's 23)
 

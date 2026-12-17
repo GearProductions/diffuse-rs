@@ -72,6 +72,9 @@ fn main() -> Result<()> {
                 sampled.held_changes().unwrap_or_default()
             );
             println!("          {}", sampled.slow_steps());
+            for (at, took) in gpu.take_slow() {
+                println!("            {:.0} ms: {}", took.as_secs_f64() * 1e3, model.call(at));
+            }
             wait(&format!("after sampling {round}"));
         }
     }

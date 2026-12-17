@@ -8,8 +8,8 @@ workstation GPU, as a library and a command the Gear apps can ship.
 It is at its beginning: a first model (FLUX.2 Klein 4B, as published and as distilled to 4 steps) runs whole
 on the model's weights, from a prompt to a picture: text encoder, sampling and decoder, each faster than
 PyTorch. Three things are open and said below: the driver sets 6 GB or 12 GB of the card aside for the process
-beyond what the engine asks for, some runs are slowed with nothing else on the card, and three runs ended with
-the driver resetting the card's engine.
+beyond what the engine asks for, long runs stall now and then with nothing else on the card, and four runs
+ended with the driver resetting the card's engine.
 
 ## Status
 
@@ -69,11 +69,14 @@ driver's:
 
 - The driver adds 6.0 GB of the card to the process a few seconds into any sustained work, whatever the model,
   and keeps it until the program ends. Twice it added a second block (20 GB held, more than PyTorch's 18.5).
-- A program that samples over and over is sometimes slowed, with nothing else on the card: 5.1 to 10.7 s for
-  the same 30 steps. The times in the tables are of runs that were not.
-- Three runs on 17 December ended with the driver resetting the card's engine: two 50-step samplings of the
-  base model out of seven, and one program sampling the distilled model six times over. The command stops with
-  an error and the machine carries on.
+- A program that keeps the card busy for more than a second or two stalls now and then, with nothing else on
+  the card: for a second or so every product runs 10 to 40 times slower while the card works at full power
+  (no throttling, 47 degrees). 5.1 to 10.7 s for the same 30 steps. The times in the tables are of runs that
+  did not stall.
+- Four runs on 17 December ended with the driver resetting the card's engine, most likely a stall that passed
+  the 2 s Windows allows: two 50-step samplings of the base model out of seven, and two programs sampling the
+  distilled model over and over. The command stops with an error and the machine carries on. A single picture
+  with the distilled model (0.7 s of sampling) has never stalled.
 
 `docs/BENCH.md` has what was measured about each.
 

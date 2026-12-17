@@ -174,6 +174,13 @@ impl<'a> Transformer<'a> {
         Ok(Transformer { held, time_in, rows, cols, steps, passes, step_flops, loading, weights, written })
     }
 
+    /// The label and kernel of a step's dispatch by its place in the step, for saying which one was slow.
+    pub fn call(&self, at: usize) -> String {
+        let calls = &self.held.plan.calls;
+        let call = &calls[at % calls.len()];
+        format!("{} (dispatch {} of {}, kernel {}, groups {:?})", call.label, at % calls.len(), calls.len(), call.kernel, call.groups)
+    }
+
     /// A sampling from `noise` (`rows * cols` tokens of 128 floats) along `schedule` (`Klein::schedule`, of the
     /// steps the transformer was laid out for). Guided, `context` is the empty prompt's states then the prompt's
     /// (`TextEncoder::states`) and `guidance` how far past the prompt's prediction a step goes; not guided, the

@@ -206,6 +206,10 @@ pub struct Gpu {
     pub(crate) busy: Mutex<()>,
     /// Whether the driver says how much of the card's memory this process holds (`VK_EXT_memory_budget`).
     budget: bool,
+    /// The most dispatches in one submission (0: a whole run), from the variable DIFFUSE_SUBMIT. A way to look,
+    /// not a setting: with 1, each dispatch is timed alone and `take_slow` names the ones that stalled.
+    pub(crate) per_submit: usize,
+    pub(crate) slow: std::sync::Mutex<Vec<(usize, std::time::Duration)>>,
     /// Bytes of the card's own memory in this device's buffers now, and the most there has been at once.
     pub(crate) held: AtomicU64,
     pub(crate) most: AtomicU64,
@@ -478,6 +482,8 @@ impl Gpu {
                 kernels_kept,
                 busy: Mutex::new(()),
                 budget,
+                per_submit: std::env::var("DIFFUSE_SUBMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+                slow: Default::default(),
                 held: AtomicU64::new(0),
                 most: AtomicU64::new(0),
             })

@@ -191,16 +191,22 @@ impl Gemm {
         let tb = kb.coop_ty(g.w, t.depth, t.cols, CoopUse::B, t.scope);
         let tc = kb.coop_ty(g.acc, t.rows, t.cols, CoopUse::Acc, t.scope);
         let tout = kb.coop_ty(g.out, t.rows, t.cols, CoopUse::Acc, t.scope);
+        // The sums are rounded to `C`'s type (`Kb::nearest`) by the last function they go through: the end's, else
+        // the start's, else the pair's; a product with none of them gets one for the rounding alone.
+        let to = if g.acc == Elem::F32 { g.out } else { Elem::F32 };
+        let (round_at_end, round_at_start) = (finished, !finished && start.is_some());
+        let round_at_pair = !finished && start.is_none() && g.pair != 0;
         // silu(a) * b = a / (1 + exp(-a)) * b, for one place of a tile: (row, column, a, b).
         let (f32t, u32t) = (kb.ty(Elem::F32), kb.ty(Elem::U32));
         let pair = (g.pair != 0).then(|| {
-            kb.func(f32t, &[u32t, u32t, f32t, f32t], |kb, p| {
+            kb.func(f32t, &[u32t, u32t, f32t, f32t], move |kb, p| {
                 let (zero, one) = (kb.cf(0.0), kb.cf(1.0));
                 let minus = kb.fsub(zero, p[2]);
                 let e = kb.exp(minus);
                 let d = kb.fadd(one, e);
                 let s = kb.fdiv(p[2], d);
-                kb.fmul(s, p[3])
+                let v = kb.fmul(s, p[3]);
+                if round_at_pair { kb.nearest(to, v) } else { v }
             })
         });
         // start + gate * sum, for one place of a tile: (row, column, sum, start, the tile's first gate).
@@ -209,11 +215,17 @@ impl Gemm {
                 let at = kb.add(p[1], p[4]);
                 let gate = kb.load(gates, at);
                 let by = kb.fmul(gate, p[2]);
-                kb.fadd(p[3], by)
+                let v = kb.fadd(p[3], by);
+                if round_at_start { kb.nearest(to, v) } else { v }
             })
         });
         // start + sum, for one place of a tile: (row, column, sum, start).
-        let added = (g.plus == Some(Plus::Start) && !finished).then(|| kb.func(f32t, &[u32t, u32t, f32t, f32t], |kb, p| kb.fadd(p[2], p[3])));
+        let added = (g.plus == Some(Plus::Start) && !finished).then(|| {
+            kb.func(f32t, &[u32t, u32t, f32t, f32t], move |kb, p| {
+                let v = kb.fadd(p[2], p[3]);
+                kb.nearest(to, v)
+            })
+        });
         // sum (+ start) + bias, and 0 on an image's border, for one place of a tile: (row, column, sum, the start
         // if there is one, the tile's first row, the tile's first output).
         let finish = finished.then(|| {
@@ -243,7 +255,7 @@ impl Gemm {
                     let real = kb.and(rows, cols);
                     v = kb.fselect(real, v, zero);
                 }
-                v
+                kb.nearest(to, v)
             })
         });
 
@@ -358,6 +370,9 @@ impl Gemm {
                     s = kb.coop_map(tc, s, finish, &extras);
                 }
                 if g.out != g.acc {
+                    if !(round_at_end || round_at_start || round_at_pair) {
+                        s = kb.coop_nearest(tc, s, to);
+                    }
                     s = kb.coop_convert(tout, s);
                 }
                 let off = kb.cu(t.rows * i * stride + t.cols * j + g.out_at);

@@ -6,6 +6,7 @@
 
 mod device;
 mod plan;
+mod rounding;
 mod run;
 
 pub use device::{Caps, Coop2, CoopKind, FlexKind, Gpu, Number};

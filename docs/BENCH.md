@@ -10,6 +10,76 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 17 December 2026 (a second card, a Quadro RTX 6000; who rounds to bf16)
+
+A second test machine: a Quadro RTX 6000 (2018's generation, 24 GB, limited to 260 W), driver 581.42,
+Windows 11, a Xeon W-2295. It is a desk machine: the card also holds a desktop (0.9 GB), and every run waited
+for a quiet card (under 15 % use, three readings in a row). The prompt, the weight files (the distilled model's
+has the same SHA-256) and the reference files are those of the section below; the references were written by
+PyTorch on the first machine. PyTorch on this one is 2.10.0+cu128.
+
+**What the card offers** (`probe`). Its matrix units multiply bf16 (16 x 16 x 16, bf16 by bf16 into floats)
+and halves, and the second extension holds matrices by workgroups of up to 256 threads, as on the first
+machine. It has no 8-bit floats, which no model's kernel uses. The engine's kernels ran on it as they were.
+
+**Its driver cuts where the other rounds.** The text encoder's states came out wrong on this card (error
+1.173 against the states in f32, PyTorch's bf16 0.316) with every kernel right against the CPU. The cause:
+this driver's conversion of a float to bf16 drops the low bits (toward zero) where the first machine's gives
+the nearest bf16. `rows_check` now measures it: of 524288 numbers written by a sampling's step, 261735 were not
+the nearest bf16, and of a product's 65536 results (each a single product of two bf16, which a float holds
+whole) all 65536 were the float cut and 34491 the nearest. A number cut is 0.2 % too small on average; Qwen3's
+stream is written 54 times on the way to its last state, with no norm after it, so its states were 7 to 8 %
+off. FLUX.2 Klein's transformer ends with a norm and stayed right (0.328 against PyTorch's 0.356).
+
+- The kernels now can round by themselves (`Kb::nearest`: the nearest bf16 as a float, by the float's bits,
+  before the conversion, which then drops nothing). With it the text encoder is right on this card: error
+  0.228, and the sampling from the engine's own states 0.243.
+- It costs 4 % of a step here: 521 to 522 ms a step with the driver's conversion alone, 538 to 547 with the
+  kernels' rounding; of a 4608-token block's 21.9 and 23.1 ms, attention takes 6.02 and 6.96.
+- So it is a setting of each kernel, given when the device takes the kernel (a specialization constant), and
+  the device decides it by measuring: at opening it runs a step and a small product with the kernels' rounding
+  off and compares with the nearest (`Caps::bf16_nearest`, printed by `probe`). `probe` with the measurement
+  takes 0.25 to 0.32 s in all on this machine.
+- On the first machine (driver 621.61) the measurement says the driver gives the nearest, the kernels'
+  rounding stays off and every result is the number it was: the distilled sampling 0.70 to 0.77 s with error
+  0.27845, the text encoder 19.5 ms with 0.225, a pass of the base model 163.2 ms with 0.0149, the decoder 66
+  to 71 ms with 0.00153, all right, no driver error.
+- Forced on there (`DIFFUSE_ROUND=kernel`) it costs nothing measurable (0.70 to 0.71 s, 164 ms a step) and
+  moves the results within what two bf16 computations differ by, either way: the distilled sampling to 0.232,
+  the text encoder's padding tokens from 0.225 to 0.266, a pass of the base model to 0.0153, four guided steps
+  of the base model from 0.194 to 0.232 (PyTorch's 0.186). The one difference in what is computed: an
+  attention's weights are then rounded before they are summed for the softmax. It stays off where the driver
+  rounds, so that machine's numbers are the ones already published.
+- Tried first, without effect on this driver: the two ways SPIR-V has of asking for it, the execution mode
+  `RoundingModeRTE 16` (which the driver lists as supported) and the decoration `FPRoundingMode RTE` on the
+  conversion. The numbers were cut all the same.
+- `DIFFUSE_ROUND=driver` or `=kernel` says who rounds whatever was measured: a way to look, not a setting.
+
+**FLUX.2 Klein 4B, distilled, 1024 x 1024** (512 text and 4096 image tokens, 4 steps), the published loop under
+PyTorch timed twice in one program (`KLEIN_SAMPLE_TIME_ONLY=1`), in bf16 as the pipeline is published and in
+halves (`KLEIN_SAMPLE_TYPE=float16`), the type this generation of card is usually run in:
+
+| | the 4 steps, s | a step, ms | the card's memory |
+|---|---:|---:|---:|
+| PyTorch 2.10, bf16 | 20.74; 20.76 (a second sampling: 21.02) | 5190 to 5255 | 20147 MB at most in tensors (both models) |
+| PyTorch 2.10, halves | 2.78 (a second sampling: 2.65) | 662 to 695 | 15800 MB at most in tensors (both models) |
+| **diffuse-rs, bf16** | **2.15 to 2.19** (again on the loaded model: 2.16 to 2.20) | 537 to 547 (65 to 66 TFLOPS) | 7687 to 7699 MB by the driver's count (5237 MB while the prompt is read) |
+
+The final latents are 0.243 from the sampling in f32 (PyTorch's bf16 on the first machine: 0.356); the halves'
+were not checked.
+
+- The text encoder: 50.0 to 51.2 ms settled (56 to 57 TFLOPS), error 0.228 (PyTorch's bf16 0.316).
+- The decoder, 1024 x 1024: 453 ms (25 TFLOPS), error 0.00153 (PyTorch's bf16 0.00264); its kernels took 8.4 s
+  to compile the first time.
+- `diffuse image`, a prompt to a PNG: 7.7 s in all (the prompt read in 1.9 s, the 4 steps in 2.20 s). The
+  picture was looked at: the fox on its wall.
+
+**No added memory, no stall, no reset on this card.** `card_memory --steps 20 --rounds 2`, 22 s of sampling in
+one program: the driver's count stayed at 7698 to 7699 MB against 7684 MB of the engine's buffers, every step
+took 536 to 545 ms with none slow, and no run of the day on this machine logged a driver error. The three open
+problems of the section below (the driver's 6 GB blocks, the stalls, the resets) are so far the first
+machine's alone: its card, its driver (621.61) or the pair.
+
 ## 17 December 2026 (a picture from a prompt; the distilled model; memory measured; stalls and four resets)
 
 The same machine and driver (621.61) as the sections below, the card to itself for every run (a guard waits
@@ -127,7 +197,8 @@ have been this instead.
 - Tried, and without effect on the blocks or the stalls: the resident ComfyUI stopped (13 MB on the card
   instead of 546); a step cut into submissions of 8 dispatches, or of 1 (the usual step goes from 161 to 162
   and to 191 to 198 ms); the queue asked for at high priority (`VK_KHR_global_priority`); the compute-only
-  queue family.
+  queue family; the kernels compiled with the driver asked not to optimise them (the same 161 ms a step, and
+  the driver's count went from 13715 to 19965 MB as before).
 
 **Four resets.** Two samplings of the base model (50 guided steps) ended with the driver resetting the card's
 engine, at 06:31:30 and 06:58:05, and so did two programs sampling the distilled model over and over, at

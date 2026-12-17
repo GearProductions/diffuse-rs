@@ -94,6 +94,10 @@ pub struct Kb {
     wg_id: Option<Word>,
     local_id: Option<Word>,
     helpers: Vec<Helper>,
+    /// The function that rounds one element of a matrix (`coop_nearest`), once a kernel has asked for it.
+    nearest_fn: Option<Word>,
+    /// The setting `ROUNDS`, once the kernel rounds anything.
+    rounds: Option<Word>,
 }
 
 /// A function of the kernel beside `main` (what a reduction or a per-element operation calls), written out when
@@ -143,6 +147,8 @@ impl Kb {
             wg_id: None,
             local_id: None,
             helpers: Vec::new(),
+            nearest_fn: None,
+            rounds: None,
         };
         kb.cap(Capability::Shader);
         kb.cap(Capability::VulkanMemoryModel);

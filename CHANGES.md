@@ -62,6 +62,9 @@
 - Sampling: each step's time is kept (`Sampled::steps`), and `klein_sample` and `card_memory` name the steps
   that took half as long again as the others; `probe` says which queue the work goes to. With
   `DIFFUSE_SUBMIT=1` every dispatch is timed alone and `card_memory` names the ones that stalled.
+- A second card runs the engine as it is: a Quadro RTX 6000 (2018's generation) makes FLUX.2 Klein's picture
+  in 2.2 s of sampling, against PyTorch's 2.7 s in halves and 21 s in bf16 (`docs/BENCH.md`).
+  `scripts/remote.sh` drives a test machine whose shell is PowerShell too (`DIFFUSE_REMOTE_BASH`).
 
 ### Performance
 
@@ -77,5 +80,9 @@
 
 ### Fixes
 
+- A prompt's states were 7 to 8 % off on a card whose driver cuts a float to bf16 instead of giving the nearest
+  (a Quadro RTX 6000 on driver 581.42), and every picture with them: the engine measures how the driver rounds
+  when it opens a device (`Caps::bf16_nearest`, printed by `probe`) and the kernels round by themselves where
+  it does not. `rows_check` checks that what a step and a product write is the nearest bf16.
 - `gemm_bench`'s sweep of workgroup tiles stays inside a tighter bound (128 sums and 256 bytes of staged
   operands a thread): a tile past it lost the device on the first layer's product.

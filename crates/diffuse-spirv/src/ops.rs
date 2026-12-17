@@ -4,7 +4,7 @@
 use super::{Helper, Kb};
 use crate::Elem;
 use rspirv::dr::{InsertPoint, Instruction, Operand};
-use rspirv::spirv::{Capability, CooperativeMatrixReduce, GroupOperation, Op, Word};
+use rspirv::spirv::{Capability, CooperativeMatrixReduce, Decoration, GroupOperation, Op, Word};
 
 impl Kb {
     fn f32(&mut self) -> Word {
@@ -86,12 +86,55 @@ impl Kb {
         let v = self.b.load(t, None, ptr, None, []).unwrap();
         if buf.elem == Elem::F32 { v } else { self.b.f_convert(f, None, v).unwrap() }
     }
-    /// A float written to a buffer, rounded to what the buffer holds.
+    /// A float written to a buffer, rounded to the nearest number the buffer holds.
     pub fn store(&mut self, buf: crate::Buf, index: Word, value: Word) {
         let t = self.ty(buf.elem);
         let ptr = self.at(buf, index);
+        let value = self.nearest(buf.elem, value);
         let v = if buf.elem == Elem::F32 { value } else { self.b.f_convert(t, None, value).unwrap() };
         self.b.store(ptr, v, None, []).unwrap();
+    }
+
+    /// The kernel's setting `ROUNDS`: whether it rounds to bf16 itself.
+    fn rounds(&mut self) -> Word {
+        if let Some(rounds) = self.rounds {
+            return rounds;
+        }
+        let rounds = self.b.spec_constant_true(self.t_bool);
+        self.b.decorate(rounds, Decoration::SpecId, [Operand::LiteralBit32(crate::ROUNDS)]);
+        self.needs.rounds = true;
+        self.rounds = Some(rounds);
+        rounds
+    }
+
+    /// The float nearest to `value` among those a bf16 holds (a tie goes to the even one), still as a float: its
+    /// conversion to bf16 is then exact, however the driver's own conversion rounds. Drivers differ: a Quadro RTX
+    /// 6000 on 581.42 cuts toward zero, whatever rounding the kernel asks for, where an RTX PRO 6000 Blackwell on
+    /// 621.61 gives the nearest; and a model's stream written 54 times loses 7 % when cut (`docs/BENCH.md`). The
+    /// device turns this off (`ROUNDS`) where it has measured that the conversion alone gives the nearest.
+    /// Any other type than bf16 is left to the conversion.
+    pub fn nearest(&mut self, to: Elem, value: Word) -> Word {
+        if to != Elem::Bf16 {
+            return value;
+        }
+        let ours = self.rounds();
+        // A bf16 is the upper half of a float's bits. Adding just under half of the lowest bit kept, plus that
+        // bit itself, carries into the kept bits exactly when the nearest is the next one up; the carry may run
+        // into the exponent, which is the next power of two (or infinity), as it should.
+        let (u, f, b) = (self.t_u32, self.f32(), self.t_bool);
+        let (sixteen, one, under_half, kept) = (self.cu(16), self.cu(1), self.cu(0x7FFF), self.cu(0xFFFF_0000));
+        let bits = self.b.bitcast(u, None, value).unwrap();
+        let lowest = self.b.shift_right_logical(u, None, bits, sixteen).unwrap();
+        let odd = self.b.bitwise_and(u, None, lowest, one).unwrap();
+        let up = self.b.i_add(u, None, bits, under_half).unwrap();
+        let up = self.b.i_add(u, None, up, odd).unwrap();
+        let rounded = self.b.bitwise_and(u, None, up, kept).unwrap();
+        let rounded = self.b.bitcast(f, None, rounded).unwrap();
+        // (Not a number stays what it was: the carry could turn its bits into a number's.)
+        let nan = self.b.is_nan(b, None, value).unwrap();
+        let number = self.b.logical_not(b, None, nan).unwrap();
+        let rounds = self.b.logical_and(b, None, ours, number).unwrap();
+        self.b.select(f, None, rounds, rounded, value).unwrap()
     }
 
     /// The sum of `a` over the threads of the subgroup, given to each of them. The kernel's workgroup must be one
@@ -155,8 +198,26 @@ impl Kb {
         id
     }
 
+    /// Every element of a matrix of floats as the nearest number `to` holds (`nearest`), before the matrix is
+    /// converted to that type. A kernel whose sums already go through a function of its own rounds there instead.
+    pub fn coop_nearest(&mut self, coop_ty: Word, m: Word, to: Elem) -> Word {
+        if to != Elem::Bf16 {
+            return m;
+        }
+        let func = match self.nearest_fn {
+            Some(func) => func,
+            None => {
+                let (f, u) = (self.f32(), self.t_u32);
+                let func = self.func(f, &[u, u, f], move |kb, p| kb.nearest(to, p[2]));
+                self.nearest_fn = Some(func);
+                func
+            }
+        };
+        self.coop_map(coop_ty, m, func, &[])
+    }
+
     /// Sums turned into an operand of a product: converted number by number to the operand's type (`to_ty`, of use
-    /// A or B, same sides).
+    /// A or B, same sides). The sums are those the operand's type holds already (`nearest`).
     pub fn coop_to_operand(&mut self, to_ty: Word, m: Word) -> Word {
         self.coop2(Capability::CooperativeMatrixConversionsNV);
         self.b.f_convert(to_ty, None, m).unwrap()

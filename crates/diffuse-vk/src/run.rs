@@ -217,6 +217,13 @@ impl Gpu {
             let sets = [set_layout];
             let layout = self.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets), None)?;
             let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+            // A kernel that writes bf16 is told whether to round itself or to leave it to the driver's conversion.
+            let rounds = [vk::Bool32::from(self.kernels_round)];
+            let entry = [vk::SpecializationMapEntry { constant_id: diffuse_spirv::ROUNDS, offset: 0, size: 4 }];
+            let setting = vk::SpecializationInfo::default().map_entries(&entry).data(bytemuck::cast_slice(&rounds));
+            if kernel.needs.rounds {
+                stage = stage.specialization_info(&setting);
+            }
             if kernel.needs.subgroup {
                 // The workgroup is then one whole subgroup, never two halves.
                 stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);

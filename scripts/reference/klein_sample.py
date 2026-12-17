@@ -6,8 +6,10 @@
 # engine: it needs PyTorch, transformers, einops and safetensors.
 #   python klein_sample.py <flux2's model.py> <klein weights> <qwen_3_4b weights> <Qwen3-4B's tokenizer folder>
 #                          <out.safetensors> [steps] [image side in tokens] [prompt]
-# With KLEIN_SAMPLE_TIME_ONLY=1 in the environment it times the bf16 sampling and writes nothing: for timings
-# taken in turn with the engine's, the card as warm for one as for the other.
+# With KLEIN_SAMPLE_TIME_ONLY=1 in the environment it times the sampling twice (the first includes what PyTorch
+# sets up at its first use of the card) and writes nothing: for timings taken in turn with the engine's, the card
+# as warm for one as for the other. KLEIN_SAMPLE_TYPE=float16 then times it in halves instead of bf16: what a card
+# without bf16 on its matrix units (an RTX 20) is run in.
 # With KLEIN_SAMPLE_DISTILLED=1 the weights are the distilled model's (flux-2-klein-4b.safetensors) and the
 # sampling is sampling.py's `denoise`: one pass a step with the prompt's states, no guidance; give it 4 steps.
 import importlib.util, math, os, sys, time, torch
@@ -22,7 +24,7 @@ klein_path, qwen_path, tokenizer_dir, out_path = sys.argv[2:6]
 steps = int(sys.argv[6]) if len(sys.argv) > 6 else 50
 side = int(sys.argv[7]) if len(sys.argv) > 7 else 64
 prompt = sys.argv[8] if len(sys.argv) > 8 else "A red fox asleep on a mossy stone wall at dawn, mist in the valley behind, 85 mm photograph"
-guidance, img, dt, dev, LENGTH = 4.0, side * side, torch.bfloat16, "cuda", 512
+guidance, img, dt, dev, LENGTH = 4.0, side * side, getattr(torch, os.environ.get("KLEIN_SAMPLE_TYPE", "bfloat16")), "cuda", 512
 distilled = bool(os.environ.get("KLEIN_SAMPLE_DISTILLED"))
 torch.zeros(1, device=dev)
 
@@ -50,7 +52,7 @@ def states(m, texts):
 with torch.device("meta"):
     model = flux2.Flux2(flux2.Klein4BParams())
 model.load_state_dict(load_file(klein_path, device=dev), strict=True, assign=True)
-model = model.to(dev).eval()
+model = model.to(dev, dt).eval()
 
 # sampling.py's schedule.
 def compute_empirical_mu(image_seq_len, num_steps):
@@ -105,7 +107,7 @@ def sync():
 
 with torch.no_grad():
     sync(); start = time.perf_counter()
-    ctx = states(encoder, prompts)
+    ctx = states(encoder, prompts).to(dt)
     sync(); encoded = time.perf_counter() - start
     torch.cuda.reset_peak_memory_stats()
     held = torch.cuda.memory_allocated()
@@ -114,7 +116,11 @@ with torch.no_grad():
     sync(); sampled = time.perf_counter() - start
     peak, reserved = torch.cuda.max_memory_allocated(), torch.cuda.memory_reserved()
     if os.environ.get("KLEIN_SAMPLE_TIME_ONLY"):
-        print(f"the sampling: {sampled:.2f} s, {sampled / steps * 1e3:.1f} ms a step ({steps} steps, torch {torch.__version__})")
+        print(f"the sampling: {sampled:.2f} s, {sampled / steps * 1e3:.1f} ms a step ({steps} steps, {dt}, torch {torch.__version__})")
+        sync(); start = time.perf_counter()
+        sample(model, noise.to(dt).to(dev), x_ids, ctx, ctx_ids, timesteps, guidance)
+        sync(); again = time.perf_counter() - start
+        print(f"a second sampling: {again:.2f} s, {again / steps * 1e3:.1f} ms a step; {torch.cuda.max_memory_allocated() >> 20} MB at most in tensors")
         sys.exit(0)
     # The same in f32, the text encoder included: what both engines approximate.
     encoder = encoder.float()

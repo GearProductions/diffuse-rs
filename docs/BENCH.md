@@ -10,6 +10,34 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 17 December 2026 (FLUX 3 Image Klein on its published weights)
+
+The published weights, downloaded to the Quadro RTX 6000's machine at pinned versions and checked against the
+published SHA-256: `black-forest-labs/flux-3-image-klein` at `3b767ff9` (11 097 404 512 bytes) and
+`black-forest-labs/flux-3-image-klein-base` at `617a4602` (11 076 957 072 bytes), both released 15 October
+2026. The engine loaded both as they are. The prompt's states are still made up (4 x a normal draw, 240 tokens:
+the text encoder, Qwen3-VL-4B, is not written yet), so these check the transformer, not a picture.
+Driver 581.42, PyTorch 2.10.0+cu128, `klein3_pass.py` and `klein3_pass`; errors against the same in f32:
+
+| | PyTorch, bf16 | diffuse-rs | error: diffuse-rs; PyTorch | diffuse-rs against PyTorch |
+|---|---:|---:|---:|---:|
+| distilled, one pass, 1024 x 1024 | 6341 ms | 714 ms (60 TFLOPS) | 0.01887; 0.01998 | 0.01471 |
+| base, two passes (a guided step), 1024 x 1024 | 12947 ms | 1469 ms (58 TFLOPS) | 0.02632; 0.02565 | 0.01173 |
+| distilled, sampled in 1 step, 512 x 512 | | 0.18 s | 0.15632; 0.16426 | 0.07372 |
+| distilled, 2 steps | | 0.36 s | 0.33210; 0.32825 | 0.16262 |
+| distilled, 4 steps | 6.29 s | 0.73 s | 0.46179; 0.41345 | 0.24933 |
+| base, 4 steps guided at 4 | 12.56 s | 1.46 s | 0.73118; 0.72766 | 0.61171 |
+
+A single pass agrees with PyTorch closely. Samplings move far from f32 on both sides, further with every step
+and furthest with guidance, and the engine stays where PyTorch's bf16 does (its error 0.95 to 1.12 times
+PyTorch's). `klein3_pass` calls the 4-step samplings WRONG because its bound (an error under half the latents'
+size) assumes a sampling that bf16 can follow; on these made-up prompt states PyTorch's own bf16 sampling is
+45 % and 79 % of the latents' size from f32. The check is left as it is until it runs on a real prompt's
+states.
+
+The scores' bound the learnt scales give is 513 (`SingleBlock::score_bound`): the published weights take the
+attention that keeps its largest score, not the bounded one.
+
 ## 17 December 2026 (FLUX 3 Image Klein's transformer, on random weights; attention walks its keys in eights)
 
 **What was added.** FLUX 3 Image Klein's transformer as a plan (`flux3::Klein3`): 5 blocks for the image's

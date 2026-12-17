@@ -4,13 +4,16 @@ use crate::{Buffer, Gpu, Pipeline, Step};
 use anyhow::{Context, Result, anyhow, ensure};
 use diffuse_spirv::plan::Plan;
 use std::ops::Range;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A plan whose buffers and kernels the card holds. Give it back to `Gpu::unload`.
 pub struct Loaded {
     pub plan: Plan,
     buffers: Vec<Buffer>,
     pipelines: Vec<Pipeline>,
+    /// How long the buffers took to allocate and the kernels to compile.
+    pub allocating: Duration,
+    pub compiling: Duration,
 }
 
 impl Loaded {
@@ -22,15 +25,19 @@ impl Loaded {
 impl Gpu {
     /// Allocates a plan's buffers and compiles its kernels. On a failure, what was made is freed.
     pub fn load(&self, plan: Plan) -> Result<Loaded> {
-        let mut loaded = Loaded { plan, buffers: Vec::new(), pipelines: Vec::new() };
+        let mut loaded = Loaded { plan, buffers: Vec::new(), pipelines: Vec::new(), allocating: Duration::ZERO, compiling: Duration::ZERO };
         let made = (|| -> Result<()> {
+            let start = Instant::now();
             for space in &loaded.plan.buffers {
                 ensure!(space.bytes <= self.caps.max_binding, "{} is {} MB: more than one binding covers", space.name, space.bytes >> 20);
                 loaded.buffers.push(self.buffer(space.bytes).with_context(|| format!("the buffer {}", space.name))?);
             }
-            for kernel in &loaded.plan.kernels {
-                loaded.pipelines.push(self.pipeline(kernel)?);
-            }
+            loaded.allocating = start.elapsed();
+            let start = Instant::now();
+            loaded.pipelines = self.pipelines(&loaded.plan.kernels)?;
+            loaded.compiling = start.elapsed();
+            // Kept for the next run. A cache that cannot be written costs that run its time, nothing else.
+            let _ = self.keep_kernels();
             Ok(())
         })();
         match made {
@@ -62,6 +69,13 @@ impl Gpu {
             bytes.len()
         );
         self.upload(&loaded.buffers[i], 0, bytes)
+    }
+
+    /// Fills the buffers named, whole, a batch at a time through a staging area of `stage` bytes: `write` is
+    /// handed each batch as (the name's place in `names`, the buffer's bytes to fill). See `Gpu::fill_through`.
+    pub fn fill_many(&self, loaded: &Loaded, names: &[&str], stage: u64, write: impl FnMut(&mut [(usize, &mut [u8])]) -> Result<()>) -> Result<()> {
+        let to = names.iter().map(|n| loaded.index(n).map(|i| &loaded.buffers[i])).collect::<Result<Vec<_>>>()?;
+        self.fill_through(&to, stage, write)
     }
 
     /// Reads a buffer of the plan, whole.

@@ -28,6 +28,10 @@
 
 ### Performance
 
+- Loading: a model's kernels are compiled a thread each and kept on disk for the next run, and its weights read
+  by several threads straight into memory the card copies from: FLUX.2 Klein's transformer is ready in 2.3 s
+  (it took 25 s; PyTorch takes 10 to 15 s for the weights alone).
+
 - A layer whose weights do not fit the GPU's cache is computed in panels of them: FLUX.2 Klein's first layer in
   3.4 ms instead of 4.7, a whole block in 6.6 to 6.7 ms against PyTorch's 8.4 (`Gemm::cached`).
 

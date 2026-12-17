@@ -101,8 +101,9 @@ files under their published names, in them or in folders inside them; a ComfyUI 
 right. Two models are known: `klein`, distilled by its makers to sample in 4 steps without guidance
 (`flux-2-klein-4b.safetensors`), and `klein-base`, 50 guided steps (`flux-2-klein-base-4b.safetensors`); the
 first whose files are there is run, or the one `--model` names. `--size 1024x768`, `--steps`, `--guidance`
-(the base model's) and `--seed` are the options. The same steps are a library
-(`diffuse_models::klein`: `states`, `sample`, `decode`).
+(the base model's), `--seed` and `--count` (several seeds' pictures for one load of the models) are the
+options. The same steps are a library (`diffuse_models::klein`: `TextEncoder`, `Transformer`, `Decoder`, each
+loaded once, run as often as wanted and freed when dropped).
 
 ## Build and run
 

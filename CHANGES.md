@@ -42,14 +42,17 @@
 - Models: FLUX.2's decoder (`flux2_vae::Decoder`), latents to a picture as one plan in three image buffers;
   `image_check` checks its kernels against the CPU and `klein_decode` the whole against the published
   autoencoder under PyTorch.
-- Models: `klein`, the text encoder, the sampling and the decoder run one after the other (`states`, `sample`,
-  `decode`), each model freed before the next is loaded; `klein_image` writes a picture from a prompt.
+- Models: `klein`, the text encoder, the sampling and the decoder run one after the other, each model freed
+  before the next is loaded; `klein_image` writes a picture from a prompt.
 - Command: `diffuse image "a prompt" -o picture.png --models <folder>` (`diffuse-cli`), the model's files found
   by name in the folder; `diffuse models` says which are there, `diffuse gpu` names the card.
 - Models: FLUX.2 Klein 4B as distilled by its makers to sample in 4 steps without guidance
   (`flux-2-klein-4b.safetensors`): a sampling's plan with one pass and a plain step (`klein::sample` without a
   guidance). `diffuse image` runs it when its file is there (`--model klein`, or `klein-base` for the base
   model), and `--models` takes several folders.
+- Models: the text encoder, the transformer and the decoder are each put on the card once and run as often as
+  wanted (`klein::TextEncoder`, `Transformer`, `Decoder`, freed when dropped); `diffuse image --count 4` writes
+  four seeds' pictures for one load of each.
 
 ### Performance
 

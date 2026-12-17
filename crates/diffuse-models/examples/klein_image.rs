@@ -40,19 +40,34 @@ fn main() -> Result<()> {
     let how = guidance.map_or("without guidance".to_string(), |g| format!("at guidance {g}"));
     println!("\"{prompt}\", {width} x {height}, {steps} steps {how}, seed {seed}");
     let prompts: &[&str] = if distilled { &[prompt] } else { &["", prompt] };
-    let (context, loading, encoding) = klein::states(&gpu, &encoder, prompts, threads)?;
-    println!("text encoder: ready in {:.2} s, the prompts' states in {:.0} ms", loading.ready.as_secs_f64(), encoding.as_secs_f64() * 1e3);
+    // Each model is freed before the next is loaded: the most held at once is the transformer.
+    let context = {
+        let text = klein::TextEncoder::load(&gpu, &encoder, threads)?;
+        let encoding = Instant::now();
+        let context = text.states(prompts)?;
+        println!(
+            "text encoder: ready in {:.2} s, the prompts' states in {:.0} ms",
+            text.loading.ready.as_secs_f64(),
+            encoding.elapsed().as_secs_f64() * 1e3
+        );
+        context
+    };
     let noise = klein::noise(seed, (rows * cols * Klein::LATENT) as usize);
-    let sampled = klein::sample(&gpu, &transformer, &context, &noise, rows, cols, &Klein::schedule(steps, rows * cols), guidance, threads)?;
-    let took = sampled.took.as_secs_f64();
-    println!(
-        "transformer: ready in {:.2} s (weights {:.2} s), {steps} steps in {took:.2} s ({:.0} ms a step)",
-        sampled.loading.ready.as_secs_f64(),
-        sampled.loading.weights.as_secs_f64(),
-        took / steps as f64 * 1e3
-    );
-    let decoded = klein::decode(&gpu, &autoencoder, &sampled.latents, rows, cols)?;
-    println!("decoder: ready in {:.2} s, the picture in {:.0} ms", decoded.loading.ready.as_secs_f64(), decoded.took.as_secs_f64() * 1e3);
+    let sampled = {
+        let model = klein::Transformer::load(&gpu, &transformer, rows, cols, steps, guidance.is_some(), threads)?;
+        let sampled = model.sample(&context, &noise, &Klein::schedule(steps, rows * cols), guidance)?;
+        let took = sampled.took.as_secs_f64();
+        println!(
+            "transformer: ready in {:.2} s (weights {:.2} s), {steps} steps in {took:.2} s ({:.0} ms a step)",
+            model.loading.ready.as_secs_f64(),
+            model.loading.weights.as_secs_f64(),
+            took / steps as f64 * 1e3
+        );
+        sampled
+    };
+    let decoder = klein::Decoder::load(&gpu, &autoencoder, rows, cols)?;
+    let decoded = decoder.decode(&sampled.latents)?;
+    println!("decoder: ready in {:.2} s, the picture in {:.0} ms", decoder.loading.ready.as_secs_f64(), decoded.took.as_secs_f64() * 1e3);
     println!("from the command's start to the picture: {:.2} s", whole.elapsed().as_secs_f64());
 
     let mut encoder = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(png_path)?), decoded.width, decoded.height);

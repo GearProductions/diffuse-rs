@@ -1,7 +1,7 @@
 //! A whole sampling of FLUX.2 Klein 4B (the base model, or the one distilled to four steps without guidance)
 //! from a prompt to the final latents, against the reference:
 //! `cargo run --release -p diffuse-models --example klein_sample -- <qwen_3_4b.safetensors>
-//! <the transformer's weights> <reference.safetensors> [--threads 8] [--their-states]`.
+//! <the transformer's weights> <reference.safetensors> [--threads 8] [--their-states] [--again]`.
 //! The reference file says which sampling it is of (its `passes`: 2 with guidance, 1 without).
 //!
 //! The reference file is written by PyTorch (`scripts/reference/klein_sample.py`): a prompt, the noise, the
@@ -60,26 +60,32 @@ fn main() -> Result<()> {
     let context = if their_states {
         reference.bytes("ctx")?.to_vec()
     } else {
-        let (context, loading, encoding) = klein::states(&gpu, &encoder, prompts, threads)?;
+        // (Freed at the end of this block: the transformer is loaded on a card without it.)
+        let text = klein::TextEncoder::load(&gpu, &encoder, threads)?;
+        let encoding = Instant::now();
+        let context = text.states(prompts)?;
         println!(
-            "text encoder: ready in {:.2} s (kernels {:.2} s, weights {:.2} s); 2 prompts' states in {:.0} ms",
-            loading.ready.as_secs_f64(),
-            loading.compiling.as_secs_f64(),
-            loading.weights.as_secs_f64(),
-            encoding.as_secs_f64() * 1e3
+            "text encoder: ready in {:.2} s (kernels {:.2} s, weights {:.2} s); {} prompts' states in {:.0} ms",
+            text.loading.ready.as_secs_f64(),
+            text.loading.compiling.as_secs_f64(),
+            text.loading.weights.as_secs_f64(),
+            prompts.len(),
+            encoding.elapsed().as_secs_f64() * 1e3
         );
         context
     };
-    let sampled = klein::sample(&gpu, &weights, &context, &noise, side, side, &schedule, guidance, threads)?;
-    let (loading, took, on_card) = (sampled.loading, sampled.took.as_secs_f64(), sampled.on_card.as_secs_f64());
+    let transformer = klein::Transformer::load(&gpu, &weights, side, side, steps, guided, threads)?;
+    let loading = transformer.loading;
     println!(
         "transformer: ready in {:.2} s (kernels {:.2} s, weights {:.2} s); {} MB of weights, {} MB written by a step",
         loading.ready.as_secs_f64(),
         loading.compiling.as_secs_f64(),
         loading.weights.as_secs_f64(),
-        sampled.weights >> 20,
-        sampled.written >> 20
+        transformer.weights >> 20,
+        transformer.written >> 20
     );
+    let sampled = transformer.sample(&context, &noise, &schedule, guidance)?;
+    let (took, on_card) = (sampled.took.as_secs_f64(), sampled.on_card.as_secs_f64());
     println!(
         "the sampling: {took:.2} s, {:.1} ms a step ({:.1} ms of it the kernels, at {:.0} TFLOPS)",
         took / steps as f64 * 1e3,
@@ -87,6 +93,14 @@ fn main() -> Result<()> {
         sampled.flops / on_card / 1e12
     );
     println!("from the command's start to the final latents: {:.2} s", whole.elapsed().as_secs_f64());
+    // `--again`: the transformer stays on the card, and a second sampling is what a picture more costs. It must
+    // be the first's, number for number.
+    let mut same = true;
+    if args.iter().any(|a| a == "--again") {
+        let again = transformer.sample(&context, &noise, &schedule, guidance)?;
+        same = again.latents == sampled.latents;
+        println!("a second sampling, nothing loaded: {:.2} s, {}", again.took.as_secs_f64(), if same { "the same latents" } else { "OTHER LATENTS" });
+    }
 
     let (latents, theirs, exact) = (&sampled.latents, Qwen3::numbers(reference.bytes("out")?), f32s(reference.bytes("exact")?));
     ensure!(latents.len() == exact.len() && theirs.len() == exact.len(), "the reference's latents are not the sampling's size");
@@ -98,6 +112,6 @@ fn main() -> Result<()> {
     println!("  diffuse-rs against PyTorch: {between:.5}");
     // Guidance multiplies what rounding to bf16 does to a pass, in both engines: right is no further from the
     // f32 sampling than the reference's own bf16 is (a quarter more allowed), not a fixed distance.
-    println!("{}", if us.is_finite() && us <= 1.25 * them { "right" } else { "WRONG" });
+    println!("{}", if us.is_finite() && us <= 1.25 * them && same { "right" } else { "WRONG" });
     Ok(())
 }

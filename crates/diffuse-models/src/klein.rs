@@ -1,17 +1,17 @@
-//! FLUX.2 Klein 4B from a prompt to a picture: the text encoder, the guided sampling, the decoder, one after the
-//! other on the card, each freed before the next is loaded, so that the most held at once is the transformer.
+//! FLUX.2 Klein 4B from a prompt to a picture: the text encoder, the sampling, the decoder. Each is a model put on
+//! the card once, run as many times as wanted and freed when dropped. One after the other, the most held at once
+//! is the transformer; kept, a picture more costs no loading.
 //!
-//! Each step is a function of its own, and the examples that compare the engine with the reference
-//! implementations call these same functions.
+//! The examples that compare the engine with the reference implementations run these same models.
 
 use crate::flux2::{Klein, SingleBlock, TimeIn, to_bf16};
-use crate::flux2_vae::{self, Decoder};
+use crate::flux2_vae;
 use crate::load;
 use crate::qwen3::Qwen3;
 use anyhow::{Result, ensure};
-use diffuse_spirv::plan::Kind;
+use diffuse_spirv::plan::{Kind, Plan};
 use diffuse_text::Tokenizer;
-use diffuse_vk::Gpu;
+use diffuse_vk::{Gpu, Loaded};
 use diffuse_weights::WeightFile;
 use std::time::{Duration, Instant};
 
@@ -26,34 +26,72 @@ pub struct Loading {
     pub weights: Duration,
 }
 
-/// The states Klein reads of each prompt, one prompt after the other (`TEXT` tokens of 7680 numbers in bf16
-/// each), by the text encoder, which is loaded for this and freed after. Also what loading took, and the encoding.
-pub fn states(gpu: &Gpu, file: &WeightFile, prompts: &[&str], threads: usize) -> Result<(Vec<u8>, Loading, Duration)> {
-    let start = Instant::now();
-    let mut bound = 0f32;
-    for (queries, keys) in Qwen3::attention_scales() {
-        bound = bound.max(SingleBlock::klein(128, false).score_bound(&Qwen3::numbers(file.bytes(&queries)?), &Qwen3::numbers(file.bytes(&keys)?)));
+/// A plan on the card, freed when dropped.
+struct Held<'a> {
+    gpu: &'a Gpu,
+    loaded: Option<Loaded>,
+}
+
+impl<'a> Held<'a> {
+    fn new(gpu: &'a Gpu, plan: Plan) -> Result<Self> {
+        Ok(Held { gpu, loaded: Some(gpu.load(plan)?) })
     }
-    let loaded = gpu.load(Qwen3 { tokens: TEXT, bounded: bound < SingleBlock::BOUNDED_UNDER }.plan())?;
-    let result = (|| {
-        let weights = load::weights(gpu, &loaded, file, threads)?;
-        let loading = Loading { ready: start.elapsed(), compiling: loaded.compiling, weights: weights.took };
-        let tokenizer = Tokenizer::qwen3()?;
+}
+
+impl std::ops::Deref for Held<'_> {
+    type Target = Loaded;
+    fn deref(&self) -> &Loaded {
+        self.loaded.as_ref().expect("a plan is held until it is dropped")
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        if let Some(loaded) = self.loaded.take() {
+            self.gpu.unload(loaded);
+        }
+    }
+}
+
+/// The text encoder on the card: the 27 layers of Qwen3-4B whose states Klein reads.
+pub struct TextEncoder<'a> {
+    held: Held<'a>,
+    file: &'a WeightFile,
+    tokenizer: Tokenizer,
+    pub loading: Loading,
+}
+
+impl<'a> TextEncoder<'a> {
+    pub fn load(gpu: &'a Gpu, file: &'a WeightFile, threads: usize) -> Result<Self> {
+        let start = Instant::now();
+        let mut bound = 0f32;
+        for (queries, keys) in Qwen3::attention_scales() {
+            let block = SingleBlock::klein(128, false);
+            bound = bound.max(block.score_bound(&Qwen3::numbers(file.bytes(&queries)?), &Qwen3::numbers(file.bytes(&keys)?)));
+        }
+        let held = Held::new(gpu, Qwen3 { tokens: TEXT, bounded: bound < SingleBlock::BOUNDED_UNDER }.plan())?;
+        let weights = load::weights(gpu, &held, file, threads)?;
         let turns: Vec<u8> = Qwen3::turns(TEXT).iter().flat_map(|v| v.to_le_bytes()).collect();
-        gpu.fill(&loaded, "turns", &turns)?;
-        let (mut all, encoding) = (Vec::new(), Instant::now());
+        gpu.fill(&held, "turns", &turns)?;
+        let tokenizer = Tokenizer::qwen3()?;
+        let loading = Loading { ready: start.elapsed(), compiling: held.compiling, weights: weights.took };
+        Ok(TextEncoder { held, file, tokenizer, loading })
+    }
+
+    /// The states Klein reads of each prompt, one prompt after the other: `TEXT` tokens of 7680 numbers in bf16
+    /// each.
+    pub fn states(&self, prompts: &[&str]) -> Result<Vec<u8>> {
+        let (gpu, loaded, mut all) = (self.held.gpu, &*self.held, Vec::new());
         for prompt in prompts {
-            let (ids, mask) = tokenizer.encode_klein(prompt, TEXT as usize);
-            gpu.fill(&loaded, "embeddings", &Qwen3::embeddings(&ids, file.bytes("model.embed_tokens.weight")?))?;
-            gpu.fill(&loaded, "prompt", &mask.iter().sum::<u32>().to_le_bytes())?;
-            gpu.run_plan(&loaded, 0..loaded.plan.calls.len(), 1)?;
-            let [a, b, c] = Qwen3::STATES.map(|n| gpu.read(&loaded, &format!("states.{n}")));
+            let (ids, mask) = self.tokenizer.encode_klein(prompt, TEXT as usize);
+            gpu.fill(loaded, "embeddings", &Qwen3::embeddings(&ids, self.file.bytes("model.embed_tokens.weight")?))?;
+            gpu.fill(loaded, "prompt", &mask.iter().sum::<u32>().to_le_bytes())?;
+            gpu.run_plan(loaded, 0..loaded.plan.calls.len(), 1)?;
+            let [a, b, c] = Qwen3::STATES.map(|n| gpu.read(loaded, &format!("states.{n}")));
             all.extend(Qwen3::context([&a?, &b?, &c?]));
         }
-        Ok((all, loading, encoding.elapsed()))
-    })();
-    gpu.unload(loaded);
-    result
+        Ok(all)
+    }
 }
 
 /// A sampling's result and what it took.
@@ -61,74 +99,85 @@ pub fn states(gpu: &Gpu, file: &WeightFile, prompts: &[&str], threads: usize) ->
 pub struct Sampled {
     /// The final latents: `rows * cols` tokens of 128 floats.
     pub latents: Vec<f32>,
-    pub loading: Loading,
     /// The steps: all of it, and the part the kernels ran.
     pub took: Duration,
     pub on_card: Duration,
     /// The operations of the steps' products, for a rate.
     pub flops: f64,
+}
+
+/// The transformer on the card, laid out for pictures of one size sampled in so many steps: guided (the base
+/// model: each step two passes, the empty prompt's and the prompt's) or not (the model distilled to sample in
+/// four steps: one pass).
+pub struct Transformer<'a> {
+    held: Held<'a>,
+    time_in: TimeIn,
+    rows: u32,
+    cols: u32,
+    steps: u32,
+    passes: u32,
+    step_flops: f64,
+    pub loading: Loading,
     /// Bytes on the card: the weights, and what a step writes.
     pub weights: u64,
     pub written: u64,
 }
 
-/// A sampling from `noise` (`rows * cols` tokens of 128 floats) along `schedule` (`Klein::schedule`). With a
-/// `guidance` (the base model), each step is two passes and `context` is the empty prompt's states then the
-/// prompt's (`states`); without (the model distilled to sample in four steps), one pass and the prompt's states
-/// alone. The transformer is loaded for this and freed after. Everything a step reads is on the card before the
-/// first step, and the latents are read once at the end.
-pub fn sample(
-    gpu: &Gpu,
-    file: &WeightFile,
-    context: &[u8],
-    noise: &[f32],
-    rows: u32,
-    cols: u32,
-    schedule: &[f64],
-    guidance: Option<f32>,
-    threads: usize,
-) -> Result<Sampled> {
-    ensure!(schedule.len() >= 2, "a schedule is at least one step: two timesteps");
-    let (start, img, steps) = (Instant::now(), rows * cols, schedule.len() as u32 - 1);
-    ensure!(noise.len() == (img * Klein::LATENT) as usize, "the noise is not {img} tokens of {}", Klein::LATENT);
-    let passes = if guidance.is_some() { 2 } else { 1 };
-    ensure!(context.len() == (passes * TEXT * Klein::CONTEXT * 2) as usize, "the context is not the states of {passes} prompts");
-    let mut bound = 0f32;
-    for (queries, keys) in Klein::attention_scales() {
-        let all = |names: &[String]| -> Result<Vec<f32>> {
-            Ok(names.iter().map(|n| file.bytes(n).map(Qwen3::numbers)).collect::<Result<Vec<_>>>()?.concat())
-        };
-        bound = bound.max(SingleBlock::klein(128, false).score_bound(&all(&queries)?, &all(&keys)?));
-    }
-    let plan = Klein { txt: TEXT, img, batch: passes, bounded: bound < SingleBlock::BOUNDED_UNDER, sampling: Some(steps) }.plan();
-    let (flops, weights, written) = (plan.flops() * steps as f64, plan.bytes(Kind::Weight), plan.bytes(Kind::Scratch) + plan.bytes(Kind::Output));
-    let loaded = gpu.load(plan)?;
-    let result = (|| {
-        let filled = load::weights(gpu, &loaded, file, threads)?;
-        let loading = Loading { ready: start.elapsed(), compiling: loaded.compiling, weights: filled.took };
-        let sampling = Instant::now();
+impl<'a> Transformer<'a> {
+    pub fn load(gpu: &'a Gpu, file: &WeightFile, rows: u32, cols: u32, steps: u32, guided: bool, threads: usize) -> Result<Self> {
+        ensure!(steps >= 1, "a sampling is at least one step");
+        let (start, img, passes) = (Instant::now(), rows * cols, if guided { 2 } else { 1 });
+        let mut bound = 0f32;
+        for (queries, keys) in Klein::attention_scales() {
+            let all = |names: &[String]| -> Result<Vec<f32>> {
+                Ok(names.iter().map(|n| file.bytes(n).map(Qwen3::numbers)).collect::<Result<Vec<_>>>()?.concat())
+            };
+            bound = bound.max(SingleBlock::klein(128, false).score_bound(&all(&queries)?, &all(&keys)?));
+        }
+        let plan = Klein { txt: TEXT, img, batch: passes, bounded: bound < SingleBlock::BOUNDED_UNDER, sampling: Some(steps) }.plan();
+        let (step_flops, weights, written) = (plan.flops(), plan.bytes(Kind::Weight), plan.bytes(Kind::Scratch) + plan.bytes(Kind::Output));
+        let held = Held::new(gpu, plan)?;
+        let filled = load::weights(gpu, &held, file, threads)?;
         let time_in = TimeIn::new(file.bytes("time_in.in_layer.weight")?, file.bytes("time_in.out_layer.weight")?);
         let turns: Vec<u8> = Klein::turns(&Klein::places(TEXT, rows, cols)).iter().flat_map(|v| v.to_le_bytes()).collect();
-        gpu.fill(&loaded, "turns", &turns)?;
-        gpu.fill(&loaded, "context", context)?;
+        gpu.fill(&held, "turns", &turns)?;
+        let loading = Loading { ready: start.elapsed(), compiling: held.compiling, weights: filled.took };
+        Ok(Transformer { held, time_in, rows, cols, steps, passes, step_flops, loading, weights, written })
+    }
+
+    /// A sampling from `noise` (`rows * cols` tokens of 128 floats) along `schedule` (`Klein::schedule`, of the
+    /// steps the transformer was laid out for). Guided, `context` is the empty prompt's states then the prompt's
+    /// (`TextEncoder::states`) and `guidance` how far past the prompt's prediction a step goes; not guided, the
+    /// prompt's states alone and no guidance. Everything a step reads is on the card before the first step, and
+    /// the latents are read once at the end.
+    pub fn sample(&self, context: &[u8], noise: &[f32], schedule: &[f64], guidance: Option<f32>) -> Result<Sampled> {
+        let (gpu, loaded, steps, passes, start) = (self.held.gpu, &*self.held, self.steps, self.passes, Instant::now());
+        ensure!(
+            schedule.len() == steps as usize + 1,
+            "the transformer is laid out for {steps} steps, the schedule is of {}",
+            schedule.len().max(1) - 1
+        );
+        ensure!(guidance.is_some() == (passes == 2), "a guidance is given to a guided sampling, and only to one");
+        let numbers = (self.rows * self.cols * Klein::LATENT) as usize;
+        ensure!(noise.len() == numbers, "the noise is not {} x {} tokens of {}", self.rows, self.cols, Klein::LATENT);
+        ensure!(context.len() == (passes * TEXT * Klein::CONTEXT * 2) as usize, "the context is not the states of {passes} prompts");
+        gpu.fill(loaded, "context", context)?;
         let vecs: Vec<u8> = std::thread::scope(|threads| {
-            let started: Vec<_> = schedule[..steps as usize].iter().map(|t| threads.spawn(|| time_in.vec(*t as f32))).collect();
+            let started: Vec<_> = schedule[..steps as usize].iter().map(|t| threads.spawn(|| self.time_in.vec(*t as f32))).collect();
             started.into_iter().flat_map(|t| t.join().expect("a timestep's vector")).collect()
         });
-        gpu.fill(&loaded, "vec", &vecs)?;
-        gpu.fill(&loaded, "steps", &Klein::steps(schedule, guidance.unwrap_or(0.0)))?;
-        gpu.fill(&loaded, "state", &noise.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
-        gpu.fill(&loaded, "latents", &noise.iter().flat_map(|v| to_bf16(*v).to_le_bytes()).collect::<Vec<u8>>())?;
+        gpu.fill(loaded, "vec", &vecs)?;
+        gpu.fill(loaded, "steps", &Klein::steps(schedule, guidance.unwrap_or(0.0)))?;
+        gpu.fill(loaded, "state", &noise.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+        gpu.fill(loaded, "latents", &noise.iter().flat_map(|v| to_bf16(*v).to_le_bytes()).collect::<Vec<u8>>())?;
         let mut on_card = Duration::ZERO;
         for step in 0..steps as u64 {
             let shifts = [("vec", step * Klein::VEC_STEP), ("steps", step * Klein::STEP_ROW)];
-            on_card += gpu.run_plan_shifted(&loaded, 0..loaded.plan.calls.len(), 1, &shifts)?;
+            on_card += gpu.run_plan_shifted(loaded, 0..loaded.plan.calls.len(), 1, &shifts)?;
         }
-        let latents = gpu.read(&loaded, "state")?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
-        Ok(Sampled { latents, loading, took: sampling.elapsed(), on_card, flops, weights, written })
-    })();
-    gpu.unload(loaded);
-    result
+        let latents = gpu.read(loaded, "state")?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+        Ok(Sampled { latents, took: start.elapsed(), on_card, flops: self.step_flops * steps as f64 })
+    }
 }
 
 /// A decoding's result and what it took.
@@ -140,34 +189,41 @@ pub struct Decoded {
     pub rgb: Vec<u8>,
     /// The same numbers before they are cut to a byte: -1 is black, 1 is white.
     pub numbers: Vec<f32>,
-    pub loading: Loading,
     pub took: Duration,
 }
 
-/// The picture of a sampling's final latents, by the decoder, which is loaded for this and freed after.
-pub fn decode(gpu: &Gpu, file: &WeightFile, latents: &[f32], rows: u32, cols: u32) -> Result<Decoded> {
-    let (start, decoder) = (Instant::now(), Decoder { rows, cols });
-    ensure!(latents.len() == (rows * cols * 4 * Decoder::LATENT) as usize, "the latents are not {rows} x {cols} tokens of {}", 4 * Decoder::LATENT);
-    let loaded = gpu.load(decoder.plan())?;
-    let result = (|| {
-        let weights = flux2_vae::weights(gpu, &loaded, file)?;
-        let loading = Loading { ready: start.elapsed(), compiling: loaded.compiling, weights };
-        gpu.fill(&loaded, "tokens", &latents.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
-        let decoding = Instant::now();
-        gpu.run_plan(&loaded, 0..loaded.plan.calls.len(), 1)?;
-        let picture = gpu.read(&loaded, "picture")?;
-        let image = decoder.picture();
-        Ok(Decoded {
-            width: image.width,
-            height: image.height,
-            rgb: decoder.rgb(&picture),
-            numbers: decoder.numbers(&picture),
-            loading,
-            took: decoding.elapsed(),
-        })
-    })();
-    gpu.unload(loaded);
-    result
+/// The decoder on the card, laid out for pictures of one size.
+pub struct Decoder<'a> {
+    held: Held<'a>,
+    layout: flux2_vae::Decoder,
+    pub loading: Loading,
+    /// Bytes on the card: the weights, and what a decoding writes.
+    pub weights: u64,
+    pub written: u64,
+}
+
+impl<'a> Decoder<'a> {
+    pub fn load(gpu: &'a Gpu, file: &WeightFile, rows: u32, cols: u32) -> Result<Self> {
+        let (start, layout) = (Instant::now(), flux2_vae::Decoder { rows, cols });
+        let plan = layout.plan();
+        let (weights, written) = (plan.bytes(Kind::Weight), plan.bytes(Kind::Scratch) + plan.bytes(Kind::Output));
+        let held = Held::new(gpu, plan)?;
+        let filled = flux2_vae::weights(gpu, &held, file)?;
+        let loading = Loading { ready: start.elapsed(), compiling: held.compiling, weights: filled };
+        Ok(Decoder { held, layout, loading, weights, written })
+    }
+
+    /// The picture of a sampling's final latents.
+    pub fn decode(&self, latents: &[f32]) -> Result<Decoded> {
+        let (gpu, loaded, layout, start) = (self.held.gpu, &*self.held, self.layout, Instant::now());
+        let numbers = (layout.rows * layout.cols * 4 * flux2_vae::Decoder::LATENT) as usize;
+        ensure!(latents.len() == numbers, "the latents are not {} x {} tokens of {}", layout.rows, layout.cols, 4 * flux2_vae::Decoder::LATENT);
+        gpu.fill(loaded, "tokens", &latents.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+        gpu.run_plan(loaded, 0..loaded.plan.calls.len(), 1)?;
+        let picture = gpu.read(loaded, "picture")?;
+        let image = layout.picture();
+        Ok(Decoded { width: image.width, height: image.height, rgb: layout.rgb(&picture), numbers: layout.numbers(&picture), took: start.elapsed() })
+    }
 }
 
 /// `count` numbers drawn from the normal distribution, the same for the same seed on every machine: the noise a

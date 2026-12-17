@@ -1,7 +1,10 @@
 //! `diffuse`, the command.
 //!
 //!   diffuse image "a prompt" -o picture.png [--models <folder>] [--model klein] [--size 1024x1024] [--steps 4]
-//!                 [--guidance 4] [--seed 1] [--threads 8]
+//!                 [--guidance 4] [--seed 1] [--count 1] [--threads 8]
+//!
+//! With `--count 4` the pictures are of seeds 1 to 4, written as picture-1.png to picture-4.png: each model is
+//! loaded once for all of them.
 //!   diffuse models [--models <folder>]     which of each model's files are in the folder
 //!   diffuse gpu                            the card the engine would run on
 //!
@@ -51,7 +54,7 @@ const MODELS: [Model; 2] = [
     },
 ];
 
-const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base] [--size 1024x1024] [--steps 4] [--guidance 4] [--seed 1]
+const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base] [--size 1024x1024] [--steps 4] [--guidance 4] [--seed 1] [--count 1]
 diffuse models [--models <folder>]
 diffuse gpu";
 
@@ -169,15 +172,28 @@ fn size(text: &str) -> Result<(u32, u32)> {
     Ok((width, height))
 }
 
+/// Where each of `count` pictures is written: `out` itself for one, `out` with the picture's number before its
+/// extension for several (picture-1.png, picture-2.png).
+fn numbered(out: &str, count: u32) -> Vec<PathBuf> {
+    let path = Path::new(out);
+    if count == 1 {
+        return vec![path.to_path_buf()];
+    }
+    let (stem, extension) = (path.file_stem().unwrap_or_default().to_string_lossy(), path.extension().map(|e| e.to_string_lossy()));
+    let name = |i: u32| extension.as_ref().map_or(format!("{stem}-{i}"), |e| format!("{stem}-{i}.{e}"));
+    (1..=count).map(|i| path.with_file_name(name(i))).collect()
+}
+
 fn image(words: &Words) -> Result<()> {
-    words.only(&["-o", "--out", "--models", "--model", "--size", "--steps", "--guidance", "--seed", "--threads"])?;
+    words.only(&["-o", "--out", "--models", "--model", "--size", "--steps", "--guidance", "--seed", "--count", "--threads"])?;
     ensure!(words.plain.len() == 2, "one prompt, in quotes\n{USAGE}");
     let (prompt, out) = (&words.plain[1], words.option(&["-o", "--out"]).context("say where to write the picture: -o picture.png")?);
     let (width, height) = size(words.option(&["--size"]).unwrap_or("1024x1024"))?;
     let (model, paths) = Model::chosen(words.option(&["--model"]), &words.models()?)?;
     let (steps, threads, seed): (u32, usize, u64) =
         (words.number("--steps", model.steps)?, words.number("--threads", 8)?, words.number("--seed", 1)?);
-    ensure!(steps >= 1, "at least one step");
+    let count: u32 = words.number("--count", 1)?;
+    ensure!(steps >= 1 && count >= 1, "at least one step and one picture");
     let guidance = match model.guidance {
         Some(theirs) => Some(words.number("--guidance", theirs)?),
         None => {
@@ -186,24 +202,41 @@ fn image(words: &Words) -> Result<()> {
         }
     };
     let files = paths.iter().map(WeightFile::open).collect::<Result<Vec<_>>>()?;
-    // (The picture's file is opened before anything is computed: a path that cannot be written is said now.)
-    let file = std::fs::File::create(out).with_context(|| format!("{out} cannot be written"))?;
+    // (The pictures' files are opened before anything is computed: a path that cannot be written is said now.)
+    let mut outs = Vec::new();
+    for path in numbered(out, count) {
+        outs.push((std::fs::File::create(&path).with_context(|| format!("{} cannot be written", path.display()))?, path));
+    }
 
     let (start, gpu, (rows, cols)) = (Instant::now(), Gpu::open()?, (height / 16, width / 16));
     eprintln!("{}, on {} (driver {})", model.title, gpu.caps.name, gpu.caps.driver);
     // A guided step's two passes: the empty prompt's states first, then the prompt's.
     let prompts: &[&str] = if guidance.is_some() { &["", prompt] } else { &[prompt] };
-    let (context, ..) = klein::states(&gpu, &files[0], prompts, threads)?;
+    // Each model is on the card once for all the pictures, and freed before the next is loaded: the most held at
+    // once is the transformer.
+    let context = klein::TextEncoder::load(&gpu, &files[0], threads)?.states(prompts)?;
     eprintln!("the prompt read: {:.1} s", start.elapsed().as_secs_f64());
-    let noise = klein::noise(seed, (rows * cols * Klein::LATENT) as usize);
-    let sampled = klein::sample(&gpu, &files[1], &context, &noise, rows, cols, &Klein::schedule(steps, rows * cols), guidance, threads)?;
-    eprintln!("{steps} steps: {:.1} s", sampled.took.as_secs_f64());
-    let decoded = klein::decode(&gpu, &files[2], &sampled.latents, rows, cols)?;
-    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), decoded.width, decoded.height);
-    encoder.set_color(png::ColorType::Rgb);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder.write_header()?.write_image_data(&decoded.rgb)?;
-    eprintln!("{out}: {} x {}, {:.1} s in all", decoded.width, decoded.height, start.elapsed().as_secs_f64());
+    let mut latents = Vec::new();
+    {
+        let transformer = klein::Transformer::load(&gpu, &files[1], rows, cols, steps, guidance.is_some(), threads)?;
+        let schedule = Klein::schedule(steps, rows * cols);
+        for picture in 0..count as u64 {
+            let noise = klein::noise(seed + picture, (rows * cols * Klein::LATENT) as usize);
+            let sampled = transformer.sample(&context, &noise, &schedule, guidance)?;
+            eprintln!("seed {}: {steps} steps in {:.2} s", seed + picture, sampled.took.as_secs_f64());
+            latents.push(sampled.latents);
+        }
+    }
+    let decoder = klein::Decoder::load(&gpu, &files[2], rows, cols)?;
+    for (latents, (file, path)) in latents.iter().zip(outs) {
+        let decoded = decoder.decode(latents)?;
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), decoded.width, decoded.height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header()?.write_image_data(&decoded.rgb)?;
+        eprintln!("{}: {} x {}", path.display(), decoded.width, decoded.height);
+    }
+    eprintln!("{:.1} s in all", start.elapsed().as_secs_f64());
     Ok(())
 }
 
@@ -257,6 +290,14 @@ mod tests {
         assert!(words.only(&["-o", "--steps"]).is_ok() && words.only(&["-o"]).is_err());
         assert!(Words::read(&["image".to_string(), "--steps".to_string()]).is_err());
         assert!(words.number::<u32>("-o", 1).is_err());
+    }
+
+    #[test]
+    fn several_pictures_are_numbered() {
+        assert_eq!(numbered("out/fox.png", 1), [PathBuf::from("out/fox.png")]);
+        assert_eq!(numbered("out/fox.png", 2), [Path::new("out").join("fox-1.png"), Path::new("out").join("fox-2.png")]);
+        assert_eq!(numbered("fox", 2)[1], PathBuf::from("fox-2"));
+        assert_eq!(numbered("a.b.png", 3)[2], PathBuf::from("a.b-3.png"));
     }
 
     #[test]

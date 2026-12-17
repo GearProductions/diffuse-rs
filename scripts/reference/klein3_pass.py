@@ -9,7 +9,9 @@
 # keys' scales and its modulations are made large enough for the attention and the gates to matter.
 # `pass` runs two passes together where the weights are a base model's (a guided step's: two prompts' states, the
 # same latents) and one where they are a model distilled to jump (it has `ref_time_in`).
-import importlib.util, sys, time, torch
+# KLEIN3_PASS_TYPE=float16 times the pass in halves instead and writes nothing: on a card without bf16 matrix
+# units PyTorch's bf16 is several times slower than its halves, and the halves are the fair time to beat.
+import contextlib, importlib.util, os, sys, time, torch
 from safetensors.torch import load_file, save_file
 
 mode, dit_path, weights_path = sys.argv[1:4]
@@ -18,6 +20,7 @@ dit = importlib.util.module_from_spec(spec)
 sys.modules["flux3_dit"] = dit
 spec.loader.exec_module(dit)
 bf16 = torch.bfloat16
+kind = getattr(torch, os.environ.get("KLEIN3_PASS_TYPE", "bfloat16"))
 
 if mode == "make":
     torch.manual_seed(3)
@@ -42,9 +45,11 @@ flow = "ref_time_in.in_layer.weight" in state
 with torch.device("meta"):
     model = dit.DiT(flow_map=flow)
 model.load_state_dict(state, strict=True, assign=True)
-model = model.to(dev).eval()
+model = model.to(dev, kind).eval()
 passes = 1 if flow else 2
-timestep, lands = 0.75, 0.5
+# Times a bf16 holds, and whose thousandfold a bf16 holds too (500 and 250): the pass in f32 then starts from the
+# same sines and cosines as the pass in bf16, which rounds both.
+timestep, lands = 0.5, 0.25
 
 gen = torch.Generator().manual_seed(2026)
 x = torch.randn(img, 128, generator=gen).to(bf16)
@@ -71,14 +76,25 @@ def run(device, kind):
     return model(packed(device, kind), timesteps_ref=ref)
 
 with torch.inference_mode():
-    with torch.autocast("cuda", dtype=bf16):
-        out = run(dev, bf16)
+    with torch.autocast("cuda", dtype=kind):
+        try:
+            out = run(dev, kind)
+        except RuntimeError as refusal:
+            # The published code asks for cuDNN's attention by name; where this PyTorch has none for the card, the
+            # same attention runs through whichever kernel PyTorch picks.
+            if "No available kernel" not in str(refusal):
+                raise
+            print("cuDNN's attention is not available here: PyTorch's own choice of kernel is used")
+            dit.sdpa_kernel = lambda backend: contextlib.nullcontext()
+            out = run(dev, kind)
         torch.cuda.synchronize(); start = time.perf_counter()
         for _ in range(3):
-            run(dev, bf16)
+            run(dev, kind)
         torch.cuda.synchronize(); took = (time.perf_counter() - start) / 3
-    print(f"a pass in bf16: {took * 1e3:.1f} ms ({passes} passes of {txt} text + {img} image tokens, torch {torch.__version__}); "
+    print(f"a pass in {str(kind).split('.')[-1]}: {took * 1e3:.1f} ms ({passes} passes of {txt} text + {img} image tokens, torch {torch.__version__}); "
           f"{torch.cuda.max_memory_allocated() >> 20} MB at most in tensors")
+    if kind != bf16:
+        sys.exit(0)
     # The same in f32: on the card where it has the memory for the weights twice over, else on the CPU.
     exact_on = dev if torch.cuda.get_device_properties(0).total_memory > 40 << 30 else "cpu"
     model = model.to(exact_on).float()

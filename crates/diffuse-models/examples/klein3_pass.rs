@@ -1,6 +1,6 @@
 //! One whole pass of FLUX 3 Image Klein's transformer, from a weight file in the published layout, against the
 //! reference implementation: `cargo run --release -p diffuse-models --example klein3_pass --
-//! <weights.safetensors> <reference.safetensors> [--reps 3] [--threads 8]`.
+//! <weights.safetensors> <reference.safetensors> [--reps 3] [--threads 8] [--parts]`.
 //!
 //! The reference file is written by the published model's code under PyTorch (`scripts/reference/klein3_pass.py`):
 //! seeded latents and prompt states, a timestep (and where the step lands, for a model distilled to jump), the
@@ -110,6 +110,30 @@ fn main() -> Result<()> {
         let mut times = (0..5).map(|_| run()).collect::<Result<Vec<f64>>>()?;
         times.sort_by(f64::total_cmp);
         println!("the pass: {:.2} ms settled ({:.0} TFLOPS)", times[2], flops / (times[2] * 1e-3) / 1e12);
+
+        // Where the time goes: every run alone (the least of three), summed over the runs of the same kernel at
+        // the same size. The runs alone add up to more than the pass: each is a submission of its own.
+        if args.iter().any(|a| a == "--parts") {
+            let mut sums: Vec<(String, f64, f64, u32)> = Vec::new();
+            for i in all.clone() {
+                let call = &loaded.plan.calls[i];
+                let mut least = f64::MAX;
+                for _ in 0..3 {
+                    least = least.min(gpu.run_plan(&loaded, i..i + 1, reps)?.as_secs_f64() * 1e3 / reps as f64);
+                }
+                let name: String = call.label.chars().filter(|c| !c.is_ascii_digit()).collect();
+                let key = format!("{} {:?}", name.trim_start_matches([' ', ':']), call.groups);
+                match sums.iter_mut().find(|s| s.0 == key) {
+                    Some(sum) => (sum.1, sum.2, sum.3) = (sum.1 + least, sum.2 + call.flops, sum.3 + 1),
+                    None => sums.push((key, least, call.flops, 1)),
+                }
+            }
+            sums.sort_by(|a, b| b.1.total_cmp(&a.1));
+            println!("every run alone, {:.1} ms in all:", sums.iter().map(|s| s.1).sum::<f64>());
+            for (key, ms, flops, runs) in sums.iter().filter(|s| s.1 >= 0.5) {
+                println!("  {ms:>8.2} ms {:>4.0} TFLOPS {runs:>3} runs  {key}", flops / (ms * 1e-3) / 1e12);
+            }
+        }
         Ok(())
     })();
     gpu.unload(loaded);

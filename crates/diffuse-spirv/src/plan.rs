@@ -25,6 +25,9 @@ pub struct Space {
     /// For weights made of several of the file's tensors one after another (two layers a kernel reads as one):
     /// their names in order. Empty for a buffer that is one tensor, its own name's.
     pub parts: Vec<String>,
+    /// Not 0: the parts lie side by side instead, and each is this many rows: a row of the buffer is that row of
+    /// every part in turn (two layers of the same outputs read as one layer of both their inputs).
+    pub rows: u32,
 }
 
 impl Space {
@@ -50,6 +53,8 @@ pub struct Plan {
     pub buffers: Vec<Space>,
     pub kernels: Vec<Kernel>,
     pub calls: Vec<Call>,
+    /// Buffers whose bytes from a place on start as zeros (the buffer, the first byte): see `zeros_from`.
+    pub zeros: Vec<(usize, u64)>,
 }
 
 impl Plan {
@@ -63,7 +68,7 @@ impl Plan {
             assert!(self.buffers[i].bytes == bytes && self.buffers[i].kind == kind, "{name} was laid out differently before");
             return i;
         }
-        self.buffers.push(Space { name: name.to_string(), bytes, kind, parts: Vec::new() });
+        self.buffers.push(Space { name: name.to_string(), bytes, kind, parts: Vec::new(), rows: 0 });
         self.buffers.len() - 1
     }
 
@@ -72,6 +77,23 @@ impl Plan {
         let i = self.buffer(name, bytes, Kind::Weight);
         self.buffers[i].parts = parts.to_vec();
         i
+    }
+
+    /// A weight buffer made of several tensors of the file side by side, each of `rows` rows.
+    pub fn weights_beside(&mut self, name: &str, parts: &[String], bytes: u64, rows: u32) -> usize {
+        let i = self.weights(name, parts, bytes);
+        self.buffers[i].rows = rows;
+        i
+    }
+
+    /// The buffer's bytes from `at` (a multiple of 4) to its end start as zeros: rows a kernel reads and none
+    /// writes, which must hold numbers (an attention's last blocks of keys). A buffer's memory otherwise comes
+    /// holding whatever was there.
+    pub fn zeros_from(&mut self, buffer: usize, at: u64) {
+        assert!(at.is_multiple_of(4) && at <= self.buffers[buffer].bytes, "zeros start at a multiple of 4 bytes inside the buffer");
+        if at < self.buffers[buffer].bytes {
+            self.zeros.push((buffer, at));
+        }
     }
 
     /// The buffer of that name.

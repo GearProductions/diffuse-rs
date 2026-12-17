@@ -167,9 +167,10 @@ impl Decoder {
             let (name, pixels) = ("decoder.mid_block.attentions.0", image.height * image.width);
             let rows = |n: u32| pixels as u64 * n as u64 * 2;
             let normed = b.p.buffer("flat.normed", rows(w), Kind::Scratch);
-            // (The attention reads whole blocks of keys: past the last pixel, to the end of its block.)
+            // (The attention reads whole blocks of keys: past the last pixel, to the end of the last block walked.)
             let slack = SingleBlock::key_slack(pixels) as u64 * 3 * w as u64 * 2;
             let qkv = b.p.buffer("flat.qkv", rows(3 * w) + slack, Kind::Scratch);
+            b.p.zeros_from(qkv, rows(3 * w));
             let attended = b.p.buffer("flat.attended", rows(w), Kind::Scratch);
             b.norm(&format!("{name}.group_norm"), image, w, x, normed, false, true);
             let tile = Tiling::workgroup(128, 128, 128, 64);
@@ -201,6 +202,7 @@ impl Decoder {
                 causal: false,
                 limit: false,
                 parts: w / 128,
+                walk: SingleBlock::WALK,
             };
             let binds = [(qkv, 0), (qkv, 0), (qkv, 0), (attended, 0)];
             // (The scores are computed once a part of the head.)

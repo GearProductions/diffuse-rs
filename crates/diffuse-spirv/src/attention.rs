@@ -19,9 +19,10 @@ const NEVER: f32 = -1.0e30;
 
 /// An attention's sizes. Queries, keys and values are read where the layer before wrote them: a token's row is
 /// `stride` numbers, a head's `dim` queries at `q_at + head * dim` of it, its keys and values likewise at `k_at`
-/// and `v_at` (of the same buffer or of three). When `tokens` is not a multiple of `keys`, the keys' and values'
-/// buffers go on for `keys` rows past the last token (numbers read, never used). The result is `tokens` rows of
-/// `out_stride` numbers, a head's `dim` at `out_offset + head * dim`.
+/// and `v_at` (of the same buffer or of three). The keys' and values' buffers go on for `slack()` rows past the
+/// last token, to the end of the last block walked: read and never used, but they must hold numbers (no weight
+/// times not-a-number is not a number). The result is `tokens` rows of `out_stride` numbers, a head's `dim` at
+/// `out_offset + head * dim`.
 #[derive(Clone, Copy, Debug)]
 pub struct Attention {
     pub heads: u32,
@@ -63,6 +64,12 @@ pub struct Attention {
     /// scores are summed over the parts, and a workgroup computes one part of the result, so that every matrix
     /// keeps `dim` for a side whatever the head's width. The scores are then computed once a part.
     pub parts: u32,
+    /// The walk over the keys is a whole number of so many blocks, the blocks past the last key seen by no query
+    /// (1: only the blocks that hold keys). A driver unrolls a loop whose count it knows by eights, and what is
+    /// left over costs far more than its share: on a Quadro RTX 6000 (driver 581.42) 68 blocks of 64 keys take
+    /// twice the time of 72, and 65 blocks four times that of 64 (`docs/BENCH.md`). Not for a causal attention,
+    /// whose walk stops at the query.
+    pub walk: u32,
 }
 
 impl Attention {
@@ -71,9 +78,15 @@ impl Attention {
         [self.tokens.div_ceil(self.rows), self.heads * self.parts, 1]
     }
 
+    /// Rows past the last token that the walk reads of the keys' and values' buffers.
+    pub fn slack(&self) -> u32 {
+        self.tokens.next_multiple_of(self.walk * self.keys) - self.tokens
+    }
+
     /// The kernel. Buffers: queries, keys, values, result.
     pub fn kernel(&self) -> Kernel {
         let a = *self;
+        assert!(a.walk >= 1 && (a.walk == 1 || !a.causal), "a causal attention's walk stops at the query");
         assert!(a.tokens >= a.rows, "a block of queries must fit the tokens");
         assert!(a.parts >= 1 && (a.parts == 1 || (a.reload && a.kv_group == 1)), "a wide head's queries are read part by part, its keys its own");
         let mut kb = Kb::new(a.threads);
@@ -165,6 +178,9 @@ impl Attention {
         let walked = if a.causal {
             let end = kb.add(q0, rows);
             kb.umin(n, end)
+        } else if a.walk > 1 {
+            // (A count the driver knows, and a whole number of the blocks it unrolls by.)
+            kb.cu(a.tokens.next_multiple_of(a.walk * a.keys))
         } else {
             n
         };
@@ -313,7 +329,11 @@ mod tests {
             causal: false,
             limit: false,
             parts: 1,
+            walk: 1,
         };
+        // A walk in eights of blocks reads to the end of the last eight.
+        let eights = Attention { tokens: 4336, keys: 64, threads: 256, rows: 128, walk: 8, ..a };
+        assert_eq!((a.slack(), eights.slack(), eights.kernel().buffers), (0, 272, 4));
         // A language model's: keys shared by four heads, causal, the prompt's length read when run.
         let lm = Attention {
             heads: 32,

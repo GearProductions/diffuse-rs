@@ -4,6 +4,15 @@
 
 ### Features
 
+- Models: FLUX 3 Image Klein's transformer (`flux3::Klein3`, the base model and the one distilled to jump),
+  laid out on FLUX.2's kernels; `klein3_pass` runs a pass and compares it with the published model's code
+  under PyTorch, on weights made at random in the published layout until the licensed ones are at hand: on a
+  Quadro RTX 6000, 726 ms a 1024 x 1024 pass against PyTorch's 849 in halves and 6449 in bf16.
+- Kernels: attention walks its keys in whole eights of blocks (`Attention::walk`): a picture whose tokens are
+  not a multiple of 512 no longer runs an attention that keeps its largest score two to four times slower
+  (measured on a Quadro RTX 6000: 27.8 ms to 7.5 ms at 4112 tokens).
+- Plans: a weight buffer made of tensors side by side (`Plan::weights_beside`); rows read and never written
+  start as zeros (`Plan::zeros_from`).
 - Kernels: a transformer layer's matrix product on the tensor cores, written as SPIR-V from Rust, in halves,
   bf16 and 8-bit floats, held by subgroup (any GPU with cooperative matrices) or by workgroup (NVIDIA).
 - Device: `probe` lists what a machine's GPU offers the engine; `gemm_bench` measures its matrix product and

@@ -10,6 +10,78 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 17 December 2026 (FLUX 3 Image Klein's transformer, on random weights; attention walks its keys in eights)
+
+**What was added.** FLUX 3 Image Klein's transformer as a plan (`flux3::Klein3`): 5 blocks for the image's
+tokens and 5 for the text's, each attending within itself, then 28 over both, 3072 wide, 24 heads. Its block
+is FLUX.2's single-stream block number for number, so it runs on the same six kernels; what is new is the
+layout (who attends to whom, a modulation for each kind of token) and the loading: the file's six tensors a
+block are joined into the two layers the kernels read, four one after another and two side by side
+(`Plan::weights_beside`).
+
+**Checked without the published weights.** The weights sit behind a licence to accept on Hugging Face, and the
+logins saved on the test machines have expired. So `scripts/reference/klein3_pass.py make` builds the published
+model's own class (`src/flux3/dit.py` of black-forest-labs/flux-3-image-klein at `bfc8889`) with random weights
+and saves them in the file's layout: 357 tensors and 5 538 458 368 numbers for the base model, 359 and
+5 548 681 984 for the one distilled to jump, files of 11 076 957 000 and 11 097 404 440 bytes against the
+published 11 076 957 072 and 11 097 404 512 (72 bytes of header apart). The queries' and keys' scales are drawn
+between 2 and 3.5 and the modulations made four times larger, so that the attention is sharp (scores up to
+139) and the gates matter. `klein3_pass` then runs a pass on the card and compares it with the same class
+under PyTorch, in bf16 and in f32. What this does not check: the published weights' own numbers (their scores'
+bound, their sizes), the text encoder, the sampling.
+
+Quadro RTX 6000, driver 581.42, PyTorch 2.10.0+cu128 (which has no cuDNN attention for this card: the reference
+runs PyTorch's own choice of kernel). One pass, 240 text tokens; errors are against the same pass in f32:
+
+| | PyTorch, bf16 | PyTorch, halves | diffuse-rs, bf16 | error: diffuse-rs; PyTorch bf16 | memory: diffuse-rs; PyTorch (tensors at most) |
+|---|---:|---:|---:|---:|---:|
+| distilled, 1024 x 1024 (4096 image tokens) | 6449 ms | 849 ms | 726 ms (59 TFLOPS) | 0.01988; 0.02098 | 9543 MB; 15511 MB (bf16), 11763 MB (halves) |
+| distilled, 512 x 512 | 1525 to 1537 ms | | 195 to 196 ms | 0.01928; 0.02039 | 9360 MB; 11234 MB |
+| base, 512 x 512, two passes of 160 text tokens | 2813 ms | | 362 to 364 ms | 0.01103; 0.01152 | |
+
+- The engine's memory is 9265 MB of weights, 13 MB of inputs and 265 MB written at 1024 x 1024.
+- The timestep and the landing time are 0.5 and 0.25: a thousand times each is a number bf16 holds. With 0.75
+  the reference's bf16 pass rounds 750 before taking its sines and its f32 pass does not; both bf16 results
+  were then 0.241 from the f32 one and 0.024 from each other, which measures the timestep's rounding and
+  nothing else.
+
+**Attention was 2.5 times slower at this size than at FLUX.2's.** The first run of the 1024 x 1024 pass took
+926 to 934 ms, slower than PyTorch's halves. `klein3_pass --parts` (every run alone, summed by kernel and
+size) put 416 of 945 ms in the 28 attentions over 4336 tokens, at 16 TFLOPS, where the 5 over 4096 tokens ran
+at 36. `attn_bench` on the kernel alone (24 heads, blocks of 128 queries and 64 keys, ms an attention):
+
+| tokens (blocks of 64 keys) | 4096 (64) | 4112 (65) | 4160 (65) | 4224 (66) | 4336 (68) | 4480 (70) | 4608 (72) | 4864 (76) | 5120 (80) | 5376 (84) | 5632 (88) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| largest score kept | 6.65 | 27.85 | 27.74 | 10.37 | 16.24 | 16.13 | 8.25 | 20.35 | 11.28 | 24.52 | 12.49 |
+| scores bounded | 5.04 | 5.78 | | 6.11 | 6.86 | 7.83 | 6.28 | | | | |
+| largest score kept, walk in eights | | 7.54 | 7.55 | | 8.03 | | 8.27 | | | | |
+| scores bounded, walk in eights | | 5.74 | 5.72 | | 6.17 | | 6.31 | | | | |
+
+The kernel is fast exactly where the number of key blocks is a multiple of 8: the driver unrolls the loop over
+the keys by eights, and the blocks left over cost up to four times the whole walk when the kernel keeps a
+running largest score (three matrices live across the loop instead of two). FLUX.2 Klein never showed it: its
+512 text tokens make 1024 x 1024 a multiple of 512, and its scores are bounded.
+
+**The fix** (`Attention::walk`): the walk is a whole number of eight blocks, the keys past the last seen by no
+query, as the keys past the last in a block already were. The buffer of keys and values goes on to the end of
+the last block walked (up to 511 rows more; `Plan::zeros_from` makes them zeros when the plan is loaded, since
+a weight of nothing times not-a-number is not a number). At most seven blocks of work are added, 6 % at 4336
+tokens, for a loop two to four times faster. The 1024 x 1024 pass: 926 ms before, 726 ms after (the 28
+attentions 416 ms, then 192), the same result to the last digit printed.
+
+After it, on this card, a 1024 x 1024 pass is 221 ms of attention (34 TFLOPS), 189 ms of the MLP's first layer
+(85), 148 ms of second layers (69), 113 ms of queries, keys and values (71) and 22 ms of the kernels between
+them.
+
+**Owed: the first machine.** Its card was busy with other work, so none of this section is measured on it. At
+1024 x 1024 FLUX.2 Klein's attention is the same loop there (4608 tokens are a whole number of eights); at
+other sizes it now walks up to seven blocks more, and whether that driver gains from it as this one does, or
+pays for it, is to be measured (`attn_bench --walk 1` against `--walk 8`).
+
+**Everything else still right on this card** after the change (`series.ps1`, each run alone on a quiet card, no
+driver error): the text encoder 51.6 ms (0.228), FLUX.2 Klein distilled 2.18 s at 1024 x 1024 (0.243) and
+1.99 to 2.00 s at 960 x 960 (0.263), the decoder 456 ms and 396 ms (0.00153, 0.00148), a block of 256 tokens.
+
 ## 17 December 2026 (a second card, a Quadro RTX 6000; who rounds to bf16)
 
 A second test machine: a Quadro RTX 6000 (2018's generation, 24 GB, limited to 260 W), driver 581.42,

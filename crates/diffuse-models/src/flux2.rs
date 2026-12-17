@@ -85,13 +85,15 @@ impl SingleBlock {
     /// The scores a bounded softmax may be given: `exp` of them, summed over the keys, must fit a float.
     pub const BOUNDED_UNDER: f32 = 70.0;
 
-    /// Keys an attention takes at a time. It reads whole blocks of them: the buffer of queries, keys and values
-    /// goes on to the end of the last token's block (`key_slack` rows more, read and never used).
+    /// Keys an attention takes at a time, and the blocks of them its walk is a whole number of (`Attention::walk`).
+    /// It reads whole blocks: the buffer of queries, keys and values goes on to the end of the last block walked
+    /// (`key_slack` rows more, read and never used).
     pub const KEYS: u32 = 64;
+    pub const WALK: u32 = 8;
 
     /// Rows past `tokens` that an attention over them reads.
     pub fn key_slack(tokens: u32) -> u32 {
-        tokens.next_multiple_of(Self::KEYS) - tokens
+        tokens.next_multiple_of(Self::KEYS * Self::WALK) - tokens
     }
 
     /// A buffer's size in bytes.
@@ -151,6 +153,7 @@ impl SingleBlock {
             causal: false,
             limit: false,
             parts: 1,
+            walk: SingleBlock::WALK,
         };
         // The MLP's halves are 3 x width outputs each, a pair 3 x width rows apart in the weights.
         let pairs = Gemm { w_at: qkv, pair: qkv, out_stride: joined, out_at: width, ..Gemm::new(tokens, qkv, width, bf, half_tiles) }.cached();
@@ -245,6 +248,7 @@ impl Klein {
         let normed = p.buffer("normed", rows_of(all, w), Kind::Scratch);
         // (An attention reads whole blocks of keys: past the last pass's tokens, to the end of their block.)
         let qkv = p.buffer("qkv", rows_of(all + SingleBlock::key_slack(t), 3 * w), Kind::Scratch);
+        p.zeros_from(qkv, rows_of(all, 3 * w));
         let joined = p.buffer("joined", rows_of(all, 4 * w), Kind::Scratch);
         let prediction = p.buffer("prediction", rows_of(batch * img, Self::LATENT), Kind::Output);
         let weight = |p: &mut Plan, name: &str, outs: u32, ins: u32| p.buffer(name, rows_of(outs, ins), Kind::Weight);
@@ -300,6 +304,7 @@ impl Klein {
             causal: false,
             limit: false,
             parts: 1,
+            walk: SingleBlock::WALK,
         };
         for n in 0..Self::DOUBLE {
             for (s, (name, first, rows, mods)) in (0..batch).flat_map(|s| streams.map(|stream| (s, stream))) {
@@ -505,18 +510,25 @@ impl Klein {
     /// the cos then the sin of the token's place along that pair's axis times the pair's frequency. A token's
     /// place is four numbers: time, row, column, and its position in the text.
     pub fn turns(places: &[[f32; 4]]) -> Vec<f32> {
-        let mut turns = Vec::with_capacity(places.len() * Self::DIM as usize);
-        for place in places {
-            for (axis, numbers) in Self::AXES.iter().enumerate() {
-                for pair in 0..numbers / 2 {
-                    let frequency = 1.0 / Self::THETA.powf(2.0 * pair as f64 / *numbers as f64);
-                    let (sin, cos) = (place[axis] as f64 * frequency).sin_cos();
-                    turns.extend([cos as f32, sin as f32]);
-                }
+        turns(places, Self::AXES, Self::THETA)
+    }
+}
+
+/// Each token's turns for RoPE over four axes of so many numbers each, their frequencies falling from 1 to
+/// `1 / theta`: for each pair of numbers, the cos then the sin of the token's place along the pair's axis times
+/// the pair's frequency.
+pub fn turns(places: &[[f32; 4]], axes: [u32; 4], theta: f64) -> Vec<f32> {
+    let mut turns = Vec::with_capacity(places.len() * axes.iter().sum::<u32>() as usize);
+    for place in places {
+        for (axis, numbers) in axes.iter().enumerate() {
+            for pair in 0..numbers / 2 {
+                let frequency = 1.0 / theta.powf(2.0 * pair as f64 / *numbers as f64);
+                let (sin, cos) = (place[axis] as f64 * frequency).sin_cos();
+                turns.extend([cos as f32, sin as f32]);
             }
         }
-        turns
     }
+    turns
 }
 
 /// The model's `time_in`: the two layers that make a timestep the vector every modulation is computed from.
@@ -541,6 +553,21 @@ impl TimeIn {
     /// reference implementation rounds. The vector is the buffer's first row; the others are 0.
     pub fn vec(&self, timestep: f32) -> Vec<u8> {
         let w = Klein::WIDTH as usize;
+        let mut bytes = vec![0u8; Klein::VEC_ROWS as usize * w * 2];
+        for (to, v) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(self.embedded(timestep)) {
+            *to = to_bf16(Self::silu(v)).to_le_bytes();
+        }
+        bytes
+    }
+
+    /// `silu`, rounded to bf16 as the reference implementation's is.
+    pub fn silu(v: f32) -> f32 {
+        from_bf16(to_bf16(v / (1.0 + (-v).exp())))
+    }
+
+    /// The timestep's vector itself, before the `silu` every modulation starts with: 3072 numbers, each one a
+    /// bf16 holds.
+    pub fn embedded(&self, timestep: f32) -> Vec<f32> {
         let round = |x: f32| from_bf16(to_bf16(x));
         // A row times the input, summed in eight parts so that the sums run side by side.
         let layer = |x: &[f32], weights: &[f32]| -> Vec<f32> {
@@ -562,12 +589,7 @@ impl TimeIn {
         let half = Self::SINES / 2;
         let angles: Vec<f32> = (0..half).map(|i| t * (-(10000f32.ln()) * i as f32 / half as f32).exp()).collect();
         let sines: Vec<f32> = angles.iter().map(|a| round(a.cos())).chain(angles.iter().map(|a| round(a.sin()))).collect();
-        let vec = silu(layer(&silu(layer(&sines, &self.in_layer)), &self.out_layer));
-        let mut bytes = vec![0u8; Klein::VEC_ROWS as usize * w * 2];
-        for (to, v) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(&vec) {
-            *to = to_bf16(*v).to_le_bytes();
-        }
-        bytes
+        layer(&silu(layer(&sines, &self.in_layer)), &self.out_layer)
     }
 }
 
@@ -652,11 +674,11 @@ mod tests {
         let bytes = |name: &str| sampling.buffers[sampling.find(name).unwrap()].bytes;
         assert_eq!((bytes("vec"), bytes("steps"), bytes("state")), (50 * Klein::VEC_STEP, 50 * 256, 4096 * 128 * 4));
         // A picture whose tokens are no multiple of a block (1280 x 720 is 80 x 45): the same runs, and the keys'
-        // buffer goes on to the end of the last block of 64 keys (4112 tokens: 48 rows more).
+        // buffer goes on to the end of the last eight blocks of 64 keys (4112 tokens: 496 rows more).
         let odd = Klein { txt: 512, img: 3600, batch: 2, bounded: true, sampling: Some(4) }.plan();
         assert_eq!(odd.calls.len(), sampling.calls.len());
-        assert_eq!(odd.buffers[odd.find("qkv").unwrap()].bytes, (2 * 4112 + 48) * 9216 * 2);
-        assert_eq!((SingleBlock::key_slack(4608), SingleBlock::key_slack(4112), SingleBlock::key_slack(129)), (0, 48, 63));
+        assert_eq!(odd.buffers[odd.find("qkv").unwrap()].bytes, (2 * 4112 + 496) * 9216 * 2);
+        assert_eq!((SingleBlock::key_slack(4608), SingleBlock::key_slack(4112), SingleBlock::key_slack(129)), (0, 496, 383));
         // A distilled model's: one pass and a plain step, four times.
         let distilled = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: Some(4) }.plan();
         assert_eq!((distilled.calls.len(), distilled.bytes(Kind::Scratch)), (plan.calls.len() + 1, plan.bytes(Kind::Scratch)));

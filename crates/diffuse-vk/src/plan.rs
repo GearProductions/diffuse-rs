@@ -32,6 +32,8 @@ impl Gpu {
                 ensure!(space.bytes <= self.caps.max_binding, "{} is {} MB: more than one binding covers", space.name, space.bytes >> 20);
                 loaded.buffers.push(self.buffer(space.bytes).with_context(|| format!("the buffer {}", space.name))?);
             }
+            // The rows the plan's kernels read and none writes start as zeros.
+            self.clear(&loaded.plan.zeros.iter().map(|(buffer, at)| (&loaded.buffers[*buffer], *at)).collect::<Vec<_>>())?;
             loaded.allocating = start.elapsed();
             let start = Instant::now();
             loaded.pipelines = self.pipelines(&loaded.plan.kernels)?;

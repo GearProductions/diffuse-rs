@@ -97,6 +97,22 @@ impl Gpu {
         }
     }
 
+    /// Sets the bytes of each buffer from a place (a multiple of 4) to its end to 0, in one submission: a buffer's
+    /// memory comes holding whatever was there.
+    pub fn clear(&self, from: &[(&Buffer, u64)]) -> Result<()> {
+        if from.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            self.submit(|cmd| {
+                for (b, at) in from {
+                    self.device.cmd_fill_buffer(cmd, b.buffer, *at, vk::WHOLE_SIZE, 0);
+                }
+            })?;
+        }
+        Ok(())
+    }
+
     /// Writes bytes into a buffer, from `offset`.
     pub fn upload(&self, to: &Buffer, offset: u64, bytes: &[u8]) -> Result<()> {
         if offset + bytes.len() as u64 > to.size {

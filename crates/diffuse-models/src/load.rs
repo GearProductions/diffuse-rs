@@ -18,7 +18,7 @@ pub struct WeightsLoaded {
 }
 
 /// Fills every weight buffer of a plan from the file: each buffer is one tensor of its name, or several one
-/// after another. `threads` read the file straight into memory the card copies from, half a gigabyte at a time.
+/// after another, or several side by side (a row of each in turn). `threads` read the file straight into memory the card copies from, half a gigabyte at a time.
 /// A tensor that is missing or not the size the model expects is said before anything is read.
 pub fn weights(gpu: &Gpu, loaded: &Loaded, file: &WeightFile, threads: usize) -> Result<WeightsLoaded> {
     let start = Instant::now();
@@ -33,6 +33,12 @@ pub fn weights(gpu: &Gpu, loaded: &Loaded, file: &WeightFile, threads: usize) ->
         }
         let all: usize = parts.iter().map(|(_, len)| len).sum();
         ensure!(all as u64 == space.bytes, "{} holds {all} bytes in the file, the model expects {}", space.name, space.bytes);
+        // Side by side: the pieces in the buffer's order are each part's first row, then each part's second.
+        if space.rows != 0 {
+            let rows = space.rows as usize;
+            ensure!(parts.iter().all(|(_, len)| len % rows == 0), "{}: a part is not {rows} rows", space.name);
+            parts = (0..rows).flat_map(|r| parts.iter().map(move |(offset, len)| (offset + (r * (len / rows)) as u64, len / rows))).collect();
+        }
         places.push(parts);
     }
     let names: Vec<&str> = spaces.iter().map(|b| b.name.as_str()).collect();

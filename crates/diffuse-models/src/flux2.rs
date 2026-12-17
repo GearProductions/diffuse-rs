@@ -505,18 +505,25 @@ impl Klein {
     /// the cos then the sin of the token's place along that pair's axis times the pair's frequency. A token's
     /// place is four numbers: time, row, column, and its position in the text.
     pub fn turns(places: &[[f32; 4]]) -> Vec<f32> {
-        let mut turns = Vec::with_capacity(places.len() * Self::DIM as usize);
-        for place in places {
-            for (axis, numbers) in Self::AXES.iter().enumerate() {
-                for pair in 0..numbers / 2 {
-                    let frequency = 1.0 / Self::THETA.powf(2.0 * pair as f64 / *numbers as f64);
-                    let (sin, cos) = (place[axis] as f64 * frequency).sin_cos();
-                    turns.extend([cos as f32, sin as f32]);
-                }
+        turns(places, Self::AXES, Self::THETA)
+    }
+}
+
+/// Each token's turns for RoPE over four axes of so many numbers each, their frequencies falling from 1 to
+/// `1 / theta`: for each pair of numbers, the cos then the sin of the token's place along the pair's axis times
+/// the pair's frequency.
+pub fn turns(places: &[[f32; 4]], axes: [u32; 4], theta: f64) -> Vec<f32> {
+    let mut turns = Vec::with_capacity(places.len() * axes.iter().sum::<u32>() as usize);
+    for place in places {
+        for (axis, numbers) in axes.iter().enumerate() {
+            for pair in 0..numbers / 2 {
+                let frequency = 1.0 / theta.powf(2.0 * pair as f64 / *numbers as f64);
+                let (sin, cos) = (place[axis] as f64 * frequency).sin_cos();
+                turns.extend([cos as f32, sin as f32]);
             }
         }
-        turns
     }
+    turns
 }
 
 /// The model's `time_in`: the two layers that make a timestep the vector every modulation is computed from.
@@ -541,6 +548,21 @@ impl TimeIn {
     /// reference implementation rounds. The vector is the buffer's first row; the others are 0.
     pub fn vec(&self, timestep: f32) -> Vec<u8> {
         let w = Klein::WIDTH as usize;
+        let mut bytes = vec![0u8; Klein::VEC_ROWS as usize * w * 2];
+        for (to, v) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(self.embedded(timestep)) {
+            *to = to_bf16(Self::silu(v)).to_le_bytes();
+        }
+        bytes
+    }
+
+    /// `silu`, rounded to bf16 as the reference implementation's is.
+    pub fn silu(v: f32) -> f32 {
+        from_bf16(to_bf16(v / (1.0 + (-v).exp())))
+    }
+
+    /// The timestep's vector itself, before the `silu` every modulation starts with: 3072 numbers, each one a
+    /// bf16 holds.
+    pub fn embedded(&self, timestep: f32) -> Vec<f32> {
         let round = |x: f32| from_bf16(to_bf16(x));
         // A row times the input, summed in eight parts so that the sums run side by side.
         let layer = |x: &[f32], weights: &[f32]| -> Vec<f32> {
@@ -562,12 +584,7 @@ impl TimeIn {
         let half = Self::SINES / 2;
         let angles: Vec<f32> = (0..half).map(|i| t * (-(10000f32.ln()) * i as f32 / half as f32).exp()).collect();
         let sines: Vec<f32> = angles.iter().map(|a| round(a.cos())).chain(angles.iter().map(|a| round(a.sin()))).collect();
-        let vec = silu(layer(&silu(layer(&sines, &self.in_layer)), &self.out_layer));
-        let mut bytes = vec![0u8; Klein::VEC_ROWS as usize * w * 2];
-        for (to, v) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(&vec) {
-            *to = to_bf16(*v).to_le_bytes();
-        }
-        bytes
+        layer(&silu(layer(&sines, &self.in_layer)), &self.out_layer)
     }
 }
 

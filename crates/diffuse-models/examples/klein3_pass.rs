@@ -1,0 +1,117 @@
+//! One whole pass of FLUX 3 Image Klein's transformer, from a weight file in the published layout, against the
+//! reference implementation: `cargo run --release -p diffuse-models --example klein3_pass --
+//! <weights.safetensors> <reference.safetensors> [--reps 3] [--threads 8]`.
+//!
+//! The reference file is written by the published model's code under PyTorch (`scripts/reference/klein3_pass.py`):
+//! seeded latents and prompt states, a timestep (and where the step lands, for a model distilled to jump), the
+//! predicted velocity in bf16 as the reference computes it, and the same pass in f32. This loads the model on the
+//! card, runs the pass, says how far each result is from the f32 one, then times it. It loads the GPU for several
+//! seconds and holds 11 GB of its memory: not for a machine whose GPU drives a display.
+
+use anyhow::{Context, Result, ensure};
+use diffuse_models::flux2::{SingleBlock, from_bf16};
+use diffuse_models::flux3::{Klein3, Times};
+use diffuse_models::load;
+use diffuse_spirv::plan::Kind;
+use diffuse_vk::Gpu;
+use diffuse_weights::WeightFile;
+
+fn bf16s(bytes: &[u8]) -> Vec<f32> {
+    bytes.as_chunks::<2>().0.iter().map(|b| from_bf16(u16::from_le_bytes(*b))).collect()
+}
+
+fn f32s(bytes: &[u8]) -> Vec<f32> {
+    bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
+}
+
+/// The root mean square of `a - b`, and the largest difference.
+fn apart(a: &[f32], b: &[f32]) -> (f64, f64) {
+    let (mut sq, mut worst) = (0.0f64, 0.0f64);
+    for (x, y) in a.iter().zip(b) {
+        let d = (*x as f64 - *y as f64).abs();
+        sq += d * d;
+        worst = worst.max(d);
+    }
+    ((sq / a.len() as f64).sqrt(), worst)
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let number =
+        |name: &str, default: u32| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(default);
+    let paths: Vec<&String> = args.iter().skip(1).filter(|a| a.ends_with(".safetensors")).collect();
+    ensure!(paths.len() == 2, "give the model's weight file, then the reference file");
+    let (reps, threads) = (number("--reps", 3), number("--threads", 8) as usize);
+    let (weights, reference) = (WeightFile::open(paths[0])?, WeightFile::open(paths[1])?);
+    let meta = |name: &str| -> Result<u32> {
+        Ok(reference.metadata().get(name).with_context(|| format!("the reference file does not say its {name}"))?.parse()?)
+    };
+    let (side, txt, passes) = (meta("side")?, meta("txt")?, meta("passes")?);
+    let img = side * side;
+
+    // Every attention's scores stay under a bound its learnt scales give: under 70, the softmax needs no largest score.
+    let mut bound = 0f32;
+    for block in Klein3::blocks() {
+        let (_, _, scales) = Klein3::block_weights(&block);
+        let (queries, keys) = (bf16s(weights.bytes(&scales[0])?), bf16s(weights.bytes(&scales[1])?));
+        bound = bound.max(SingleBlock::klein(128, false).score_bound(&queries, &keys));
+    }
+    let model = Klein3 { txt, img, batch: passes, bounded: bound < SingleBlock::BOUNDED_UNDER, sampling: None };
+    let plan = model.plan();
+    let flops = plan.flops();
+    let (held, written, given) = (plan.bytes(Kind::Weight), plan.bytes(Kind::Scratch) + plan.bytes(Kind::Output), plan.bytes(Kind::Input));
+
+    let gpu = Gpu::open()?;
+    println!("{} (driver {})", gpu.caps.name, gpu.caps.driver);
+    println!(
+        "FLUX 3 Image Klein, {passes} passes of {txt} text + {img} image tokens: {:.1} TFLOP of products; scores under {bound:.1}",
+        flops / 1e12
+    );
+    println!("{} kernels compiled for {} runs", plan.kernels.len(), plan.calls.len());
+    println!("memory: {} MB of weights, {} MB of inputs, {} MB written (the result among it)", held >> 20, given >> 20, written >> 20);
+    let loaded = gpu.load(plan)?;
+    println!("buffers: {:.2} s; kernels: {:.2} s", loaded.allocating.as_secs_f64(), loaded.compiling.as_secs_f64());
+
+    let result = (|| -> Result<()> {
+        println!("weights to the card: {}", load::weights(&gpu, &loaded, &weights, threads)?);
+        let layers = |name: &str| -> Result<[&[u8]; 2]> {
+            Ok([weights.bytes(&format!("{name}.in_layer.weight"))?, weights.bytes(&format!("{name}.out_layer.weight"))?])
+        };
+        let jump = if weights.get("ref_time_in.in_layer.weight").is_some() { Some(layers("ref_time_in")?) } else { None };
+        let times = Times::new(layers("time_in")?, jump);
+        let (timestep, lands) = (f32s(reference.bytes("timestep")?)[0], f32s(reference.bytes("lands")?)[0]);
+        println!("{}", if times.jumps() { "a model distilled to jump: its steps say where they land" } else { "a base model" });
+        let turns: Vec<u8> = Klein3::turns(&Klein3::places(side, side, txt)).iter().flat_map(|v| v.to_le_bytes()).collect();
+        gpu.fill(&loaded, "latents", reference.bytes("x")?)?;
+        gpu.fill(&loaded, "context", reference.bytes("ctx")?)?;
+        gpu.fill(&loaded, "vec", &times.vec(timestep, lands))?;
+        gpu.fill(&loaded, "turns", &turns)?;
+
+        let all = 0..loaded.plan.calls.len();
+        gpu.run_plan(&loaded, all.clone(), 1)?;
+        let ours = bf16s(&gpu.read(&loaded, "prediction")?);
+        let theirs = bf16s(reference.bytes("out")?);
+        let exact = f32s(reference.bytes("exact")?);
+        ensure!(ours.len() == exact.len() && theirs.len() == exact.len(), "the reference's results are not the pass's size");
+        let size = (exact.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / exact.len() as f64).sqrt();
+        let ((us, us_worst), (them, them_worst), (between, _)) = (apart(&ours, &exact), apart(&theirs, &exact), apart(&ours, &theirs));
+        println!("the predicted velocity, of rms {size:.4}, against the same pass in f32:");
+        println!("  diffuse-rs      error {us:.5} (worst {us_worst:.4})");
+        println!("  PyTorch, bf16   error {them:.5} (worst {them_worst:.4})");
+        println!("  diffuse-rs against PyTorch: {between:.5}");
+        println!("{}", if us.is_finite() && us < 0.05 * size && us <= 1.5 * them { "right" } else { "WRONG" });
+
+        // Settled: the median of five runs after two seconds of the same work.
+        let run = || -> Result<f64> { Ok(gpu.run_plan(&loaded, all.clone(), reps)?.as_secs_f64() * 1e3 / reps as f64) };
+        let start = std::time::Instant::now();
+        while start.elapsed().as_secs_f64() < 2.0 {
+            run()?;
+        }
+        let mut times = (0..5).map(|_| run()).collect::<Result<Vec<f64>>>()?;
+        times.sort_by(f64::total_cmp);
+        println!("the pass: {:.2} ms settled ({:.0} TFLOPS)", times[2], flops / (times[2] * 1e-3) / 1e12);
+        Ok(())
+    })();
+    gpu.unload(loaded);
+    result
+}

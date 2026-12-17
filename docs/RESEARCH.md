@@ -8,7 +8,12 @@ anything is built on it; "not verified" marks what no primary source confirmed.
 ## Models
 
 The rule: released less than 12 months before being chosen, weights and code licensed for a closed-source
-commercial product. Dates and licences as found; the licence text is read again before a model ships.
+commercial product, or the user has said otherwise for that model. Dates and licences as found; the licence
+text is read again before a model ships.
+
+The user's decision of 17 December 2026: every model below that the engine can support is in scope, up to
+LTX-2.5, the revenue-capped licences included. Qwen-Image 2.1 is skipped; Qwen-Image-Edit-2511 and 2509 are
+supported in its place, although older than a year.
 
 | Model | Released | Licence | Size | Fits the rule |
 |---|---|---|---|---|
@@ -17,13 +22,15 @@ commercial product. Dates and licences as found; the licence text is read again 
 | Z-Image base (Tongyi-MAI) | 27 January 2026 | Apache-2.0 | 6B | yes (the Turbo is from November 2025: too old) |
 | ACE-Step 1.5 XL (music) | 2 April 2026 | MIT | 4B, 8.3 GB | yes |
 | Ming-Image-0.2-Design (inclusionAI) | 25 November 2026 | MIT | Z-Image's shape | yes |
-| FLUX 3 Image Klein (BFL) | 15 October 2026 | FLUX Kommunity: free under US$5M revenue a year | 5.6B, 11.1 GB | the user decides |
-| LTX-2.5 (Lightricks, video with sound) | July to August 2026 | LTX-2.x Community: free under US$10M revenue | 22B, 42 GB | the user decides |
-| Stable Audio 3 Medium | May 2026 | Stability Community | 2.3B | the user decides |
-| Qwen-Image 2.1, and Turbo | 20 September, 9 October 2026 | Qwen Research: no commercial use without a separate licence | 7B, 14.2 GB | no, as licensed |
-| Qwen-Image-Edit-2511 | 17 December 2025 | not verified | | a year old this week |
+| FLUX 3 Image Klein (BFL) | 15 October 2026 | FLUX Kommunity: free under US$5M revenue a year | 5.6B, 11.1 GB | accepted by the user |
+| LTX-2.5 (Lightricks, video with sound) | July to August 2026 | LTX-2.x Community: free under US$10M revenue | 22B, 42 GB | accepted by the user |
+| Stable Audio 3 Medium | May 2026 | Stability Community | 2.3B | accepted by the user |
+| Qwen-Image 2.1, and Turbo | 20 September, 9 October 2026 | Qwen Research: no commercial use without a separate licence | 7B, 14.2 GB | no: skipped |
+| Qwen-Image-Edit-2511 | 17 December 2025 (the repository's date) | Apache-2.0 (the model page) | | older than the rule allows: the user's choice |
+| Qwen-Image-Edit-2509 | 22 September 2025 (the repository's date) | Apache-2.0 (the model page) | | older than the rule allows: the user's choice |
 
-There is no open FLUX 3 [dev]. "Qwen Image Edit" is now part of the Qwen-Image 2.1 checkpoint.
+There is no open FLUX 3 [dev]. "Qwen Image Edit" is now part of the Qwen-Image 2.1 checkpoint; the two
+edit models above are the separate ones that came before it.
 
 ### What they are made of
 

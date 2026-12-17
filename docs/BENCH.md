@@ -10,6 +10,40 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 17 December 2026 (Z-Image from a prompt to a picture: 28 s against diffusers' 192)
+
+Quadro RTX 6000, driver 581.42; Z-Image at `04cc4abb` as in the section below; Qwen3-4B as ComfyUI ships it
+(`qwen_3_4b.safetensors`, the same tensors as Z-Image's `text_encoder`, 18 compared byte for byte); diffusers
+0.39.0, transformers 5.15.0, PyTorch 2.10.0+cu128.
+
+The parts, each against the same computed in f32:
+
+| Part | diffuse-rs | PyTorch, bf16 | Error, diffuse-rs / PyTorch |
+|---|---:|---:|---|
+| The prompt's states (Qwen3-4B to layer 35, 512 tokens; `qwen3_states` on a `qwen3_states.py ... z-image` file) | 67 ms | 566 ms (all 36 layers, as the pipeline runs it) | 0.475 / 0.450 of the prompt's 32 tokens (rms 51.95) |
+| FLUX.1's decoder, 64 x 64 latents to 512 x 512 (`klein_decode` on a `zimage_decode.py` file) | 106 ms | 392 ms | 0.00222 / 0.00236 (rms 0.786) |
+
+The padding's states (Z-Image reads none of them) are further off on both sides (0.92 / 1.10 of rms 15.2):
+the check judges the prompt's tokens alone for Z-Image. The decoder holds 94 MB of weights and writes 352 MB;
+diffusers' held 180 MB and took 1506 MB more at its peak.
+
+From the prompt "A red fox asleep on a mossy stone wall at dawn, mist in the valley behind, 85 mm photograph",
+50 guided steps at 5 (the pipeline's defaults), seed 1, each model loaded in turn (`diffuse image --model
+z-image`; `scripts/reference/zimage_image.py` for diffusers, which takes the prompt's states from
+transformers as ZImagePipeline's encode_prompt does):
+
+| 512 x 512 | diffuse-rs | diffusers |
+|---|---:|---:|
+| The text encoder loaded, and the prompt read | 2.1 s in all | 5.5 + 1.4 s |
+| The transformer (and decoder) loaded | 2.7 s | 7.1 s |
+| 50 guided steps | 22.2 s (442 ms a step) | 177.6 s with the decoding |
+| In all | 27.9 s | 191.6 s |
+| Card memory while sampling | 11.7 GB of weights + 0.2 GB written | 13.5 GB at most in tensors |
+
+At 1024 x 1024 (4096 image tokens): 50 guided steps in 105.4 s, 2114 ms a step, 114.1 s in all. Both
+pictures show the prompt; the engine's noise is drawn by its own generator, so a seed is not the same picture
+as diffusers'.
+
 ## 17 December 2026 (Z-Image on its published weights; products that are not whole eights of blocks)
 
 Z-Image (base) from `Tongyi-MAI/Z-Image` at `04cc4abb` (created 23 January 2026, Apache-2.0): the transformer's

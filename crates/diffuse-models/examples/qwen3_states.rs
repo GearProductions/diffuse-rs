@@ -1,4 +1,5 @@
-//! FLUX.2 Klein's text encoder on the model's own weight file, against the reference implementation:
+//! FLUX.2 Klein's text encoder (or Z-Image's: the same Qwen3-4B, its state after layer 35, when the reference file
+//! says `model: z-image`) on the model's own weight file, against the reference implementation:
 //! `cargo run --release -p diffuse-models --example qwen3_states -- <qwen_3_4b.safetensors> <reference.safetensors>
 //! [--reps 10] [--threads 8]`.
 //!
@@ -46,24 +47,32 @@ fn main() -> Result<()> {
     let prompt = reference.metadata().get("prompt").context("the reference file does not say its prompt")?;
     let their_ids: Vec<u32> = reference.bytes("ids")?.as_chunks::<8>().0.iter().map(|b| i64::from_le_bytes(*b) as u32).collect();
     let tokens = their_ids.len() as u32;
-    let (ids, mask) = Tokenizer::qwen3()?.encode_klein(prompt, tokens as usize);
+    // FLUX.2 Klein's three states, or Z-Image's one (the reference says which it wrote).
+    let z_image = reference.metadata().get("model").is_some_and(|m| m == "z-image");
+    let tokenizer = Tokenizer::qwen3()?;
+    let (ids, mask) = match z_image {
+        true => tokenizer.pad_to(tokenizer.encode_z_image(prompt), tokens as usize),
+        false => tokenizer.encode_klein(prompt, tokens as usize),
+    };
     let count = mask.iter().sum::<u32>();
+    let states = if z_image { Qwen3::Z_IMAGE } else { Qwen3::KLEIN };
     println!("\"{prompt}\": {count} tokens, padded to {tokens}; ids {}", if ids == their_ids { "as the reference's" } else { "NOT the reference's" });
     ensure!(ids == their_ids, "the tokenizer's ids differ from the reference's");
 
     let mut bound = 0f32;
-    for (queries, keys) in Qwen3::attention_scales(Qwen3::LAYERS) {
+    let layers = Qwen3 { tokens, bounded: false, states }.layers();
+    for (queries, keys) in Qwen3::attention_scales(layers) {
         bound =
             bound.max(SingleBlock::klein(128, false).score_bound(&Qwen3::numbers(weights.bytes(&queries)?), &Qwen3::numbers(weights.bytes(&keys)?)));
     }
     // Opened first: the products' walks are written for this card as the plan is made (`Gpu::rolled_walks`).
     let gpu = Gpu::open()?;
     println!("{} (driver {})", gpu.caps.name, gpu.caps.driver);
-    let plan = Qwen3 { tokens, bounded: bound < SingleBlock::BOUNDED_UNDER, states: Qwen3::KLEIN }.plan();
+    let plan = Qwen3 { tokens, bounded: bound < SingleBlock::BOUNDED_UNDER, states }.plan();
     let flops = plan.flops();
     let (held, written, given) = (plan.bytes(Kind::Weight), plan.bytes(Kind::Scratch) + plan.bytes(Kind::Output), plan.bytes(Kind::Input));
 
-    println!("Qwen3-4B's first {} layers, {tokens} tokens: {:.2} TFLOP of products; scores under {bound:.1}", Qwen3::LAYERS, flops / 1e12);
+    println!("Qwen3-4B's first {layers} layers, {tokens} tokens: {:.2} TFLOP of products; scores under {bound:.1}", flops / 1e12);
     println!("{} kernels compiled for {} runs", plan.kernels.len(), plan.calls.len());
     println!("memory: {} MB of weights, {} MB of inputs, {} MB written (the results among it)", held >> 20, given >> 20, written >> 20);
     let loaded = gpu.load(plan)?;
@@ -79,14 +88,16 @@ fn main() -> Result<()> {
 
         let all = 0..loaded.plan.calls.len();
         gpu.run_plan(&loaded, all.clone(), 1)?;
-        let states = Qwen3::STATES.map(|n| gpu.read(&loaded, &format!("states.{n}")));
-        let [a, b, c] = states;
-        let ours = Qwen3::numbers(&Qwen3::context([&a?, &b?, &c?]));
+        let read = states.iter().map(|n| gpu.read(&loaded, &format!("states.{n}"))).collect::<Result<Vec<_>>>()?;
+        let ours = Qwen3::numbers(&match &read[..] {
+            [a, b, c] => Qwen3::context([a, b, c]),
+            _ => read.concat(),
+        });
         let theirs = Qwen3::numbers(reference.bytes("states")?);
         let exact = f32s(reference.bytes("exact")?);
         ensure!(ours.len() == exact.len() && theirs.len() == exact.len(), "the reference's states are not the encoder's size");
-        // All the tokens, then the prompt's alone: Klein reads the padding's states too.
-        let row = 3 * Qwen3::WIDTH as usize;
+        // All the tokens, then the prompt's alone: Klein reads the padding's states too, Z-Image not.
+        let row = states.len() * Qwen3::WIDTH as usize;
         let mut right = true;
         for (what, end) in [("all the tokens", tokens as usize * row), ("the prompt's tokens", count as usize * row)] {
             let (ours, theirs, exact) = (&ours[..end], &theirs[..end], &exact[..end]);
@@ -96,7 +107,10 @@ fn main() -> Result<()> {
             println!("  diffuse-rs      error {us:.5} (worst {us_worst:.3})");
             println!("  PyTorch, bf16   error {them:.5} (worst {them_worst:.3})");
             println!("  diffuse-rs against PyTorch: {between:.5}");
-            right &= us.is_finite() && us < 0.05 * size && us <= 1.5 * them;
+            // (Z-Image reads the prompt's tokens alone: the padding's states are said, not judged.)
+            if !(z_image && end != count as usize * row) {
+                right &= us.is_finite() && us < 0.05 * size && us <= 1.5 * them;
+            }
         }
         println!("{}", if right { "right" } else { "WRONG" });
 

@@ -8,3 +8,4 @@ pub mod klein;
 pub mod load;
 pub mod qwen3;
 pub mod zimage;
+pub mod zimage_pipeline;

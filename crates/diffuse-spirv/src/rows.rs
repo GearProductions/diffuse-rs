@@ -303,6 +303,55 @@ impl Gated {
     }
 }
 
+/// A step of a guided sampling, number by number: `state += by * (without + guidance * (with - without))`, the
+/// state kept in floats and written again as the next pass's input. `by` (the step in time, negative towards the
+/// image) and `guidance` are the first two floats of a buffer read when the kernel runs, so that a sampling's
+/// steps are one kernel bound to a step's row of that buffer.
+///
+/// Buffers: the predictions (`numbers` without the prompt, then `numbers` with it), the state (floats, read and
+/// written), the next input (`numbers`, of the predictions' type), the step's two floats.
+#[derive(Clone, Copy, Debug)]
+pub struct Guided {
+    pub numbers: u32,
+    pub elem: Elem,
+}
+
+impl Guided {
+    pub fn groups(&self) -> [u32; 3] {
+        [self.numbers.div_ceil(THREADS * RUN), 1, 1]
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        let mut kb = Kb::new(THREADS);
+        let predictions = kb.storage(n.elem, true);
+        let state = kb.storage(Elem::F32, false);
+        let next = kb.storage(n.elem, false);
+        let step = kb.storage(Elem::F32, true);
+        let (chunk, me) = (kb.workgroup_id(0), kb.local_index());
+        let (per_group, run, numbers) = (kb.cu(THREADS * RUN), kb.cu(RUN), kb.cu(n.numbers));
+        let first = kb.mul(chunk, per_group);
+        let mine = kb.mul(me, run);
+        let first = kb.add(first, mine);
+        let end = kb.add(first, run);
+        let end = kb.umin(end, numbers);
+        let (zero, one) = (kb.cu(0), kb.cu(1));
+        let (by, guidance) = (kb.load(step, zero), kb.load(step, one));
+        kb.for_range(first, end, one, |kb, i| {
+            let with_at = kb.add(i, numbers);
+            let (without, with, x) = (kb.load(predictions, i), kb.load(predictions, with_at), kb.load(state, i));
+            let d = kb.fsub(with, without);
+            let d = kb.fmul(d, guidance);
+            let v = kb.fadd(without, d);
+            let v = kb.fmul(v, by);
+            let x = kb.fadd(x, v);
+            kb.store(state, i, x);
+            kb.store(next, i, x);
+        });
+        kb.finish()
+    }
+}
+
 /// What closes a block: `a + b`, number by number, over `tokens` rows of `width`. Buffers: `a`, `b`, the result.
 #[derive(Clone, Copy, Debug)]
 pub struct Add {
@@ -367,5 +416,7 @@ mod tests {
         assert_eq!((gated.kernel().buffers, gated.groups()), (2, [36, 4608, 1]));
         let add = Add { tokens: 4608, width: 3072, elem: Elem::Bf16 };
         assert_eq!((add.kernel().buffers, add.groups()), (3, [12, 4608, 1]));
+        let guided = Guided { numbers: 4096 * 128, elem: Elem::Bf16 };
+        assert_eq!((guided.kernel().buffers, guided.groups()), (4, [2048, 1, 1]));
     }
 }

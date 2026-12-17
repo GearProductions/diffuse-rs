@@ -32,6 +32,10 @@
 - Kernels: a norm by the root mean square with learnt weights, RoPE pairing a head's halves, attention with
   keys shared by a group of heads, a causal mask and a number of keys read when run, a product ending with a
   plain sum.
+- Sampling: FLUX.2 Klein's guided sampling from a prompt to the final latents (`Klein::schedule`, a plan of
+  two passes and the guided step on the card, run once a step with nothing read back in between);
+  `klein_sample` runs it and compares it with the published sampling loop under PyTorch: 50 steps in 17 to
+  19 s against 23, 8 GB on the card against 16.5.
 
 ### Performance
 

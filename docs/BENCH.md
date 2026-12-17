@@ -10,6 +10,52 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 17 December 2026 (a whole sampling: 50 guided steps in 17 to 19 s against PyTorch's 23)
+
+The same machine and driver as the sections below. FLUX.2 Klein 4B (base) is sampled as its makers publish it
+(black-forest-labs/flux2, `sampling.py`): 50 steps at guidance 4, each step two passes of the transformer (the
+empty prompt's and the prompt's) on the same latents, the schedule moved towards the noise by the image's size.
+`scripts/reference/klein_sample.py` runs that loop under PyTorch 2.10.0+cu130 in bf16 on noise it draws, then
+the same in f32 (the text encoder included), and writes the noise, the timesteps and both results.
+`klein_sample <qwen weights> <klein weights> <reference>` makes the two prompts' states with the engine's text
+encoder, frees it, loads the transformer and samples from the same noise: 512 text and 4096 image tokens (a
+1024 x 1024 image), the prompt of the section below.
+
+| | diffuse-rs | PyTorch 2.10 |
+|---|---:|---:|
+| **The 50 steps, s** | **17.35; 17.68; 18.10; 18.27; 18.80; 19.04** | **22.88; 22.88; 22.94; 23.09** |
+| A step (two passes and the update), ms | 347 to 381 | 458 to 462 |
+| Final latents against the f32 sampling (rms 0.930) | 0.333 | 0.378 |
+| The same after 4 steps (rms 0.798) | 0.194 | 0.186 |
+| On the card while sampling, MB | 7372 of weights + 554 written + 58 given | 15143 of weights (both models) + 1328 at the peak; 17840 reserved |
+| The two prompts' states, ms | 177 to 189 (the encoder's first runs) | 3186 (its first calls) |
+| From the command's start to the final latents, s | 22.8 to 23.2 | not timed (loading the two models' weights took it 17 to 26 s in the sections below) |
+
+- The sampling takes 76 to 83 % of PyTorch's time. 18.80, 19.04 and 17.35 s were taken in turn with PyTorch's
+  22.88, 22.88 and 22.94, one after the other on a card equally warm; the others alone after a rest.
+- A step is one submission: the two passes as a batch (the layers run over both passes' rows at once, the
+  attentions a pass at a time), then a kernel that moves the latents along the guided prediction and writes the
+  next step's input. Every step's timestep vector and step in time are on the card before the first step, bound
+  by offset at each run: nothing is read or written between steps, and the result is read once at the end.
+  With the update on the CPU a step cost 25 ms more than its kernels; it now costs 8.
+- A step's kernels take 339 to 373 ms where one pass alone takes 163: a sampling holds the card at its 300 W
+  limit for 18 s, not 2, and it slows further as it warms. PyTorch's times do not move with it. What the card
+  does in a long run (clock, power, temperature) is the next thing to measure.
+- **How right.** Guidance multiplies by four what rounding to bf16 does to a pass, and fifty steps compound it:
+  both engines end 36 to 41 % of the latents' size away from the f32 sampling, and 29 % from each other. So
+  "right" here is not a distance from f32 but being no further from it than the reference's own bf16 is (a
+  quarter more allowed); diffuse-rs is nearer at 50 steps (it keeps the latents in f32 between steps, where the
+  reference keeps them in bf16) and about as near at 4. Sampling from the reference's states instead of the
+  engine's own (`--their-states`) gives 0.350 at 50 steps and 0.173 at 4. What these distances mean in pixels
+  waits for the VAE.
+- Memory: PyTorch's script keeps both models on the card, as the published pipeline does when there is room;
+  diffuse-rs frees the text encoder (5197 MB) before it loads the transformer, which costs 1.7 s. The memory
+  figures on the diffuse-rs side are the plan's buffers.
+- The guided step's kernel alone is checked against the CPU by `rows_check`.
+- One diffuse-rs run of 26.2 s and one reference run are left out: another session's job came onto the card
+  beside them (the guard that waits for a free GPU took a pause in that job for a free card; it now also looks
+  at the memory held and the processes on the card).
+
 ## 17 December 2026 (FLUX.2 Klein's text encoder: the prompt's states in 19 ms against PyTorch's 87)
 
 The same machine and driver as the sections below, settled, the GPU otherwise idle. The text encoder is

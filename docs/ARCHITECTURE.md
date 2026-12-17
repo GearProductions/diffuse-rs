@@ -85,7 +85,14 @@ descriptions; nothing is built for it.
   at a time today); for the VAE, convolutions as products over gathered patches, group norm, upsampling.
 - `diffuse-models`: FLUX.2 Klein 4B's transformer (`flux2::Klein`) and its text encoder (`qwen3::Qwen3`) are
   laid out and checked against the reference implementations; `load::weights` fills a plan from a model's
-  file. Its VAE and sampler follow, each checked the same way on the same input.
+  file. Its VAE follows, checked the same way on the same input.
+- A sampling is a plan run once a step. `Klein { batch: 2, sampling: Some(steps) }` lays out a guided step:
+  the two passes together (row-wise kernels over both passes' rows, attentions a pass at a time, each bound to
+  its pass's rows by offset), then `rows::Guided`, which moves the latents (kept in f32 on the card) along the
+  guided prediction and writes the next input. What changes from step to step (the timestep's vector, the step
+  in time) is a row a step in two buffers filled before the first step; `Gpu::run_plan_shifted` binds a step's
+  rows. Nothing crosses to the CPU between steps. Still to do: the steps of a sampling as one submission, or a
+  few; other samplers' updates.
 - `diffuse-cli`: `diffuse` the command; then the library's public face, and a Gear add-on helper around it.
 - Loading: what does not fit the card said before anything is loaded; a file read for the first time read past
   the system's cache when the disk is faster that way.

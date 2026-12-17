@@ -86,9 +86,17 @@ impl Gpu {
 
     /// Runs some of a plan's calls in order (`0..plan.calls.len()` for all), `times` over, as one submission.
     pub fn run_plan(&self, loaded: &Loaded, calls: Range<usize>, times: u32) -> Result<Duration> {
+        self.run_plan_shifted(loaded, calls, times, &[])
+    }
+
+    /// The same, with every binding of the buffers named starting so many bytes further: a buffer that holds a
+    /// row for each step of a sampling is read at this step's row, and nothing is written between steps.
+    pub fn run_plan_shifted(&self, loaded: &Loaded, calls: Range<usize>, times: u32, shifts: &[(&str, u64)]) -> Result<Duration> {
+        let shifts = shifts.iter().map(|(name, by)| loaded.index(name).map(|i| (i, *by))).collect::<Result<Vec<_>>>()?;
+        let shift = |buffer: usize| shifts.iter().filter(|(i, _)| *i == buffer).map(|(_, by)| by).sum::<u64>();
         let calls = &loaded.plan.calls[calls];
         let bound: Vec<Vec<&Buffer>> = calls.iter().map(|c| c.binds.iter().map(|(b, _)| &loaded.buffers[*b]).collect()).collect();
-        let offsets: Vec<Vec<u64>> = calls.iter().map(|c| c.binds.iter().map(|(_, at)| *at).collect()).collect();
+        let offsets: Vec<Vec<u64>> = calls.iter().map(|c| c.binds.iter().map(|(b, at)| *at + shift(*b)).collect()).collect();
         let steps: Vec<Step> = calls
             .iter()
             .enumerate()

@@ -21,7 +21,7 @@ and the tensors handed to the model as they are. The weight file was in the syst
 
 | Loading FLUX.2 Klein 4B's transformer | diffuse-rs | PyTorch 2.10 |
 |---|---:|---:|
-| Buffers allocated (158) | 0.13 to 0.17 s | |
+| Buffers allocated (161) | 0.13 to 0.17 s | |
 | Kernels compiled (22), first time at a size | 2.5 s | |
 | Kernels compiled, any later run | 0.01 s | |
 | 7.4 GB of weights from the file to the card | 1.8 to 2.1 s (3.7 to 4.3 GB/s) | 10.1; 14.6 s |

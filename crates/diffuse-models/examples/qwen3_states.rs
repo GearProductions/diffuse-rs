@@ -52,16 +52,17 @@ fn main() -> Result<()> {
     ensure!(ids == their_ids, "the tokenizer's ids differ from the reference's");
 
     let mut bound = 0f32;
-    for (queries, keys) in Qwen3::attention_scales() {
+    for (queries, keys) in Qwen3::attention_scales(Qwen3::LAYERS) {
         bound =
             bound.max(SingleBlock::klein(128, false).score_bound(&Qwen3::numbers(weights.bytes(&queries)?), &Qwen3::numbers(weights.bytes(&keys)?)));
     }
-    let plan = Qwen3 { tokens, bounded: bound < SingleBlock::BOUNDED_UNDER }.plan();
+    // Opened first: the products' walks are written for this card as the plan is made (`Gpu::rolled_walks`).
+    let gpu = Gpu::open()?;
+    println!("{} (driver {})", gpu.caps.name, gpu.caps.driver);
+    let plan = Qwen3 { tokens, bounded: bound < SingleBlock::BOUNDED_UNDER, states: Qwen3::KLEIN }.plan();
     let flops = plan.flops();
     let (held, written, given) = (plan.bytes(Kind::Weight), plan.bytes(Kind::Scratch) + plan.bytes(Kind::Output), plan.bytes(Kind::Input));
 
-    let gpu = Gpu::open()?;
-    println!("{} (driver {})", gpu.caps.name, gpu.caps.driver);
     println!("Qwen3-4B's first {} layers, {tokens} tokens: {:.2} TFLOP of products; scores under {bound:.1}", Qwen3::LAYERS, flops / 1e12);
     println!("{} kernels compiled for {} runs", plan.kernels.len(), plan.calls.len());
     println!("memory: {} MB of weights, {} MB of inputs, {} MB written (the results among it)", held >> 20, given >> 20, written >> 20);

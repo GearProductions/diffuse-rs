@@ -63,12 +63,13 @@ fn main() -> Result<()> {
         bound = bound.max(SingleBlock::klein(128, false).score_bound(&all(&queries)?, &all(&keys)?));
     }
     let model = Klein { txt, img, batch: 1, bounded: bound < SingleBlock::BOUNDED_UNDER, sampling: None };
+    // Opened first: the products' walks are written for this card as the plan is made (`Gpu::rolled_walks`).
+    let gpu = Gpu::open()?;
+    println!("{} (driver {})", gpu.caps.name, gpu.caps.driver);
     let plan = model.plan();
     let flops = plan.flops();
     let (held, written, given) = (plan.bytes(Kind::Weight), plan.bytes(Kind::Scratch) + plan.bytes(Kind::Output), plan.bytes(Kind::Input));
 
-    let gpu = Gpu::open()?;
-    println!("{} (driver {})", gpu.caps.name, gpu.caps.driver);
     println!("FLUX.2 Klein 4B, {txt} text + {img} image tokens: {:.1} TFLOP of products a pass; scores under {bound:.1}", flops / 1e12);
     println!("{} kernels compiled for {} runs a pass", plan.kernels.len(), plan.calls.len());
     println!("memory: {} MB of weights, {} MB of inputs, {} MB written (the result among it)", held >> 20, given >> 20, written >> 20);

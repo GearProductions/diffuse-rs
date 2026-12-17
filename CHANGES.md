@@ -4,6 +4,16 @@
 
 ### Features
 
+- Models: Z-Image's transformer (`zimage::ZImage`, Tongyi-MAI/Z-Image, Apache-2.0) and its guided sampling,
+  checked against diffusers' own: on a Quadro RTX 6000 a guided pass at 512 x 512 takes 455 ms against
+  PyTorch's 3503, and 4 guided steps 1.77 s against 14.49. `zimage_pass` runs it from the published shards.
+- Kernels: on a card whose driver unrolls a product's walk badly when it is not whole eights of blocks (measured
+  when the device is opened), that walk stays rolled: a product 3840 numbers deep runs three times faster on a
+  Quadro RTX 6000 (24 to 69 TFLOPS); other cards' kernels are as they were.
+- Weights: a model split over several files (shards) loads as one (`load::weights_from`).
+- Kernels: norms with a learnt scale times the timestep's (`RmsScale`), a norm gated by `tanh` and added to the
+  stream (`NormGateAdd`), rows copied (`Copy`); Qwen3's states after any layers (`Qwen3::states`); the
+  Z-Image prompt's template (`Tokenizer::encode_z_image`).
 - Models: FLUX 3 Image Klein's transformer (`flux3::Klein3`, the base model and the one distilled to jump),
   laid out on FLUX.2's kernels; `klein3_pass` runs a pass and compares it with the published model's code
   under PyTorch, on weights made at random in the published layout until the licensed ones are at hand: on a

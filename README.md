@@ -26,6 +26,7 @@ ended with the driver resetting the card's engine.
 | Decoder (convolutions on the tensor cores, group norm, attention) | FLUX.2's, checked against the published autoencoder under PyTorch |
 | A first model end to end (FLUX.2 Klein 4B) | `diffuse image`: a prompt to a PNG, sides any multiples of 16 |
 | FLUX 3 Image Klein | the transformer and its sampling (base and distilled) on the published weights: a pass matches the published code under PyTorch, 714 ms against 6341 at 1024 x 1024 on a Quadro RTX 6000; the text encoder (Qwen3-VL-4B) is next |
+| Z-Image (base, Apache-2.0) | the transformer and its guided sampling on the published weights: a guided pass matches diffusers' under PyTorch, 455 ms against 3503 at 512 x 512 on a Quadro RTX 6000; the text encoder's states and the FLUX.1 decoder are next |
 
 ## Measured
 

@@ -328,12 +328,17 @@ impl Kb {
 
     /// `for i in (start..end).step_by(step)`, with unsigned ids for the three.
     pub fn for_range(&mut self, start: Word, end: Word, step: Word, body: impl FnOnce(&mut Kb, Word)) {
+        self.for_range_with(start, end, step, LoopControl::NONE, body)
+    }
+
+    /// The same, with a hint to the driver on unrolling the loop.
+    pub fn for_range_with(&mut self, start: Word, end: Word, step: Word, control: LoopControl, body: impl FnOnce(&mut Kb, Word)) {
         let i = self.var(self.t_u32);
         self.set(i, start);
         let (head, test, inside, next, out) = (self.b.id(), self.b.id(), self.b.id(), self.b.id(), self.b.id());
         self.b.branch(head).unwrap();
         self.b.begin_block(Some(head)).unwrap();
-        self.b.loop_merge(out, next, LoopControl::NONE, []).unwrap();
+        self.b.loop_merge(out, next, control, []).unwrap();
         self.b.branch(test).unwrap();
         self.b.begin_block(Some(test)).unwrap();
         let at = self.get(i);

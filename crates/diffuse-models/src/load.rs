@@ -18,26 +18,36 @@ pub struct WeightsLoaded {
 }
 
 /// Fills every weight buffer of a plan from the file: each buffer is one tensor of its name, or several one
-/// after another, or several side by side (a row of each in turn). `threads` read the file straight into memory the card copies from, half a gigabyte at a time.
-/// A tensor that is missing or not the size the model expects is said before anything is read.
+/// after another, or several side by side (a row of each in turn). `threads` read the file straight into memory
+/// the card copies from, half a gigabyte at a time. A tensor that is missing or not the size the model expects is
+/// said before anything is read.
 pub fn weights(gpu: &Gpu, loaded: &Loaded, file: &WeightFile, threads: usize) -> Result<WeightsLoaded> {
+    weights_from(gpu, loaded, std::slice::from_ref(file), threads)
+}
+
+/// The same from a model split over several files (shards): each tensor is read from the file that holds it.
+pub fn weights_from(gpu: &Gpu, loaded: &Loaded, files: &[WeightFile], threads: usize) -> Result<WeightsLoaded> {
     let start = Instant::now();
     let spaces: Vec<_> = loaded.plan.buffers.iter().filter(|b| b.kind == Kind::Weight).collect();
-    // For each buffer, where each of its tensors is in the file and how long it is.
-    let mut places: Vec<Vec<(u64, usize)>> = Vec::with_capacity(spaces.len());
+    // For each buffer, where each of its tensors is (the file, the place in it) and how long it is.
+    let mut places: Vec<Vec<(usize, u64, usize)>> = Vec::with_capacity(spaces.len());
     for space in &spaces {
         let mut parts = Vec::new();
         for name in space.tensors() {
-            let tensor = file.get(name).with_context(|| format!("{}: the file has no tensor named {name}", file.path().display()))?;
-            parts.push((tensor.offset, tensor.len as usize));
+            let found = files.iter().enumerate().find_map(|(f, file)| file.get(name).map(|tensor| (f, tensor)));
+            let (f, tensor) = found.with_context(|| match files {
+                [file] => format!("{}: the file has no tensor named {name}", file.path().display()),
+                _ => format!("none of the model's {} files has a tensor named {name}", files.len()),
+            })?;
+            parts.push((f, tensor.offset, tensor.len as usize));
         }
-        let all: usize = parts.iter().map(|(_, len)| len).sum();
+        let all: usize = parts.iter().map(|(_, _, len)| len).sum();
         ensure!(all as u64 == space.bytes, "{} holds {all} bytes in the file, the model expects {}", space.name, space.bytes);
         // Side by side: the pieces in the buffer's order are each part's first row, then each part's second.
         if space.rows != 0 {
             let rows = space.rows as usize;
-            ensure!(parts.iter().all(|(_, len)| len % rows == 0), "{}: a part is not {rows} rows", space.name);
-            parts = (0..rows).flat_map(|r| parts.iter().map(move |(offset, len)| (offset + (r * (len / rows)) as u64, len / rows))).collect();
+            ensure!(parts.iter().all(|(_, _, len)| len % rows == 0), "{}: a part is not {rows} rows", space.name);
+            parts = (0..rows).flat_map(|r| parts.iter().map(move |(f, offset, len)| (*f, offset + (r * (len / rows)) as u64, len / rows))).collect();
         }
         places.push(parts);
     }
@@ -45,16 +55,20 @@ pub fn weights(gpu: &Gpu, loaded: &Loaded, file: &WeightFile, threads: usize) ->
     let (mut report, mut reading) = (ReadReport::default(), Duration::ZERO);
     gpu.fill_many(loaded, &names, 512 << 20, |batch| {
         let begun = Instant::now();
-        let mut jobs = Vec::new();
+        let mut jobs: Vec<Vec<(u64, &mut [u8])>> = files.iter().map(|_| Vec::new()).collect();
         for (i, bytes) in batch.iter_mut() {
             let mut rest = &mut **bytes;
-            for (offset, len) in &places[*i] {
+            for (f, offset, len) in &places[*i] {
                 let (part, after) = rest.split_at_mut(*len);
-                jobs.push((*offset, part));
+                jobs[*f].push((*offset, part));
                 rest = after;
             }
         }
-        report += file.read_many(jobs, &ReadOptions { threads, ..ReadOptions::default() })?;
+        for (file, jobs) in files.iter().zip(jobs) {
+            if !jobs.is_empty() {
+                report += file.read_many(jobs, &ReadOptions { threads, ..ReadOptions::default() })?;
+            }
+        }
         reading += begun.elapsed();
         Ok(())
     })?;

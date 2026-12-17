@@ -70,9 +70,9 @@ descriptions; nothing is built for it.
   whose weights do not fit the cache is computed in panels of them (`Gemm::cached`); a layer whose rows are long
   (the block's second, 12288 numbers a row) is not helped by panels, and its inner size split in passes is to
   be tried.
-- Memory: the first layer's whole result is held (255 MB at 4608 tokens) though only a third of it, the queries,
-  keys and values, is read more than once. The rest computed a band of rows at a time, and the block's input
-  taken as the second layer's starting sums, would cut what a block writes from 432 MB to about 270.
+- Memory: a block writes four buffers (the normed input, the queries, keys and values, the second layer's
+  input, the result). In a whole model they are the same four for every block, and the normed input can be the
+  result's buffer of the block before.
 - Kernels still to write for the first model: the two-stream block's (the same pieces, text and image apart),
   masks and a last block of keys that is not whole, the timestep's embedding; for the VAE, convolutions as
   products over gathered patches, group norm, upsampling.

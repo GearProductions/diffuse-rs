@@ -10,6 +10,39 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 17 December 2026 (the activation and the sum inside the products: 41 % of PyTorch's memory)
+
+The same machine, driver and day as the section below. The block's first layer is now two products: one for the
+queries, keys and values (9216 outputs), and one for the MLP that holds a pair of tiles of sums, the two halves
+of a gated pair 9216 rows apart in the weights, and writes `silu(first) * second` straight into the second
+layer's input. The second layer's sums start from the block's input instead of 0. Six kernels instead of seven;
+the first layer's 170 MB of MLP halves and the second layer's own result are never written.
+`block_bench --reps 10 [--bounded]`, three runs:
+
+| | diffuse-rs | PyTorch 2.10 |
+|---|---:|---:|
+| **The block, settled, ms** | **6.53; 6.60** (bounded scores: **6.53**) | **8.39** |
+| The block, fresh, ms | 5.91; 5.99 | 7.76 |
+| Written by the block, MB | 243 | 594 at its peak |
+| Held from the card in all, MB | 506 | 1136 reserved |
+
+| ms, settled | any scores | scores bounded |
+|---|---:|---:|
+| norm, shift and scale | 0.04; 0.03 | 0.04 |
+| first layer: queries, keys, values (261 GFLOP) | 1.13; 1.15 | 1.14 |
+| queries and keys, norm and RoPE | 0.10 | 0.10 |
+| attention | 1.29; 1.30 | 1.22 |
+| first layer: the MLP, gated (522 GFLOP) | 2.33 | 2.35 |
+| second layer, plus the input (348 GFLOP) | 1.68; 1.73 | 1.71 |
+
+- The block takes 78 to 79 % of PyTorch's time (1.27 to 1.28 times as fast) and writes 41 % of the memory.
+- The products run at 224 to 228 TFLOPS for the first layer, the activation included, and 205 for the second,
+  against PyTorch's 275. The second runs slower in the block than alone (1.54 ms).
+- With `--tokens 256` against the CPU in doubles: error 0.0014 (worst 0.016) of results of rms 1.87 when the CPU
+  rounds to bf16 where these kernels do, and 0.0051 when it rounds as often as the reference implementation
+  (the MLP's two halves and the second layer's result as well). The kernels round less often, so they are the
+  closer of the two to the unrounded block.
+
 ## 17 December 2026 (the weights in panels: a block in four fifths of PyTorch's time)
 
 RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB), driver 621.61, Windows, the GPU otherwise idle (checked

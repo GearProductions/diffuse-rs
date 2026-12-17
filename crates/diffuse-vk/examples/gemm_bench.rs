@@ -185,7 +185,7 @@ fn main() -> Result<()> {
             })
             .collect();
         for (name, tiling, panel) in tilings {
-            let g = Gemm { m, n, k, a: ea, w: ew, acc: eacc, out: eout, tiling, panel };
+            let g = Gemm { a: ea, w: ew, acc: eacc, out: eout, panel, ..Gemm::new(m, n, k, ea, tiling) };
             let g = if cached { g.cached() } else { g };
             let pipeline = match gpu.pipeline(&g.kernel()) {
                 Ok(p) => p,

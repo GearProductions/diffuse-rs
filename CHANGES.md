@@ -24,6 +24,9 @@
 - A layer whose weights do not fit the GPU's cache is computed in panels of them: FLUX.2 Klein's first layer in
   3.4 ms instead of 4.7, a whole block in 6.6 to 6.7 ms against PyTorch's 8.4 (`Gemm::cached`).
 
+- The MLP's gated activation is computed inside the first layer's product and the block's sum inside the
+  second's: a block writes 243 MB instead of 432 at 4608 tokens (PyTorch: 594), in 6.5 to 6.6 ms.
+
 ### Fixes
 
 - `gemm_bench`'s sweep of workgroup tiles stays inside a tighter bound (128 sums and 256 bytes of staged

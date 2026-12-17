@@ -4,14 +4,16 @@
 //! The block is the single-stream block of FLUX.2 Klein (width 3072, 24 heads of 128) with random weights: the
 //! norm with the timestep's shift and scale, the first layer (3072 to 27648: queries, keys, values and the MLP's
 //! two halves), queries and keys normed and turned, attention, the gated activation, the second layer (12288 to
-//! 3072) and the sum with the block's input. With 512 tokens or fewer, rows of the result are compared with the
-//! same block computed on the CPU in doubles (rounded to bf16 where the kernels round). It loads the GPU fully for
-//! a few seconds: not for a machine whose GPU drives a display that must stay up.
+//! 3072) and the sum with the block's input. Six kernels do it: the first layer is two products, one for the
+//! queries, keys and values and one that makes the MLP's gated pairs without writing its two halves; the second
+//! layer's sums start from the block's input. With 512 tokens or fewer, rows of the result are compared with the
+//! same block computed on the CPU in doubles, rounded to bf16 where the reference implementation rounds. It
+//! loads the GPU fully for a few seconds: not for a machine whose GPU drives a display that must stay up.
 
 use anyhow::{Result, ensure};
 use diffuse_spirv::attention::Attention;
 use diffuse_spirv::gemm::{Gemm, Tiling};
-use diffuse_spirv::rows::{Add, Gated, Norm, QkRope};
+use diffuse_spirv::rows::{Norm, QkRope};
 use diffuse_spirv::{Elem, Kernel};
 use diffuse_vk::{Gpu, Step};
 
@@ -48,8 +50,8 @@ fn f32_bytes(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-/// `a` (rows of `k`) times the rows `outs` of `w` (rows of `k`), rounded to bf16, on every core.
-fn linear(a: &[f64], w: &[f32], k: usize, outs: std::ops::Range<usize>) -> Vec<f64> {
+/// `a` (rows of `k`) times the rows `outs` of `w` (rows of `k`), rounded to bf16 or not, on every core.
+fn linear(a: &[f64], w: &[f32], k: usize, outs: std::ops::Range<usize>, round: bool) -> Vec<f64> {
     let n = outs.len();
     let mut c = vec![0.0f64; a.len() / k * n];
     let threads = std::thread::available_parallelism().map_or(8, |p| p.get());
@@ -60,7 +62,8 @@ fn linear(a: &[f64], w: &[f32], k: usize, outs: std::ops::Range<usize>) -> Vec<f
             scope.spawn(move || {
                 for (c_row, a_row) in chunk.chunks_mut(n).zip(rows.chunks(k)) {
                     for (c, o) in c_row.iter_mut().zip(outs.clone()) {
-                        *c = r(a_row.iter().zip(&w[o * k..(o + 1) * k]).map(|(x, y)| x * *y as f64).sum());
+                        let sum = a_row.iter().zip(&w[o * k..(o + 1) * k]).map(|(x, y)| x * *y as f64).sum();
+                        *c = if round { r(sum) } else { sum };
                     }
                 }
             });
@@ -98,15 +101,16 @@ fn main() -> Result<()> {
 
     let norm = Norm { tokens, width, elem: bf, mods: Elem::F32, shift_at: 0, scale_at: width, eps: 1e-6 };
     let tiling = Tiling::workgroup(128, 128, 128, 64);
-    let first = Gemm { m: tokens, n: wide, k: width, a: bf, w: bf, acc: Elem::F32, out: bf, tiling, panel: 0 }.cached();
-    let qk = QkRope { tokens, heads, dim, stride: wide, q_at: 0, k_at: width, elem: bf, scales: bf, eps: 1e-6 };
+    let qkv = 3 * width;
+    let first = Gemm::new(tokens, qkv, width, bf, tiling);
+    let qk = QkRope { tokens, heads, dim, stride: qkv, q_at: 0, k_at: width, elem: bf, scales: bf, eps: 1e-6 };
     let attention = Attention {
         heads,
         tokens,
         dim,
         elem: bf,
         scale: 1.0 / (dim as f32).sqrt(),
-        stride: wide,
+        stride: qkv,
         q_at: 0,
         k_at: width,
         v_at: 2 * width,
@@ -119,17 +123,18 @@ fn main() -> Result<()> {
         bounded,
         reload: false,
     };
-    let gated = Gated { tokens, width: 3 * width, stride: wide, a_at: 3 * width, out_stride: joined, out_at: width, elem: bf };
-    let second = Gemm { m: tokens, n: width, k: joined, a: bf, w: bf, acc: Elem::F32, out: bf, tiling, panel: 0 }.cached();
-    let add = Add { tokens, width, elem: bf };
-    let kernels: [(&str, Kernel, [u32; 3]); 7] = [
+    // The MLP's two halves are 9216 outputs each, a pair 9216 rows apart in the weights; two tiles of sums a pair.
+    let pairs =
+        Gemm { w_at: qkv, gate: qkv, out_stride: joined, out_at: width, ..Gemm::new(tokens, qkv, width, bf, Tiling::workgroup(128, 128, 64, 64)) };
+    let pairs = pairs.cached();
+    let second = Gemm { plus: true, ..Gemm::new(tokens, width, joined, bf, tiling) };
+    let kernels: [(&str, Kernel, [u32; 3]); 6] = [
         ("norm, shift and scale", norm.kernel(), norm.groups()),
-        ("first layer, 3072 to 27648", first.kernel(), first.groups()),
+        ("first layer: queries, keys, values", first.kernel(), first.groups()),
         ("queries and keys, norm and RoPE", qk.kernel(), qk.groups()),
         ("attention", attention.kernel(), attention.groups()),
-        ("gated activation", gated.kernel(), gated.groups()),
-        ("second layer, 12288 to 3072", second.kernel(), second.groups()),
-        ("sum with the input", add.kernel(), add.groups()),
+        ("first layer: the MLP, gated", pairs.kernel(), pairs.groups()),
+        ("second layer, plus the input", second.kernel(), second.groups()),
     ];
 
     let gpu = Gpu::open()?;
@@ -143,8 +148,8 @@ fn main() -> Result<()> {
     };
     let (b_x, b_mods, b_w1, b_w2) = (buffer(&bf16_bytes(&x))?, buffer(&f32_bytes(&mods))?, buffer(&bf16_bytes(&w1))?, buffer(&bf16_bytes(&w2))?);
     let (b_qs, b_ks, b_turns) = (buffer(&bf16_bytes(&scales[..d]))?, buffer(&bf16_bytes(&scales[d..]))?, buffer(&f32_bytes(&turns))?);
-    let (b_xn, b_y2, b_out) = (gpu.buffer((t * w * 2) as u64)?, gpu.buffer((t * w * 2) as u64)?, gpu.buffer((t * w * 2) as u64)?);
-    let (b_y1, b_j) = (gpu.buffer((t * wide as usize * 2) as u64)?, gpu.buffer((t * joined as usize * 2) as u64)?);
+    let (b_xn, b_out) = (gpu.buffer((t * w * 2) as u64)?, gpu.buffer((t * w * 2) as u64)?);
+    let (b_y1, b_j) = (gpu.buffer((t * qkv as usize * 2) as u64)?, gpu.buffer((t * joined as usize * 2) as u64)?);
     let pipelines = kernels.iter().map(|(_, k, _)| gpu.pipeline(k)).collect::<Result<Vec<_>>>()?;
     // What the block holds in the card's memory: its weights, and what it writes on the way to its result.
     let mb = |buffers: &[&diffuse_vk::Buffer]| buffers.iter().map(|b| b.size).sum::<u64>() as f64 / (1 << 20) as f64;
@@ -152,18 +157,17 @@ fn main() -> Result<()> {
         "memory: {:.0} MB of weights, {:.0} MB of input, {:.0} MB written (the result among it)",
         mb(&[&b_mods, &b_w1, &b_w2, &b_qs, &b_ks, &b_turns]),
         mb(&[&b_x]),
-        mb(&[&b_xn, &b_y1, &b_j, &b_y2, &b_out])
+        mb(&[&b_xn, &b_y1, &b_j, &b_out])
     );
-    let bindings: [&[&_]; 7] = [
+    let bindings: [&[&_]; 6] = [
         &[&b_x, &b_mods, &b_xn],
         &[&b_xn, &b_w1, &b_y1],
         &[&b_y1, &b_qs, &b_ks, &b_turns],
         &[&b_y1, &b_y1, &b_y1, &b_j],
-        &[&b_y1, &b_j],
-        &[&b_j, &b_w2, &b_y2],
-        &[&b_x, &b_y2, &b_out],
+        &[&b_xn, &b_w1, &b_j],
+        &[&b_j, &b_w2, &b_out, &b_x],
     ];
-    let steps: Vec<Step> = (0..7).map(|i| Step { pipeline: &pipelines[i], buffers: bindings[i], groups: kernels[i].2 }).collect();
+    let steps: Vec<Step> = (0..6).map(|i| Step { pipeline: &pipelines[i], buffers: bindings[i], groups: kernels[i].2 }).collect();
 
     // The card runs faster for a moment after resting, then settles at its power limit: a time is taken fresh
     // (the first run) and settled (the median of five runs after a second and a half of the same work).
@@ -218,16 +222,18 @@ fn main() -> Result<()> {
                 }
             }
         };
-        let mut keys_values = linear(&xn, &w1, w, w..3 * w);
+        let mut keys_values = linear(&xn, &w1, w, w..3 * w, true);
         for (token, row) in keys_values.chunks_mut(2 * w).enumerate() {
             ready(&mut row[..w], token, 1);
         }
-        let (mut sq, mut ref_sq, mut worst) = (0.0f64, 0.0f64, 0.0f64);
+        // Two references. The kernels round the MLP's pairs and the block's result once each; the reference
+        // implementation also rounds the MLP's two halves and the second layer's result on the way.
+        let (mut sq, mut ref_sq, mut worst, mut sq_often) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let sampled = [0, 1, t / 2 + 7, t - 1];
         for token in sampled {
-            let mut queries = linear(&xn[token * w..(token + 1) * w], &w1, w, 0..w);
+            let mut queries = linear(&xn[token * w..(token + 1) * w], &w1, w, 0..w, true);
             ready(&mut queries, token, 0);
-            let mlp = linear(&xn[token * w..(token + 1) * w], &w1, w, 3 * w..9 * w);
+            let mlp = linear(&xn[token * w..(token + 1) * w], &w1, w, 3 * w..9 * w, false);
             let mut join = vec![0.0f64; 4 * w];
             for head in 0..heads as usize {
                 let q = &queries[head * d..(head + 1) * d];
@@ -240,28 +246,34 @@ fn main() -> Result<()> {
                     join[head * d + i] = r((0..t).map(|j| weights[j] * keys_values[j * 2 * w + w + head * d + i]).sum::<f64>() / total);
                 }
             }
+            let mut join_often = join.clone();
             for i in 0..3 * w {
                 let (a, b) = (mlp[i], mlp[3 * w + i]);
                 join[w + i] = r(a / (1.0 + (-a).exp()) * b);
+                let (a, b) = (r(a), r(b));
+                join_often[w + i] = r(r(a / (1.0 + (-a).exp())) * b);
             }
-            let y2 = linear(&join, &w2, 4 * w, 0..w);
+            let y2 = linear(&join, &w2, 4 * w, 0..w, false);
+            let y2_often = linear(&join_often, &w2, 4 * w, 0..w, true);
             for i in 0..w {
                 let want = r(x[token * w + i] as f64 + y2[i]);
                 let diff = (have(token * w + i) - want).abs();
                 sq += diff * diff;
                 ref_sq += want * want;
                 worst = worst.max(diff);
+                sq_often += (have(token * w + i) - r(x[token * w + i] as f64 + y2_often[i])).powi(2);
             }
         }
         let n = (sampled.len() * w) as f64;
         let (rms, ref_rms) = ((sq / n).sqrt(), (ref_sq / n).sqrt());
         let verdict = if rms.is_finite() && rms < 0.02 * ref_rms { "right" } else { "WRONG" };
         println!("against the CPU in doubles, {} rows: error {rms:.5} (worst {worst:.5}) of results of rms {ref_rms:.3}: {verdict}", sampled.len());
+        println!("against the CPU rounding as often as the reference implementation: error {:.5}", (sq_often / n).sqrt());
     }
     for p in pipelines {
         gpu.free_pipeline(p);
     }
-    for b in [b_x, b_mods, b_w1, b_w2, b_qs, b_ks, b_turns, b_xn, b_y2, b_out, b_y1, b_j] {
+    for b in [b_x, b_mods, b_w1, b_w2, b_qs, b_ks, b_turns, b_xn, b_out, b_y1, b_j] {
         gpu.free(b);
     }
     Ok(())

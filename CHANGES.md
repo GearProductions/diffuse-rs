@@ -59,6 +59,8 @@
   at the most) and `Gpu::on_card` (the driver's count for the process). `klein_sample` and `klein_image` print
   both, and `card_memory` follows them through a load, a rest and a sampling. The driver holds 6.0 GB more
   than the engine asks for once work is sustained: the figures in the README say so.
+- Sampling: each step's time is kept (`Sampled::steps`), and `klein_sample` and `card_memory` name the steps
+  that took half as long again as the others; `probe` says which queue the work goes to.
 
 ### Performance
 

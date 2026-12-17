@@ -10,7 +10,7 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
-## 17 December 2026 (a picture from a prompt; the distilled model; memory measured; two resets)
+## 17 December 2026 (a picture from a prompt; the distilled model; memory measured; three resets)
 
 The same machine and driver (621.61) as the sections below, the card to itself for every run (a guard waits
 for a free card before each; nothing reads the card's sensors while a run is timed). Prompt: "A red fox asleep
@@ -89,20 +89,39 @@ process (`VK_EXT_memory_budget`, `Gpu::on_card`) and Windows' (`GPU Process Memo
   (15.8 GB with both models loaded, 18.5 GB while it samples).
 - So, by Windows' count, a sampling holds 14.0 GB with diffuse-rs and 18.5 GB with PyTorch's pipeline; the
   section below said 8.0 against 16.5, which were the plan's buffers and PyTorch's own count.
+- A second block comes sometimes: three programs of the ten or so traced ended with two (19958 to 19974 MB
+  held, 12258 to 12278 MB left with everything freed), the two blocks at once or 12 s apart.
+- At the moment a block comes, Windows' System process uses the card's copy engine for a tenth of a second (as
+  it does when the weights' buffers are made): the block is new memory being cleared, not something moved.
+- Windows counts the engine's work on the card's "3D" engine, the one the desktop is drawn on. The driver
+  offers a queue family that computes and does not draw (family 2 of 6); work sent there is counted on the same
+  engine, ran at the same speed (6.34 and 6.12 s against 6.26 and 6.09) and got the same blocks.
 
-**Two resets.** Two samplings of the base model (50 guided steps) ended with the driver resetting the card's
-engine: at 06:31:30 and 06:58:05 (`nvlddmkm` event 153, "Error occurred on GPUID", with Windows' live kernel
-event 141, an engine that did not answer in time). The run stops with "the GPU did not finish the run"; the
+**Slowed runs.** `card_memory --steps 30 --rounds 6` samples six times over on one loaded transformer, with a
+rest between. Not slowed, the 30 steps take 5.10 to 5.25 s. One such program took 8.84, 5.10, 7.25, 8.11, 7.41
+and 10.74 s, with no other program on the card (looked at right after: none, the card at 51 degrees), and the
+next one 8.88 and 5.25 s before it was reset. Both had two of the driver's blocks from their tenth or eleventh step on. The
+samplings of 23.96 and 26.2 s set aside above and below (a script reading sensors, another session's job) may
+have been this instead. Whether a slowed run is slow in every step or stalls in a few is the next thing to
+read: `Sampled::steps` now keeps each step's time and `card_memory` and `klein_sample` say the slow ones.
+
+**Three resets.** Two samplings of the base model (50 guided steps) ended with the driver resetting the card's
+engine, at 06:31:30 and 06:58:05, and so did the slowed program above at 07:27:42, in its third sampling of
+the distilled model (`nvlddmkm` event 153, "Error occurred on GPUID", with Windows' live kernel event 141, an
+engine that did not answer in time). The run stops with "the GPU did not finish the run"; the
 machine, the desktop and the other programs on the card carry on, and every run after each reset was right.
 
 - Seven 50-step samplings ran between 06:26 and 06:58; the second and the seventh were reset, the first some
-  12 s in. No run of the distilled model, the text encoder or the decoder was, nor the 20-step base sampling.
+  12 s in. No single run of the distilled model's 4 steps, the text encoder or the decoder was, nor the 20-step
+  base sampling: the resets came to programs that held the card busy for 10 s and more.
 - The card reports no memory error (no remapped row, none pending) and sat at 33 to 47 degrees between runs.
 - The first reset came beside the script reading the sensors every second, the second with nothing beside it.
 - The log holds the same event at 23:46 and 02:08 the night before and at 05:11 (the moment another session's
   job came onto the card beside a run); what was running at the first two was not noted.
 - Not known: whether a kernel stalls, or the driver fails to take the card from a long compute run for another
-  program. Next: steps cut into several submissions, and the same sampling with the desktop's programs counted.
+  program; nor whether the blocks, the slowed runs and the resets are one thing. An engine that does not answer
+  for 2 s is reset, so a slowed run with one step stalled that long would be one. Runs on that machine stopped
+  at the third reset. Next: the same runs on another machine with the same card, and on the driver before.
 
 ## 17 December 2026 (a whole sampling: 50 guided steps in 17 to 19 s against PyTorch's 23)
 

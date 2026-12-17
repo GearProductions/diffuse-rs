@@ -104,6 +104,21 @@ pub struct Sampled {
     pub on_card: Duration,
     /// The operations of the steps' products, for a rate.
     pub flops: f64,
+    /// Bytes of the card's memory the process held, by the driver's count, after each step (empty where the
+    /// driver does not say): what the driver takes for itself to run the kernels shows here and nowhere else.
+    pub held: Vec<u64>,
+}
+
+impl Sampled {
+    /// The card's memory the process held by the driver's count, after each step where the count changed
+    /// ("7996 MB after step 1, 9100 MB after step 3"), or `None` where the driver does not say. What the driver
+    /// takes for itself to run the kernels is in this count and in no buffer of the engine's.
+    pub fn held_changes(&self) -> Option<String> {
+        let changed = |step: usize| step == 0 || self.held[step - 1] != self.held[step];
+        let said: Vec<String> =
+            (0..self.held.len()).filter(|s| changed(*s)).map(|s| format!("{} MB after step {}", self.held[s] >> 20, s + 1)).collect();
+        (!said.is_empty()).then(|| said.join(", "))
+    }
 }
 
 /// The transformer on the card, laid out for pictures of one size sampled in so many steps: guided (the base
@@ -170,13 +185,14 @@ impl<'a> Transformer<'a> {
         gpu.fill(loaded, "steps", &Klein::steps(schedule, guidance.unwrap_or(0.0)))?;
         gpu.fill(loaded, "state", &noise.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
         gpu.fill(loaded, "latents", &noise.iter().flat_map(|v| to_bf16(*v).to_le_bytes()).collect::<Vec<u8>>())?;
-        let mut on_card = Duration::ZERO;
+        let (mut running, mut held) = (Duration::ZERO, Vec::new());
         for step in 0..steps as u64 {
             let shifts = [("vec", step * Klein::VEC_STEP), ("steps", step * Klein::STEP_ROW)];
-            on_card += gpu.run_plan_shifted(loaded, 0..loaded.plan.calls.len(), 1, &shifts)?;
+            running += gpu.run_plan_shifted(loaded, 0..loaded.plan.calls.len(), 1, &shifts)?;
+            held.extend(gpu.on_card());
         }
         let latents = gpu.read(loaded, "state")?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
-        Ok(Sampled { latents, took: start.elapsed(), on_card, flops: self.step_flops * steps as f64 })
+        Ok(Sampled { latents, took: start.elapsed(), on_card: running, flops: self.step_flops * steps as f64, held })
     }
 }
 

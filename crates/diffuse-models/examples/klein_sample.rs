@@ -74,7 +74,16 @@ fn main() -> Result<()> {
         );
         context
     };
+    // The card's memory, measured: what the engine's buffers take (and the most they took at once, staging
+    // areas included), and what the driver counts for the whole process.
+    let card = |when: &str| {
+        let (now, most) = gpu.held();
+        let driver = gpu.on_card().map_or(String::new(), |bytes| format!("; {} MB by the driver's count", bytes >> 20));
+        println!("on the card {when}: {} MB in the engine's buffers (the most at once so far: {} MB){driver}", now >> 20, most >> 20);
+    };
+    card("with the text encoder freed");
     let transformer = klein::Transformer::load(&gpu, &weights, side, side, steps, guided, threads)?;
+    card("with the transformer loaded");
     let loading = transformer.loading;
     println!(
         "transformer: ready in {:.2} s (kernels {:.2} s, weights {:.2} s); {} MB of weights, {} MB written by a step",
@@ -93,6 +102,10 @@ fn main() -> Result<()> {
         sampled.flops / on_card / 1e12
     );
     println!("from the command's start to the final latents: {:.2} s", whole.elapsed().as_secs_f64());
+    card("after the sampling");
+    if let Some(counted) = sampled.held_changes() {
+        println!("by the driver's count: {counted}");
+    }
     // `--again`: the transformer stays on the card, and a second sampling is what a picture more costs. It must
     // be the first's, number for number.
     let mut same = true;

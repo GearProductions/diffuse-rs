@@ -5,9 +5,10 @@ display driver. The engine writes its own GPU kernels (as SPIR-V, from Rust) and
 through Vulkan. The aim is the fastest inference there is for current image, video and music models on a
 workstation GPU, as a library and a command the Gear apps can ship.
 
-It is at its beginning: the transformer of a first model (FLUX.2 Klein 4B) runs whole on the model's weights,
-faster than PyTorch and in less memory, and so do its text encoder and its whole sampling, from a prompt to the
-final latents; its VAE is still to write, so no image yet.
+It is at its beginning: a first model (FLUX.2 Klein 4B, as published and as distilled to 4 steps) runs whole
+on the model's weights, from a prompt to a picture: text encoder, sampling and decoder, each faster than
+PyTorch and in less memory. Two things are open and said below: the driver sets 6 GB of the card aside for the
+process beyond what the engine asks for, and two long samplings ended with the driver resetting the card.
 
 ## Status
 
@@ -20,9 +21,9 @@ final latents; its VAE is still to write, so no image yet.
 | The kernels between the products (norm with shift and scale, QK norm and RoPE, gated activation, sum) | written; a whole block runs and matches the CPU |
 | Models as plans (`diffuse-models`): buffers, kernels kept once, runs in order | FLUX.2 Klein 4B's transformer: one pass matches the published model's code under PyTorch |
 | Text encoder (Qwen3-4B, the 27 layers Klein reads) | a prompt's states match `transformers` under PyTorch |
-| Sampler (schedule, guidance, the step on the card) | FLUX.2 Klein's 50 guided steps from a prompt, checked against the published sampling loop |
-| VAE kernels (convolutions, group norm) | not started |
-| A first model end to end (FLUX.2 Klein 4B) | prompt to final latents; the VAE is missing |
+| Sampler (schedule, guidance, the step on the card) | FLUX.2 Klein's 50 guided steps and the distilled model's 4, checked against the published sampling loop |
+| Decoder (convolutions on the tensor cores, group norm, attention) | FLUX.2's, checked against the published autoencoder under PyTorch |
+| A first model end to end (FLUX.2 Klein 4B) | `diffuse image`: a prompt to a PNG, sides any multiples of 16 |
 
 ## Measured
 
@@ -44,12 +45,28 @@ Its text encoder (Qwen3-4B on a prompt padded to 512 tokens), against `transform
 | PyTorch 2.10, bf16 (all 36 layers, as the pipeline runs it) | 87 to 91 | 0.316 | 7726 MB |
 | diffuse-rs, bf16 (the 27 layers the states need) | 19.4 | 0.225 | 5197 MB |
 
-A whole sampling of a 1024 x 1024 image (50 steps at guidance 4, two passes a step), from the same noise:
+A whole sampling of a 1024 x 1024 image, from the same noise. The memory is what Windows counts of the card
+for the process while it samples:
 
-| | the 50 steps | final latents against the sampling in f32 | on the card while sampling |
+| | the base model, 50 steps at guidance 4 | the distilled model, 4 steps | final latents against the sampling in f32 (base; distilled) | the card's memory held |
+|---|---:|---:|---:|---:|
+| PyTorch 2.10, bf16 | 22.5 to 23.1 s | 1.22 to 1.31 s | 0.378; 0.356 | 18.5 GB (it keeps both models) |
+| diffuse-rs, bf16 | 16.8 to 19.0 s | 0.69 to 0.70 s | 0.333; 0.278 | 14.0 GB: 8.0 GB of the engine's and 6.0 GB the driver adds |
+
+The decoder, latents to a 1024 x 1024 picture:
+
+| | ms | error against the decoding in f32 | memory a decoding writes |
 |---|---:|---:|---:|
-| PyTorch 2.10, bf16 | 22.9 to 23.1 s | 0.378 | 16.5 GB (it keeps both models) |
-| diffuse-rs, bf16 | 17.4 to 19.0 s | 0.333 | 8.0 GB |
+| PyTorch 2.10, bf16 | 144.5 to 145.1 | 0.00264 | 2185 MB at its peak |
+| diffuse-rs, bf16 | 66.4 to 69.9 | 0.00153 | 1400 MB |
+
+`diffuse image` with the distilled model writes a first 1024 x 1024 picture 7.9 s after the command starts
+(models read from the disk included) and three in 10.4 s (`--count 3`).
+
+**Open.** The driver's 6.0 GB appears a few seconds into any sustained work, whatever the model, and stays
+until the program ends; what it is for is not known. And two of seven 50-step samplings of the base model on
+17 December ended with the driver resetting the card's engine (the command stops with an error, the machine
+carries on); no shorter run has. `docs/BENCH.md` has what was measured about both.
 
 The model is ready 2.3 s after the command starts (7.4 GB of weights on the card in 2 s, kernels compiled in
 0.01 s once the driver has seen them); PyTorch takes 10 to 15 s for the weights alone.

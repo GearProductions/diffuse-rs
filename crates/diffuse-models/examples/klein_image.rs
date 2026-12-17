@@ -62,6 +62,9 @@ fn main() -> Result<()> {
             model.loading.weights.as_secs_f64(),
             took / steps as f64 * 1e3
         );
+        if let Some(counted) = sampled.held_changes() {
+            println!("the card's memory held, by the driver's count: {counted}");
+        }
         sampled
     };
     let decoder = klein::Decoder::load(&gpu, &autoencoder, rows, cols)?;

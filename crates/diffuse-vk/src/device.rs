@@ -5,6 +5,7 @@ use ash::vk;
 use std::ffi::{CStr, c_void};
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A number type of the matrix units, as the driver names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -201,6 +202,11 @@ pub struct Gpu {
     kernels_kept: usize,
     /// Held while commands are recorded and run: the command pool and the queue take one thread at a time.
     pub(crate) busy: Mutex<()>,
+    /// Whether the driver says how much of the card's memory this process holds (`VK_EXT_memory_budget`).
+    budget: bool,
+    /// Bytes of the card's own memory in this device's buffers now, and the most there has been at once.
+    pub(crate) held: AtomicU64,
+    pub(crate) most: AtomicU64,
 }
 
 /// The folder for what is kept between runs: `DIFFUSE_CACHE`, else the user's cache folder.
@@ -405,6 +411,10 @@ impl Gpu {
             let mut want_f8 = F8Features { s_type: vk::StructureType::from_raw(F8_STYPE), p_next: std::ptr::null_mut(), ty: 1, coop: 1 };
             let mut want = vk::PhysicalDeviceFeatures2::default().features(core).push_next(&mut want11).push_next(&mut want12).push_next(&mut want13);
             let mut ext_names = vec![ash::khr::push_descriptor::NAME.as_ptr()];
+            let budget = has(ash::ext::memory_budget::NAME);
+            if budget {
+                ext_names.push(ash::ext::memory_budget::NAME.as_ptr());
+            }
             if caps.coop {
                 want = want.push_next(&mut want_coop);
                 ext_names.push(ash::khr::cooperative_matrix::NAME.as_ptr());
@@ -460,12 +470,41 @@ impl Gpu {
                 kernels_file,
                 kernels_kept,
                 busy: Mutex::new(()),
+                budget,
+                held: AtomicU64::new(0),
+                most: AtomicU64::new(0),
             })
         }
     }
 }
 
 impl Gpu {
+    /// Bytes of the card's own memory this process holds, as the driver counts them: every allocation, the
+    /// driver's own for the device included. `None` where the driver does not say (`VK_EXT_memory_budget`).
+    pub fn on_card(&self) -> Option<u64> {
+        Some(self.heaps()?.iter().filter(|heap| heap.0).map(|heap| heap.1).sum())
+    }
+
+    /// Each of the device's memory heaps as the driver counts it: whether it is the card's own, and the bytes of
+    /// it this process holds. `None` where the driver does not say (`VK_EXT_memory_budget`).
+    pub fn heaps(&self) -> Option<Vec<(bool, u64)>> {
+        if !self.budget {
+            return None;
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        unsafe { self.instance.get_physical_device_memory_properties2(self.pdev, &mut props) };
+        let heaps = props.memory_properties.memory_heaps;
+        let count = props.memory_properties.memory_heap_count as usize;
+        Some((0..count).map(|i| (heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL), budget.heap_usage[i])).collect())
+    }
+
+    /// Bytes of the card's own memory in the buffers this device holds now, and the most it has held at once:
+    /// what the engine asked for, staging areas included where the driver keeps them on the card.
+    pub fn held(&self) -> (u64, u64) {
+        (self.held.load(Ordering::Relaxed), self.most.load(Ordering::Relaxed))
+    }
+
     /// Writes what the driver made of the kernels compiled so far to the cache file, if there is more than the
     /// file held: the next run compiles them in a fraction of the time. Without a cache folder, nothing is kept.
     pub fn keep_kernels(&self) -> Result<()> {

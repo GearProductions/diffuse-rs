@@ -35,7 +35,7 @@
 - Sampling: FLUX.2 Klein's guided sampling from a prompt to the final latents (`Klein::schedule`, a plan of
   two passes and the guided step on the card, run once a step with nothing read back in between);
   `klein_sample` runs it and compares it with the published sampling loop under PyTorch: 50 steps in 17 to
-  19 s against 23, 8 GB on the card against 16.5.
+  19 s against 23.
 - Kernels: convolutions on the matrix units (`gemm`'s `Conv`: an image held with a border of zeros, a 3 x 3
   window read as nine shifts of the product, no patches gathered), and what a decoder needs between them
   (`image`: group norm in three kernels, doubling, unpacking latents, adding an attention's result).
@@ -55,6 +55,10 @@
   four seeds' pictures for one load of each.
 - Models: a picture's sides are any multiples of 16 (1280 x 720, 832 x 1216): the transformer's and the
   decoder's plans no longer want their tokens in whole blocks of 128.
+- Device: the card's memory is measured, not summed from the plan: `Gpu::held` (the engine's buffers, now and
+  at the most) and `Gpu::on_card` (the driver's count for the process). `klein_sample` and `klein_image` print
+  both, and `card_memory` follows them through a load, a rest and a sampling. The driver holds 6.0 GB more
+  than the engine asks for once work is sustained: the figures in the README say so.
 
 ### Performance
 

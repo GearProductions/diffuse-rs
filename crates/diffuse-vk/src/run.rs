@@ -4,6 +4,7 @@ use crate::Gpu;
 use anyhow::{Context, Result, anyhow, bail};
 use ash::vk;
 use diffuse_spirv::Kernel;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 /// A buffer in the card's own memory.
@@ -11,6 +12,8 @@ pub struct Buffer {
     pub(crate) buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     pub size: u64,
+    /// Bytes of the card's own memory it takes: none when it lies in the machine's.
+    card: u64,
 }
 
 /// A kernel compiled by the driver.
@@ -43,10 +46,16 @@ impl Gpu {
         unsafe {
             let buffer = self.device.create_buffer(&vk::BufferCreateInfo::default().size(size.max(4)).usage(usage), None)?;
             let req = self.device.get_buffer_memory_requirements(buffer);
-            let alloc = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(self.memory_type(req.memory_type_bits, flags)?);
+            let kind = self.memory_type(req.memory_type_bits, flags)?;
+            let alloc = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(kind);
             let memory = self.device.allocate_memory(&alloc, None).with_context(|| format!("{} MB of GPU memory", size >> 20))?;
             self.device.bind_buffer_memory(buffer, memory, 0)?;
-            Ok(Buffer { buffer, memory, size })
+            // Counted when the memory is the card's own (a staging area is, on a driver that maps the card's).
+            let heap = self.mem_props.memory_heaps[self.mem_props.memory_types[kind as usize].heap_index as usize];
+            let card = if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) { req.size } else { 0 };
+            let now = self.held.fetch_add(card, Ordering::Relaxed) + card;
+            self.most.fetch_max(now, Ordering::Relaxed);
+            Ok(Buffer { buffer, memory, size, card })
         }
     }
 
@@ -62,6 +71,7 @@ impl Gpu {
             self.device.destroy_buffer(b.buffer, None);
             self.device.free_memory(b.memory, None);
         }
+        self.held.fetch_sub(b.card, Ordering::Relaxed);
     }
 
     /// Runs commands on the queue and waits for them.

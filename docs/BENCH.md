@@ -10,6 +10,100 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 17 December 2026 (a picture from a prompt; the distilled model; memory measured; two resets)
+
+The same machine and driver (621.61) as the sections below, the card to itself for every run (a guard waits
+for a free card before each; nothing reads the card's sensors while a run is timed). Prompt: "A red fox asleep
+on a mossy stone wall at dawn, mist in the valley behind, 85 mm photograph".
+
+**The distilled model.** FLUX.2 Klein 4B (black-forest-labs/FLUX.2-klein-4B, revision
+`e7b7dc27f91deacad38e78976d1f2b499d76a294`, `flux-2-klein-4b.safetensors` of 7751105712 bytes, SHA-256
+`ec3d4e733a771f61c052fb4856c48b336c55eaf2c65487c2a1faeb9bbda7a343`; Apache-2.0, released January 2026)
+samples in 4 steps without guidance, one pass a step.
+`KLEIN_SAMPLE_DISTILLED=1 scripts/reference/klein_sample.py` runs the published loop (`denoise`) under PyTorch;
+`klein_sample ... --again` samples twice on the loaded transformer and wants the same latents both times.
+
+| 1024 x 1024 (4096 image tokens) | diffuse-rs | PyTorch 2.10 |
+|---|---:|---:|
+| **The 4 steps, s** | **0.69; 0.70; 0.69** (again on the loaded model: 0.70; 0.70; 0.69) | **1.22; 1.31; 1.23; 1.23** |
+| A step, ms | 172 to 174 (158 to 159 of it the kernels, 219 to 220 TFLOPS) | 306 to 326 |
+| Final latents against the f32 sampling (rms 1.003) | 0.278 | 0.356 |
+| From the command's start to the final latents, s | 5.5 to 6.0 | not timed |
+
+| 960 x 960 (3600 image tokens, not a multiple of 128) | diffuse-rs | PyTorch 2.10 |
+|---|---:|---:|
+| The 4 steps, s | 0.64 (209 TFLOPS) | 1.17 |
+| Final latents against the f32 sampling (rms 1.008) | 0.255 | 0.238 |
+
+**The base model again**, with the pipeline as a library (`klein`): 16.76, 16.78, 16.78 and 17.99 s for the 50
+steps (198 to 213 TFLOPS), PyTorch 22.50 and 22.84 (twice). One run beside a script reading the card's sensors
+every second took 23.96 s; it is left out, and nothing reads them during a run any more.
+
+**The decoder** (`klein_decode` against `scripts/reference/klein_decode.py`, the published autoencoder in bf16
+and in f32 on the reference sampling's latents):
+
+| | diffuse-rs | PyTorch 2.10, bf16 |
+|---|---:|---:|
+| 1024 x 1024: a decoding, ms (settled) | 66.4 to 69.9 (170 TFLOPS) | 144.5 to 145.1 |
+| error against the decoding in f32 (rms 0.622), and the worst number | 0.00153; 0.0252 | 0.00264; 0.0494 |
+| memory | 94 MB of weights, 1400 MB written | 182 MB held, 2185 MB more at the peak |
+| 960 x 960: a decoding, ms | 62.1 to 65.1 | 125.2 to 125.4 |
+| error against the decoding in f32 (rms 0.636), and the worst number | 0.00148; 0.0293 | 0.00215; 0.0645 |
+| memory written | 1231 MB | 1921 MB more at the peak |
+
+- 134 runs of 44 kernels, 11.3 TFLOP for a 1024 x 1024 picture. The driver compiles a size's kernels in 8.7 to
+  10.1 s the first time it sees them and the decoder is ready in 1.3 to 1.4 s after that: the first picture at
+  a new size waits for it (17.3 s in all for a first 1280 x 720 against 7.9 s at a size already seen).
+- `image_check` checks the decoder's kernels one by one against the CPU (13 cases).
+
+**The command.** `diffuse image "<prompt>" -o fox.png --models <folders>`, distilled model, 1024 x 1024: 7.9 s
+in all (the prompt read 2.6 s after the start, the 4 steps 0.69 s). `--count 3`: three pictures in 10.4 s.
+`--model klein-base --size 832x1216 --steps 20`: the steps 6.49 s. `klein_image` with the base model's 50
+steps: 23.5 s from the command's start to the PNG. The pictures were looked at: a fox asleep on a mossy wall
+in each, no seam, no block pattern.
+
+**Memory, measured.** Until this section the memory "on the card" was the sum of the plan's buffers. It is now
+read three ways that agree: the engine's own count of its buffers (`Gpu::held`), the driver's count for the
+process (`VK_EXT_memory_budget`, `Gpu::on_card`) and Windows' (`GPU Process Memory`, dedicated usage).
+`card_memory` follows the first two through a load, a rest and two samplings.
+
+| | the engine's buffers | the driver's count |
+|---|---:|---:|
+| The device open, nothing loaded | 0 | 6 MB |
+| The text encoder loaded | 5237 MB | 5250 MB |
+| The transformer loaded, base (two passes) / distilled (one) | 7985 / 7672 MB | 7996 / 7683 MB |
+| The same after some seconds of sampling | 7985 / 7672 MB | 14013 / 13720 MB |
+| Everything freed, the device still open | 0 | 6018 to 6024 MB |
+| PyTorch while it samples (both models on the card), Windows' count | | 18472 MB |
+
+- The engine holds what the plan says. The driver adds 6010 to 6017 MB of the card to the process once work is
+  sustained, in one piece, and keeps it until the program ends.
+- It is the same size whatever is loaded: the text encoder alone, read over and over, gets it too (5250 MB,
+  then 11261 after 88 prompts in 12 s). So it is the driver's own, not a copy of anything of the engine's.
+- It comes with sustained work, not with time alone: one step then 14 s of rest, twice, never got it; a
+  sampling of 14 steps (2.4 s) did not; 36 steps (6 s) did every time, at step 10, at step 32, or 1.5 s after
+  the last step. The program's working set grows by 70 to 170 MB at the same moment.
+- Speed is the same before and after (6.26 and 6.36 s for the same 36 steps).
+- What it is for is not known. A guess, not tested: the room in which the driver saves a compute program's
+  state when it gives the card to another program for a moment. PyTorch's process does not show such a step
+  (15.8 GB with both models loaded, 18.5 GB while it samples).
+- So, by Windows' count, a sampling holds 14.0 GB with diffuse-rs and 18.5 GB with PyTorch's pipeline; the
+  section below said 8.0 against 16.5, which were the plan's buffers and PyTorch's own count.
+
+**Two resets.** Two samplings of the base model (50 guided steps) ended with the driver resetting the card's
+engine: at 06:31:30 and 06:58:05 (`nvlddmkm` event 153, "Error occurred on GPUID", with Windows' live kernel
+event 141, an engine that did not answer in time). The run stops with "the GPU did not finish the run"; the
+machine, the desktop and the other programs on the card carry on, and every run after each reset was right.
+
+- Seven 50-step samplings ran between 06:26 and 06:58; the second and the seventh were reset, the first some
+  12 s in. No run of the distilled model, the text encoder or the decoder was, nor the 20-step base sampling.
+- The card reports no memory error (no remapped row, none pending) and sat at 33 to 47 degrees between runs.
+- The first reset came beside the script reading the sensors every second, the second with nothing beside it.
+- The log holds the same event at 23:46 and 02:08 the night before and at 05:11 (the moment another session's
+  job came onto the card beside a run); what was running at the first two was not noted.
+- Not known: whether a kernel stalls, or the driver fails to take the card from a long compute run for another
+  program. Next: steps cut into several submissions, and the same sampling with the desktop's programs counted.
+
 ## 17 December 2026 (a whole sampling: 50 guided steps in 17 to 19 s against PyTorch's 23)
 
 The same machine and driver as the sections below. FLUX.2 Klein 4B (base) is sampled as its makers publish it
@@ -50,7 +144,8 @@ encoder, frees it, loads the transformer and samples from the same noise: 512 te
   waits for the VAE.
 - Memory: PyTorch's script keeps both models on the card, as the published pipeline does when there is room;
   diffuse-rs frees the text encoder (5197 MB) before it loads the transformer, which costs 1.7 s. The memory
-  figures on the diffuse-rs side are the plan's buffers.
+  figures on the diffuse-rs side are the plan's buffers, not a measurement: the section above measures, and
+  finds 6.0 GB more held by the driver.
 - The guided step's kernel alone is checked against the CPU by `rows_check`.
 - One diffuse-rs run of 26.2 s and one reference run are left out: another session's job came onto the card
   beside them (the guard that waits for a free GPU took a pause in that job for a free card; it now also looks

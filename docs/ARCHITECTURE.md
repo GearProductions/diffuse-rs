@@ -65,8 +65,13 @@ descriptions; nothing is built for it.
 
 ### Next
 
-- `diffuse-core`: a tensor's description (type, shape, place in a buffer) and the plan of a model: the list of
-  kernels with their buffers, made once for a model at a size, with every buffer placed by when it is last read.
+- A model is a plan (`diffuse-spirv/src/plan.rs`): its buffers by name (weights, inputs, what is written on the
+  way, the result), its kernels kept once, and the runs in order, each binding buffers from a byte of its
+  choosing, so that a kernel works on some rows of a buffer. `Gpu::load` puts a plan on the card and
+  `Gpu::run_plan` runs it as one submission. FLUX.2 Klein's transformer is 203 runs of 22 kernels over ten
+  buffers of the tokens' size. Still to do there: one allocation for a plan instead of one a buffer, kernels
+  compiled once and kept on disk (14 s for Klein's today), weights read straight into memory the card copies
+  from (11 s today).
 - The product, settled, is still 20 % behind PyTorch's (`BENCH.md`), at 225 to 235 TFLOPS against 275. A layer
   whose weights do not fit the cache is computed in panels of them (`Gemm::cached`); a layer whose rows are long
   (the block's second, 12288 numbers a row) is not helped by panels, and its inner size split in passes is to
@@ -74,11 +79,11 @@ descriptions; nothing is built for it.
 - Memory: a block writes four buffers (the normed input, the queries, keys and values, the second layer's
   input, the result). In a whole model they are the same four for every block, and the normed input can be the
   result's buffer of the block before.
-- Kernels still to write for the first model: the two-stream block's (the same pieces, text and image apart),
-  masks and a last block of keys that is not whole, the timestep's embedding; for the VAE, convolutions as
-  products over gathered patches, group norm, upsampling.
-- `diffuse-models`: a model as Rust code that lays out its plan (FLUX.2 Klein 4B first: its text encoder,
-  transformer and VAE, each checked against the reference implementation's activations on the same input).
+- Kernels still to write for the first model: masks and a last block of keys that is not whole (tokens are
+  taken 128 at a time today); for the text encoder (Qwen3-4B), causal attention, its norms and biases; for the
+  VAE, convolutions as products over gathered patches, group norm, upsampling.
+- `diffuse-models`: FLUX.2 Klein 4B's transformer is laid out and checked against the published model's code
+  (`flux2::Klein`); its text encoder, VAE and sampler follow, each checked the same way on the same input.
 - `diffuse-cli`: `diffuse` the command; then the library's public face, and a Gear add-on helper around it.
 - Loading: weights read by several threads into memory the GPU copies from, in the order the model first uses
   them; what does not fit the card said before anything is loaded.

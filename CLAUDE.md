@@ -44,7 +44,8 @@ through Vulkan, with kernels it writes itself as SPIR-V. Read `docs/ARCHITECTURE
 - `crates/diffuse-vk`: the device (what the card's matrix units multiply), buffers, pipelines, runs.
 - `crates/diffuse-weights`: safetensors files, read without a copy or at the disk's speed.
 - `crates/diffuse-models`: the models, each laid out as kernels and the buffers they read and write
-  (`flux2`: FLUX.2's single-stream block so far); `block_bench` and `klein_block` time and check them.
+  (`flux2`: FLUX.2's single-stream block and Klein 4B's whole transformer as a `Plan`); `block_bench`,
+  `klein_block` and `klein_pass` time and check them.
 - `scripts/reference/`: the PyTorch scripts that make what the engine is compared with (a reference block's
   timings, a real block's result). Not part of the engine: nothing in it runs when the engine does.
 - `crates/diffuse-text`: prompts to token ids.

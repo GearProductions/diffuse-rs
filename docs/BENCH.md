@@ -10,6 +10,65 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 17 December 2026 (FLUX.2 Klein's whole transformer, on the model's weights: three quarters of PyTorch's time)
+
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB), driver 621.61, Windows, the GPU otherwise idle (checked
+before every run), settled. The model is FLUX.2 Klein 4B base (`flux-2-klein-base-4b.safetensors`, 149 tensors in
+bf16, published in January 2026). The reference is the published model's own code (black-forest-labs/flux2,
+`src/flux2/model.py`) under PyTorch 2.10.0+cu130, in bf16 as it is run.
+
+**One pass of the transformer** (what a sampler's step costs): 512 text tokens and 4096 image tokens (a
+1024 x 1024 image), seeded latents and prompt states, timestep 0.5. `scripts/reference/klein_pass.py` writes
+the inputs, PyTorch's result and the same pass in f32; `klein_pass <weights> <reference>` runs the pass as a
+plan of 203 kernel runs (22 kernels compiled) in one submission:
+
+| | diffuse-rs | PyTorch 2.10 |
+|---|---:|---:|
+| **The pass, settled, ms** | **163.3** (213 TFLOPS over its 34.8 TFLOP of products) | **219.6** |
+| Error against the same pass in f32 (result of rms 0.616) | 0.0149 (worst 0.114) | 0.0148 (worst 0.082) |
+| Weights on the card, MB | 7372 | 7402 with the inputs |
+| Written by the pass, MB | 283 | 670 at its peak |
+| Held from the card in all, MB | 7666 (its buffers) | 8680 reserved |
+
+| Part of the pass | ms | kernel runs |
+|---|---:|---:|
+| the timestep's modulations, text and image into tokens | 0.65 | 6 |
+| 5 two-stream blocks | 33.55 | 75 |
+| 20 single-stream blocks | 128.54 | 120 |
+| the last norm and layer | 0.13 | 2 |
+
+- The pass takes 74 % of PyTorch's time (1.35 times as fast), and is as close to the f32 pass as PyTorch's bf16
+  is. The two bf16 results are as far from each other (0.0154) as each is from f32.
+- Beside the weights, the whole pass writes ten buffers of the tokens' size (283 MB) whatever the number of
+  blocks: 42 % of what PyTorch allocates at its peak.
+- Every attention's scores stay under 67.7 by the model's learnt scales, so the softmax keeps no largest score.
+- Not fast yet: making the buffers and compiling the kernels took 14.2 s, and copying the weights to the card
+  11.3 s. PyTorch's loading was not timed.
+
+**One block on the model's weights.** `scripts/reference/klein_block.py` runs single-stream block N in PyTorch
+(bf16, and in doubles rounded nowhere); `klein_block <weights> <reference> --block N` compares:
+
+| Block, tokens | result rms | diffuse-rs against doubles | PyTorch bf16 against doubles | ms settled |
+|---|---:|---:|---:|---:|
+| 0, 1024 | 1.551 | 0.0038 (worst 0.070) | 0.0071 (worst 0.162) | 1.54 |
+| 13, 4608 | 1.473 | 0.0035 (worst 0.044) | 0.0062 (worst 0.097) | 6.52 |
+
+A block is twice as close to the unrounded block as PyTorch's: its kernels round to bf16 in fewer places.
+
+**The block with its gate.** The model's block ends with `input + gate * result`, the gate one of the timestep's
+three modulations; the benchmark's block lacked it until today. The second layer's product now ends with it
+(`Gemm::plus`). `block_bench --reps 10 [--bounded]` and `scripts/reference/torch_block.py`, random weights,
+4608 tokens:
+
+| | diffuse-rs | PyTorch 2.10 |
+|---|---:|---:|
+| The block, settled, ms | 6.55 (bounded scores: 6.50) | 8.40 |
+| second layer, gate and sum, ms | 1.67 | 1.33 + 0.09 |
+
+With `--tokens 256` against the CPU in doubles: error 0.0008 (worst 0.016) of results of rms 1.74. The split of
+a block by kernel is taken from runs cut short after each kernel, which the driver's transient (below) sometimes
+spoils: one run in three gave a kernel a negative time. To be replaced by each kernel timed alone.
+
 ## 17 December 2026 (the activation and the sum inside the products: 41 % of PyTorch's memory)
 
 The same machine, driver and day as the section below. The block's first layer is now two products: one for the

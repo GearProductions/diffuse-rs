@@ -22,6 +22,9 @@
 - Models: `diffuse-models`, with FLUX.2's single-stream block as the model has it (the timestep's gate
   included); `klein_block` runs a block of the model's own weights and compares it with PyTorch's result and
   with the same block in doubles. `block_bench` moved there.
+- Models: FLUX.2 Klein 4B's whole transformer (`flux2::Klein`), laid out as a plan the device loads and runs in
+  one submission; `klein_pass` runs a pass on the model's weights and compares it with the published model's
+  code under PyTorch: 163 ms against 220, 283 MB written against 670.
 
 ### Performance
 

@@ -19,6 +19,10 @@
 - Text: the Qwen3 tokenizer (prompts to ids and back, FLUX.2 Klein's wrapper with padding), id for id with the
   reference.
 
+- Models: `diffuse-models`, with FLUX.2's single-stream block as the model has it (the timestep's gate
+  included); `klein_block` runs a block of the model's own weights and compares it with PyTorch's result and
+  with the same block in doubles. `block_bench` moved there.
+
 ### Performance
 
 - A layer whose weights do not fit the GPU's cache is computed in panels of them: FLUX.2 Klein's first layer in

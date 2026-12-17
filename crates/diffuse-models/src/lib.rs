@@ -1,0 +1,4 @@
+//! The models diffuse-rs runs. A model is laid out as kernels and the buffers each reads and writes; running
+//! them is the device's part (`diffuse-vk`), reading their weights the weight files' (`diffuse-weights`).
+
+pub mod flux2;

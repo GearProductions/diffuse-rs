@@ -1,21 +1,16 @@
 //! One whole block of a transformer, kernel after kernel in one submission, timed and checked:
-//! `cargo run --release -p diffuse-vk --example block_bench -- [--tokens 4608] [--reps 20] [--bounded]`.
+//! `cargo run --release -p diffuse-models --example block_bench -- [--tokens 4608] [--reps 20] [--bounded]`.
 //!
-//! The block is the single-stream block of FLUX.2 Klein (width 3072, 24 heads of 128) with random weights: the
-//! norm with the timestep's shift and scale, the first layer (3072 to 27648: queries, keys, values and the MLP's
-//! two halves), queries and keys normed and turned, attention, the gated activation, the second layer (12288 to
-//! 3072) and the sum with the block's input. Six kernels do it: the first layer is two products, one for the
-//! queries, keys and values and one that makes the MLP's gated pairs without writing its two halves; the second
-//! layer's sums start from the block's input. With 512 tokens or fewer, rows of the result are compared with the
-//! same block computed on the CPU in doubles, rounded to bf16 where the reference implementation rounds. It
-//! loads the GPU fully for a few seconds: not for a machine whose GPU drives a display that must stay up.
+//! The block is the single-stream block of FLUX.2 Klein (`diffuse_models::flux2`) with random weights. With 512
+//! tokens or fewer, rows of the result are compared with the same block computed on the CPU in doubles, rounded
+//! to bf16 where the kernels round, and again rounded as often as the reference implementation rounds. It loads
+//! the GPU fully for a few seconds: not for a machine whose GPU drives a display that must stay up.
+
+use std::collections::HashMap;
 
 use anyhow::{Result, ensure};
-use diffuse_spirv::attention::Attention;
-use diffuse_spirv::gemm::{Gemm, Tiling};
-use diffuse_spirv::rows::{Norm, QkRope};
-use diffuse_spirv::{Elem, Kernel};
-use diffuse_vk::{Gpu, Step};
+use diffuse_models::flux2::{SingleBlock, Slot};
+use diffuse_vk::{Buffer, Gpu, Step};
 
 /// A small generator of its own (xorshift), so that runs compare.
 struct Rng(u64);
@@ -80,94 +75,58 @@ fn arg(name: &str, default: u32) -> u32 {
 fn main() -> Result<()> {
     let (tokens, reps) = (arg("--tokens", 4608), arg("--reps", 20));
     let bounded = std::env::args().any(|a| a == "--bounded");
-    let (width, heads, dim) = (3072u32, 24u32, 128u32);
+    let block = SingleBlock::klein(tokens, bounded);
+    let (width, heads, dim) = (block.width, block.heads, block.dim());
     let (wide, joined) = (9 * width, 4 * width);
     let (t, w, d) = (tokens as usize, width as usize, dim as usize);
-    let (block_rows, block_keys) = (128u32, 64u32);
-    ensure!(tokens.is_multiple_of(128), "the tokens are taken 128 at a time here");
-    let bf = Elem::Bf16;
 
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let x = numbers(t * w, 3.0, &mut rng);
-    let mods: Vec<f32> = (0..2 * w).map(|_| 0.5 * rng.unit()).collect();
+    // Shift, scale and gate.
+    let mods = numbers(3 * w, 0.5, &mut rng);
     let w1 = numbers(wide as usize * w, 0.03, &mut rng);
     let w2 = numbers(w * joined as usize, 0.02, &mut rng);
     let scales = numbers(2 * d, 1.5, &mut rng);
     let turns: Vec<f32> = (0..t * d / 2).map(|_| (3.0 * rng.unit()).sin_cos()).flat_map(|(sin, cos)| [cos, sin]).collect();
-    // No score can pass this: queries and keys are normed, then multiplied by their scales.
-    let largest = |s: &[f32]| s.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-    let bound = (dim as f32).sqrt() * largest(&scales[..d]) * largest(&scales[d..]);
-    ensure!(!bounded || bound < 70.0, "the scores may reach {bound}: too large for the bounded softmax");
-
-    let norm = Norm { tokens, width, elem: bf, mods: Elem::F32, shift_at: 0, scale_at: width, eps: 1e-6 };
-    let tiling = Tiling::workgroup(128, 128, 128, 64);
-    let qkv = 3 * width;
-    let first = Gemm::new(tokens, qkv, width, bf, tiling);
-    let qk = QkRope { tokens, heads, dim, stride: qkv, q_at: 0, k_at: width, elem: bf, scales: bf, eps: 1e-6 };
-    let attention = Attention {
-        heads,
-        tokens,
-        dim,
-        elem: bf,
-        scale: 1.0 / (dim as f32).sqrt(),
-        stride: qkv,
-        q_at: 0,
-        k_at: width,
-        v_at: 2 * width,
-        out_stride: joined,
-        out_offset: 0,
-        threads: 256,
-        rows: block_rows,
-        keys: block_keys,
-        narrow: 32,
-        bounded,
-        reload: false,
-    };
-    // The MLP's two halves are 9216 outputs each, a pair 9216 rows apart in the weights; two tiles of sums a pair.
-    let pairs =
-        Gemm { w_at: qkv, gate: qkv, out_stride: joined, out_at: width, ..Gemm::new(tokens, qkv, width, bf, Tiling::workgroup(128, 128, 64, 64)) };
-    let pairs = pairs.cached();
-    let second = Gemm { plus: true, ..Gemm::new(tokens, width, joined, bf, tiling) };
-    let kernels: [(&str, Kernel, [u32; 3]); 6] = [
-        ("norm, shift and scale", norm.kernel(), norm.groups()),
-        ("first layer: queries, keys, values", first.kernel(), first.groups()),
-        ("queries and keys, norm and RoPE", qk.kernel(), qk.groups()),
-        ("attention", attention.kernel(), attention.groups()),
-        ("first layer: the MLP, gated", pairs.kernel(), pairs.groups()),
-        ("second layer, plus the input", second.kernel(), second.groups()),
-    ];
+    let bound = block.score_bound(&scales[..d], &scales[d..]);
+    ensure!(!bounded || bound < SingleBlock::BOUNDED_UNDER, "the scores may reach {bound}: too large for the bounded softmax");
 
     let gpu = Gpu::open()?;
     println!("{} (driver {})", gpu.caps.name, gpu.caps.driver);
-    let flop = 2.0 * t as f64 * w as f64 * (wide + joined) as f64 + 4.0 * heads as f64 * (t * t * d) as f64;
+    let flop = block.flops();
     println!("{tokens} tokens of {width}, {heads} heads: {:.0} GFLOP of products a block; scores under {bound:.1}", flop / 1e9);
-    let buffer = |bytes: &[u8]| -> Result<_> {
+    let mut buffers: HashMap<Slot, Buffer> = HashMap::new();
+    let given: [(Slot, Vec<u8>); 7] = [
+        (Slot::Input, bf16_bytes(&x)),
+        (Slot::Mods, bf16_bytes(&mods)),
+        (Slot::First, bf16_bytes(&w1)),
+        (Slot::Second, bf16_bytes(&w2)),
+        (Slot::QueryScale, bf16_bytes(&scales[..d])),
+        (Slot::KeyScale, bf16_bytes(&scales[d..])),
+        (Slot::Turns, f32_bytes(&turns)),
+    ];
+    for (slot, bytes) in &given {
+        ensure!(bytes.len() as u64 == block.bytes(*slot), "{slot:?} is not the size the block expects");
         let b = gpu.buffer(bytes.len() as u64)?;
         gpu.upload(&b, 0, bytes)?;
-        Ok(b)
-    };
-    let (b_x, b_mods, b_w1, b_w2) = (buffer(&bf16_bytes(&x))?, buffer(&f32_bytes(&mods))?, buffer(&bf16_bytes(&w1))?, buffer(&bf16_bytes(&w2))?);
-    let (b_qs, b_ks, b_turns) = (buffer(&bf16_bytes(&scales[..d]))?, buffer(&bf16_bytes(&scales[d..]))?, buffer(&f32_bytes(&turns))?);
-    let (b_xn, b_out) = (gpu.buffer((t * w * 2) as u64)?, gpu.buffer((t * w * 2) as u64)?);
-    let (b_y1, b_j) = (gpu.buffer((t * qkv as usize * 2) as u64)?, gpu.buffer((t * joined as usize * 2) as u64)?);
-    let pipelines = kernels.iter().map(|(_, k, _)| gpu.pipeline(k)).collect::<Result<Vec<_>>>()?;
+        buffers.insert(*slot, b);
+    }
+    for slot in SingleBlock::WRITTEN {
+        buffers.insert(slot, gpu.buffer(block.bytes(slot))?);
+    }
     // What the block holds in the card's memory: its weights, and what it writes on the way to its result.
-    let mb = |buffers: &[&diffuse_vk::Buffer]| buffers.iter().map(|b| b.size).sum::<u64>() as f64 / (1 << 20) as f64;
+    let mb = |slots: &[Slot]| slots.iter().map(|s| block.bytes(*s)).sum::<u64>() as f64 / (1 << 20) as f64;
     println!(
         "memory: {:.0} MB of weights, {:.0} MB of input, {:.0} MB written (the result among it)",
-        mb(&[&b_mods, &b_w1, &b_w2, &b_qs, &b_ks, &b_turns]),
-        mb(&[&b_x]),
-        mb(&[&b_xn, &b_y1, &b_j, &b_out])
+        mb(&[Slot::Mods, Slot::First, Slot::Second, Slot::QueryScale, Slot::KeyScale, Slot::Turns]),
+        mb(&[Slot::Input]),
+        mb(&SingleBlock::WRITTEN)
     );
-    let bindings: [&[&_]; 6] = [
-        &[&b_x, &b_mods, &b_xn],
-        &[&b_xn, &b_w1, &b_y1],
-        &[&b_y1, &b_qs, &b_ks, &b_turns],
-        &[&b_y1, &b_y1, &b_y1, &b_j],
-        &[&b_xn, &b_w1, &b_j],
-        &[&b_j, &b_w2, &b_out, &b_x],
-    ];
-    let steps: Vec<Step> = (0..6).map(|i| Step { pipeline: &pipelines[i], buffers: bindings[i], groups: kernels[i].2 }).collect();
+    let parts = block.parts();
+    let pipelines = parts.iter().map(|p| gpu.pipeline(&p.kernel)).collect::<Result<Vec<_>>>()?;
+    let bound_buffers: Vec<Vec<&Buffer>> = parts.iter().map(|p| p.buffers.iter().map(|s| &buffers[s]).collect()).collect();
+    let steps: Vec<Step> =
+        (0..parts.len()).map(|i| Step { pipeline: &pipelines[i], buffers: &bound_buffers[i], groups: parts[i].groups, offsets: &[] }).collect();
 
     // The card runs faster for a moment after resting, then settles at its power limit: a time is taken fresh
     // (the first run) and settled (the median of five runs after a second and a half of the same work).
@@ -183,8 +142,8 @@ fn main() -> Result<()> {
     };
     gpu.run(&steps, 1)?;
     let fresh = run(&steps)?;
-    let block = settled(&steps)?;
-    println!("{:<34} {block:>8.3} ms settled ({:.0} TFLOPS), {fresh:.3} ms fresh", "the block", flop / (block * 1e-3) / 1e12);
+    let whole = settled(&steps)?;
+    println!("{:<36} {whole:>8.3} ms settled ({:.0} TFLOPS), {fresh:.3} ms fresh", "the block", flop / (whole * 1e-3) / 1e12);
     // What each kernel adds to the kernels before it, settled: the least of five runs, because a chain cut short
     // after some kernels runs many times slower for a few runs on driver 621.61 (the whole block never did).
     let least = |steps: &[Step]| -> Result<f64> {
@@ -194,13 +153,13 @@ fn main() -> Result<()> {
     let mut before = 0.0;
     for i in 0..steps.len() {
         let chain = least(&steps[..=i])?;
-        println!("  {:<32} {:>8.3} ms", kernels[i].0, chain - before);
+        println!("  {:<34} {:>8.3} ms", parts[i].name, chain - before);
         before = chain;
     }
 
     if tokens <= 512 {
         gpu.run(&steps, 1)?;
-        let got = gpu.download(&b_out, 0, b_out.size)?;
+        let got = gpu.download(&buffers[&Slot::Output], 0, block.bytes(Slot::Output))?;
         let have = |at: usize| half::bf16::from_bits(u16::from_le_bytes([got[2 * at], got[2 * at + 1]])).to_f64();
         // The same block on the CPU, for every token up to the keys and values and for a few tokens after that.
         let mut xn = vec![0.0f64; t * w];
@@ -256,12 +215,13 @@ fn main() -> Result<()> {
             let y2 = linear(&join, &w2, 4 * w, 0..w, false);
             let y2_often = linear(&join_often, &w2, 4 * w, 0..w, true);
             for i in 0..w {
-                let want = r(x[token * w + i] as f64 + y2[i]);
+                let gate = mods[2 * w + i] as f64;
+                let want = r(x[token * w + i] as f64 + gate * y2[i]);
                 let diff = (have(token * w + i) - want).abs();
                 sq += diff * diff;
                 ref_sq += want * want;
                 worst = worst.max(diff);
-                sq_often += (have(token * w + i) - r(x[token * w + i] as f64 + y2_often[i])).powi(2);
+                sq_often += (have(token * w + i) - r(x[token * w + i] as f64 + r(gate * y2_often[i]))).powi(2);
             }
         }
         let n = (sampled.len() * w) as f64;
@@ -273,7 +233,7 @@ fn main() -> Result<()> {
     for p in pipelines {
         gpu.free_pipeline(p);
     }
-    for b in [b_x, b_mods, b_w1, b_w2, b_qs, b_ks, b_turns, b_xn, b_out, b_y1, b_j] {
+    for (_, b) in buffers {
         gpu.free(b);
     }
     Ok(())

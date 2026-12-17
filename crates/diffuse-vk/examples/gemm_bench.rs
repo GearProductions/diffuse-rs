@@ -194,7 +194,7 @@ fn main() -> Result<()> {
                     continue;
                 }
             };
-            let steps = [Step { pipeline: &pipeline, buffers: &[&a, &w, &c], groups: g.groups() }];
+            let steps = [Step { pipeline: &pipeline, buffers: &[&a, &w, &c], groups: g.groups(), offsets: &[] }];
             gpu.run(&steps, 1)?;
             let took = gpu.run(&steps, reps)?;
             let fresh = took.as_secs_f64() * 1e3 / reps as f64;

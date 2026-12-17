@@ -108,6 +108,8 @@ pub struct Caps {
     pub coop_reserved_shared: u32,
     /// The largest range one binding of a storage buffer may cover.
     pub max_binding: u64,
+    /// A binding may start at any multiple of this many bytes of its buffer.
+    pub offset_align: u64,
 }
 
 impl Caps {
@@ -348,6 +350,7 @@ impl Gpu {
                 coop_max_threads: coop2_props.max_threads,
                 coop_reserved_shared: coop2_props.reserved_shared,
                 max_binding: props.limits.max_storage_buffer_range as u64,
+                offset_align: props.limits.min_storage_buffer_offset_alignment.max(1),
             };
             if !has(ash::khr::push_descriptor::NAME) {
                 bail!("{}: the driver lacks VK_KHR_push_descriptor", caps.name);

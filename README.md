@@ -63,7 +63,8 @@ cargo build --release
 cargo run --release -p diffuse-vk --example probe        # what this machine's GPU offers; computes nothing
 cargo run --release -p diffuse-vk --example gemm_bench   # loads the GPU fully for a few seconds
 cargo run --release -p diffuse-vk --example attn_bench   # the same
-cargo run --release -p diffuse-vk --example block_bench  # the same: a whole transformer block
+cargo run --release -p diffuse-models --example block_bench   # the same: a whole transformer block
+cargo run --release -p diffuse-models --example klein_block -- <weights> <reference>   # a real block of FLUX.2 Klein
 ```
 
 Windows first. Vulkan 1.3; the fast path needs a GPU whose driver offers cooperative matrices (NVIDIA RTX 20

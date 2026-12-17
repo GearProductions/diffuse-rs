@@ -61,6 +61,7 @@ descriptions; nothing is built for it.
 | `diffuse-vk` | The device: capabilities, buffers in the card's memory, pipelines from kernels, runs of recorded steps. |
 | `diffuse-weights` | safetensors files: every tensor's place known from the header, bytes through a memory map or read by several threads at the disk's speed. |
 | `diffuse-text` | Tokenizers (Qwen3's byte-level BPE first) and the prompt forms the models expect. |
+| `diffuse-models` | A model as its kernels in order and the buffers each binds. `flux2::SingleBlock` is FLUX.2's single-stream block: six kernels, four buffers written. |
 
 ### Next
 

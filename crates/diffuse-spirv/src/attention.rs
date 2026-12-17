@@ -59,18 +59,23 @@ pub struct Attention {
     /// The number of keys that count is read when the kernel runs, from the first number of a fifth buffer of
     /// unsigned integers: a prompt's length, padding after it. Keys at or past it are seen by no query.
     pub limit: bool,
+    /// A head's numbers are `parts` times `dim` (1 in the transformers; 4 for a decoder's one head of 512): the
+    /// scores are summed over the parts, and a workgroup computes one part of the result, so that every matrix
+    /// keeps `dim` for a side whatever the head's width. The scores are then computed once a part.
+    pub parts: u32,
 }
 
 impl Attention {
     /// The workgroups to dispatch: along x the blocks of queries, along y the heads.
     pub fn groups(&self) -> [u32; 3] {
-        [self.tokens.div_ceil(self.rows), self.heads, 1]
+        [self.tokens.div_ceil(self.rows), self.heads * self.parts, 1]
     }
 
     /// The kernel. Buffers: queries, keys, values, result.
     pub fn kernel(&self) -> Kernel {
         let a = *self;
         assert!(a.tokens >= a.rows, "a block of queries must fit the tokens");
+        assert!(a.parts >= 1 && (a.parts == 1 || (a.reload && a.kv_group == 1)), "a wide head's queries are read part by part, its keys its own");
         let mut kb = Kb::new(a.threads);
         let q = kb.storage(a.elem, true);
         let k = kb.storage(a.elem, true);
@@ -150,6 +155,15 @@ impl Attention {
         } else {
             n
         };
+        // (A wide head: the workgroup's part of it, and where the head starts.)
+        let (head, part) = if a.parts > 1 {
+            let parts = kb.cu(a.parts);
+            let h = kb.udiv(head, parts);
+            let before = kb.mul(h, parts);
+            (before, Some(kb.sub(head, before)))
+        } else {
+            (head, None)
+        };
         let (in_stride, head_off) = (kb.cu(a.stride), kb.mul(head, dim));
         // Where the head's keys and values are: its own, or those of its group.
         let kv_off = if a.kv_group > 1 {
@@ -185,7 +199,23 @@ impl Attention {
             let queries = held.unwrap_or_else(|| kb.coop_load(t_q, q, q_at, in_stride, Layout::RowMajor));
             // (Number d of key c is at `c * stride + d`: the tile's columns are the keys.)
             let keys = kb.coop_load(t_k, k, k_at, in_stride, Layout::ColumnMajor);
-            let scores = kb.coop_mul_add(t_s, queries, keys, no_scores);
+            let mut scores = kb.coop_mul_add(t_s, queries, keys, no_scores);
+            // (A wide head's other parts add to the scores.)
+            for p in 1..a.parts {
+                let further = kb.cu(p * a.dim);
+                let (q_at, k_at) = (kb.add(q_at, further), kb.add(k_at, further));
+                let queries = kb.coop_load(t_q, q, q_at, in_stride, Layout::RowMajor);
+                let keys = kb.coop_load(t_k, k, k_at, in_stride, Layout::ColumnMajor);
+                scores = kb.coop_mul_add(t_s, queries, keys, scores);
+            }
+            // (The values and the result are the workgroup's part.)
+            let v_at = match part {
+                Some(part) => {
+                    let further = kb.mul(part, dim);
+                    kb.add(v_at, further)
+                }
+                None => v_at,
+            };
             let mut s = kb.get(sums);
             let weights = if a.bounded {
                 let weights = kb.coop_map(t_s, scores, f_weight, &[k0, q0, n]);
@@ -230,6 +260,13 @@ impl Attention {
         let at = kb.add(at, off);
         let head_off = kb.mul(head, dim);
         let at = kb.add(at, head_off);
+        let at = match part {
+            Some(part) => {
+                let further = kb.mul(part, dim);
+                kb.add(at, further)
+            }
+            None => at,
+        };
         kb.coop_store(s, o, at, stride, Layout::RowMajor);
         kb.finish()
     }
@@ -262,6 +299,7 @@ mod tests {
             kv_group: 1,
             causal: false,
             limit: false,
+            parts: 1,
         };
         // A language model's: keys shared by four heads, causal, the prompt's length read when run.
         let lm = Attention {
@@ -276,6 +314,7 @@ mod tests {
             kv_group: 4,
             causal: true,
             limit: true,
+            parts: 1,
             ..a
         };
         assert_eq!((lm.kernel().buffers, Attention { bounded: true, ..lm }.kernel().buffers), (5, 5));

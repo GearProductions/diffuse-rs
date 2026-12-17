@@ -62,7 +62,7 @@ fn main() -> Result<()> {
             |names: &[String]| -> Result<Vec<f32>> { Ok(names.iter().map(|n| weights.bytes(n).map(bf16s)).collect::<Result<Vec<_>>>()?.concat()) };
         bound = bound.max(SingleBlock::klein(128, false).score_bound(&all(&queries)?, &all(&keys)?));
     }
-    let model = Klein { txt, img, bounded: bound < SingleBlock::BOUNDED_UNDER };
+    let model = Klein { txt, img, batch: 1, bounded: bound < SingleBlock::BOUNDED_UNDER, sampling: None };
     let plan = model.plan();
     let flops = plan.flops();
     let (held, written, given) = (plan.bytes(Kind::Weight), plan.bytes(Kind::Scratch) + plan.bytes(Kind::Output), plan.bytes(Kind::Input));

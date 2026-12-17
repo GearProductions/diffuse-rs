@@ -1,0 +1,339 @@
+//! `diffuse`, the command.
+//!
+//!   diffuse image "a prompt" -o picture.png [--models <folder>] [--model klein] [--size 1024x1024] [--steps 4]
+//!                 [--guidance 4] [--seed 1] [--count 1] [--threads 8]
+//!
+//! With `--count 4` the pictures are of seeds 1 to 4, written as picture-1.png to picture-4.png: each model is
+//! loaded once for all of them.
+//!   diffuse models [--models <folder>]     which of each model's files are in the folder
+//!   diffuse gpu                            the card the engine would run on
+//!
+//! The models' files are looked for by name under `--models` (or the `DIFFUSE_MODELS` variable: one folder, or
+//! several written as a `PATH` is), in each folder and the folders inside it: a ComfyUI `models` folder is laid
+//! out right. Without `--model`, the first model
+//! whose files are all there is the one run.
+
+use anyhow::{Context, Result, bail, ensure};
+use diffuse_models::flux2::Klein;
+use diffuse_models::klein;
+use diffuse_vk::Gpu;
+use diffuse_weights::WeightFile;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+/// A model the command runs: its name here and its makers', its files (what each is, and its name as its
+/// makers ship it), and its makers' sampling: the steps, and the guidance, which a model distilled to sample
+/// without one does not take.
+struct Model {
+    name: &'static str,
+    title: &'static str,
+    files: [(&'static str, &'static str); 3],
+    steps: u32,
+    guidance: Option<f32>,
+}
+
+/// The fastest first: it is the one run when no `--model` is given and its files are there.
+const MODELS: [Model; 2] = [
+    Model {
+        name: "klein",
+        title: "FLUX.2 Klein 4B",
+        files: [("text encoder", "qwen_3_4b.safetensors"), ("transformer", "flux-2-klein-4b.safetensors"), ("autoencoder", "flux2-vae.safetensors")],
+        steps: 4,
+        guidance: None,
+    },
+    Model {
+        name: "klein-base",
+        title: "FLUX.2 Klein 4B (base)",
+        files: [
+            ("text encoder", "qwen_3_4b.safetensors"),
+            ("transformer", "flux-2-klein-base-4b.safetensors"),
+            ("autoencoder", "flux2-vae.safetensors"),
+        ],
+        steps: 50,
+        guidance: Some(4.0),
+    },
+];
+
+const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base] [--size 1024x1024] [--steps 4] [--guidance 4] [--seed 1] [--count 1]
+diffuse models [--models <folder>]
+diffuse gpu";
+
+impl Model {
+    /// Its files under `folders`, in the order of `files`, or what is missing of them.
+    fn found(&self, folders: &[PathBuf]) -> std::result::Result<Vec<PathBuf>, String> {
+        let paths: Vec<Option<PathBuf>> = self.files.iter().map(|(_, name)| find_in(folders, name)).collect();
+        let missing: Vec<String> =
+            self.files.iter().zip(&paths).filter(|(_, path)| path.is_none()).map(|((what, name), _)| format!("the {what}'s file, {name}")).collect();
+        if missing.is_empty() { Ok(paths.into_iter().flatten().collect()) } else { Err(missing.join("; ")) }
+    }
+
+    /// The model of that name, or, with no name, the first whose files are all under `folders`.
+    fn chosen(name: Option<&str>, folders: &[PathBuf]) -> Result<(&'static Model, Vec<PathBuf>)> {
+        let names = || MODELS.iter().map(|m| m.name).collect::<Vec<_>>().join(", ");
+        match name {
+            Some(name) => {
+                let model = MODELS.iter().find(|m| m.name == name).with_context(|| format!("{name} is not a model: {}", names()))?;
+                let paths = model
+                    .found(folders)
+                    .map_err(|missing| anyhow::anyhow!("{} is not whole under {}: missing {missing}", model.title, shown(folders)))?;
+                Ok((model, paths))
+            }
+            None => {
+                let whole = MODELS.iter().find_map(|m| m.found(folders).ok().map(|paths| (m, paths)));
+                whole.with_context(|| format!("no model ({}) is whole under {}: diffuse models says what is missing", names(), shown(folders)))
+            }
+        }
+    }
+}
+
+/// The file of that name under the first of `folders` that holds it.
+fn find_in(folders: &[PathBuf], name: &str) -> Option<PathBuf> {
+    folders.iter().find_map(|folder| find(folder, name, 4))
+}
+
+fn shown(folders: &[PathBuf]) -> String {
+    folders.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(", ")
+}
+
+/// The file of that name in `folder` or in a folder inside it (so many deep at most), the first found.
+fn find(folder: &Path, name: &str, depth: u32) -> Option<PathBuf> {
+    let here = folder.join(name);
+    if here.is_file() {
+        return Some(here);
+    }
+    if depth == 0 {
+        return None;
+    }
+    let mut inside: Vec<PathBuf> = std::fs::read_dir(folder).ok()?.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    inside.sort();
+    inside.iter().find_map(|sub| find(sub, name, depth - 1))
+}
+
+/// A command's words: the ones that are not options, and each option's value.
+struct Words {
+    plain: Vec<String>,
+    options: Vec<(String, String)>,
+}
+
+impl Words {
+    fn read(args: &[String]) -> Result<Words> {
+        let (mut plain, mut options, mut i) = (Vec::new(), Vec::new(), 0);
+        while i < args.len() {
+            if args[i].starts_with('-') && args[i].len() > 1 {
+                let value = args.get(i + 1).with_context(|| format!("{} needs a value", args[i]))?;
+                options.push((args[i].clone(), value.clone()));
+                i += 2;
+            } else {
+                plain.push(args[i].clone());
+                i += 1;
+            }
+        }
+        Ok(Words { plain, options })
+    }
+    fn option(&self, names: &[&str]) -> Option<&str> {
+        self.options.iter().find(|(name, _)| names.contains(&name.as_str())).map(|(_, value)| value.as_str())
+    }
+    fn number<T: std::str::FromStr>(&self, name: &str, default: T) -> Result<T> {
+        match self.option(&[name]) {
+            Some(value) => value.parse().ok().with_context(|| format!("{name} {value} is not a number")),
+            None => Ok(default),
+        }
+    }
+    /// Refuses an option the command does not know, by name.
+    fn only(&self, known: &[&str]) -> Result<()> {
+        match self.options.iter().find(|(name, _)| !known.contains(&name.as_str())) {
+            Some((name, _)) => bail!("{name} is not an option of this command\n{USAGE}"),
+            None => Ok(()),
+        }
+    }
+    /// The folders the models' files are looked for in: one, or several written as a `PATH` is.
+    fn models(&self) -> Result<Vec<PathBuf>> {
+        let written = self.option(&["--models"]).map(std::ffi::OsString::from).or_else(|| std::env::var_os("DIFFUSE_MODELS"));
+        let written = written.context("say where the models' files are: --models <folder>, or the DIFFUSE_MODELS variable")?;
+        let folders: Vec<PathBuf> = std::env::split_paths(&written).filter(|f| !f.as_os_str().is_empty()).collect();
+        ensure!(!folders.is_empty(), "say where the models' files are: --models <folder>");
+        for folder in &folders {
+            ensure!(folder.is_dir(), "{} is not a folder", folder.display());
+        }
+        Ok(folders)
+    }
+}
+
+/// `1024x768` as (width, height).
+fn size(text: &str) -> Result<(u32, u32)> {
+    let sides = text.split_once(['x', 'X']).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+    let (width, height): (u32, u32) = sides.with_context(|| format!("a size is written 1024x768, not {text}"))?;
+    ensure!(width > 0 && height > 0 && width.is_multiple_of(16) && height.is_multiple_of(16), "the sides are multiples of 16: {text} is not");
+    ensure!(width / 16 * (height / 16) >= 128, "{text} is too small: a picture is at least 128 squares of 16 pixels (256x128)");
+    Ok((width, height))
+}
+
+/// Where each of `count` pictures is written: `out` itself for one, `out` with the picture's number before its
+/// extension for several (picture-1.png, picture-2.png).
+fn numbered(out: &str, count: u32) -> Vec<PathBuf> {
+    let path = Path::new(out);
+    if count == 1 {
+        return vec![path.to_path_buf()];
+    }
+    let (stem, extension) = (path.file_stem().unwrap_or_default().to_string_lossy(), path.extension().map(|e| e.to_string_lossy()));
+    let name = |i: u32| extension.as_ref().map_or(format!("{stem}-{i}"), |e| format!("{stem}-{i}.{e}"));
+    (1..=count).map(|i| path.with_file_name(name(i))).collect()
+}
+
+fn image(words: &Words) -> Result<()> {
+    words.only(&["-o", "--out", "--models", "--model", "--size", "--steps", "--guidance", "--seed", "--count", "--threads"])?;
+    ensure!(words.plain.len() == 2, "one prompt, in quotes\n{USAGE}");
+    let (prompt, out) = (&words.plain[1], words.option(&["-o", "--out"]).context("say where to write the picture: -o picture.png")?);
+    let (width, height) = size(words.option(&["--size"]).unwrap_or("1024x1024"))?;
+    let (model, paths) = Model::chosen(words.option(&["--model"]), &words.models()?)?;
+    let (steps, threads, seed): (u32, usize, u64) =
+        (words.number("--steps", model.steps)?, words.number("--threads", 8)?, words.number("--seed", 1)?);
+    let count: u32 = words.number("--count", 1)?;
+    ensure!(steps >= 1 && count >= 1, "at least one step and one picture");
+    let guidance = match model.guidance {
+        Some(theirs) => Some(words.number("--guidance", theirs)?),
+        None => {
+            ensure!(words.option(&["--guidance"]).is_none(), "{} is distilled to sample without guidance: --guidance is for klein-base", model.title);
+            None
+        }
+    };
+    let files = paths.iter().map(WeightFile::open).collect::<Result<Vec<_>>>()?;
+    // (The pictures' files are opened before anything is computed: a path that cannot be written is said now.)
+    let mut outs = Vec::new();
+    for path in numbered(out, count) {
+        outs.push((std::fs::File::create(&path).with_context(|| format!("{} cannot be written", path.display()))?, path));
+    }
+
+    let (start, gpu, (rows, cols)) = (Instant::now(), Gpu::open()?, (height / 16, width / 16));
+    eprintln!("{}, on {} (driver {})", model.title, gpu.caps.name, gpu.caps.driver);
+    // A guided step's two passes: the empty prompt's states first, then the prompt's.
+    let prompts: &[&str] = if guidance.is_some() { &["", prompt] } else { &[prompt] };
+    // Each model is on the card once for all the pictures, and freed before the next is loaded: the most held at
+    // once is the transformer.
+    let context = klein::TextEncoder::load(&gpu, &files[0], threads)?.states(prompts)?;
+    eprintln!("the prompt read: {:.1} s", start.elapsed().as_secs_f64());
+    let mut latents = Vec::new();
+    {
+        let transformer = klein::Transformer::load(&gpu, &files[1], rows, cols, steps, guidance.is_some(), threads)?;
+        let schedule = Klein::schedule(steps, rows * cols);
+        for picture in 0..count as u64 {
+            let noise = klein::noise(seed + picture, (rows * cols * Klein::LATENT) as usize);
+            let sampled = transformer.sample(&context, &noise, &schedule, guidance)?;
+            eprintln!("seed {}: {steps} steps in {:.2} s", seed + picture, sampled.took.as_secs_f64());
+            latents.push(sampled.latents);
+        }
+    }
+    let decoder = klein::Decoder::load(&gpu, &files[2], rows, cols)?;
+    for (latents, (file, path)) in latents.iter().zip(outs) {
+        let decoded = decoder.decode(latents)?;
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), decoded.width, decoded.height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header()?.write_image_data(&decoded.rgb)?;
+        eprintln!("{}: {} x {}", path.display(), decoded.width, decoded.height);
+    }
+    eprintln!("{:.1} s in all", start.elapsed().as_secs_f64());
+    Ok(())
+}
+
+fn models(words: &Words) -> Result<()> {
+    words.only(&["--models"])?;
+    let folders = words.models()?;
+    println!("under {}:", shown(&folders));
+    for model in &MODELS {
+        let sampling = model.guidance.map_or("no guidance".to_string(), |g| format!("guidance {g}"));
+        println!("{} ({}): {} steps, {sampling}", model.name, model.title, model.steps);
+        for (what, name) in model.files {
+            match find_in(&folders, name) {
+                Some(path) => println!("  {what:<13} {}", path.display()),
+                None => println!("  {what:<13} missing: {name}"),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn gpu(words: &Words) -> Result<()> {
+    words.only(&[])?;
+    let gpu = Gpu::open()?;
+    let c = &gpu.caps;
+    println!("{} (driver {}), {:.1} GB of its own", c.name, c.driver, c.vram as f64 / (1u64 << 30) as f64);
+    println!("matrix units: {}; bf16 on them: {}", if c.coop { "yes" } else { "no" }, if c.coop_bf16 { "yes" } else { "no" });
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let words = Words::read(&args)?;
+    match words.plain.first().map(String::as_str) {
+        Some("image") => image(&words),
+        Some("models") => models(&words),
+        Some("gpu") => gpu(&words),
+        _ => bail!("{USAGE}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_command_s_words_and_options() {
+        let args: Vec<String> = ["image", "a fox", "-o", "fox.png", "--steps", "20"].map(String::from).to_vec();
+        let words = Words::read(&args).unwrap();
+        assert_eq!((words.plain.len(), words.option(&["-o", "--out"]), words.number("--steps", 50u32).unwrap()), (2, Some("fox.png"), 20));
+        assert_eq!(words.number("--seed", 1u64).unwrap(), 1);
+        assert!(words.only(&["-o", "--steps"]).is_ok() && words.only(&["-o"]).is_err());
+        assert!(Words::read(&["image".to_string(), "--steps".to_string()]).is_err());
+        assert!(words.number::<u32>("-o", 1).is_err());
+    }
+
+    #[test]
+    fn several_pictures_are_numbered() {
+        assert_eq!(numbered("out/fox.png", 1), [PathBuf::from("out/fox.png")]);
+        assert_eq!(numbered("out/fox.png", 2), [Path::new("out").join("fox-1.png"), Path::new("out").join("fox-2.png")]);
+        assert_eq!(numbered("fox", 2)[1], PathBuf::from("fox-2"));
+        assert_eq!(numbered("a.b.png", 3)[2], PathBuf::from("a.b-3.png"));
+    }
+
+    #[test]
+    fn sizes_are_read_and_refused_by_reason() {
+        assert_eq!((size("1024x768").unwrap(), size("512X512").unwrap()), ((1024, 768), (512, 512)));
+        assert_eq!((size("1280x720").unwrap(), size("256x128").unwrap()), ((1280, 720), (256, 128)));
+        for wrong in ["1024", "1000x1000", "128x128", "0x16", "axb"] {
+            assert!(size(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_model_s_file_is_found_in_a_folder_inside() {
+        let root = std::env::temp_dir().join(format!("diffuse-cli-test-{}", std::process::id()));
+        let inside = root.join("vae").join("deeper");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::write(inside.join("flux2-vae.safetensors"), b"x").unwrap();
+        assert_eq!(find(&root, "flux2-vae.safetensors", 4), Some(inside.join("flux2-vae.safetensors")));
+        assert_eq!((find(&root, "flux2-vae.safetensors", 1), find(&root, "missing.safetensors", 4)), (None, None));
+        // No model is whole yet, and each says what it misses.
+        let (other, folders) = (root.join("vae"), [root.clone()]);
+        assert!(Model::chosen(None, &folders).is_err() && Model::chosen(Some("nothing"), &folders).is_err());
+        let missing = MODELS[1].found(&folders).unwrap_err();
+        assert!(
+            missing.contains("qwen_3_4b.safetensors") && missing.contains("flux-2-klein-base-4b.safetensors") && !missing.contains("vae"),
+            "{missing}"
+        );
+        // With the base model's files only, it is the one chosen; with the distilled one's too, that one.
+        for name in ["qwen_3_4b.safetensors", "flux-2-klein-base-4b.safetensors"] {
+            std::fs::write(root.join(name), b"x").unwrap();
+        }
+        assert_eq!(Model::chosen(None, &folders).unwrap().0.name, "klein-base");
+        assert!(Model::chosen(Some("klein"), &folders).is_err());
+        // A file is taken from the first folder that holds it; a folder without it is passed over.
+        assert_eq!(find_in(&[other.clone(), root.clone()], "qwen_3_4b.safetensors"), Some(root.join("qwen_3_4b.safetensors")));
+        assert_eq!(find_in(&[other.clone(), root.clone()], "flux2-vae.safetensors"), Some(inside.join("flux2-vae.safetensors")));
+        std::fs::write(root.join("flux-2-klein-4b.safetensors"), b"x").unwrap();
+        let (model, paths) = Model::chosen(None, &folders).unwrap();
+        assert_eq!((model.name, paths.len(), model.guidance), ("klein", 3, None));
+        assert_eq!(Model::chosen(Some("klein-base"), &folders).unwrap().0.steps, 50);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

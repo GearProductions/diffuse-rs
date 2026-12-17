@@ -8,7 +8,7 @@
 
 use anyhow::Result;
 use diffuse_spirv::Elem;
-use diffuse_spirv::rows::{Gated, Norm, QkRope, Side};
+use diffuse_spirv::rows::{Gated, Guided, Norm, QkRope, Side};
 use diffuse_vk::{Gpu, Step};
 
 /// A small generator of its own (xorshift), so that runs compare.
@@ -210,6 +210,55 @@ fn main() -> Result<()> {
         diff.line("queries and keys, norm and RoPE", ms, (t * 2 * w * 4) as f64);
         gpu.free_pipeline(pipeline);
         for b in [qs, ks, tb] {
+            gpu.free(b);
+        }
+    }
+    // A guided sampling's step on an image's latents (4096 tokens of 128 at 1024 x 1024). Timed first (the state
+    // moves at each run); then from the first state, once, for the check: the state in floats, and the next
+    // pass's input, which must be that state rounded.
+    {
+        let numbers = 4096 * 128u32;
+        let n = numbers as usize;
+        let predictions = bf16s(2 * n, 2.0, &mut rng);
+        let state: Vec<f32> = (0..n).map(|_| 3.0 * rng.unit()).collect();
+        let (by, guidance) = (-0.0625f32, 4.0f32);
+        let (p, s, next, step) = (gpu.buffer(4 * n as u64)?, gpu.buffer(4 * n as u64)?, gpu.buffer(2 * n as u64)?, gpu.buffer(256)?);
+        gpu.upload(&p, 0, &predictions)?;
+        gpu.upload(&s, 0, &floats(&state))?;
+        gpu.upload(&step, 0, &floats(&[by, guidance]))?;
+        let g = Guided { numbers, elem: Elem::Bf16, passes: 2 };
+        let pipeline = gpu.pipeline(&g.kernel())?;
+        let steps = [Step { pipeline: &pipeline, buffers: &[&p, &s, &next, &step], groups: g.groups(), offsets: &[] }];
+        let ms = time(&steps)?;
+        gpu.upload(&s, 0, &floats(&state))?;
+        gpu.run(&steps, 1)?;
+        let (moved, rounded) = (gpu.download(&s, 0, 4 * n as u64)?, gpu.download(&next, 0, 2 * n as u64)?);
+        let (mut diff, mut unrounded) = (Diff::default(), 0);
+        for (i, got) in moved.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).enumerate() {
+            let (without, with) = (bf16(&predictions, i), bf16(&predictions, n + i));
+            diff.add(got as f64, state[i] as f64 + by as f64 * (without + guidance as f64 * (with - without)));
+            unrounded += (bf16(&rounded, i) != half::bf16::from_f32(got).to_f64()) as usize;
+        }
+        diff.line("guided step", ms, (n * 14) as f64);
+        if unrounded > 0 {
+            println!("{unrounded} numbers of the next input are not the state rounded   WRONG");
+        }
+        gpu.free_pipeline(pipeline);
+        // The same step with one pass (a distilled model's): along the prediction alone.
+        let g = Guided { numbers, elem: Elem::Bf16, passes: 1 };
+        let pipeline = gpu.pipeline(&g.kernel())?;
+        let steps = [Step { pipeline: &pipeline, buffers: &[&p, &s, &next, &step], groups: g.groups(), offsets: &[] }];
+        let ms = time(&steps)?;
+        gpu.upload(&s, 0, &floats(&state))?;
+        gpu.run(&steps, 1)?;
+        let moved = gpu.download(&s, 0, 4 * n as u64)?;
+        let mut diff = Diff::default();
+        for (i, got) in moved.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).enumerate() {
+            diff.add(got as f64, state[i] as f64 + by as f64 * bf16(&predictions, i));
+        }
+        diff.line("plain step", ms, (n * 12) as f64);
+        gpu.free_pipeline(pipeline);
+        for b in [p, s, next, step] {
             gpu.free(b);
         }
     }

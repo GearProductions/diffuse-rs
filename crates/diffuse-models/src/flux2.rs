@@ -12,7 +12,7 @@
 use diffuse_spirv::attention::Attention;
 use diffuse_spirv::gemm::{Gemm, Plus, Tiling};
 use diffuse_spirv::plan::{Kind, Plan};
-use diffuse_spirv::rows::{Norm, QkRope, Side};
+use diffuse_spirv::rows::{Guided, Norm, QkRope, Side};
 use diffuse_spirv::{Elem, Kernel};
 
 /// A buffer a single-stream block reads or writes. Everything is bf16 but the turns.
@@ -55,7 +55,9 @@ pub struct Part {
 /// A single-stream block at a size.
 #[derive(Clone, Copy, Debug)]
 pub struct SingleBlock {
-    /// Text and image tokens together. A multiple of 128 for now: the attention has no mask yet.
+    /// Text and image tokens together: any number from 128 up. (A product's last block of rows, and an
+    /// attention's last block of queries, are moved back to end at the last token; keys past it are seen by no
+    /// query, and read: see `KEYS`.)
     pub tokens: u32,
     pub width: u32,
     pub heads: u32,
@@ -83,6 +85,15 @@ impl SingleBlock {
     /// The scores a bounded softmax may be given: `exp` of them, summed over the keys, must fit a float.
     pub const BOUNDED_UNDER: f32 = 70.0;
 
+    /// Keys an attention takes at a time. It reads whole blocks of them: the buffer of queries, keys and values
+    /// goes on to the end of the last token's block (`key_slack` rows more, read and never used).
+    pub const KEYS: u32 = 64;
+
+    /// Rows past `tokens` that an attention over them reads.
+    pub fn key_slack(tokens: u32) -> u32 {
+        tokens.next_multiple_of(Self::KEYS) - tokens
+    }
+
     /// A buffer's size in bytes.
     pub fn bytes(&self, slot: Slot) -> u64 {
         let (t, w, d) = (self.tokens as u64, self.width as u64, self.dim() as u64);
@@ -93,7 +104,7 @@ impl SingleBlock {
             Slot::Second => w * 4 * w * 2,
             Slot::QueryScale | Slot::KeyScale => d * 2,
             Slot::Turns => t * d * 4,
-            Slot::Qkv => t * 3 * w * 2,
+            Slot::Qkv => (t + Self::key_slack(self.tokens) as u64) * 3 * w * 2,
             Slot::Joined => t * 4 * w * 2,
         }
     }
@@ -110,7 +121,7 @@ impl SingleBlock {
     /// The block's kernels, in the order they run.
     pub fn parts(&self) -> Vec<Part> {
         let (tokens, width, heads, dim) = (self.tokens, self.width, self.heads, self.dim());
-        assert!(tokens.is_multiple_of(128), "the tokens are taken 128 at a time: the attention has no mask yet");
+        assert!(tokens >= 128, "a block of 128 tokens must fit");
         let (bf, qkv, joined) = (Elem::Bf16, 3 * width, 4 * width);
         // The tile that multiplies fastest, and the pair of half tiles that holds as many sums (`docs/BENCH.md`).
         let (tile, half_tiles) = (Tiling::workgroup(128, 128, 128, 64), Tiling::workgroup(128, 128, 64, 64));
@@ -132,13 +143,14 @@ impl SingleBlock {
             out_offset: 0,
             threads: 256,
             rows: 128,
-            keys: 64,
+            keys: Self::KEYS,
             narrow: 32,
             bounded: self.bounded,
             reload: false,
             kv_group: 1,
             causal: false,
             limit: false,
+            parts: 1,
         };
         // The MLP's halves are 3 x width outputs each, a pair 3 x width rows apart in the weights.
         let pairs = Gemm { w_at: qkv, pair: qkv, out_stride: joined, out_at: width, ..Gemm::new(tokens, qkv, width, bf, half_tiles) }.cached();
@@ -174,10 +186,18 @@ impl SingleBlock {
 /// attention over both), 20 single-stream blocks over text and image together, 3072 wide, 24 heads.
 #[derive(Clone, Copy, Debug)]
 pub struct Klein {
-    /// Text tokens and image tokens (a 1024 x 1024 image is 4096). Multiples of 128 for now.
+    /// Text tokens and image tokens (a 1024 x 1024 image is 4096): any numbers from 128 up.
     pub txt: u32,
     pub img: u32,
+    /// Passes run together on the same latents and timestep, each with its own prompt: 1, or 2 for a guided
+    /// step (the prompt and the empty prompt).
+    pub batch: u32,
     pub bounded: bool,
+    /// For a sampling of so many steps: the plan ends with the step itself, and holds every step's timestep
+    /// vector, so that a sampling is the plan run once a step with nothing read or written in between. With a
+    /// batch of 2 the step is guided (the empty prompt's pass, then the prompt's); with 1 it is plain, as a
+    /// model distilled to sample without guidance wants it. `None` for a bare pass.
+    pub sampling: Option<u32>,
 }
 
 impl Klein {
@@ -196,13 +216,16 @@ impl Klein {
     /// after its `silu` is row 0; the other rows are not read by anything that matters, and are best 0.
     pub const VEC_ROWS: u32 = 128;
 
-    /// The plan. Given before a run: `latents` (img x 128), `context` (txt x 7680), `vec` and `turns` (a token's
-    /// pairs of cos and sin, text tokens first); the result is `prediction` (img x 128). Weights are named as the
-    /// model's files name them. All bf16 but the turns.
+    /// The plan. Given before a run: `latents` (img x 128, read by every pass of the batch), `context` (for each
+    /// pass, txt x 7680), `vec` and `turns` (a token's pairs of cos and sin, text tokens first); the result is
+    /// `prediction` (for each pass, img x 128). Weights are named as the model's files name them. All bf16 but
+    /// the turns. In the buffers written on the way a pass's tokens follow each other, text first: the layers
+    /// run over all the passes' rows at once, the attentions a pass at a time.
     pub fn plan(&self) -> Plan {
         let (w, dim, heads, txt, img) = (Self::WIDTH, Self::DIM, Self::HEADS, self.txt, self.img);
-        let t = txt + img;
-        assert!(txt.is_multiple_of(128) && img.is_multiple_of(128), "the tokens are taken 128 at a time: the attention has no mask yet");
+        let (t, batch) = (txt + img, self.batch);
+        let all = batch * t;
+        assert!(batch >= 1 && txt >= 128 && img >= 128, "a block of 128 tokens must fit the text and the image");
         let bf = Elem::Bf16;
         let (tile, half_tiles) = (Tiling::workgroup(128, 128, 128, 64), Tiling::workgroup(128, 128, 64, 64));
         // The bytes of `rows` rows of `numbers` bf16: a buffer's size, or where a row starts in it.
@@ -211,17 +234,19 @@ impl Klein {
 
         let mut p = Plan::new();
         let latents = p.buffer("latents", rows_of(img, Self::LATENT), Kind::Input);
-        let context = p.buffer("context", rows_of(txt, Self::CONTEXT), Kind::Input);
-        let vec = p.buffer("vec", rows_of(Self::VEC_ROWS, w), Kind::Input);
+        let context = p.buffer("context", rows_of(batch * txt, Self::CONTEXT), Kind::Input);
+        let steps = self.sampling.unwrap_or(1);
+        let vec = p.buffer("vec", rows_of(steps * Self::VEC_ROWS, w), Kind::Input);
         let turns = p.buffer("turns", t as u64 * dim as u64 * 4, Kind::Input);
         // Written on the way: the tokens (two buffers, a block reading one and writing the other), the normed
         // tokens, queries, keys and values, and the second layer's input, which the two-stream blocks use as the
         // attention's result (a token's 3072) followed by the MLP's hidden numbers (a token's 9216).
-        let (a, b) = (p.buffer("tokens.a", rows_of(t, w), Kind::Scratch), p.buffer("tokens.b", rows_of(t, w), Kind::Scratch));
-        let normed = p.buffer("normed", rows_of(t, w), Kind::Scratch);
-        let qkv = p.buffer("qkv", rows_of(t, 3 * w), Kind::Scratch);
-        let joined = p.buffer("joined", rows_of(t, 4 * w), Kind::Scratch);
-        let prediction = p.buffer("prediction", rows_of(img, Self::LATENT), Kind::Output);
+        let (a, b) = (p.buffer("tokens.a", rows_of(all, w), Kind::Scratch), p.buffer("tokens.b", rows_of(all, w), Kind::Scratch));
+        let normed = p.buffer("normed", rows_of(all, w), Kind::Scratch);
+        // (An attention reads whole blocks of keys: past the last pass's tokens, to the end of their block.)
+        let qkv = p.buffer("qkv", rows_of(all + SingleBlock::key_slack(t), 3 * w), Kind::Scratch);
+        let joined = p.buffer("joined", rows_of(all, 4 * w), Kind::Scratch);
+        let prediction = p.buffer("prediction", rows_of(batch * img, Self::LATENT), Kind::Output);
         let weight = |p: &mut Plan, name: &str, outs: u32, ins: u32| p.buffer(name, rows_of(outs, ins), Kind::Weight);
 
         // The timestep's modulations, each a layer over the vector: shifts, scales and gates for every block.
@@ -241,12 +266,14 @@ impl Klein {
         let [mods_img, mods_txt, mods_single, mods_final] = mods;
 
         // Text and image into tokens: the text's rows first.
-        let g = Gemm::new(txt, w, Self::CONTEXT, bf, tile);
-        let weights = weight(&mut p, "txt_in.weight", w, Self::CONTEXT);
-        p.call("text in", g.kernel(), g.groups(), &[(context, 0), (weights, 0), (a, 0)], flops(&g));
-        let g = Gemm::new(img, w, Self::LATENT, bf, tile);
-        let weights = weight(&mut p, "img_in.weight", w, Self::LATENT);
-        p.call("image in", g.kernel(), g.groups(), &[(latents, 0), (weights, 0), (a, rows_of(txt, w))], flops(&g));
+        let (text_in, image_in) = (Gemm::new(txt, w, Self::CONTEXT, bf, tile), Gemm::new(img, w, Self::LATENT, bf, tile));
+        let (text_weights, image_weights) = (weight(&mut p, "txt_in.weight", w, Self::CONTEXT), weight(&mut p, "img_in.weight", w, Self::LATENT));
+        for s in 0..batch {
+            let binds = [(context, rows_of(s * txt, Self::CONTEXT)), (text_weights, 0), (a, rows_of(s * t, w))];
+            p.call(format!("text in, pass {s}"), text_in.kernel(), text_in.groups(), &binds, flops(&text_in));
+            let binds = [(latents, 0), (image_weights, 0), (a, rows_of(s * t + txt, w))];
+            p.call(format!("image in, pass {s}"), image_in.kernel(), image_in.groups(), &binds, flops(&image_in));
+        }
 
         // Two-stream blocks: the tokens are read from `a` and end in `a`, through `b`. A stream's rows of a
         // buffer are bound from where they start.
@@ -265,24 +292,25 @@ impl Klein {
             out_offset: 0,
             threads: 256,
             rows: 128,
-            keys: 64,
+            keys: SingleBlock::KEYS,
             narrow: 32,
             bounded: self.bounded,
             reload: false,
             kv_group: 1,
             causal: false,
             limit: false,
+            parts: 1,
         };
         for n in 0..Self::DOUBLE {
-            for (s, first, rows, mods) in streams {
-                let at = format!("double_blocks.{n}.{s}_attn");
+            for (s, (name, first, rows, mods)) in (0..batch).flat_map(|s| streams.map(|stream| (s, stream))) {
+                let (at, first) = (format!("double_blocks.{n}.{name}_attn"), s * t + first);
                 let norm = Norm { tokens: rows, width: w, elem: bf, mods: bf, shift_at: 0, scale_at: w, eps: 1e-6 };
                 let binds = [(a, rows_of(first, w)), (mods, 0), (normed, rows_of(first, w))];
-                p.call(format!("{n} {s}: norm, shift and scale"), norm.kernel(), norm.groups(), &binds, 0.0);
+                p.call(format!("{n} {name} {s}: norm, shift and scale"), norm.kernel(), norm.groups(), &binds, 0.0);
                 let g = Gemm::new(rows, 3 * w, w, bf, tile);
                 let weights = weight(&mut p, &format!("{at}.qkv.weight"), 3 * w, w);
                 let binds = [(normed, rows_of(first, w)), (weights, 0), (qkv, rows_of(first, 3 * w))];
-                p.call(format!("{n} {s}: queries, keys, values"), g.kernel(), g.groups(), &binds, flops(&g));
+                p.call(format!("{n} {name} {s}: queries, keys, values"), g.kernel(), g.groups(), &binds, flops(&g));
                 let qk = QkRope {
                     tokens: rows,
                     heads,
@@ -298,95 +326,165 @@ impl Klein {
                 };
                 let queries = p.buffer(&format!("{at}.norm.query_norm.scale"), dim as u64 * 2, Kind::Weight);
                 let keys = p.buffer(&format!("{at}.norm.key_norm.scale"), dim as u64 * 2, Kind::Weight);
-                let binds = [(qkv, rows_of(first, 3 * w)), (queries, 0), (keys, 0), (turns, first as u64 * dim as u64 * 4)];
-                p.call(format!("{n} {s}: queries and keys, norm and RoPE"), qk.kernel(), qk.groups(), &binds, 0.0);
+                // (A token's turns are its place's, whatever the pass.)
+                let binds = [(qkv, rows_of(first, 3 * w)), (queries, 0), (keys, 0), (turns, (first - s * t) as u64 * dim as u64 * 4)];
+                p.call(format!("{n} {name} {s}: queries and keys, norm and RoPE"), qk.kernel(), qk.groups(), &binds, 0.0);
             }
-            let binds = [(qkv, 0), (qkv, 0), (qkv, 0), (joined, 0)];
-            p.call(format!("{n}: attention"), attention.kernel(), attention.groups(), &binds, 4.0 * t as f64 * t as f64 * w as f64);
-            for (s, first, rows, mods) in streams {
+            for s in 0..batch {
+                let binds = [(qkv, rows_of(s * t, 3 * w)), (qkv, rows_of(s * t, 3 * w)), (qkv, rows_of(s * t, 3 * w)), (joined, rows_of(s * t, w))];
+                p.call(format!("{n}: attention, pass {s}"), attention.kernel(), attention.groups(), &binds, 4.0 * t as f64 * t as f64 * w as f64);
+            }
+            for (s, (name, first, rows, mods)) in (0..batch).flat_map(|s| streams.map(|stream| (s, stream))) {
+                let first = s * t + first;
                 // tokens + gate * proj(attention), into `b`.
                 let g = Gemm { plus: Some(Plus::Gated(2 * w)), ..Gemm::new(rows, w, w, bf, tile) };
-                let weights = weight(&mut p, &format!("double_blocks.{n}.{s}_attn.proj.weight"), w, w);
+                let weights = weight(&mut p, &format!("double_blocks.{n}.{name}_attn.proj.weight"), w, w);
                 let binds = [(joined, rows_of(first, w)), (weights, 0), (b, rows_of(first, w)), (a, rows_of(first, w)), (mods, 0)];
-                p.call(format!("{n} {s}: attention's layer, gate and sum"), g.kernel(), g.groups(), &binds, flops(&g));
+                p.call(format!("{n} {name} {s}: attention's layer, gate and sum"), g.kernel(), g.groups(), &binds, flops(&g));
                 // The MLP on that, normed with the second shift and scale; its result gated and summed, into `a`.
                 let norm = Norm { tokens: rows, width: w, elem: bf, mods: bf, shift_at: 3 * w, scale_at: 4 * w, eps: 1e-6 };
                 let binds = [(b, rows_of(first, w)), (mods, 0), (normed, rows_of(first, w))];
-                p.call(format!("{n} {s}: second norm, shift and scale"), norm.kernel(), norm.groups(), &binds, 0.0);
-                let hidden = rows_of(t, w) + rows_of(first, 3 * w);
+                p.call(format!("{n} {name} {s}: second norm, shift and scale"), norm.kernel(), norm.groups(), &binds, 0.0);
+                // (The MLP's hidden numbers follow all the passes' attention results in `joined`.)
+                let hidden = rows_of(all, w) + rows_of(first, 3 * w);
                 let g = Gemm { pair: 3 * w, ..Gemm::new(rows, 3 * w, w, bf, half_tiles) }.cached();
-                let weights = weight(&mut p, &format!("double_blocks.{n}.{s}_mlp.0.weight"), 6 * w, w);
+                let weights = weight(&mut p, &format!("double_blocks.{n}.{name}_mlp.0.weight"), 6 * w, w);
                 let binds = [(normed, rows_of(first, w)), (weights, 0), (joined, hidden)];
-                p.call(format!("{n} {s}: the MLP, gated"), g.kernel(), g.groups(), &binds, flops(&g));
+                p.call(format!("{n} {name} {s}: the MLP, gated"), g.kernel(), g.groups(), &binds, flops(&g));
                 let g = Gemm { plus: Some(Plus::Gated(5 * w)), ..Gemm::new(rows, w, 3 * w, bf, tile) };
-                let weights = weight(&mut p, &format!("double_blocks.{n}.{s}_mlp.2.weight"), w, 3 * w);
+                let weights = weight(&mut p, &format!("double_blocks.{n}.{name}_mlp.2.weight"), w, 3 * w);
                 let binds = [(joined, hidden), (weights, 0), (a, rows_of(first, w)), (b, rows_of(first, w)), (mods, 0)];
-                p.call(format!("{n} {s}: second layer, gate and sum"), g.kernel(), g.groups(), &binds, flops(&g));
+                p.call(format!("{n} {name} {s}: second layer, gate and sum"), g.kernel(), g.groups(), &binds, flops(&g));
             }
         }
 
         // Single-stream blocks over text and image together, each reading one of the two buffers of tokens and
         // writing the other.
-        let block = SingleBlock { tokens: t, width: w, heads, bounded: self.bounded };
-        let parts = block.parts();
+        let block = SingleBlock { tokens: all, width: w, heads, bounded: self.bounded };
+        let (parts, by_pass) = (block.parts(), SingleBlock { tokens: t, ..block }.parts());
         let (mut from, mut to) = (a, b);
         for n in 0..Self::SINGLE {
             let names = single_block_weights(n);
-            for part in &parts {
-                let mut binds = Vec::with_capacity(part.buffers.len());
-                for slot in &part.buffers {
-                    let id = match slot {
-                        Slot::Input => from,
-                        Slot::Output => to,
-                        Slot::Mods => mods_single,
-                        Slot::Turns => turns,
-                        Slot::Normed => normed,
-                        Slot::Qkv => qkv,
-                        Slot::Joined => joined,
-                        Slot::First | Slot::Second | Slot::QueryScale | Slot::KeyScale => {
-                            let name = &names.iter().find(|(s, _)| s == slot).expect("a block's weights are named").1;
-                            p.buffer(name, block.bytes(*slot), Kind::Weight)
-                        }
-                    };
-                    binds.push((id, 0));
+            for (i, part) in parts.iter().enumerate() {
+                // The queries' and keys' kernel and the attention work on one pass's tokens.
+                let alone = part.buffers.contains(&Slot::Turns) || part.name == "attention";
+                for s in 0..if alone { batch } else { 1 } {
+                    let part = if alone { &by_pass[i] } else { part };
+                    let mut binds = Vec::with_capacity(part.buffers.len());
+                    for slot in &part.buffers {
+                        let bind = match slot {
+                            Slot::Input => (from, 0),
+                            Slot::Output => (to, 0),
+                            Slot::Mods => (mods_single, 0),
+                            Slot::Turns => (turns, 0),
+                            Slot::Normed => (normed, 0),
+                            Slot::Qkv => (qkv, if alone { rows_of(s * t, 3 * w) } else { 0 }),
+                            Slot::Joined => (joined, if alone { rows_of(s * t, 4 * w) } else { 0 }),
+                            Slot::First | Slot::Second | Slot::QueryScale | Slot::KeyScale => {
+                                let name = &names.iter().find(|(s, _)| s == slot).expect("a block's weights are named").1;
+                                (p.buffer(name, block.bytes(*slot), Kind::Weight), 0)
+                            }
+                        };
+                        binds.push(bind);
+                    }
+                    p.call(format!("{n}: {}", part.name), part.kernel.clone(), part.groups, &binds, part.flops);
                 }
-                p.call(format!("{n}: {}", part.name), part.kernel.clone(), part.groups, &binds, part.flops);
             }
             (from, to) = (to, from);
         }
 
         // The image's tokens, normed with the last shift and scale, to a latent's numbers.
         let norm = Norm { tokens: img, width: w, elem: bf, mods: bf, shift_at: 0, scale_at: w, eps: 1e-6 };
-        let binds = [(from, rows_of(txt, w)), (mods_final, 0), (normed, rows_of(txt, w))];
-        p.call("last norm, shift and scale", norm.kernel(), norm.groups(), &binds, 0.0);
         let g = Gemm::new(img, Self::LATENT, w, bf, tile);
         let weights = weight(&mut p, "final_layer.linear.weight", Self::LATENT, w);
-        p.call("last layer", g.kernel(), g.groups(), &[(normed, rows_of(txt, w)), (weights, 0), (prediction, 0)], flops(&g));
+        for s in 0..batch {
+            let rows = rows_of(s * t + txt, w);
+            p.call(
+                format!("last norm, shift and scale, pass {s}"),
+                norm.kernel(),
+                norm.groups(),
+                &[(from, rows), (mods_final, 0), (normed, rows)],
+                0.0,
+            );
+            let binds = [(normed, rows), (weights, 0), (prediction, rows_of(s * img, Self::LATENT))];
+            p.call(format!("last layer, pass {s}"), g.kernel(), g.groups(), &binds, flops(&g));
+        }
+
+        // A sampling's step: the latents kept in floats (`state`: given as the noise, read back as the result)
+        // move along the prediction (the guided one of two passes, or one pass's own) and are written as the
+        // next pass's input. `steps` holds, for each step, `STEP_ROW` bytes that start with two floats: the step
+        // in time and the guidance.
+        if self.sampling.is_some() {
+            assert!(batch <= 2, "a step has one pass, or two for guidance: the empty prompt's, then the prompt's");
+            let state = p.buffer("state", img as u64 * Self::LATENT as u64 * 4, Kind::Input);
+            let rows = p.buffer("steps", steps as u64 * Self::STEP_ROW, Kind::Input);
+            let step = Guided { numbers: img * Self::LATENT, elem: bf, passes: batch };
+            let name = if batch == 2 { "guided step" } else { "step" };
+            p.call(name, step.kernel(), step.groups(), &[(prediction, 0), (state, 0), (latents, 0), (rows, 0)], 0.0);
+        }
         p
     }
 
-    /// The plan's `vec` buffer for a timestep (1 at pure noise, 0 at the image), from the two layers of the
-    /// model's `time_in` as their bf16 bytes: the timestep's sines and cosines, a layer, `silu`, a layer, and the
-    /// `silu` every modulation starts with, rounded to bf16 where the reference implementation rounds.
-    pub fn vec(timestep: f32, in_layer: &[u8], out_layer: &[u8]) -> Vec<u8> {
-        const SINES: usize = 256;
-        let w = Self::WIDTH as usize;
-        assert!(in_layer.len() == w * SINES * 2 && out_layer.len() == w * w * 2, "time_in's layers are 3072 x 256 and 3072 x 3072 in bf16");
-        let round = |x: f32| from_bf16(to_bf16(x));
-        let weights = |bytes: &[u8]| -> Vec<f32> { bytes.as_chunks::<2>().0.iter().map(|b| from_bf16(u16::from_le_bytes(*b))).collect() };
-        let layer = |x: &[f32], weights: &[f32]| -> Vec<f32> {
-            weights.chunks_exact(x.len()).map(|row| round(row.iter().zip(x).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>() as f32)).collect()
-        };
-        let silu = |x: Vec<f32>| -> Vec<f32> { x.into_iter().map(|v| round(v / (1.0 + (-v).exp()))).collect() };
-        let t = round(1000.0 * round(timestep));
-        let angles: Vec<f32> = (0..SINES / 2).map(|i| t * (-(10000f32.ln()) * i as f32 / (SINES / 2) as f32).exp()).collect();
-        let sines: Vec<f32> = angles.iter().map(|a| round(a.cos())).chain(angles.iter().map(|a| round(a.sin()))).collect();
-        let vec = silu(layer(&silu(layer(&sines, &weights(in_layer))), &weights(out_layer)));
-        let mut bytes = vec![0u8; Self::VEC_ROWS as usize * w * 2];
-        for (to, v) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(&vec) {
-            *to = to_bf16(*v).to_le_bytes();
+    /// Bytes of a step's row in the plan's `steps` buffer, and of a step's timestep vector in `vec`: what a
+    /// step's run shifts those two buffers' bindings by (`Gpu::run_plan_shifted`).
+    pub const STEP_ROW: u64 = 256;
+    pub const VEC_STEP: u64 = Self::VEC_ROWS as u64 * Self::WIDTH as u64 * 2;
+
+    /// The plan's `steps` buffer for a schedule and a guidance.
+    pub fn steps(schedule: &[f64], guidance: f32) -> Vec<u8> {
+        let mut rows = Vec::with_capacity(schedule.len() * Self::STEP_ROW as usize);
+        for pair in schedule.windows(2) {
+            rows.extend(((pair[1] - pair[0]) as f32).to_le_bytes());
+            rows.extend(guidance.to_le_bytes());
+            rows.resize(rows.len().next_multiple_of(Self::STEP_ROW as usize), 0);
         }
-        bytes
+        rows
+    }
+
+    /// The timesteps of a sampling in `steps` steps, from 1 (noise) to 0 (the image): evenly spaced, then moved
+    /// towards the noise by the image's size, as the model was trained to be sampled.
+    pub fn schedule(steps: u32, image_tokens: u32) -> Vec<f64> {
+        let (a1, b1, a2, b2) = (8.73809524e-05, 1.89833333, 0.00016927, 0.45666666);
+        let n = image_tokens as f64;
+        let mu = if image_tokens > 4300 {
+            a2 * n + b2
+        } else {
+            let (m_200, m_10) = (a2 * n + b2, a1 * n + b1);
+            let a = (m_200 - m_10) / 190.0;
+            a * steps as f64 + m_200 - 200.0 * a
+        };
+        (0..=steps)
+            .map(|i| {
+                let t = 1.0 - i as f64 / steps as f64;
+                if t <= 0.0 { 0.0 } else { mu.exp() / (mu.exp() + (1.0 / t - 1.0)) }
+            })
+            .collect()
+    }
+
+    /// The tokens' places for a prompt of `txt` tokens and an image of `rows` x `cols` latent tokens, text
+    /// first: (time, row, column, position in the text).
+    pub fn places(txt: u32, rows: u32, cols: u32) -> Vec<[f32; 4]> {
+        let text = (0..txt).map(|l| [0.0, 0.0, 0.0, l as f32]);
+        text.chain((0..rows).flat_map(|r| (0..cols).map(move |c| [0.0, r as f32, c as f32, 0.0]))).collect()
+    }
+
+    /// One step of a guided sampling, on the CPU: `latents += (to - from) * (without + guidance * (with - without))`,
+    /// the two predictions as the plan's `prediction` holds them for a batch of 2 (the empty prompt's pass, then
+    /// the prompt's), in bf16. A plan made for a `sampling` ends with a kernel that does this on the card; this is
+    /// for a pass run alone.
+    pub fn step(latents: &mut [f32], prediction: &[u8], guidance: f32, from: f64, to: f64) {
+        let (without, with) = prediction.split_at(prediction.len() / 2);
+        let by = (to - from) as f32;
+        for ((x, u), c) in latents.iter_mut().zip(without.as_chunks::<2>().0).zip(with.as_chunks::<2>().0) {
+            let (u, c) = (from_bf16(u16::from_le_bytes(*u)), from_bf16(u16::from_le_bytes(*c)));
+            *x += by * (u + guidance * (c - u));
+        }
+    }
+
+    /// The plan's `vec` buffer for a timestep, from the two layers of the model's `time_in` as their bf16 bytes.
+    /// A sampling keeps a `TimeIn` instead, which reads the layers once.
+    pub fn vec(timestep: f32, in_layer: &[u8], out_layer: &[u8]) -> Vec<u8> {
+        TimeIn::new(in_layer, out_layer).vec(timestep)
     }
 
     /// The names of the learnt scales of each attention's queries and of its keys, an attention at a time: with
@@ -418,6 +516,58 @@ impl Klein {
             }
         }
         turns
+    }
+}
+
+/// The model's `time_in`: the two layers that make a timestep the vector every modulation is computed from.
+pub struct TimeIn {
+    in_layer: Vec<f32>,
+    out_layer: Vec<f32>,
+}
+
+impl TimeIn {
+    const SINES: usize = 256;
+
+    /// From `time_in.in_layer.weight` (3072 x 256) and `time_in.out_layer.weight` (3072 x 3072) as their bf16 bytes.
+    pub fn new(in_layer: &[u8], out_layer: &[u8]) -> TimeIn {
+        let w = Klein::WIDTH as usize;
+        assert!(in_layer.len() == w * Self::SINES * 2 && out_layer.len() == w * w * 2, "time_in's layers are 3072 x 256 and 3072 x 3072 in bf16");
+        let numbers = |bytes: &[u8]| -> Vec<f32> { bytes.as_chunks::<2>().0.iter().map(|b| from_bf16(u16::from_le_bytes(*b))).collect() };
+        TimeIn { in_layer: numbers(in_layer), out_layer: numbers(out_layer) }
+    }
+
+    /// The plan's `vec` buffer for a timestep (1 at pure noise, 0 at the image): the timestep's sines and
+    /// cosines, a layer, `silu`, a layer, and the `silu` every modulation starts with, rounded to bf16 where the
+    /// reference implementation rounds. The vector is the buffer's first row; the others are 0.
+    pub fn vec(&self, timestep: f32) -> Vec<u8> {
+        let w = Klein::WIDTH as usize;
+        let round = |x: f32| from_bf16(to_bf16(x));
+        // A row times the input, summed in eight parts so that the sums run side by side.
+        let layer = |x: &[f32], weights: &[f32]| -> Vec<f32> {
+            weights
+                .chunks_exact(x.len())
+                .map(|row| {
+                    let mut sums = [0f32; 8];
+                    for (a, b) in row.as_chunks::<8>().0.iter().zip(x.as_chunks::<8>().0) {
+                        for i in 0..8 {
+                            sums[i] += a[i] * b[i];
+                        }
+                    }
+                    round(sums.iter().sum())
+                })
+                .collect()
+        };
+        let silu = |x: Vec<f32>| -> Vec<f32> { x.into_iter().map(|v| round(v / (1.0 + (-v).exp()))).collect() };
+        let t = round(1000.0 * round(timestep));
+        let half = Self::SINES / 2;
+        let angles: Vec<f32> = (0..half).map(|i| t * (-(10000f32.ln()) * i as f32 / half as f32).exp()).collect();
+        let sines: Vec<f32> = angles.iter().map(|a| round(a.cos())).chain(angles.iter().map(|a| round(a.sin()))).collect();
+        let vec = silu(layer(&silu(layer(&sines, &self.in_layer)), &self.out_layer));
+        let mut bytes = vec![0u8; Klein::VEC_ROWS as usize * w * 2];
+        for (to, v) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(&vec) {
+            *to = to_bf16(*v).to_le_bytes();
+        }
+        bytes
     }
 }
 
@@ -466,7 +616,7 @@ mod tests {
 
     #[test]
     fn klein_s_transformer_is_laid_out_whole() {
-        let plan = Klein { txt: 512, img: 4096, bounded: true }.plan();
+        let plan = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: None }.plan();
         // The 149 tensors of the model's file but the two of the timestep's embedding, which the CPU computes.
         let weights = plan.buffers.iter().filter(|b| b.kind == Kind::Weight).count();
         assert_eq!(weights, 147);
@@ -490,6 +640,41 @@ mod tests {
         // The timestep's vector fills the first of its buffer's rows: with the layers at 0, `silu(0)`.
         let vec = Klein::vec(0.5, &vec![0u8; 3072 * 256 * 2], &vec![0u8; 3072 * 3072 * 2]);
         assert!(vec.len() == 128 * 3072 * 2 && vec.iter().all(|b| *b == 0));
+        // A guided step's pair of passes: the same weights, twice the rows written, 5 two-stream blocks of 30
+        // runs, 20 single-stream blocks of 8.
+        let pair = Klein { txt: 512, img: 4096, batch: 2, bounded: true, sampling: None }.plan();
+        assert_eq!(pair.bytes(Kind::Weight), plan.bytes(Kind::Weight));
+        assert_eq!(pair.calls.len(), 4 + 4 + 5 * 30 + 20 * 8 + 4);
+        assert_eq!(pair.bytes(Kind::Scratch), 2 * 4608 * 3072 * 2 * 10 + 128 * 3072 * 2 * 17);
+        // A sampling's plan: one more run a step, a timestep vector and a row of two floats for every step.
+        let sampling = Klein { txt: 512, img: 4096, batch: 2, bounded: true, sampling: Some(50) }.plan();
+        assert_eq!(sampling.calls.len(), pair.calls.len() + 1);
+        let bytes = |name: &str| sampling.buffers[sampling.find(name).unwrap()].bytes;
+        assert_eq!((bytes("vec"), bytes("steps"), bytes("state")), (50 * Klein::VEC_STEP, 50 * 256, 4096 * 128 * 4));
+        // A picture whose tokens are no multiple of a block (1280 x 720 is 80 x 45): the same runs, and the keys'
+        // buffer goes on to the end of the last block of 64 keys (4112 tokens: 48 rows more).
+        let odd = Klein { txt: 512, img: 3600, batch: 2, bounded: true, sampling: Some(4) }.plan();
+        assert_eq!(odd.calls.len(), sampling.calls.len());
+        assert_eq!(odd.buffers[odd.find("qkv").unwrap()].bytes, (2 * 4112 + 48) * 9216 * 2);
+        assert_eq!((SingleBlock::key_slack(4608), SingleBlock::key_slack(4112), SingleBlock::key_slack(129)), (0, 48, 63));
+        // A distilled model's: one pass and a plain step, four times.
+        let distilled = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: Some(4) }.plan();
+        assert_eq!((distilled.calls.len(), distilled.bytes(Kind::Scratch)), (plan.calls.len() + 1, plan.bytes(Kind::Scratch)));
+        assert_eq!(distilled.calls.last().unwrap().label, "step");
+        let rows = Klein::steps(&[1.0, 0.75, 0.0], 4.0);
+        assert_eq!(
+            (rows.len(), &rows[..8], &rows[256..260]),
+            (512, &[(-0.25f32).to_le_bytes(), 4f32.to_le_bytes()].concat()[..], &(-0.75f32).to_le_bytes()[..])
+        );
+        // The schedule runs from noise to image; the places are the text's then the image's.
+        let schedule = Klein::schedule(50, 4096);
+        assert_eq!((schedule.len(), schedule[0], schedule[50]), (51, 1.0, 0.0));
+        assert!(schedule.windows(2).all(|w| w[1] < w[0]));
+        let places = Klein::places(2, 2, 3);
+        assert_eq!((places.len(), places[1], places[2], places[7]), (8, [0.0, 0.0, 0.0, 1.0], [0.0; 4], [0.0, 1.0, 2.0, 0.0]));
+        let mut latents = [1.0f32];
+        Klein::step(&mut latents, &[to_bf16(2.0).to_le_bytes(), to_bf16(3.0).to_le_bytes()].concat(), 4.0, 1.0, 0.5);
+        assert_eq!(latents[0], 1.0 - 0.5 * (2.0 + 4.0 * 1.0));
         // A token's turns: a place of 0 along an axis leaves that axis's pairs unturned.
         let turns = Klein::turns(&[[0.0, 2.0, 3.0, 0.0]]);
         assert_eq!(turns.len(), 128);

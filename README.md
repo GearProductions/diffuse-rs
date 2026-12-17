@@ -5,9 +5,10 @@ display driver. The engine writes its own GPU kernels (as SPIR-V, from Rust) and
 through Vulkan. The aim is the fastest inference there is for current image, video and music models on a
 workstation GPU, as a library and a command the Gear apps can ship.
 
-It is at its beginning: the transformer of a first model (FLUX.2 Klein 4B) runs whole on the model's weights,
-faster than PyTorch and in less memory, and so does its text encoder; its VAE and sampler are still to write, so
-no image yet.
+It is at its beginning: a first model (FLUX.2 Klein 4B, as published and as distilled to 4 steps) runs whole
+on the model's weights, from a prompt to a picture: text encoder, sampling and decoder, each faster than
+PyTorch and in less memory. Two things are open and said below: the driver sets 6 GB of the card aside for the
+process beyond what the engine asks for, and two long samplings ended with the driver resetting the card.
 
 ## Status
 
@@ -20,8 +21,9 @@ no image yet.
 | The kernels between the products (norm with shift and scale, QK norm and RoPE, gated activation, sum) | written; a whole block runs and matches the CPU |
 | Models as plans (`diffuse-models`): buffers, kernels kept once, runs in order | FLUX.2 Klein 4B's transformer: one pass matches the published model's code under PyTorch |
 | Text encoder (Qwen3-4B, the 27 layers Klein reads) | a prompt's states match `transformers` under PyTorch |
-| VAE kernels (convolutions, group norm), sampler | not started |
-| A first model end to end (FLUX.2 Klein 4B) | the text encoder and the transformer |
+| Sampler (schedule, guidance, the step on the card) | FLUX.2 Klein's 50 guided steps and the distilled model's 4, checked against the published sampling loop |
+| Decoder (convolutions on the tensor cores, group norm, attention) | FLUX.2's, checked against the published autoencoder under PyTorch |
+| A first model end to end (FLUX.2 Klein 4B) | `diffuse image`: a prompt to a PNG, sides any multiples of 16 |
 
 ## Measured
 
@@ -42,6 +44,29 @@ Its text encoder (Qwen3-4B on a prompt padded to 512 tokens), against `transform
 |---|---:|---:|---:|
 | PyTorch 2.10, bf16 (all 36 layers, as the pipeline runs it) | 87 to 91 | 0.316 | 7726 MB |
 | diffuse-rs, bf16 (the 27 layers the states need) | 19.4 | 0.225 | 5197 MB |
+
+A whole sampling of a 1024 x 1024 image, from the same noise. The memory is what Windows counts of the card
+for the process while it samples:
+
+| | the base model, 50 steps at guidance 4 | the distilled model, 4 steps | final latents against the sampling in f32 (base; distilled) | the card's memory held |
+|---|---:|---:|---:|---:|
+| PyTorch 2.10, bf16 | 22.5 to 23.1 s | 1.22 to 1.31 s | 0.378; 0.356 | 18.5 GB (it keeps both models) |
+| diffuse-rs, bf16 | 16.8 to 19.0 s | 0.69 to 0.70 s | 0.333; 0.278 | 14.0 GB: 8.0 GB of the engine's and 6.0 GB the driver adds |
+
+The decoder, latents to a 1024 x 1024 picture:
+
+| | ms | error against the decoding in f32 | memory a decoding writes |
+|---|---:|---:|---:|
+| PyTorch 2.10, bf16 | 144.5 to 145.1 | 0.00264 | 2185 MB at its peak |
+| diffuse-rs, bf16 | 66.4 to 69.9 | 0.00153 | 1400 MB |
+
+`diffuse image` with the distilled model writes a first 1024 x 1024 picture 7.9 s after the command starts
+(models read from the disk included) and three in 10.4 s (`--count 3`).
+
+**Open.** The driver's 6.0 GB appears a few seconds into any sustained work, whatever the model, and stays
+until the program ends; what it is for is not known. And two of seven 50-step samplings of the base model on
+17 December ended with the driver resetting the card's engine (the command stops with an error, the machine
+carries on); no shorter run has. `docs/BENCH.md` has what was measured about both.
 
 The model is ready 2.3 s after the command starts (7.4 GB of weights on the card in 2 s, kernels compiled in
 0.01 s once the driver has seen them); PyTorch takes 10 to 15 s for the weights alone.
@@ -79,6 +104,24 @@ product itself is still behind PyTorch's once the card has settled (3.5 ms again
 layer, 1.7 against 1.35 for the second) and is the next thing to win. The 8-bit products are what PyTorch does
 not do on this path. `docs/BENCH.md` has every number and how it was taken.
 
+## A picture from a prompt
+
+```
+diffuse image "A red fox asleep on a mossy stone wall at dawn" -o fox.png --models <folder>
+diffuse models --models <folder>     # which of the model's files are in the folder
+diffuse gpu                          # the card the engine would run on
+```
+
+One binary, `diffuse`, built by `cargo build --release`: no Python, no PyTorch, no CUDA toolkit, the GPU's
+driver only. `--models` (or the `DIFFUSE_MODELS` variable) names a folder, or several, that hold FLUX.2 Klein 4B's three
+files under their published names, in them or in folders inside them; a ComfyUI `models` folder is laid out
+right. Two models are known: `klein`, distilled by its makers to sample in 4 steps without guidance
+(`flux-2-klein-4b.safetensors`), and `klein-base`, 50 guided steps (`flux-2-klein-base-4b.safetensors`); the
+first whose files are there is run, or the one `--model` names. `--size 1024x768`, `--steps`, `--guidance`
+(the base model's), `--seed` and `--count` (several seeds' pictures for one load of the models) are the
+options. The same steps are a library (`diffuse_models::klein`: `TextEncoder`, `Transformer`, `Decoder`, each
+loaded once, run as often as wanted and freed when dropped).
+
 ## Build and run
 
 ```
@@ -90,6 +133,9 @@ cargo run --release -p diffuse-models --example block_bench   # the same: a whol
 cargo run --release -p diffuse-models --example klein_block -- <weights> <reference>   # a real block of FLUX.2 Klein
 cargo run --release -p diffuse-models --example klein_pass -- <weights> <reference>    # its whole transformer
 cargo run --release -p diffuse-models --example qwen3_states -- <weights> <reference>  # its text encoder
+cargo run --release -p diffuse-models --example klein_sample -- <qwen weights> <klein weights> <reference>  # a whole sampling
+cargo run --release -p diffuse-models --example image_check   # the decoder's kernels against the CPU
+cargo run --release -p diffuse-models --example klein_decode -- <vae weights> <reference>   # the decoder
 ```
 
 Windows first. Vulkan 1.3; the fast path needs a GPU whose driver offers cooperative matrices (NVIDIA RTX 20

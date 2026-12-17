@@ -45,8 +45,11 @@ through Vulkan, with kernels it writes itself as SPIR-V. Read `docs/ARCHITECTURE
 - `crates/diffuse-weights`: safetensors files, read without a copy or at the disk's speed.
 - `crates/diffuse-models`: the models, each laid out as kernels and the buffers they read and write
   (`flux2`: FLUX.2's single-stream block and Klein 4B's whole transformer as a `Plan`; `qwen3`: its text
-  encoder; `load`: a plan's weights from a file); `block_bench`, `klein_block`, `klein_pass` and `qwen3_states`
-  time and check them.
+  encoder; `flux2_vae`: its decoder; `load`: a plan's weights from a file; `klein`: the three run one after the
+  other, a prompt to a picture); `block_bench`, `klein_block`, `klein_pass`, `qwen3_states`, `klein_sample` (a
+  whole guided sampling), `image_check` (the decoder's kernels) and `klein_decode` time and check them, and
+  `klein_image` writes a picture.
+- `crates/diffuse-cli`: `diffuse`, the command (`diffuse image "a prompt" -o picture.png --models <folder>`).
 - `scripts/reference/`: the PyTorch scripts that make what the engine is compared with (a reference block's
   timings, a real block's result). Not part of the engine: nothing in it runs when the engine does.
 - `crates/diffuse-text`: prompts to token ids.

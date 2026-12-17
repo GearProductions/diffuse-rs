@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/diffuse-models", "crates/diffuse-spirv", "crates/diffuse-text", "crates/diffuse-vk", "crates/diffuse-weights"]
+members = ["crates/diffuse-cli", "crates/diffuse-models", "crates/diffuse-spirv", "crates/diffuse-text", "crates/diffuse-vk", "crates/diffuse-weights"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +11,7 @@ repository = "https://github.com/GearProductions/diffuse-rs"
 rust-version = "1.99"
 
 [workspace.dependencies]
+diffuse-models = { path = "crates/diffuse-models" }
 diffuse-spirv = { path = "crates/diffuse-spirv" }
 diffuse-text = { path = "crates/diffuse-text" }
 diffuse-vk = { path = "crates/diffuse-vk" }
@@ -22,6 +23,8 @@ ash = { version = "0.38", default-features = false, features = ["loaded", "std"]
 bytemuck = { version = "1.25", features = ["derive"] }
 half = { version = "2.7", features = ["bytemuck"] }
 memmap2 = "0.9"
+# The pictures the examples write.
+png = "0.18"
 # SPIR-V written from Rust: the kernels need instructions no shading language front end in Rust emits yet
 # (bfloat16 and 8-bit float matrices on the tensor cores).
 rspirv = "0.13"

@@ -57,11 +57,32 @@ descriptions; nothing is built for it.
 
 | Crate | What it is |
 |---|---|
-| `diffuse-spirv` | The kernels. `Kb` builds one compute kernel (buffers, counted loops, cooperative matrices, helper functions); `gemm` is the product, `attention` the attention, `rows` what lies between them (norms, RoPE, the gated activation, sums). No GPU needed to build or test a kernel's module. |
+| `diffuse-spirv` | The kernels. `Kb` builds one compute kernel (buffers, counted loops, cooperative matrices, helper functions); `gemm` is the product (and the convolution), `attention` the attention, `rows` what lies between them (norms, RoPE, the gated activation, sums), `image` what a convolutional decoder needs between its convolutions. No GPU needed to build or test a kernel's module. |
 | `diffuse-vk` | The device: capabilities, buffers in the card's memory, pipelines from kernels, runs of recorded steps. |
 | `diffuse-weights` | safetensors files: every tensor's place known from the header, bytes through a memory map or read by several threads at the disk's speed. |
 | `diffuse-text` | Tokenizers (Qwen3's byte-level BPE first) and the prompt forms the models expect. |
-| `diffuse-models` | A model as its kernels in order and the buffers each binds. `flux2::SingleBlock` is FLUX.2's single-stream block: six kernels, four buffers written. |
+| `diffuse-models` | A model as its kernels in order and the buffers each binds. `flux2::SingleBlock` is FLUX.2's single-stream block: six kernels, four buffers written. `klein` runs a whole model: text encoder, sampling, decoder. |
+| `diffuse-cli` | `diffuse`, the command: a picture from a prompt, the models' files found by name in a folder. |
+
+## Images and convolutions
+
+A decoder's convolutions run on the matrix units as products, like a transformer's layers. What makes that
+possible is how an image is laid out (`diffuse-spirv/src/image.rs`): pixels row after row, each pixel its
+channels, inside a border of zeros one pixel wide. A pixel is then a row of a product, and the nine pixels of a
+3 x 3 window are nine rows at fixed distances from it, whatever the pixel: the kernel walks its inner numbers
+nine times, each time reading the image a fixed number of pixels further and the weights a window's pixel
+further, with no test at the edges and nothing gathered into patches first. The weights are reordered once at
+load, the window's pixel first (`flux2_vae::window_first`). The product computes the border's pixels too and
+writes them as zeros (a test in the function that ends the product, where the bias and the block's sum are
+added as well), so the next convolution finds its zeros. Every kernel that writes an image writes its border:
+no buffer is trusted to hold zeros.
+
+Between the convolutions: a group norm is three kernels (sums by workgroup, which the border's zeros do not
+disturb; a scale and a shift for each channel, the norm's weights folded in; the norm with its `swish`); an
+image is doubled by a kernel that repeats pixels; the attention in the decoder's middle is the transformer's
+attention kernel over the picture's pixels without their border, its one head of 512 numbers computed in four
+parts so that every matrix keeps the sides the card was measured with. A whole decoder lives in three image
+buffers, each as large as its largest use.
 
 ### Next
 
@@ -85,7 +106,14 @@ descriptions; nothing is built for it.
   at a time today); for the VAE, convolutions as products over gathered patches, group norm, upsampling.
 - `diffuse-models`: FLUX.2 Klein 4B's transformer (`flux2::Klein`) and its text encoder (`qwen3::Qwen3`) are
   laid out and checked against the reference implementations; `load::weights` fills a plan from a model's
-  file. Its VAE and sampler follow, each checked the same way on the same input.
+  file. Its VAE follows, checked the same way on the same input.
+- A sampling is a plan run once a step. `Klein { batch: 2, sampling: Some(steps) }` lays out a guided step:
+  the two passes together (row-wise kernels over both passes' rows, attentions a pass at a time, each bound to
+  its pass's rows by offset), then `rows::Guided`, which moves the latents (kept in f32 on the card) along the
+  guided prediction and writes the next input. What changes from step to step (the timestep's vector, the step
+  in time) is a row a step in two buffers filled before the first step; `Gpu::run_plan_shifted` binds a step's
+  rows. Nothing crosses to the CPU between steps. Still to do: the steps of a sampling as one submission, or a
+  few; other samplers' updates.
 - `diffuse-cli`: `diffuse` the command; then the library's public face, and a Gear add-on helper around it.
 - Loading: what does not fit the card said before anything is loaded; a file read for the first time read past
   the system's cache when the disk is faster that way.

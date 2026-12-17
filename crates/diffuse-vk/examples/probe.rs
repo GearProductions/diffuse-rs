@@ -13,6 +13,10 @@ fn main() -> anyhow::Result<()> {
     );
     println!("subgroup {} threads; halves {}; 16-bit buffers {}; 8-bit buffers {}", c.subgroup, c.f16, c.storage16, c.storage8);
     println!("one binding covers up to {:.2} GB", c.max_binding as f64 / (1u64 << 30) as f64);
+    match gpu.on_card() {
+        Some(bytes) => println!("this process holds {} MB of the card's memory with the device open and nothing loaded", bytes >> 20),
+        None => println!("the driver does not say what a process holds of the card's memory"),
+    }
     println!("matrix units: {}; bf16 {}; 8-bit floats {}", c.coop, c.coop_bf16, c.coop_f8);
     for k in &c.coop_kinds {
         println!(

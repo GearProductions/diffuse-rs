@@ -1,0 +1,23 @@
+[package]
+name = "diffuse-cli"
+description = "diffuse, the command: a picture from a prompt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "diffuse"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+diffuse-models.workspace = true
+diffuse-vk.workspace = true
+diffuse-weights.workspace = true
+png.workspace = true
+
+[lints]
+workspace = true

@@ -43,6 +43,10 @@ impl Kb {
     pub fn ugt(&mut self, a: Word, b: Word) -> Word {
         self.b.u_greater_than(self.t_bool, None, a, b).unwrap()
     }
+    /// Both truths.
+    pub fn and(&mut self, a: Word, b: Word) -> Word {
+        self.b.logical_and(self.t_bool, None, a, b).unwrap()
+    }
     /// One truth or the other.
     pub fn or(&mut self, a: Word, b: Word) -> Word {
         self.b.logical_or(self.t_bool, None, a, b).unwrap()

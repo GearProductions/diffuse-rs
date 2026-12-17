@@ -60,7 +60,8 @@
   both, and `card_memory` follows them through a load, a rest and a sampling. The driver holds 6.0 GB more
   than the engine asks for once work is sustained: the figures in the README say so.
 - Sampling: each step's time is kept (`Sampled::steps`), and `klein_sample` and `card_memory` name the steps
-  that took half as long again as the others; `probe` says which queue the work goes to.
+  that took half as long again as the others; `probe` says which queue the work goes to. With
+  `DIFFUSE_SUBMIT=1` every dispatch is timed alone and `card_memory` names the ones that stalled.
 
 ### Performance
 

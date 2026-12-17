@@ -1,0 +1,21 @@
+[package]
+name = "diffuse-models"
+description = "The models diffuse-rs runs, each laid out as kernels and the buffers they read and write"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+diffuse-spirv.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+diffuse-vk.workspace = true
+diffuse-weights.workspace = true
+half.workspace = true
+
+[lints]
+workspace = true

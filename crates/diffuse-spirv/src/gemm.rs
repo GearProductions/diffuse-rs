@@ -68,11 +68,11 @@ pub struct Gemm {
     pub out_stride: u32,
     pub out_at: u32,
     /// Not 0: a gated pair. Output `n` is `silu(first) * second`, the first from row `w_at + n` of `W` and the
-    /// second from `gate` rows further, both sums in floats: the MLP's activation without its input ever written.
-    pub gate: u32,
-    /// The sums start from a fourth buffer's numbers (`m` x `n`, of `C`'s type) instead of 0: a block's result is
-    /// its input plus its last layer's, rounded once.
-    pub plus: bool,
+    /// second from `pair` rows further, both sums in floats: the MLP's activation without its input ever written.
+    pub pair: u32,
+    /// The end of a block: `C = start + gates * sums`, the start from a fourth buffer (`m` x `n`, of `C`'s type)
+    /// and output `n`'s gate from number `plus + n` of a fifth (the timestep's modulation). Rounded once.
+    pub plus: Option<u32>,
 }
 
 /// The weights of a panel that stay in the cache of the card this was measured on (an RTX PRO 6000 Blackwell):
@@ -83,7 +83,7 @@ impl Gemm {
     /// A plain product: all of `W`, `C` written row after row, in panels chosen for the cache.
     pub fn new(m: u32, n: u32, k: u32, elem: Elem, tiling: Tiling) -> Gemm {
         let plain =
-            Gemm { m, n, k, a: elem, w: elem, acc: Elem::F32, out: elem, tiling, panel: 0, w_at: 0, out_stride: 0, out_at: 0, gate: 0, plus: false };
+            Gemm { m, n, k, a: elem, w: elem, acc: Elem::F32, out: elem, tiling, panel: 0, w_at: 0, out_stride: 0, out_at: 0, pair: 0, plus: None };
         plain.cached()
     }
 
@@ -94,7 +94,7 @@ impl Gemm {
     pub fn cached(self) -> Gemm {
         let t = self.tiling;
         let (across, down) = (self.n.div_ceil(t.cols * t.tn) as u64, self.m.div_ceil(t.rows * t.tm) as u64);
-        let pair = if self.gate == 0 { 1 } else { 2 };
+        let pair = if self.pair == 0 { 1 } else { 2 };
         let w_bytes = pair * self.n as u64 * self.k as u64 * self.w.bytes() as u64;
         let a_bytes = self.m as u64 * self.k as u64 * self.a.bytes() as u64;
         let panel = (CACHED_WEIGHTS / (w_bytes / across)).max(1);
@@ -111,26 +111,27 @@ impl Gemm {
         [panel, down, across.div_ceil(panel)]
     }
 
-    /// The kernel. Buffers: `A` (m x k), `W` (its outputs x k), `C` (m rows), then the sums' start when `plus`.
+    /// The kernel. Buffers: `A` (m x k), `W` (its outputs x k), `C` (m rows), then the start and the gates when
+    /// `plus`.
     pub fn kernel(&self) -> Kernel {
         let (g, t) = (*self, self.tiling);
         assert!(g.k % t.depth == 0, "the inner size is walked a tile's depth at a time");
         assert!(g.m >= t.rows * t.tm && g.n >= t.cols * t.tn, "a block of tiles must fit the product");
-        assert!(g.gate == 0 || g.acc == Elem::F32, "a gated pair is computed in floats");
+        assert!((g.pair == 0 && g.plus.is_none()) || g.acc == Elem::F32, "pairs and gates are computed in floats");
         let stride = if g.out_stride == 0 { g.n } else { g.out_stride };
         assert!(g.out_at + g.n <= stride, "the results must fit their rows");
         let mut kb = Kb::new(t.threads);
         let a = kb.storage(g.a, true);
         let w = kb.storage(g.w, true);
         let c = kb.storage(g.out, false);
-        let start = g.plus.then(|| kb.storage(g.out, true));
+        let plus = g.plus.map(|at| (kb.storage(g.out, true), kb.storage(g.out, true), at));
         let ta = kb.coop_ty(g.a, t.rows, t.depth, CoopUse::A, t.scope);
         let tb = kb.coop_ty(g.w, t.depth, t.cols, CoopUse::B, t.scope);
         let tc = kb.coop_ty(g.acc, t.rows, t.cols, CoopUse::Acc, t.scope);
         let tout = kb.coop_ty(g.out, t.rows, t.cols, CoopUse::Acc, t.scope);
         // silu(a) * b = a / (1 + exp(-a)) * b, for one place of a tile: (row, column, a, b).
-        let gate = (g.gate != 0).then(|| {
-            let (f32t, u32t) = (kb.ty(Elem::F32), kb.ty(Elem::U32));
+        let (f32t, u32t) = (kb.ty(Elem::F32), kb.ty(Elem::U32));
+        let pair = (g.pair != 0).then(|| {
             kb.func(f32t, &[u32t, u32t, f32t, f32t], |kb, p| {
                 let (zero, one) = (kb.cf(0.0), kb.cf(1.0));
                 let minus = kb.fsub(zero, p[2]);
@@ -138,6 +139,15 @@ impl Gemm {
                 let d = kb.fadd(one, e);
                 let s = kb.fdiv(p[2], d);
                 kb.fmul(s, p[3])
+            })
+        });
+        // start + gate * sum, for one place of a tile: (row, column, sum, start, the tile's first gate).
+        let gated = plus.map(|(_, gates, _)| {
+            kb.func(f32t, &[u32t, u32t, f32t, f32t, u32t], move |kb, p| {
+                let at = kb.add(p[1], p[4]);
+                let gate = kb.load(gates, at);
+                let by = kb.fmul(gate, p[2]);
+                kb.fadd(p[3], by)
             })
         });
 
@@ -160,31 +170,18 @@ impl Gemm {
         let w_first = kb.cu(g.w_at * g.k);
         let w_base = kb.add(w_base, w_first);
 
-        // A tile's sums (and its second's, for a gated pair), from 0 or from where the caller starts them.
+        // A tile's sums, and its second's for a gated pair.
         let zero = kb.coop_zero(tc);
         let mut sums = Vec::new();
         let mut seconds = Vec::new();
-        let start_base = kb.mul(m0, cn);
-        let start_base = kb.add(start_base, n0);
-        for i in 0..t.tm {
-            for j in 0..t.tn {
+        for _ in 0..t.tm * t.tn {
+            let v = kb.var(tc);
+            kb.set(v, zero);
+            sums.push(v);
+            if g.pair != 0 {
                 let v = kb.var(tc);
-                let from = match start {
-                    Some(start) => {
-                        let off = kb.cu(t.rows * i * g.n + t.cols * j);
-                        let at = kb.add(start_base, off);
-                        let s = kb.coop_load(tout, start, at, cn, Layout::RowMajor);
-                        if g.out != g.acc { kb.coop_convert(tc, s) } else { s }
-                    }
-                    None => zero,
-                };
-                kb.set(v, from);
-                sums.push(v);
-                if g.gate != 0 {
-                    let v = kb.var(tc);
-                    kb.set(v, zero);
-                    seconds.push(v);
-                }
+                kb.set(v, zero);
+                seconds.push(v);
             }
         }
         let (from, step) = (kb.cu(0), kb.cu(t.depth));
@@ -203,8 +200,8 @@ impl Gemm {
                 let at = kb.add(w_base, off);
                 let at = kb.add(at, q);
                 cols.push(kb.coop_load(tb, w, at, ck, Layout::ColumnMajor));
-                if g.gate != 0 {
-                    let further = kb.cu(g.gate * g.k);
+                if g.pair != 0 {
+                    let further = kb.cu(g.pair * g.k);
                     let at = kb.add(at, further);
                     cols2.push(kb.coop_load(tb, w, at, ck, Layout::ColumnMajor));
                 }
@@ -215,7 +212,7 @@ impl Gemm {
                     let s = kb.get(sums[at]);
                     let s = kb.coop_mul_add(tc, rows[i as usize], cols[j as usize], s);
                     kb.set(sums[at], s);
-                    if g.gate != 0 {
+                    if g.pair != 0 {
                         let s = kb.get(seconds[at]);
                         let s = kb.coop_mul_add(tc, rows[i as usize], cols2[j as usize], s);
                         kb.set(seconds[at], s);
@@ -223,6 +220,8 @@ impl Gemm {
                 }
             }
         });
+        let start_base = kb.mul(m0, cn);
+        let start_base = kb.add(start_base, n0);
         let cs = kb.cu(stride);
         let c_base = kb.mul(m0, cs);
         let c_base = kb.add(c_base, n0);
@@ -230,9 +229,20 @@ impl Gemm {
             for j in 0..t.tn {
                 let at = (i * t.tn + j) as usize;
                 let mut s = kb.get(sums[at]);
-                if let Some(gate) = gate {
+                if let Some(pair) = pair {
                     let second = kb.get(seconds[at]);
-                    s = kb.coop_map(tc, s, gate, &[second]);
+                    s = kb.coop_map(tc, s, pair, &[second]);
+                }
+                if let (Some((start, _, gates_at)), Some(gated)) = (plus, gated) {
+                    let off = kb.cu(t.rows * i * g.n + t.cols * j);
+                    let from = kb.add(start_base, off);
+                    let mut x = kb.coop_load(tout, start, from, cn, Layout::RowMajor);
+                    if g.out != g.acc {
+                        x = kb.coop_convert(tc, x);
+                    }
+                    let first = kb.cu(t.cols * j + gates_at);
+                    let first = kb.add(n0, first);
+                    s = kb.coop_map(tc, s, gated, &[x, first]);
                 }
                 if g.out != g.acc {
                     s = kb.coop_convert(tout, s);
@@ -287,13 +297,13 @@ mod tests {
         let pairs = Gemm {
             n: 9216,
             w_at: 9216,
-            gate: 9216,
+            pair: 9216,
             out_stride: 12288,
             out_at: 3072,
             ..product(4608, 9216, 3072, Tiling::workgroup(128, 128, 64, 64))
         };
         assert_eq!(pairs.cached().groups(), [8, 36, 18]);
-        assert_eq!((pairs.kernel().buffers, Gemm { plus: true, ..g }.kernel().buffers), (3, 4));
+        assert_eq!((pairs.kernel().buffers, Gemm { plus: Some(64), ..g }.kernel().buffers), (3, 5));
         // Weights small enough to stay cached, or rows as long to read as the weights: as they come.
         assert_eq!(product(4096, 3072, 3072, tiling).cached().groups(), [24, 32, 1]);
         assert_eq!(product(4608, 3072, 12288, tiling).cached().groups(), [24, 36, 1]);

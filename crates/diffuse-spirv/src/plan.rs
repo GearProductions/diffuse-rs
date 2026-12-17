@@ -1,0 +1,108 @@
+//! A model at a size, laid out before anything runs: its buffers, its kernels (each kept once), and the calls
+//! in order. Nothing here touches a device; `diffuse-vk` loads a plan and runs it.
+
+use crate::Kernel;
+
+/// What a buffer is to the plan's user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Read from a weight file: the buffer's name is the tensor's.
+    Weight,
+    /// Given before a run.
+    Input,
+    /// Written and read by the kernels on the way.
+    Scratch,
+    /// The result.
+    Output,
+}
+
+/// A buffer of the plan.
+#[derive(Clone, Debug)]
+pub struct Space {
+    pub name: String,
+    pub bytes: u64,
+    pub kind: Kind,
+}
+
+/// One kernel run: which kernel, its workgroups, and for each buffer it binds, which buffer and from which byte.
+#[derive(Clone, Debug)]
+pub struct Call {
+    pub label: String,
+    pub kernel: usize,
+    pub groups: [u32; 3],
+    pub binds: Vec<(usize, u64)>,
+    /// The operations of its products (two a multiply-add), for a rate; 0 for a kernel that multiplies nothing.
+    pub flops: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Plan {
+    pub buffers: Vec<Space>,
+    pub kernels: Vec<Kernel>,
+    pub calls: Vec<Call>,
+}
+
+impl Plan {
+    pub fn new() -> Plan {
+        Plan::default()
+    }
+
+    /// The buffer of that name, added if it is new. Asked for again, it must be the same size and kind.
+    pub fn buffer(&mut self, name: &str, bytes: u64, kind: Kind) -> usize {
+        if let Some(i) = self.buffers.iter().position(|b| b.name == name) {
+            assert!(self.buffers[i].bytes == bytes && self.buffers[i].kind == kind, "{name} was laid out differently before");
+            return i;
+        }
+        self.buffers.push(Space { name: name.to_string(), bytes, kind });
+        self.buffers.len() - 1
+    }
+
+    /// The buffer of that name.
+    pub fn find(&self, name: &str) -> Option<usize> {
+        self.buffers.iter().position(|b| b.name == name)
+    }
+
+    /// Adds a call. A kernel already in the plan (the same module) is not kept twice: a model's blocks share theirs.
+    pub fn call(&mut self, label: impl Into<String>, kernel: Kernel, groups: [u32; 3], binds: &[(usize, u64)], flops: f64) {
+        assert_eq!(kernel.buffers as usize, binds.len(), "a kernel binds as many buffers as it declares");
+        for (b, at) in binds {
+            assert!(*at < self.buffers[*b].bytes, "a binding starts past the end of {}", self.buffers[*b].name);
+        }
+        let kernel = match self.kernels.iter().position(|k| k.words == kernel.words) {
+            Some(i) => i,
+            None => {
+                self.kernels.push(kernel);
+                self.kernels.len() - 1
+            }
+        };
+        self.calls.push(Call { label: label.into(), kernel, groups, binds: binds.to_vec(), flops });
+    }
+
+    /// The operations of all the calls' products.
+    pub fn flops(&self) -> f64 {
+        self.calls.iter().map(|c| c.flops).sum()
+    }
+
+    /// The bytes of the buffers of a kind.
+    pub fn bytes(&self, kind: Kind) -> u64 {
+        self.buffers.iter().filter(|b| b.kind == kind).map(|b| b.bytes).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Elem;
+    use crate::rows::Add;
+
+    #[test]
+    fn a_kernel_called_twice_is_kept_once() {
+        let mut plan = Plan::new();
+        let (a, b) = (plan.buffer("a", 1024, Kind::Input), plan.buffer("b", 1024, Kind::Scratch));
+        assert_eq!(plan.buffer("a", 1024, Kind::Input), a);
+        let add = Add { tokens: 4, width: 128, elem: Elem::Bf16 };
+        plan.call("first", add.kernel(), add.groups(), &[(a, 0), (a, 0), (b, 0)], 0.0);
+        plan.call("second", add.kernel(), add.groups(), &[(b, 0), (a, 0), (b, 512)], 0.0);
+        assert_eq!((plan.kernels.len(), plan.calls.len(), plan.bytes(Kind::Scratch)), (1, 2, 1024));
+    }
+}

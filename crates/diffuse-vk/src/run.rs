@@ -27,6 +27,9 @@ pub struct Step<'a> {
     pub pipeline: &'a Pipeline,
     pub buffers: &'a [&'a Buffer],
     pub groups: [u32; 3],
+    /// Where in each buffer its binding starts, in bytes: a kernel given some rows of a buffer sees them as its
+    /// first. Empty for the start of every buffer; else one for each buffer, multiples of `Caps::offset_align`.
+    pub offsets: &'a [u64],
 }
 
 impl Gpu {
@@ -191,14 +194,29 @@ impl Gpu {
             if s.buffers.len() as u32 != s.pipeline.buffers {
                 bail!("a kernel of {} buffers was given {}", s.pipeline.buffers, s.buffers.len());
             }
+            if !s.offsets.is_empty() && s.offsets.len() != s.buffers.len() {
+                bail!("{} buffers were given {} places to start", s.buffers.len(), s.offsets.len());
+            }
+            for (at, b) in s.offsets.iter().zip(s.buffers) {
+                if !at.is_multiple_of(self.caps.offset_align) || *at >= b.size.max(1) {
+                    bail!("a binding cannot start at byte {at} of a buffer of {} (bindings start every {} bytes)", b.size, self.caps.offset_align);
+                }
+            }
         }
         unsafe {
             self.submit(|cmd| {
                 for _ in 0..times {
                     for s in steps {
                         self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, s.pipeline.pipeline);
-                        let infos: Vec<_> =
-                            s.buffers.iter().map(|b| [vk::DescriptorBufferInfo::default().buffer(b.buffer).range(vk::WHOLE_SIZE)]).collect();
+                        let infos: Vec<_> = s
+                            .buffers
+                            .iter()
+                            .enumerate()
+                            .map(|(i, b)| {
+                                let at = s.offsets.get(i).copied().unwrap_or(0);
+                                [vk::DescriptorBufferInfo::default().buffer(b.buffer).offset(at).range(vk::WHOLE_SIZE)]
+                            })
+                            .collect();
                         let writes: Vec<_> = infos
                             .iter()
                             .enumerate()

@@ -107,7 +107,7 @@ fn main() -> Result<()> {
         gpu.upload(&m, 0, &floats(&mods))?;
         let n = Norm { tokens, width, elem: Elem::Bf16, mods: Elem::F32, shift_at: 0, scale_at: width, eps: 1e-6 };
         let pipeline = gpu.pipeline(&n.kernel())?;
-        let ms = time(&[Step { pipeline: &pipeline, buffers: &[&x, &m, &o], groups: n.groups() }])?;
+        let ms = time(&[Step { pipeline: &pipeline, buffers: &[&x, &m, &o], groups: n.groups(), offsets: &[] }])?;
         let mut diff = Diff::default();
         for s in 0..48 {
             let row = if s == 0 { t - 1 } else { rng.below(tokens) };
@@ -138,7 +138,7 @@ fn main() -> Result<()> {
         let o = gpu.buffer((t * joined as usize * 2) as u64)?;
         let g = Gated { tokens, width: 3 * width, stride: wide, a_at: 3 * width, out_stride: joined, out_at: width, elem: Elem::Bf16 };
         let pipeline = gpu.pipeline(&g.kernel())?;
-        let ms = time(&[Step { pipeline: &pipeline, buffers: &[&x, &o], groups: g.groups() }])?;
+        let ms = time(&[Step { pipeline: &pipeline, buffers: &[&x, &o], groups: g.groups(), offsets: &[] }])?;
         let (mut diff, n) = (Diff::default(), 3 * w);
         for s in 0..48 {
             let token = if s == 0 { t - 1 } else { rng.below(tokens) };
@@ -165,7 +165,7 @@ fn main() -> Result<()> {
         gpu.upload(&tb, 0, &floats(&turns))?;
         let n = QkRope { tokens, heads, dim, stride: wide, q_at: 0, k_at: width, elem: Elem::Bf16, scales: Elem::Bf16, eps: 1e-6 };
         let pipeline = gpu.pipeline(&n.kernel())?;
-        let steps = [Step { pipeline: &pipeline, buffers: &[&x, &qs, &ks, &tb], groups: n.groups() }];
+        let steps = [Step { pipeline: &pipeline, buffers: &[&x, &qs, &ks, &tb], groups: n.groups(), offsets: &[] }];
         let ms = time(&steps)?;
         gpu.upload(&x, 0, &x_bytes)?;
         gpu.run(&steps, 1)?;

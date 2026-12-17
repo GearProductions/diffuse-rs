@@ -8,6 +8,7 @@
 pub mod attention;
 mod build;
 pub mod gemm;
+pub mod plan;
 pub mod rows;
 
 pub use build::{Buf, CoopUse, Elem, Kb, Layout, Scope, Var};

@@ -5,7 +5,8 @@ display driver. The engine writes its own GPU kernels (as SPIR-V, from Rust) and
 through Vulkan. The aim is the fastest inference there is for current image, video and music models on a
 workstation GPU, as a library and a command the Gear apps can ship.
 
-It is at its very beginning: the kernels' foundation is measured, no model runs end to end yet.
+It is at its beginning: the transformer of a first model (FLUX.2 Klein 4B) runs whole on the model's weights,
+faster than PyTorch and in less memory; its text encoder, VAE and sampler are still to write, so no image yet.
 
 ## Status
 
@@ -16,13 +17,24 @@ It is at its very beginning: the kernels' foundation is measured, no model runs 
 | Weight files (`diffuse-weights`) | safetensors read through a map or by several threads |
 | Tokenizers (`diffuse-text`) | Qwen3, id for id with the reference |
 | The kernels between the products (norm with shift and scale, QK norm and RoPE, gated activation, sum) | written; a whole block runs and matches the CPU |
-| VAE kernels (convolutions, group norm) | not started |
-| A first model end to end (FLUX.2 Klein 4B) | not started |
+| Models as plans (`diffuse-models`): buffers, kernels kept once, runs in order | FLUX.2 Klein 4B's transformer: one pass matches the published model's code under PyTorch |
+| Text encoder (Qwen3-4B), VAE kernels (convolutions, group norm), sampler | not started |
+| A first model end to end (FLUX.2 Klein 4B) | the transformer only |
 
 ## Measured
 
 RTX PRO 6000 Blackwell Max-Q, 16 and 17 December 2026. Every result checked against sums made on the CPU in
-doubles.
+doubles, or against the reference implementation.
+
+One pass of FLUX.2 Klein 4B's transformer (the model's weights, 512 text and 4096 image tokens: a step of a
+1024 x 1024 image), against the published model's code under PyTorch, the card settled at its power limit:
+
+| | ms | error against the pass in f32 | memory the pass writes | memory held in all |
+|---|---:|---:|---:|---:|
+| PyTorch 2.10, bf16 | 219.6 | 0.0148 | 670 MB at its peak | 8680 MB reserved |
+| diffuse-rs, bf16 | 163.3 | 0.0149 | 283 MB | 7666 MB |
+
+The pieces it is made of:
 
 One product of the size of a transformer layer's (4096 tokens x 3072, times 3072 x 3072 outputs):
 
@@ -41,13 +53,12 @@ One attention of the size of FLUX.2 Klein's at 1024 x 1024 (24 heads, 4608 token
 | diffuse-rs, any scores | 1.28 to 1.48 |
 | diffuse-rs, scores the model bounds (normed queries and keys) | 1.11 |
 
-One whole block of FLUX.2 Klein (its single-stream block, random weights, 4608 tokens, bf16), the card settled
-at its power limit:
+One whole block of FLUX.2 Klein (its single-stream block, random weights, 4608 tokens, bf16), the card settled:
 
 | | ms | memory the block writes | memory held in all |
 |---|---:|---:|---:|
-| PyTorch 2.10 | 8.39 | 594 MB at its peak | 1136 MB reserved |
-| diffuse-rs | 6.53 to 6.60 | 243 MB | 506 MB |
+| PyTorch 2.10 | 8.40 | 594 MB at its peak | 1136 MB reserved |
+| diffuse-rs | 6.50 to 6.55 | 243 MB | 506 MB |
 
 A whole block takes 78 % of PyTorch's time today and writes 41 % of the memory. Attention, fused into one
 kernel that never leaves the matrix units, takes half of PyTorch's time; the MLP's activation is computed inside
@@ -63,7 +74,9 @@ cargo build --release
 cargo run --release -p diffuse-vk --example probe        # what this machine's GPU offers; computes nothing
 cargo run --release -p diffuse-vk --example gemm_bench   # loads the GPU fully for a few seconds
 cargo run --release -p diffuse-vk --example attn_bench   # the same
-cargo run --release -p diffuse-vk --example block_bench  # the same: a whole transformer block
+cargo run --release -p diffuse-models --example block_bench   # the same: a whole transformer block
+cargo run --release -p diffuse-models --example klein_block -- <weights> <reference>   # a real block of FLUX.2 Klein
+cargo run --release -p diffuse-models --example klein_pass -- <weights> <reference>    # its whole transformer
 ```
 
 Windows first. Vulkan 1.3; the fast path needs a GPU whose driver offers cooperative matrices (NVIDIA RTX 20

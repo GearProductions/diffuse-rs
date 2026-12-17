@@ -124,7 +124,7 @@ fn main() -> Result<()> {
     gpu.upload(&v, 0, &v_bytes)?;
 
     let pipeline = gpu.pipeline(&a.kernel())?;
-    let steps = [Step { pipeline: &pipeline, buffers: &[&q, &k, &v, &o], groups: a.groups() }];
+    let steps = [Step { pipeline: &pipeline, buffers: &[&q, &k, &v, &o], groups: a.groups(), offsets: &[] }];
     let first = gpu.run(&steps, 1)?;
     println!("the first run: {:.1} ms", first.as_secs_f64() * 1e3);
     let took = gpu.run(&steps, reps)?;

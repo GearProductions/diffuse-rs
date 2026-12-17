@@ -40,6 +40,24 @@ impl Kb {
     pub fn uge(&mut self, a: Word, b: Word) -> Word {
         self.b.u_greater_than_equal(self.t_bool, None, a, b).unwrap()
     }
+    pub fn ugt(&mut self, a: Word, b: Word) -> Word {
+        self.b.u_greater_than(self.t_bool, None, a, b).unwrap()
+    }
+    /// One truth or the other.
+    pub fn or(&mut self, a: Word, b: Word) -> Word {
+        self.b.logical_or(self.t_bool, None, a, b).unwrap()
+    }
+    pub fn udiv(&mut self, a: Word, b: Word) -> Word {
+        let t = self.ty(Elem::U32);
+        self.b.u_div(t, None, a, b).unwrap()
+    }
+    /// One number of a buffer of unsigned integers, as it is.
+    pub fn load_u32(&mut self, buf: crate::Buf, index: Word) -> Word {
+        assert!(buf.elem == Elem::U32, "the buffer holds unsigned integers");
+        let t = self.ty(Elem::U32);
+        let ptr = self.at(buf, index);
+        self.b.load(t, None, ptr, None, []).unwrap()
+    }
     /// `if cond { a } else { b }`, floats.
     pub fn fselect(&mut self, cond: Word, a: Word, b: Word) -> Word {
         let t = self.f32();

@@ -10,6 +10,44 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 17 December 2026 (FLUX.2 Klein's text encoder: the prompt's states in 19 ms against PyTorch's 87)
+
+The same machine and driver as the sections below, settled, the GPU otherwise idle. The text encoder is
+Qwen3-4B (`qwen_3_4b.safetensors`, 398 tensors in bf16), the language model FLUX.2 Klein 4B reads its prompt
+through: a part of that model, not a choice of this project (it is older than the twelve months asked of a
+model chosen). The reference is `transformers` 5.0.0's Qwen3 under PyTorch 2.10.0+cu130 on the same weights,
+called as the published pipeline calls it (black-forest-labs/flux2, `text_encoder.py`): the prompt in Qwen3's
+chat template without thinking, padded to 512 tokens, the states after layers 9, 18 and 27 joined.
+`scripts/reference/qwen3_states.py` writes the ids, the states and the same in f32; `qwen3_states <weights>
+<reference>` makes the ids with the engine's tokenizer and runs the encoder as a plan of 243 kernel runs
+(8 kernels compiled). The prompt: "A red fox asleep on a mossy stone wall at dawn, mist in the valley behind,
+85 mm photograph" (36 tokens).
+
+| | diffuse-rs | PyTorch 2.10, transformers 5.0 |
+|---|---:|---:|
+| **The encoder, settled, ms** | **19.4; 19.4; 20.5** | **86.8; 89.0; 91.3** |
+| Layers run | 27 | 36 |
+| Error against the same in f32, all 512 tokens (states of rms 14.96) | 0.225 (worst 59.5) | 0.316 (worst 135.8) |
+| Error against the same in f32, the prompt's 36 tokens (rms 55.96) | 0.199 | 0.447 |
+| Weights on the card, MB | 5197 | 7726 |
+| Written by the encoder, MB | 37 | 133 at its peak |
+| Weights from the file to the card, s | 1.5 | 6.6; 10.3; 11.4; 11.6 |
+| Kernels compiled, first time / later, s | 1.65 / 0.01 | |
+
+- The ids are the reference's. The states are right, and closer to the f32 states than PyTorch's bf16.
+- The encoder takes 22 % of the reference's time. The states Klein reads end at layer 27, so the plan runs 27
+  layers and loads neither the last nine, nor the embedding table (the prompt's 512 rows are gathered on the
+  CPU), nor the last norm: 2.5 GB less on the card. The reference pipeline runs all 36; had it stopped at 27 it
+  would take about three quarters of its time (not measured: cutting `transformers`' model short changed its
+  results).
+- One reference run gave 467 ms with the machine busy elsewhere; three others 87 to 91.
+- New in the kernels for this model: a norm by the root mean square with learnt weights; RoPE pairing a head's
+  halves; keys and values shared by four heads of queries; a causal attention that stops walking the keys at the
+  block's last query, with the prompt's length read from a buffer when it runs (a kernel does not depend on the
+  prompt); a product ending with a plain sum. Its scores are not bounded (the learnt scales allow 1867), so the
+  softmax keeps its largest score.
+- The products run at 147 TFLOPS here against 213 in the transformer: 512 rows are four tiles deep.
+
 ## 17 December 2026 (loading: the model ready in 2.3 s; a second image size)
 
 The same machine, driver, model and reference as the section below. `klein_pass` now compiles a plan's kernels

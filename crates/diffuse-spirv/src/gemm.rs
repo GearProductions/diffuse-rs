@@ -70,9 +70,19 @@ pub struct Gemm {
     /// Not 0: a gated pair. Output `n` is `silu(first) * second`, the first from row `w_at + n` of `W` and the
     /// second from `pair` rows further, both sums in floats: the MLP's activation without its input ever written.
     pub pair: u32,
-    /// The end of a block: `C = start + gates * sums`, the start from a fourth buffer (`m` x `n`, of `C`'s type)
-    /// and output `n`'s gate from number `plus + n` of a fifth (the timestep's modulation). Rounded once.
-    pub plus: Option<u32>,
+    /// The end of a block: the sums added to a start read from a fourth buffer (`m` x `n`, of `C`'s type), as
+    /// they are or gated. Rounded once.
+    pub plus: Option<Plus>,
+}
+
+/// What a product's sums are added to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Plus {
+    /// `C = start + sums`.
+    Start,
+    /// `C = start + gates * sums`, output `n`'s gate from this number plus `n` of a fifth buffer (the timestep's
+    /// modulation).
+    Gated(u32),
 }
 
 /// The weights of a panel that stay in the cache of the card this was measured on (an RTX PRO 6000 Blackwell):
@@ -124,7 +134,11 @@ impl Gemm {
         let a = kb.storage(g.a, true);
         let w = kb.storage(g.w, true);
         let c = kb.storage(g.out, false);
-        let plus = g.plus.map(|at| (kb.storage(g.out, true), kb.storage(g.out, true), at));
+        let start = g.plus.map(|_| kb.storage(g.out, true));
+        let gates = match g.plus {
+            Some(Plus::Gated(at)) => Some((kb.storage(g.out, true), at)),
+            _ => None,
+        };
         let ta = kb.coop_ty(g.a, t.rows, t.depth, CoopUse::A, t.scope);
         let tb = kb.coop_ty(g.w, t.depth, t.cols, CoopUse::B, t.scope);
         let tc = kb.coop_ty(g.acc, t.rows, t.cols, CoopUse::Acc, t.scope);
@@ -142,7 +156,7 @@ impl Gemm {
             })
         });
         // start + gate * sum, for one place of a tile: (row, column, sum, start, the tile's first gate).
-        let gated = plus.map(|(_, gates, _)| {
+        let gated = gates.map(|(gates, _)| {
             kb.func(f32t, &[u32t, u32t, f32t, f32t, u32t], move |kb, p| {
                 let at = kb.add(p[1], p[4]);
                 let gate = kb.load(gates, at);
@@ -150,6 +164,8 @@ impl Gemm {
                 kb.fadd(p[3], by)
             })
         });
+        // start + sum, for one place of a tile: (row, column, sum, start).
+        let added = (g.plus == Some(Plus::Start)).then(|| kb.func(f32t, &[u32t, u32t, f32t, f32t], |kb, p| kb.fadd(p[2], p[3])));
 
         // The block's first row and first output. The last block along each side is moved back to end where the
         // product ends: it computes again what its neighbour did, rather than past the end.
@@ -233,16 +249,20 @@ impl Gemm {
                     let second = kb.get(seconds[at]);
                     s = kb.coop_map(tc, s, pair, &[second]);
                 }
-                if let (Some((start, _, gates_at)), Some(gated)) = (plus, gated) {
+                if let Some(start) = start {
                     let off = kb.cu(t.rows * i * g.n + t.cols * j);
                     let from = kb.add(start_base, off);
                     let mut x = kb.coop_load(tout, start, from, cn, Layout::RowMajor);
                     if g.out != g.acc {
                         x = kb.coop_convert(tc, x);
                     }
-                    let first = kb.cu(t.cols * j + gates_at);
-                    let first = kb.add(n0, first);
-                    s = kb.coop_map(tc, s, gated, &[x, first]);
+                    if let (Some((_, gates_at)), Some(gated)) = (gates, gated) {
+                        let first = kb.cu(t.cols * j + gates_at);
+                        let first = kb.add(n0, first);
+                        s = kb.coop_map(tc, s, gated, &[x, first]);
+                    } else if let Some(added) = added {
+                        s = kb.coop_map(tc, s, added, &[x]);
+                    }
                 }
                 if g.out != g.acc {
                     s = kb.coop_convert(tout, s);
@@ -303,7 +323,8 @@ mod tests {
             ..product(4608, 9216, 3072, Tiling::workgroup(128, 128, 64, 64))
         };
         assert_eq!(pairs.cached().groups(), [8, 36, 18]);
-        assert_eq!((pairs.kernel().buffers, Gemm { plus: Some(64), ..g }.kernel().buffers), (3, 5));
+        assert_eq!((pairs.kernel().buffers, Gemm { plus: Some(Plus::Gated(64)), ..g }.kernel().buffers), (3, 5));
+        assert_eq!(Gemm { plus: Some(Plus::Start), ..g }.kernel().buffers, 4);
         // Weights small enough to stay cached, or rows as long to read as the weights: as they come.
         assert_eq!(product(4096, 3072, 3072, tiling).cached().groups(), [24, 32, 1]);
         assert_eq!(product(4608, 3072, 12288, tiling).cached().groups(), [24, 36, 1]);

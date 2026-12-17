@@ -10,9 +10,9 @@
 //! second layer's input, beside the attention's result. The second layer ends with the gate and the sum.
 
 use diffuse_spirv::attention::Attention;
-use diffuse_spirv::gemm::{Gemm, Tiling};
+use diffuse_spirv::gemm::{Gemm, Plus, Tiling};
 use diffuse_spirv::plan::{Kind, Plan};
-use diffuse_spirv::rows::{Norm, QkRope};
+use diffuse_spirv::rows::{Norm, QkRope, Side};
 use diffuse_spirv::{Elem, Kernel};
 
 /// A buffer a single-stream block reads or writes. Everything is bf16 but the turns.
@@ -117,7 +117,7 @@ impl SingleBlock {
 
         let norm = Norm { tokens, width, elem: bf, mods: bf, shift_at: 0, scale_at: width, eps: 1e-6 };
         let first = Gemm::new(tokens, qkv, width, bf, tile);
-        let qk = QkRope { tokens, heads, dim, stride: qkv, q_at: 0, k_at: width, elem: bf, scales: bf, eps: 1e-6 };
+        let qk = QkRope { tokens, heads, dim, stride: qkv, q_at: 0, k_at: width, elem: bf, scales: bf, eps: 1e-6, halves: false, side: Side::Both };
         let attention = Attention {
             heads,
             tokens,
@@ -136,10 +136,13 @@ impl SingleBlock {
             narrow: 32,
             bounded: self.bounded,
             reload: false,
+            kv_group: 1,
+            causal: false,
+            limit: false,
         };
         // The MLP's halves are 3 x width outputs each, a pair 3 x width rows apart in the weights.
         let pairs = Gemm { w_at: qkv, pair: qkv, out_stride: joined, out_at: width, ..Gemm::new(tokens, qkv, width, bf, half_tiles) }.cached();
-        let second = Gemm { plus: Some(2 * width), ..Gemm::new(tokens, width, joined, bf, tile) };
+        let second = Gemm { plus: Some(Plus::Gated(2 * width)), ..Gemm::new(tokens, width, joined, bf, tile) };
 
         let part = |name, kernel, groups, buffers: &[Slot], flops: f64| Part { name, kernel, groups, buffers: buffers.to_vec(), flops };
         let (t, w) = (tokens as f64, width as f64);
@@ -266,6 +269,9 @@ impl Klein {
             narrow: 32,
             bounded: self.bounded,
             reload: false,
+            kv_group: 1,
+            causal: false,
+            limit: false,
         };
         for n in 0..Self::DOUBLE {
             for (s, first, rows, mods) in streams {
@@ -277,7 +283,19 @@ impl Klein {
                 let weights = weight(&mut p, &format!("{at}.qkv.weight"), 3 * w, w);
                 let binds = [(normed, rows_of(first, w)), (weights, 0), (qkv, rows_of(first, 3 * w))];
                 p.call(format!("{n} {s}: queries, keys, values"), g.kernel(), g.groups(), &binds, flops(&g));
-                let qk = QkRope { tokens: rows, heads, dim, stride: 3 * w, q_at: 0, k_at: w, elem: bf, scales: bf, eps: 1e-6 };
+                let qk = QkRope {
+                    tokens: rows,
+                    heads,
+                    dim,
+                    stride: 3 * w,
+                    q_at: 0,
+                    k_at: w,
+                    elem: bf,
+                    scales: bf,
+                    eps: 1e-6,
+                    halves: false,
+                    side: Side::Both,
+                };
                 let queries = p.buffer(&format!("{at}.norm.query_norm.scale"), dim as u64 * 2, Kind::Weight);
                 let keys = p.buffer(&format!("{at}.norm.key_norm.scale"), dim as u64 * 2, Kind::Weight);
                 let binds = [(qkv, rows_of(first, 3 * w)), (queries, 0), (keys, 0), (turns, first as u64 * dim as u64 * 4)];
@@ -287,7 +305,7 @@ impl Klein {
             p.call(format!("{n}: attention"), attention.kernel(), attention.groups(), &binds, 4.0 * t as f64 * t as f64 * w as f64);
             for (s, first, rows, mods) in streams {
                 // tokens + gate * proj(attention), into `b`.
-                let g = Gemm { plus: Some(2 * w), ..Gemm::new(rows, w, w, bf, tile) };
+                let g = Gemm { plus: Some(Plus::Gated(2 * w)), ..Gemm::new(rows, w, w, bf, tile) };
                 let weights = weight(&mut p, &format!("double_blocks.{n}.{s}_attn.proj.weight"), w, w);
                 let binds = [(joined, rows_of(first, w)), (weights, 0), (b, rows_of(first, w)), (a, rows_of(first, w)), (mods, 0)];
                 p.call(format!("{n} {s}: attention's layer, gate and sum"), g.kernel(), g.groups(), &binds, flops(&g));
@@ -300,7 +318,7 @@ impl Klein {
                 let weights = weight(&mut p, &format!("double_blocks.{n}.{s}_mlp.0.weight"), 6 * w, w);
                 let binds = [(normed, rows_of(first, w)), (weights, 0), (joined, hidden)];
                 p.call(format!("{n} {s}: the MLP, gated"), g.kernel(), g.groups(), &binds, flops(&g));
-                let g = Gemm { plus: Some(5 * w), ..Gemm::new(rows, w, 3 * w, bf, tile) };
+                let g = Gemm { plus: Some(Plus::Gated(5 * w)), ..Gemm::new(rows, w, 3 * w, bf, tile) };
                 let weights = weight(&mut p, &format!("double_blocks.{n}.{s}_mlp.2.weight"), w, 3 * w);
                 let binds = [(joined, hidden), (weights, 0), (a, rows_of(first, w)), (b, rows_of(first, w)), (mods, 0)];
                 p.call(format!("{n} {s}: second layer, gate and sum"), g.kernel(), g.groups(), &binds, flops(&g));

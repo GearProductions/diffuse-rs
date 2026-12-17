@@ -86,6 +86,69 @@ impl Norm {
     }
 }
 
+/// A norm by the root mean square with a learnt weight: each token's `width` numbers divided by their root mean
+/// square and multiplied by the weights (a language model's norm). Buffers: the tokens, the weights (`width`
+/// numbers), the result.
+#[derive(Clone, Copy, Debug)]
+pub struct RmsNorm {
+    pub tokens: u32,
+    pub width: u32,
+    /// The type of the tokens and of the result.
+    pub elem: Elem,
+    /// The type of the weights.
+    pub weights: Elem,
+    pub eps: f32,
+}
+
+impl RmsNorm {
+    pub fn groups(&self) -> [u32; 3] {
+        [self.tokens, 1, 1]
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        let mut kb = Kb::new(THREADS);
+        let x = kb.storage(n.elem, true);
+        let weights = kb.storage(n.weights, true);
+        let out = kb.storage(n.elem, false);
+        let f32t = kb.ty(Elem::F32);
+        let (token, me) = (kb.workgroup_id(0), kb.local_index());
+        let (width, step) = (kb.cu(n.width), kb.cu(THREADS));
+        let base = kb.mul(token, width);
+        let (count, eps, zero) = (kb.cf(n.width as f32), kb.cf(n.eps), kb.cf(0.0));
+        let sum = kb.var(f32t);
+        kb.set(sum, zero);
+        kb.for_range(me, width, step, |kb, i| {
+            let at = kb.add(base, i);
+            let v = kb.load(x, at);
+            let (v2, s) = (kb.fmul(v, v), kb.get(sum));
+            let s = kb.fadd(s, v2);
+            kb.set(sum, s);
+        });
+        let mine = kb.get(sum);
+        let all = kb.subgroup_add(mine);
+        let mean = kb.fdiv(all, count);
+        let mean = kb.fadd(mean, eps);
+        let by = kb.inv_sqrt(mean);
+        kb.for_range(me, width, step, |kb, i| {
+            let at = kb.add(base, i);
+            let (v, w) = (kb.load(x, at), kb.load(weights, i));
+            let v = kb.fmul(v, by);
+            let v = kb.fmul(v, w);
+            kb.store(out, at, v);
+        });
+        kb.finish()
+    }
+}
+
+/// Which of the two a `QkRope` kernel works on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Both,
+    Queries,
+    Keys,
+}
+
 /// Queries and keys made ready for attention, in place: each head's `dim` numbers divided by their root mean
 /// square and multiplied by the head's learnt scale, then turned pair by pair by the token's position (RoPE).
 ///
@@ -104,6 +167,13 @@ pub struct QkRope {
     /// The type of the learnt scales.
     pub scales: Elem,
     pub eps: f32,
+    /// How a head's numbers pair up for the rotation: false, each with its neighbour (numbers `2 p` and
+    /// `2 p + 1`, FLUX's way); true, each of the first half with its fellow of the second (`p` and `p + dim / 2`,
+    /// the language models' way).
+    pub halves: bool,
+    /// Queries, keys, or both: a model whose keys have fewer heads than its queries runs the kernel once for
+    /// each, with each one's `heads`.
+    pub side: Side,
 }
 
 impl QkRope {
@@ -124,20 +194,23 @@ impl QkRope {
         let (stride, dim, two) = (kb.cu(n.stride), kb.cu(n.dim), kb.cu(2));
         let row = kb.mul(token, stride);
         let in_row = kb.mul(head, dim);
-        // This thread's pairs: `me`, `me + 32`... of the head's `dim / 2`; a pair is numbers `2 p` and `2 p + 1`.
+        // This thread's pairs: `me`, `me + 32`... of the head's `dim / 2`. A pair's two numbers are `first` and
+        // `first + apart`.
         let (pairs, step) = (kb.cu(n.dim / 2), kb.cu(THREADS));
+        let (spread, apart) = if n.halves { (kb.cu(1), kb.cu(n.dim / 2)) } else { (kb.cu(2), kb.cu(1)) };
         let (count, eps, zero, one) = (kb.cf(n.dim as f32), kb.cf(n.eps), kb.cf(0.0), kb.cu(1));
         let turn_row = kb.mul(token, dim);
-        for (start, scale) in [(n.q_at, q_scale), (n.k_at, k_scale)] {
+        let sides = [(n.q_at, q_scale, Side::Keys), (n.k_at, k_scale, Side::Queries)];
+        for (start, scale, _) in sides.into_iter().filter(|(_, _, other)| n.side != *other) {
             let start = kb.cu(start);
             let base = kb.add(row, start);
             let base = kb.add(base, in_row);
             let sum = kb.var(f32t);
             kb.set(sum, zero);
             kb.for_range(me, pairs, step, |kb, p| {
-                let i = kb.mul(p, two);
+                let i = kb.mul(p, spread);
                 let at = kb.add(base, i);
-                let at1 = kb.add(at, one);
+                let at1 = kb.add(at, apart);
                 let (a, b) = (kb.load(x, at), kb.load(x, at1));
                 let (a2, b2) = (kb.fmul(a, a), kb.fmul(b, b));
                 let s = kb.get(sum);
@@ -151,15 +224,16 @@ impl QkRope {
             let mean = kb.fadd(mean, eps);
             let by = kb.inv_sqrt(mean);
             kb.for_range(me, pairs, step, |kb, p| {
-                let i = kb.mul(p, two);
-                let i1 = kb.add(i, one);
+                let i = kb.mul(p, spread);
+                let i1 = kb.add(i, apart);
                 let (at, at1) = (kb.add(base, i), kb.add(base, i1));
                 let (a, b) = (kb.load(x, at), kb.load(x, at1));
                 let (sa, sb) = (kb.load(scale, i), kb.load(scale, i1));
                 let (a, b) = (kb.fmul(a, by), kb.fmul(b, by));
                 let (a, b) = (kb.fmul(a, sa), kb.fmul(b, sb));
                 // (a, b) turned by the pair's angle: (a cos - b sin, a sin + b cos).
-                let t = kb.add(turn_row, i);
+                let t = kb.mul(p, two);
+                let t = kb.add(turn_row, t);
                 let t1 = kb.add(t, one);
                 let (cos, sin) = (kb.load(turns, t), kb.load(turns, t1));
                 let (ac, bs, as_, bc) = (kb.fmul(a, cos), kb.fmul(b, sin), kb.fmul(a, sin), kb.fmul(b, cos));
@@ -275,7 +349,19 @@ mod tests {
         let norm = Norm { tokens: 4608, width: 3072, elem: Elem::Bf16, mods: Elem::F32, shift_at: 0, scale_at: 3072, eps: 1e-6 };
         let k = norm.kernel();
         assert!(k.needs.subgroup && k.needs.threads == 32 && k.buffers == 3);
-        let qk = QkRope { tokens: 4608, heads: 24, dim: 128, stride: 27648, q_at: 0, k_at: 3072, elem: Elem::Bf16, scales: Elem::Bf16, eps: 1e-6 };
+        let qk = QkRope {
+            tokens: 4608,
+            heads: 24,
+            dim: 128,
+            stride: 27648,
+            q_at: 0,
+            k_at: 3072,
+            elem: Elem::Bf16,
+            scales: Elem::Bf16,
+            eps: 1e-6,
+            halves: false,
+            side: Side::Both,
+        };
         assert_eq!((qk.kernel().buffers, qk.groups()), (4, [4608, 24, 1]));
         let gated = Gated { tokens: 4608, width: 9216, stride: 27648, a_at: 9216, out_stride: 12288, out_at: 3072, elem: Elem::Bf16 };
         assert_eq!((gated.kernel().buffers, gated.groups()), (2, [36, 4608, 1]));

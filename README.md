@@ -6,7 +6,8 @@ through Vulkan. The aim is the fastest inference there is for current image, vid
 workstation GPU, as a library and a command the Gear apps can ship.
 
 It is at its beginning: the transformer of a first model (FLUX.2 Klein 4B) runs whole on the model's weights,
-faster than PyTorch and in less memory; its text encoder, VAE and sampler are still to write, so no image yet.
+faster than PyTorch and in less memory, and so does its text encoder; its VAE and sampler are still to write, so
+no image yet.
 
 ## Status
 
@@ -18,8 +19,9 @@ faster than PyTorch and in less memory; its text encoder, VAE and sampler are st
 | Tokenizers (`diffuse-text`) | Qwen3, id for id with the reference |
 | The kernels between the products (norm with shift and scale, QK norm and RoPE, gated activation, sum) | written; a whole block runs and matches the CPU |
 | Models as plans (`diffuse-models`): buffers, kernels kept once, runs in order | FLUX.2 Klein 4B's transformer: one pass matches the published model's code under PyTorch |
-| Text encoder (Qwen3-4B), VAE kernels (convolutions, group norm), sampler | not started |
-| A first model end to end (FLUX.2 Klein 4B) | the transformer only |
+| Text encoder (Qwen3-4B, the 27 layers Klein reads) | a prompt's states match `transformers` under PyTorch |
+| VAE kernels (convolutions, group norm), sampler | not started |
+| A first model end to end (FLUX.2 Klein 4B) | the text encoder and the transformer |
 
 ## Measured
 
@@ -33,6 +35,13 @@ One pass of FLUX.2 Klein 4B's transformer (the model's weights, 512 text and 409
 |---|---:|---:|---:|---:|
 | PyTorch 2.10, bf16 | 219.6 | 0.0148 | 670 MB at its peak | 8680 MB reserved |
 | diffuse-rs, bf16 | 163.3 | 0.0149 | 283 MB | 7666 MB |
+
+Its text encoder (Qwen3-4B on a prompt padded to 512 tokens), against `transformers` under PyTorch:
+
+| | ms | error against the same in f32 | weights on the card |
+|---|---:|---:|---:|
+| PyTorch 2.10, bf16 (all 36 layers, as the pipeline runs it) | 87 to 91 | 0.316 | 7726 MB |
+| diffuse-rs, bf16 (the 27 layers the states need) | 19.4 | 0.225 | 5197 MB |
 
 The model is ready 2.3 s after the command starts (7.4 GB of weights on the card in 2 s, kernels compiled in
 0.01 s once the driver has seen them); PyTorch takes 10 to 15 s for the weights alone.
@@ -80,6 +89,7 @@ cargo run --release -p diffuse-vk --example attn_bench   # the same
 cargo run --release -p diffuse-models --example block_bench   # the same: a whole transformer block
 cargo run --release -p diffuse-models --example klein_block -- <weights> <reference>   # a real block of FLUX.2 Klein
 cargo run --release -p diffuse-models --example klein_pass -- <weights> <reference>    # its whole transformer
+cargo run --release -p diffuse-models --example qwen3_states -- <weights> <reference>  # its text encoder
 ```
 
 Windows first. Vulkan 1.3; the fast path needs a GPU whose driver offers cooperative matrices (NVIDIA RTX 20

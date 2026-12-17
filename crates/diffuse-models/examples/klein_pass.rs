@@ -10,9 +10,10 @@
 
 use anyhow::{Context, Result, ensure};
 use diffuse_models::flux2::{Klein, SingleBlock, from_bf16};
+use diffuse_models::load;
 use diffuse_spirv::plan::Kind;
 use diffuse_vk::Gpu;
-use diffuse_weights::{ReadOptions, ReadReport, WeightFile};
+use diffuse_weights::WeightFile;
 
 fn bf16s(bytes: &[u8]) -> Vec<f32> {
     bytes.as_chunks::<2>().0.iter().map(|b| from_bf16(u16::from_le_bytes(*b))).collect()
@@ -75,30 +76,7 @@ fn main() -> Result<()> {
     println!("buffers: {:.2} s; kernels: {:.2} s", loaded.allocating.as_secs_f64(), loaded.compiling.as_secs_f64());
 
     let result = (|| -> Result<()> {
-        let loading = std::time::Instant::now();
-        // The weights go from the file to memory the card copies from, read by several threads, half a gigabyte
-        // at a time.
-        let names: Vec<&str> = loaded.plan.buffers.iter().filter(|b| b.kind == Kind::Weight).map(|b| b.name.as_str()).collect();
-        let mut places = Vec::with_capacity(names.len());
-        for (name, space) in names.iter().zip(loaded.plan.buffers.iter().filter(|b| b.kind == Kind::Weight)) {
-            let tensor = weights.get(name).with_context(|| format!("the weight file has no {name}"))?;
-            ensure!(tensor.len == space.bytes, "{name} holds {} bytes in the file, the model expects {}", tensor.len, space.bytes);
-            places.push(tensor.offset);
-        }
-        let (mut report, mut reading) = (ReadReport::default(), 0.0);
-        gpu.fill_many(&loaded, &names, 512 << 20, |batch| {
-            let start = std::time::Instant::now();
-            let jobs = batch.iter_mut().map(|(i, bytes)| (places[*i], &mut **bytes)).collect();
-            report += weights.read_many(jobs, &ReadOptions { threads, ..ReadOptions::default() })?;
-            reading += start.elapsed().as_secs_f64();
-            Ok(())
-        })?;
-        let took = loading.elapsed().as_secs_f64();
-        let how = if report.cached == report.total() { "through the system's cache" } else { "past the system's cache" };
-        println!(
-            "weights to the card: {took:.2} s ({:.1} GB/s; {reading:.2} s of it reading the file {how} by {threads} threads)",
-            report.total() as f64 / took / 1e9
-        );
+        println!("weights to the card: {}", load::weights(&gpu, &loaded, &weights, threads)?);
         let timestep = f32s(reference.bytes("timestep")?)[0];
         let vec = Klein::vec(timestep, weights.bytes("time_in.in_layer.weight")?, weights.bytes("time_in.out_layer.weight")?);
         let places: Vec<[f32; 4]> = f32s(reference.bytes("places")?).as_chunks::<4>().0.to_vec();

@@ -98,7 +98,7 @@ fn main() -> Result<()> {
 
     let norm = Norm { tokens, width, elem: bf, mods: Elem::F32, shift_at: 0, scale_at: width, eps: 1e-6 };
     let tiling = Tiling::workgroup(128, 128, 128, 64);
-    let first = Gemm { m: tokens, n: wide, k: width, a: bf, w: bf, acc: Elem::F32, out: bf, tiling };
+    let first = Gemm { m: tokens, n: wide, k: width, a: bf, w: bf, acc: Elem::F32, out: bf, tiling, panel: 0 }.cached();
     let qk = QkRope { tokens, heads, dim, stride: wide, q_at: 0, k_at: width, elem: bf, scales: bf, eps: 1e-6 };
     let attention = Attention {
         heads,
@@ -120,7 +120,7 @@ fn main() -> Result<()> {
         reload: false,
     };
     let gated = Gated { tokens, width: 3 * width, stride: wide, a_at: 3 * width, out_stride: joined, out_at: width, elem: bf };
-    let second = Gemm { m: tokens, n: width, k: joined, a: bf, w: bf, acc: Elem::F32, out: bf, tiling };
+    let second = Gemm { m: tokens, n: width, k: joined, a: bf, w: bf, acc: Elem::F32, out: bf, tiling, panel: 0 }.cached();
     let add = Add { tokens, width, elem: bf };
     let kernels: [(&str, Kernel, [u32; 3]); 7] = [
         ("norm, shift and scale", norm.kernel(), norm.groups()),
@@ -146,6 +146,14 @@ fn main() -> Result<()> {
     let (b_xn, b_y2, b_out) = (gpu.buffer((t * w * 2) as u64)?, gpu.buffer((t * w * 2) as u64)?, gpu.buffer((t * w * 2) as u64)?);
     let (b_y1, b_j) = (gpu.buffer((t * wide as usize * 2) as u64)?, gpu.buffer((t * joined as usize * 2) as u64)?);
     let pipelines = kernels.iter().map(|(_, k, _)| gpu.pipeline(k)).collect::<Result<Vec<_>>>()?;
+    // What the block holds in the card's memory: its weights, and what it writes on the way to its result.
+    let mb = |buffers: &[&diffuse_vk::Buffer]| buffers.iter().map(|b| b.size).sum::<u64>() as f64 / (1 << 20) as f64;
+    println!(
+        "memory: {:.0} MB of weights, {:.0} MB of input, {:.0} MB written (the result among it)",
+        mb(&[&b_mods, &b_w1, &b_w2, &b_qs, &b_ks, &b_turns]),
+        mb(&[&b_x]),
+        mb(&[&b_xn, &b_y1, &b_j, &b_y2, &b_out])
+    );
     let bindings: [&[&_]; 7] = [
         &[&b_x, &b_mods, &b_xn],
         &[&b_xn, &b_w1, &b_y1],
@@ -173,10 +181,15 @@ fn main() -> Result<()> {
     let fresh = run(&steps)?;
     let block = settled(&steps)?;
     println!("{:<34} {block:>8.3} ms settled ({:.0} TFLOPS), {fresh:.3} ms fresh", "the block", flop / (block * 1e-3) / 1e12);
-    // What each kernel adds to the kernels before it, settled.
+    // What each kernel adds to the kernels before it, settled: the least of five runs, because a chain cut short
+    // after some kernels runs many times slower for a few runs on driver 621.61 (the whole block never did).
+    let least = |steps: &[Step]| -> Result<f64> {
+        settled(steps)?;
+        Ok((0..5).map(|_| run(steps)).collect::<Result<Vec<f64>>>()?.into_iter().fold(f64::MAX, f64::min))
+    };
     let mut before = 0.0;
     for i in 0..steps.len() {
-        let chain = settled(&steps[..=i])?;
+        let chain = least(&steps[..=i])?;
         println!("  {:<32} {:>8.3} ms", kernels[i].0, chain - before);
         before = chain;
     }

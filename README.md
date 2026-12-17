@@ -44,16 +44,16 @@ One attention of the size of FLUX.2 Klein's at 1024 x 1024 (24 heads, 4608 token
 One whole block of FLUX.2 Klein (its single-stream block, random weights, 4608 tokens, bf16), the card settled
 at its power limit:
 
-| | ms |
-|---|---:|
-| PyTorch 2.10 | 8.40 |
-| diffuse-rs | 7.66 to 7.79 |
+| | ms | memory the block writes | memory held in all |
+|---|---:|---:|---:|
+| PyTorch 2.10 | 8.39 | 594 MB at its peak | 1136 MB reserved |
+| diffuse-rs | 6.60 to 6.72 | 432 MB | 695 MB |
 
-A whole block is 8 to 10 % faster than PyTorch's today. Attention, fused into one kernel that never leaves the
-matrix units, takes half to 60 % of PyTorch's time, and the kernels between the products a fifth; the 16-bit product
-itself is still behind PyTorch's once the card has settled (4.5 ms against 2.85 for the block's first layer),
-and is the next thing to win. The 8-bit products are what PyTorch does not do on this path. `docs/BENCH.md` has
-every number and how it was taken.
+A whole block takes four fifths of PyTorch's time today, in three quarters of its memory. Attention, fused into
+one kernel that never leaves the matrix units, takes half of PyTorch's time, and the kernels between the
+products a fifth. The 16-bit product itself is still behind PyTorch's once the card has settled (3.4 ms against
+2.8 for the block's first layer, 1.7 against 1.35 for the second) and is the next thing to win. The 8-bit
+products are what PyTorch does not do on this path. `docs/BENCH.md` has every number and how it was taken.
 
 ## Build and run
 

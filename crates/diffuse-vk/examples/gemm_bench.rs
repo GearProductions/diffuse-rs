@@ -134,13 +134,15 @@ fn main() -> Result<()> {
         let (a_bytes, a_vals) = fill(ea, (m * k) as usize, &mut rng);
         let (w_bytes, w_vals) = fill(ew, (n * k) as usize, &mut rng);
         // The results are written in the type of the sums when it is a float or a half, in halves otherwise.
+        // `--out bf16` writes them as a model's next layer reads them.
         let eout = if matches!(eacc, Elem::F32 | Elem::F16) { eacc } else { Elem::F16 };
+        let eout = if args.iter().any(|a| a == "bf16") && args.iter().any(|a| a == "--out") && ea == Elem::Bf16 { Elem::Bf16 } else { eout };
         let (a, w, c) = (gpu.buffer(a_bytes.len() as u64)?, gpu.buffer(w_bytes.len() as u64)?, gpu.buffer((m * n * eout.bytes()) as u64)?);
         gpu.upload(&a, 0, &a_bytes)?;
         gpu.upload(&w, 0, &w_bytes)?;
         // By subgroup: so many tiles of 16 x 16. By workgroup (where the driver offers it): one tile of chosen sides.
         let mut tilings: Vec<(String, Tiling)> = Vec::new();
-        if !by_workgroup_only {
+        if !by_workgroup_only && sides.is_empty() {
             for (tm, tn) in [(1, 1), (2, 2), (2, 4), (4, 4), (4, 8)] {
                 tilings.push((format!("{tm} x {tn}"), Tiling::subgroup(tm, tn, kt)));
             }
@@ -167,8 +169,24 @@ fn main() -> Result<()> {
                 }
             }
         }
-        for (name, tiling) in tilings {
-            let g = Gemm { m, n, k, a: ea, w: ew, acc: eacc, out: eout, tiling };
+        // `--panel a,b,...`: each tiling again with its outputs computed in panels of so many blocks (0: the whole
+        // width); `--cached`: as `Gemm::cached` chooses.
+        let cached = args.iter().any(|a| a == "--cached");
+        let panels: Vec<u32> = args
+            .iter()
+            .position(|a| a == "--panel")
+            .and_then(|i| args.get(i + 1))
+            .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
+            .unwrap_or_else(|| vec![0]);
+        let tilings: Vec<(String, Tiling, u32)> = tilings
+            .into_iter()
+            .flat_map(|(name, t)| {
+                panels.iter().map(move |&p| (if p == 0 { name.clone() } else { format!("{name}, panels of {p}") }, t, p)).collect::<Vec<_>>()
+            })
+            .collect();
+        for (name, tiling, panel) in tilings {
+            let g = Gemm { m, n, k, a: ea, w: ew, acc: eacc, out: eout, tiling, panel };
+            let g = if cached { g.cached() } else { g };
             let pipeline = match gpu.pipeline(&g.kernel()) {
                 Ok(p) => p,
                 Err(e) => {
@@ -179,7 +197,22 @@ fn main() -> Result<()> {
             let steps = [Step { pipeline: &pipeline, buffers: &[&a, &w, &c], groups: g.groups() }];
             gpu.run(&steps, 1)?;
             let took = gpu.run(&steps, reps)?;
-            let ms = took.as_secs_f64() * 1e3 / reps as f64;
+            let fresh = took.as_secs_f64() * 1e3 / reps as f64;
+            // One tiling asked for is timed settled as well: the median of five runs after 1.5 s of the same work.
+            let ms = if sides.is_empty() {
+                fresh
+            } else {
+                let start = std::time::Instant::now();
+                while start.elapsed().as_secs_f64() < 1.5 {
+                    gpu.run(&steps, reps)?;
+                }
+                let mut times = Vec::new();
+                for _ in 0..5 {
+                    times.push(gpu.run(&steps, reps)?.as_secs_f64() * 1e3 / reps as f64);
+                }
+                times.sort_by(f64::total_cmp);
+                times[2]
+            };
             let tflops = 2.0 * m as f64 * n as f64 * k as f64 / (ms * 1e-3) / 1e12;
 
             // A sample of the results against the CPU's: the four corners, then places at random.
@@ -206,7 +239,8 @@ fn main() -> Result<()> {
             use std::io::Write;
             std::io::stdout().flush().ok();
             let verdict = if rms.is_finite() && rms < 0.05 * ref_rms { "" } else { "   WRONG" };
-            println!("{label:<28} {name:<34} {ms:>8.3} {tflops:>7.1}   {rms:.4}, {worst:.4}; {ref_rms:.2}{verdict}");
+            let settled = if sides.is_empty() { String::new() } else { format!(" (fresh {fresh:.3} ms)") };
+            println!("{label:<28} {name:<34} {ms:>8.3} {tflops:>7.1}   {rms:.4}, {worst:.4}; {ref_rms:.2}{verdict}{settled}");
             gpu.free_pipeline(pipeline);
         }
         gpu.free(a);

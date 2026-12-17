@@ -55,7 +55,9 @@ pub struct Part {
 /// A single-stream block at a size.
 #[derive(Clone, Copy, Debug)]
 pub struct SingleBlock {
-    /// Text and image tokens together. A multiple of 128 for now: the attention has no mask yet.
+    /// Text and image tokens together: any number from 128 up. (A product's last block of rows, and an
+    /// attention's last block of queries, are moved back to end at the last token; keys past it are seen by no
+    /// query, and read: see `KEYS`.)
     pub tokens: u32,
     pub width: u32,
     pub heads: u32,
@@ -83,6 +85,15 @@ impl SingleBlock {
     /// The scores a bounded softmax may be given: `exp` of them, summed over the keys, must fit a float.
     pub const BOUNDED_UNDER: f32 = 70.0;
 
+    /// Keys an attention takes at a time. It reads whole blocks of them: the buffer of queries, keys and values
+    /// goes on to the end of the last token's block (`key_slack` rows more, read and never used).
+    pub const KEYS: u32 = 64;
+
+    /// Rows past `tokens` that an attention over them reads.
+    pub fn key_slack(tokens: u32) -> u32 {
+        tokens.next_multiple_of(Self::KEYS) - tokens
+    }
+
     /// A buffer's size in bytes.
     pub fn bytes(&self, slot: Slot) -> u64 {
         let (t, w, d) = (self.tokens as u64, self.width as u64, self.dim() as u64);
@@ -93,7 +104,7 @@ impl SingleBlock {
             Slot::Second => w * 4 * w * 2,
             Slot::QueryScale | Slot::KeyScale => d * 2,
             Slot::Turns => t * d * 4,
-            Slot::Qkv => t * 3 * w * 2,
+            Slot::Qkv => (t + Self::key_slack(self.tokens) as u64) * 3 * w * 2,
             Slot::Joined => t * 4 * w * 2,
         }
     }
@@ -110,7 +121,7 @@ impl SingleBlock {
     /// The block's kernels, in the order they run.
     pub fn parts(&self) -> Vec<Part> {
         let (tokens, width, heads, dim) = (self.tokens, self.width, self.heads, self.dim());
-        assert!(tokens.is_multiple_of(128), "the tokens are taken 128 at a time: the attention has no mask yet");
+        assert!(tokens >= 128, "a block of 128 tokens must fit");
         let (bf, qkv, joined) = (Elem::Bf16, 3 * width, 4 * width);
         // The tile that multiplies fastest, and the pair of half tiles that holds as many sums (`docs/BENCH.md`).
         let (tile, half_tiles) = (Tiling::workgroup(128, 128, 128, 64), Tiling::workgroup(128, 128, 64, 64));
@@ -132,7 +143,7 @@ impl SingleBlock {
             out_offset: 0,
             threads: 256,
             rows: 128,
-            keys: 64,
+            keys: Self::KEYS,
             narrow: 32,
             bounded: self.bounded,
             reload: false,
@@ -175,7 +186,7 @@ impl SingleBlock {
 /// attention over both), 20 single-stream blocks over text and image together, 3072 wide, 24 heads.
 #[derive(Clone, Copy, Debug)]
 pub struct Klein {
-    /// Text tokens and image tokens (a 1024 x 1024 image is 4096). Multiples of 128 for now.
+    /// Text tokens and image tokens (a 1024 x 1024 image is 4096): any numbers from 128 up.
     pub txt: u32,
     pub img: u32,
     /// Passes run together on the same latents and timestep, each with its own prompt: 1, or 2 for a guided
@@ -214,10 +225,7 @@ impl Klein {
         let (w, dim, heads, txt, img) = (Self::WIDTH, Self::DIM, Self::HEADS, self.txt, self.img);
         let (t, batch) = (txt + img, self.batch);
         let all = batch * t;
-        assert!(
-            batch >= 1 && txt.is_multiple_of(128) && img.is_multiple_of(128),
-            "the tokens are taken 128 at a time: the attention has no mask yet"
-        );
+        assert!(batch >= 1 && txt >= 128 && img >= 128, "a block of 128 tokens must fit the text and the image");
         let bf = Elem::Bf16;
         let (tile, half_tiles) = (Tiling::workgroup(128, 128, 128, 64), Tiling::workgroup(128, 128, 64, 64));
         // The bytes of `rows` rows of `numbers` bf16: a buffer's size, or where a row starts in it.
@@ -235,7 +243,8 @@ impl Klein {
         // attention's result (a token's 3072) followed by the MLP's hidden numbers (a token's 9216).
         let (a, b) = (p.buffer("tokens.a", rows_of(all, w), Kind::Scratch), p.buffer("tokens.b", rows_of(all, w), Kind::Scratch));
         let normed = p.buffer("normed", rows_of(all, w), Kind::Scratch);
-        let qkv = p.buffer("qkv", rows_of(all, 3 * w), Kind::Scratch);
+        // (An attention reads whole blocks of keys: past the last pass's tokens, to the end of their block.)
+        let qkv = p.buffer("qkv", rows_of(all + SingleBlock::key_slack(t), 3 * w), Kind::Scratch);
         let joined = p.buffer("joined", rows_of(all, 4 * w), Kind::Scratch);
         let prediction = p.buffer("prediction", rows_of(batch * img, Self::LATENT), Kind::Output);
         let weight = |p: &mut Plan, name: &str, outs: u32, ins: u32| p.buffer(name, rows_of(outs, ins), Kind::Weight);
@@ -283,7 +292,7 @@ impl Klein {
             out_offset: 0,
             threads: 256,
             rows: 128,
-            keys: 64,
+            keys: SingleBlock::KEYS,
             narrow: 32,
             bounded: self.bounded,
             reload: false,
@@ -642,6 +651,12 @@ mod tests {
         assert_eq!(sampling.calls.len(), pair.calls.len() + 1);
         let bytes = |name: &str| sampling.buffers[sampling.find(name).unwrap()].bytes;
         assert_eq!((bytes("vec"), bytes("steps"), bytes("state")), (50 * Klein::VEC_STEP, 50 * 256, 4096 * 128 * 4));
+        // A picture whose tokens are no multiple of a block (1280 x 720 is 80 x 45): the same runs, and the keys'
+        // buffer goes on to the end of the last block of 64 keys (4112 tokens: 48 rows more).
+        let odd = Klein { txt: 512, img: 3600, batch: 2, bounded: true, sampling: Some(4) }.plan();
+        assert_eq!(odd.calls.len(), sampling.calls.len());
+        assert_eq!(odd.buffers[odd.find("qkv").unwrap()].bytes, (2 * 4112 + 48) * 9216 * 2);
+        assert_eq!((SingleBlock::key_slack(4608), SingleBlock::key_slack(4112), SingleBlock::key_slack(129)), (0, 48, 63));
         // A distilled model's: one pass and a plain step, four times.
         let distilled = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: Some(4) }.plan();
         assert_eq!((distilled.calls.len(), distilled.bytes(Kind::Scratch)), (plan.calls.len() + 1, plan.bytes(Kind::Scratch)));

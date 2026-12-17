@@ -164,11 +164,7 @@ fn size(text: &str) -> Result<(u32, u32)> {
     let sides = text.split_once(['x', 'X']).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
     let (width, height): (u32, u32) = sides.with_context(|| format!("a size is written 1024x768, not {text}"))?;
     ensure!(width > 0 && height > 0 && width.is_multiple_of(16) && height.is_multiple_of(16), "the sides are multiples of 16: {text} is not");
-    ensure!(
-        (width / 16 * (height / 16)).is_multiple_of(128),
-        "{text} is {} tokens: a multiple of 128 for now (1024x1024, 1024x768, 768x768, 512x512)",
-        width / 16 * (height / 16)
-    );
+    ensure!(width / 16 * (height / 16) >= 128, "{text} is too small: a picture is at least 128 squares of 16 pixels (256x128)");
     Ok((width, height))
 }
 
@@ -303,7 +299,8 @@ mod tests {
     #[test]
     fn sizes_are_read_and_refused_by_reason() {
         assert_eq!((size("1024x768").unwrap(), size("512X512").unwrap()), ((1024, 768), (512, 512)));
-        for wrong in ["1024", "1000x1000", "1280x720", "0x16", "axb"] {
+        assert_eq!((size("1280x720").unwrap(), size("256x128").unwrap()), ((1280, 720), (256, 128)));
+        for wrong in ["1024", "1000x1000", "128x128", "0x16", "axb"] {
             assert!(size(wrong).is_err(), "{wrong}");
         }
     }

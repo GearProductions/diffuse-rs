@@ -53,6 +53,8 @@
 - Models: the text encoder, the transformer and the decoder are each put on the card once and run as often as
   wanted (`klein::TextEncoder`, `Transformer`, `Decoder`, freed when dropped); `diffuse image --count 4` writes
   four seeds' pictures for one load of each.
+- Models: a picture's sides are any multiples of 16 (1280 x 720, 832 x 1216): the transformer's and the
+  decoder's plans no longer want their tokens in whole blocks of 128.
 
 ### Performance
 

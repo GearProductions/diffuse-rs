@@ -7,7 +7,7 @@
 //! `decoder.up_blocks.0` is the first level run, the smallest); they are f32 there and bf16 on the card, a
 //! convolution's with its window brought first.
 
-use crate::flux2::to_bf16;
+use crate::flux2::{SingleBlock, to_bf16};
 use anyhow::{Context, Result, bail, ensure};
 use diffuse_spirv::Elem;
 use diffuse_spirv::attention::Attention;
@@ -141,7 +141,7 @@ impl Decoder {
     /// green and blue from -1 to 1.
     pub fn plan(&self) -> Plan {
         let tokens = self.rows * self.cols;
-        assert!(tokens.is_multiple_of(32), "the middle attention takes its pixels 128 at a time: it has no mask yet");
+        assert!(tokens >= 32, "the middle attention takes its queries 128 pixels at a time: 32 tokens at least");
         let mut p = Plan::new();
         let given = p.buffer("tokens", tokens as u64 * 4 * Self::LATENT as u64 * 4, Kind::Input);
         let slots = ["image.a", "image.b", "image.c"].map(|name| p.buffer(name, 0, Kind::Scratch));
@@ -167,7 +167,9 @@ impl Decoder {
             let (name, pixels) = ("decoder.mid_block.attentions.0", image.height * image.width);
             let rows = |n: u32| pixels as u64 * n as u64 * 2;
             let normed = b.p.buffer("flat.normed", rows(w), Kind::Scratch);
-            let qkv = b.p.buffer("flat.qkv", rows(3 * w), Kind::Scratch);
+            // (The attention reads whole blocks of keys: past the last pixel, to the end of its block.)
+            let slack = SingleBlock::key_slack(pixels) as u64 * 3 * w as u64 * 2;
+            let qkv = b.p.buffer("flat.qkv", rows(3 * w) + slack, Kind::Scratch);
             let attended = b.p.buffer("flat.attended", rows(w), Kind::Scratch);
             b.norm(&format!("{name}.group_norm"), image, w, x, normed, false, true);
             let tile = Tiling::workgroup(128, 128, 128, 64);
@@ -191,7 +193,7 @@ impl Decoder {
                 out_offset: 0,
                 threads: 256,
                 rows: 128,
-                keys: 64,
+                keys: SingleBlock::KEYS,
                 narrow: 32,
                 bounded: false,
                 reload: true,
@@ -351,7 +353,7 @@ mod tests {
     #[test]
     fn other_sizes_are_laid_out_with_the_same_runs() {
         // (Not square, small, and the sizes the command names.)
-        for (rows, cols) in [(48, 64), (64, 48), (48, 48), (32, 32), (16, 8), (80, 64)] {
+        for (rows, cols) in [(48, 64), (64, 48), (48, 48), (32, 32), (16, 8), (80, 64), (45, 80), (63, 63), (9, 15)] {
             let decoder = Decoder { rows, cols };
             let plan = decoder.plan();
             assert_eq!((plan.calls.len(), decoder.picture()), (134, Image::new(16 * rows, 16 * cols)), "{rows} x {cols}");

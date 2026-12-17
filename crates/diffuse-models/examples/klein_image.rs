@@ -6,8 +6,7 @@
 //! 4 steps without guidance.
 //!
 //! The text encoder, the guided sampling and the decoder, one after the other on the card
-//! (`diffuse_models::klein`). The sides are multiples of 16, and the picture's `width * height / 256` tokens a
-//! multiple of 128 for now. It loads the GPU for half a minute and holds up to 8 GB of its memory: not for a
+//! (`diffuse_models::klein`). The sides are multiples of 16. It loads the GPU for half a minute and holds up to 8 GB of its memory: not for a
 //! machine whose GPU drives a display.
 
 use anyhow::{Context, Result, ensure};
@@ -31,7 +30,7 @@ fn main() -> Result<()> {
     let seed: u64 = after("--seed").and_then(|v| v.parse().ok()).unwrap_or(1);
     ensure!(width.is_multiple_of(16) && height.is_multiple_of(16), "the sides are multiples of 16");
     let (rows, cols) = (height / 16, width / 16);
-    ensure!((rows * cols).is_multiple_of(128), "{width} x {height} is {} tokens: a multiple of 128 for now", rows * cols);
+    ensure!(rows * cols >= 128, "{width} x {height} is too small: at least 128 squares of 16 pixels");
     let (encoder, transformer, autoencoder) = (WeightFile::open(paths[0])?, WeightFile::open(paths[1])?, WeightFile::open(paths[2])?);
 
     let whole = Instant::now();

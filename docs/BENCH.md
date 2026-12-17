@@ -10,6 +10,76 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 17 December 2026 (the weights in panels: a block in four fifths of PyTorch's time)
+
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB), driver 621.61, Windows, the GPU otherwise idle (checked
+before every run), settled unless said. PyTorch 2.10.0+cu130 in the same session.
+
+A block of results of a product reads its rows of the input and its rows of the weights whole. Computed row
+after row of blocks, as before, the first layer of FLUX.2 Klein read all 170 MB of its weights from memory once
+for each of its 36 blocks of rows: the cache holds the 28 MB of input but not the weights. Computed in panels of
+a few blocks of outputs down all the rows, the panel's weights stay cached and the input is read 27 times
+instead. `gemm_bench --m 4608 --n 27648 --k 3072 --only bf16 --tile 128,128,128,64 --panel 0,1,2,4,8,16,32,64`
+(results in floats; 783 GFLOP):
+
+| Blocks of outputs a panel (weights a panel) | ms settled | TFLOPS | ms fresh |
+|---|---:|---:|---:|
+| the whole width (170 MB) | 4.752 | 165 | 3.623 |
+| 1 (0.8 MB) | 3.383 | 231 | 3.008 |
+| 2 | 3.385 | 231 | 3.001 |
+| 4 | 3.376 | 232 | 3.006 |
+| 8 (6 MB) | 3.379 | 232 | 3.013 |
+| 16 (12.6 MB) | 3.491 | 224 | 3.113 |
+| 32 | 3.543 | 221 | 3.143 |
+| 64 (50 MB) | 4.005 | 195 | 3.578 |
+
+- Fresh, the product now runs at 261 TFLOPS, the rate PyTorch's ran at fresh on the first day (262).
+- Written as bf16 the same product takes the same time (3.35 ms, fresh 3.03): the 16-bit store costs nothing.
+- At 16896 tokens (a 2048 x 2048 image; 2870 GFLOP): 17.37 ms with the whole width (165 TFLOPS), 12.80 in
+  panels of 8 (224), although the input (104 MB) no longer fits the cache. Bands of rows on top of the panels
+  were slower (13.64), and are not kept.
+- The second layer (12288 numbers a row, 3072 outputs: 113 MB of input, 75 MB of weights) is not helped: 1.543
+  ms with the whole width, 1.60 to 1.62 in panels of 1 to 8. Panels halve its reading only.
+- `Gemm::cached` chooses: panels of 6 MB of weights where the weights do not stay cached and panels cut the
+  reading to a quarter or less. It picks 8 for the first layer and none for the second and for the 3072 x 3072
+  product.
+- Other tiles with panels, on the first layer: 256 threads on 128 x 128 x 64, 3.55 ms; 128 on 128 x 128 x 32,
+  3.53; 128 on 1 x 2 of 128 x 64 x 64, 3.45; 256 on 256 x 128 x 32, 3.45; 256 on 128 x 256 x 32, 3.48. The tile
+  of 128 x 128 x 64 on 128 threads stays the best.
+
+The whole block (`block_bench --reps 10 [--bounded]`, three runs; PyTorch's as in the section of the same day
+below, run between them):
+
+| ms | diffuse-rs, any scores | diffuse-rs, scores bounded | PyTorch |
+|---|---:|---:|---:|
+| **The block, settled** | **6.63; 6.72** | **6.60** | **8.39** |
+| The block, fresh | 6.03; 6.11 | 6.00 | 7.76 |
+| norm, shift and scale | 0.03 | 0.03 | 0.18 |
+| first layer, 3072 to 27648 | 3.35; 3.40 | 3.39 | 2.84 |
+| queries and keys, norm and RoPE | 0.11; 0.09 | 0.11 | 1.36 |
+| attention | 1.15; 1.43 | 1.39 | 2.51 |
+| gated activation (PyTorch: and joining it to the attention's result) | 0.38; 0.11 | 0.06 | 0.47 |
+| second layer, 12288 to 3072 | 1.69; 1.73 | 1.72 | 1.35 |
+| sum with the input | 0.00 | 0.00 | 0.06 |
+
+- The block takes 79 to 80 % of PyTorch's time settled (1.25 to 1.27 times as fast), 77 to 79 % fresh.
+- The products are still where it loses: 5.1 ms against 4.2. PyTorch's run at 275 TFLOPS settled, these at 205
+  to 235.
+- The split by kernel is the least of five runs of each chain, and wanders by a few tenths between the
+  attention and its neighbours from run to run; the block's own time does not.
+- With `--tokens 256` the chain still matches the CPU: error 0.0013 (worst 0.016) of results of rms 1.87.
+
+Memory of the card, the same block:
+
+| MB | diffuse-rs | PyTorch |
+|---|---:|---:|
+| Weights and input | 263 | 276 |
+| Written by the block (PyTorch: the most it holds above its weights and input) | 432 | 594 |
+| Held from the card in all (PyTorch: reserved by its allocator) | 695 | 1136 |
+
+- diffuse-rs's figure is the sum of its buffers: the normed input, the first layer's result (255 MB), the second
+  layer's input, its result, the block's result. Neither figure counts what the driver holds for a process.
+
 ## 17 December 2026 (driver 621.61 against 595.79)
 
 The same machine, the same day, the same script before and after its driver was changed from 595.79 to NVIDIA's

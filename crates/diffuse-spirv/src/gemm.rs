@@ -56,13 +56,39 @@ pub struct Gemm {
     /// The type `C` is written in.
     pub out: Elem,
     pub tiling: Tiling,
+    /// Blocks of outputs computed together down all the rows before the next ones are touched; 0 for the whole
+    /// width. Every block of results reads its rows of `A` and its rows of `W` whole, and what is not in the GPU's
+    /// cache comes from memory, once a block: a panel's weights are few enough to stay cached while the rows go
+    /// by. `Gemm::cached` chooses.
+    pub panel: u32,
 }
 
+/// The weights of a panel that stay in the cache of the card this was measured on (an RTX PRO 6000 Blackwell):
+/// up to 6 MB ran at full speed, 12 MB 3 % slower, 50 MB 15 % slower, the whole 170 MB 29 % slower.
+const CACHED_WEIGHTS: u64 = 6 << 20;
+
 impl Gemm {
-    /// The workgroups to dispatch, along x (outputs) and y (rows).
+    /// The same product with its panels chosen for the cache. Without panels the weights are read whole once a
+    /// block of rows; with them the rows are read whole once a panel. Panels are used when the weights do not
+    /// stay cached anyway and that is a quarter of the reading or less (measured: at an eighth panels gain 29 %,
+    /// at a half they cost 4 %).
+    pub fn cached(self) -> Gemm {
+        let t = self.tiling;
+        let (across, down) = (self.n.div_ceil(t.cols * t.tn) as u64, self.m.div_ceil(t.rows * t.tm) as u64);
+        let w_bytes = self.n as u64 * self.k as u64 * self.w.bytes() as u64;
+        let a_bytes = self.m as u64 * self.k as u64 * self.a.bytes() as u64;
+        let panel = (CACHED_WEIGHTS / (w_bytes / across)).max(1);
+        let worth = w_bytes > 3 * CACHED_WEIGHTS && 4 * across.div_ceil(panel) * a_bytes <= down * w_bytes;
+        Gemm { panel: if worth { panel as u32 } else { 0 }, ..self }
+    }
+
+    /// The workgroups to dispatch: along x the outputs' blocks of a panel, along y the rows' blocks, along z the
+    /// panels.
     pub fn groups(&self) -> [u32; 3] {
         let t = self.tiling;
-        [self.n.div_ceil(t.cols * t.tn), self.m.div_ceil(t.rows * t.tm), 1]
+        let (across, down) = (self.n.div_ceil(t.cols * t.tn), self.m.div_ceil(t.rows * t.tm));
+        let panel = if self.panel == 0 { across } else { self.panel.min(across) };
+        [panel, down, across.div_ceil(panel)]
     }
 
     /// The kernel. Buffers: `A` (m x k), `W` (n x k), `C` (m x n), each row after row.
@@ -81,7 +107,11 @@ impl Gemm {
 
         // The block's first row and first output. The last block along each side is moved back to end where the
         // product ends: it computes again what its neighbour did, rather than past the end.
-        let (wx, wy) = (kb.workgroup_id(0), kb.workgroup_id(1));
+        let (wx, wy, wz) = (kb.workgroup_id(0), kb.workgroup_id(1), kb.workgroup_id(2));
+        // (The outputs' block: its place in its panel, after the panels before. Past the last one it is moved back.)
+        let panel = kb.cu(g.groups()[0]);
+        let before = kb.mul(wz, panel);
+        let wx = kb.add(before, wx);
         let (bm, bn) = (kb.cu(t.rows * t.tm), kb.cu(t.cols * t.tn));
         let (m_last, n_last) = (kb.cu(g.m - t.rows * t.tm), kb.cu(g.n - t.cols * t.tn));
         let m0 = kb.mul(wy, bm);
@@ -146,9 +176,13 @@ impl Gemm {
 mod tests {
     use super::*;
 
+    fn product(m: u32, n: u32, k: u32, tiling: Tiling) -> Gemm {
+        Gemm { m, n, k, a: Elem::Bf16, w: Elem::Bf16, acc: Elem::F32, out: Elem::F32, tiling, panel: 0 }
+    }
+
     #[test]
     fn a_product_assembles_to_a_module_with_its_header() {
-        let g = Gemm { m: 256, n: 256, k: 64, a: Elem::F16, w: Elem::F16, acc: Elem::F32, out: Elem::F16, tiling: Tiling::subgroup(2, 2, 16) };
+        let g = Gemm { a: Elem::F16, w: Elem::F16, out: Elem::F16, ..product(256, 256, 64, Tiling::subgroup(2, 2, 16)) };
         let k = g.kernel();
         assert_eq!(k.words[0], 0x0723_0203);
         assert_eq!(k.buffers, 3);
@@ -158,10 +192,25 @@ mod tests {
 
     #[test]
     fn a_workgroup_s_tile_asks_for_the_second_extension() {
-        let g =
-            Gemm { m: 256, n: 256, k: 64, a: Elem::Bf16, w: Elem::Bf16, acc: Elem::F32, out: Elem::F32, tiling: Tiling::workgroup(256, 128, 64, 32) };
+        let g = product(256, 256, 64, Tiling::workgroup(256, 128, 64, 32));
         let k = g.kernel();
         assert!(k.needs.coop && k.needs.bf16 && k.needs.coop2);
         assert_eq!(g.groups(), [4, 2, 1]);
+    }
+
+    #[test]
+    fn panels_are_chosen_where_they_save_reading() {
+        // Panels of three blocks of outputs: the last panel's spare block is moved back onto the last one.
+        let g = product(256, 256, 64, Tiling::workgroup(256, 128, 64, 32));
+        assert_eq!(Gemm { panel: 3, ..g }.groups(), [3, 2, 2]);
+        assert_eq!(Gemm { panel: 9, ..g }.groups(), [4, 2, 1]);
+        // A layer as wide as FLUX.2 Klein's first: 170 MB of weights computed 6 MB at a time.
+        let tiling = Tiling::workgroup(128, 128, 128, 64);
+        let wide = product(4608, 27648, 3072, tiling).cached();
+        assert_eq!((wide.panel, wide.groups()), (8, [8, 36, 27]));
+        assert_eq!(product(16896, 27648, 3072, tiling).cached().groups(), [8, 132, 27]);
+        // Weights small enough to stay cached, or rows as long to read as the weights: as they come.
+        assert_eq!(product(4096, 3072, 3072, tiling).cached().groups(), [24, 32, 1]);
+        assert_eq!(product(4608, 3072, 12288, tiling).cached().groups(), [24, 36, 1]);
     }
 }

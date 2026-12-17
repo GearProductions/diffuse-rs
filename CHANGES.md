@@ -19,6 +19,11 @@
 - Text: the Qwen3 tokenizer (prompts to ids and back, FLUX.2 Klein's wrapper with padding), id for id with the
   reference.
 
+### Performance
+
+- A layer whose weights do not fit the GPU's cache is computed in panels of them: FLUX.2 Klein's first layer in
+  3.4 ms instead of 4.7, a whole block in 6.6 to 6.7 ms against PyTorch's 8.4 (`Gemm::cached`).
+
 ### Fixes
 
 - `gemm_bench`'s sweep of workgroup tiles stays inside a tighter bound (128 sums and 256 bytes of staged

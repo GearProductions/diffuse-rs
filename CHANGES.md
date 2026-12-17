@@ -18,3 +18,8 @@
   times its reading.
 - Text: the Qwen3 tokenizer (prompts to ids and back, FLUX.2 Klein's wrapper with padding), id for id with the
   reference.
+
+### Fixes
+
+- `gemm_bench`'s sweep of workgroup tiles stays inside a tighter bound (128 sums and 256 bytes of staged
+  operands a thread): a tile past it lost the device on the first layer's product.

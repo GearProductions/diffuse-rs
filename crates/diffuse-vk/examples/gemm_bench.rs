@@ -157,9 +157,9 @@ fn main() -> Result<()> {
                 for (rows, cols) in [(64, 64), (128, 64), (64, 128), (128, 128), (256, 128), (128, 256), (256, 256)] {
                     for depth in [kt, 2 * kt, 4 * kt, 8 * kt] {
                         // Past these two bounds the tile no longer fits: a thread's registers hold its share of the
-                        // sums (256 numbers at most, measured), the workgroup's shared memory the staged loads. Beyond
-                        // them the kernels run 10 to 30 times slower, and the largest lost the device.
-                        let fits = rows * cols / threads <= 256 && (rows + cols) * depth * ea.bytes() <= 40 << 10;
+                        // sums (128 numbers at most, measured), the workgroup's shared memory its share of the staged
+                        // loads (256 bytes). Beyond them the kernels run 5 to 30 times slower, and two lost the device.
+                        let fits = rows * cols / threads <= 128 && (rows + cols) * depth * ea.bytes() / threads <= 256;
                         if k % depth == 0 && (sides == [threads, rows, cols, depth] || (sides.is_empty() && fits)) {
                             tilings.push((format!("{threads}: {rows} x {cols} x {depth}"), Tiling::workgroup(threads, rows, cols, depth)));
                         }

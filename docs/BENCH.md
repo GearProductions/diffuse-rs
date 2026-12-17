@@ -10,6 +10,49 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 17 December 2026 (driver 621.61 against 595.79)
+
+The same machine, the same day, the same script before and after its driver was changed from 595.79 to NVIDIA's
+Vulkan developer beta 621.61 (of 11 December 2026; the notes of its branch say "Improve cooperative matrix
+performance and correctness"). Each benchmark alone, the GPU checked free before it, settled unless said; several
+numbers in a cell are several runs.
+
+| ms | 595.79 | 621.61 |
+|---|---:|---:|
+| The block, any scores (`block_bench --reps 10`) | 7.81; 8.06 | 7.88; 8.08; 7.90; 8.16 |
+| The block, scores bounded (`--bounded`) | 7.67 | 7.91; 7.99; 7.69 |
+| The block, fresh | 6.27 to 6.56 | 6.65 to 6.78 |
+| PyTorch 2.10.0+cu130, the same block, settled | 8.40 | 8.30 |
+| The first layer in the block | 4.49; 4.64; 4.70 | 4.73 to 4.95; 4.56 |
+| The second layer in the block | 1.55 to 1.60 | 1.47 to 1.69; 1.02 once |
+| Attention alone, any scores (`attn_bench --tile 256,128,64 --narrow 32`) | 2.129 | 1.085 |
+| Attention alone, scores bounded | 1.085 | 1.023 |
+| The product 4096 x 3072 x 3072 (`gemm_bench --only bf16 --tile 128,128,128,64`) | 0.329 (235 TFLOPS) | 0.345 (224 TFLOPS) |
+| norm, shift and scale (`rows_check --reps 50`) | 0.036 | 0.029 |
+| gated activation | 0.172 | 0.164 |
+| queries and keys, norm and RoPE | 0.070 | 0.066 |
+
+- Every result is as right as before: the same errors against the CPU, to the last digit shown.
+- The new driver does not multiply faster. The block is where it was, and so is its weak point, the first
+  layer's product.
+- Against PyTorch on the same driver the block is 2 to 7 % faster settled (7.69 to 8.16 ms against 8.30), run
+  to run: the lead is small and the runs' spread is as wide as the lead.
+- Attention with any scores now runs at the speed of the bounded kind (240 TFLOPS). On 595.79 it had taken 1.28
+  to 2.13 ms from one run to the next, never explained; that spread is gone.
+- The first two blocks run after the install took 26.5 and 18.9 ms fresh (the driver filling its caches); the
+  times above are from the runs after.
+- New and not understood on 621.61: the chain that stops after the queries' and keys' kernel (norm, first layer,
+  that kernel) takes 66 ms longer than the same chain followed by the attention, in every run. The block is not
+  affected, but its split by kernel, taken as differences between chains, is unusable for those two rows.
+- Not understood on either driver: the first layer's product alone, timed after the slow subgroup tilings of the
+  same `gemm_bench` run, took 8.4 ms (595.79) and 9.7 ms (621.61), against 3.45 ms fresh on its own the day
+  before and 4.5 to 4.9 ms settled inside the block.
+- The bound on a tile is tighter than first written. A sweep of the workgroup tiles on the first layer's product
+  lost the device at 256 threads on 256 x 256 (which had run 12 ms on the smaller product, 36 times the best).
+  With 256 sums a thread every tile ran 7 to 35 times slower than the best; 64 threads with more than 256 bytes
+  of staged operands each ran 3 to 34 times slower. A tile fits when a thread's share is at most 128 sums and
+  256 bytes of staged operands; `gemm_bench` now sweeps only those.
+
 ## 17 December 2026 (a whole block of FLUX.2 Klein)
 
 RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB), driver 595.79, Windows, the GPU otherwise idle
@@ -186,7 +229,8 @@ What a kernel may hold, found by a sweep of 49 tilings a kind (`--workgroup`, 20
 - By workgroup (NVIDIA's second extension: the driver cuts a tile of chosen sides into the units' own and
   stages the loads through shared memory), 128 threads and a tile of 128 x 128 is the best in every kind; 256
   threads on the same tile 7 % slower, 64 threads on 64 x 128 (in halves) 10 % slower.
-- A tile fits when a thread's share of the sums is at most 256 numbers and the staged operands
+- (Tightened on 17 December to 128 sums and 256 bytes of staged operands a thread: see the first section.)
+  A tile fits when a thread's share of the sums is at most 256 numbers and the staged operands
   (`(rows + cols) x depth` numbers) at most 40 KB. Past either bound the kernels ran 10 to 30 times slower
   (9 TFLOPS), and the largest tried (64 threads, 256 x 256, 128 deep) lost the device. `gemm_bench` leaves
   those out.

@@ -25,7 +25,7 @@ ended with the driver resetting the card's engine.
 | Sampler (schedule, guidance, the step on the card) | FLUX.2 Klein's 50 guided steps and the distilled model's 4, checked against the published sampling loop |
 | Decoder (convolutions on the tensor cores, group norm, attention) | FLUX.2's, checked against the published autoencoder under PyTorch |
 | A first model end to end (FLUX.2 Klein 4B) | `diffuse image`: a prompt to a PNG, sides any multiples of 16 |
-| FLUX 3 Image Klein | the transformer (base and distilled): one pass matches the published code under PyTorch on random weights in the published layout; the licensed weights, the text encoder (Qwen3-VL-4B) and the sampling are next |
+| FLUX 3 Image Klein | the transformer and its sampling (base and distilled) on the published weights: a pass matches the published code under PyTorch, 714 ms against 6341 at 1024 x 1024 on a Quadro RTX 6000; the text encoder (Qwen3-VL-4B) is next |
 
 ## Measured
 

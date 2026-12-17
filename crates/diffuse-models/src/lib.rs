@@ -2,3 +2,5 @@
 //! them is the device's part (`diffuse-vk`), reading their weights the weight files' (`diffuse-weights`).
 
 pub mod flux2;
+pub mod load;
+pub mod qwen3;

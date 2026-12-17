@@ -51,6 +51,14 @@ pub struct Attention {
     pub bounded: bool,
     /// Queries read again at every block of keys, instead of once and held.
     pub reload: bool,
+    /// Heads that share one head of keys and values (1: each its own): head `h` reads the keys and values of
+    /// head `h / kv_group`.
+    pub kv_group: u32,
+    /// A query sees the keys up to its own token and none after (a language model's attention).
+    pub causal: bool,
+    /// The number of keys that count is read when the kernel runs, from the first number of a fifth buffer of
+    /// unsigned integers: a prompt's length, padding after it. Keys at or past it are seen by no query.
+    pub limit: bool,
 }
 
 impl Attention {
@@ -68,6 +76,7 @@ impl Attention {
         let k = kb.storage(a.elem, true);
         let v = kb.storage(a.elem, true);
         let o = kb.storage(a.elem, false);
+        let limits = a.limit.then(|| kb.storage(Elem::U32, true));
         let w = Scope::Workgroup;
         let t_q = kb.coop_ty(a.elem, a.rows, a.dim, CoopUse::A, w);
         let t_k = kb.coop_ty(a.elem, a.dim, a.keys, CoopUse::B, w);
@@ -90,23 +99,33 @@ impl Attention {
             kb.exp(d)
         });
         let f_div = kb.func(f32t, &[u32t, u32t, f32t, f32t], |kb, p| kb.fdiv(p[2], p[3]));
-        // A score scaled, or `NEVER` for a key past the last: (row, column, score, the block's first key).
-        let (tokens, scale) = (a.tokens, a.scale);
-        let f_score = kb.func(f32t, &[u32t, u32t, f32t, u32t], move |kb, p| {
+        // Whether a query does not see a key: the key is past the last, or (causal) after the query's token.
+        // (row, column, the block's first key, the block's first query, the number of keys).
+        let (scale, causal) = (a.scale, a.causal);
+        let unseen = move |kb: &mut Kb, p: &[u32]| {
             let key = kb.add(p[1], p[3]);
-            let (n, never, by) = (kb.cu(tokens), kb.cf(NEVER), kb.cf(scale));
-            let past = kb.uge(key, n);
+            let past = kb.uge(key, p[5]);
+            if !causal {
+                return past;
+            }
+            let query = kb.add(p[0], p[4]);
+            let after = kb.ugt(key, query);
+            kb.or(past, after)
+        };
+        // A score scaled, or `NEVER` for a key not seen: (row, column, score, first key, first query, keys).
+        let f_score = kb.func(f32t, &[u32t, u32t, f32t, u32t, u32t, u32t], move |kb, p| {
+            let unseen = unseen(kb, p);
+            let (never, by) = (kb.cf(NEVER), kb.cf(scale));
             let scaled = kb.fmul(p[2], by);
-            kb.fselect(past, never, scaled)
+            kb.fselect(unseen, never, scaled)
         });
-        // The same for bounded scores, as a weight: `exp` of the score scaled, or nothing for a key past the last.
-        let f_weight = kb.func(f32t, &[u32t, u32t, f32t, u32t], move |kb, p| {
-            let key = kb.add(p[1], p[3]);
-            let (n, zero, by) = (kb.cu(tokens), kb.cf(0.0), kb.cf(scale));
-            let past = kb.uge(key, n);
+        // The same for bounded scores, as a weight: `exp` of the score scaled, or nothing for a key not seen.
+        let f_weight = kb.func(f32t, &[u32t, u32t, f32t, u32t, u32t, u32t], move |kb, p| {
+            let unseen = unseen(kb, p);
+            let (zero, by) = (kb.cf(0.0), kb.cf(scale));
             let scaled = kb.fmul(p[2], by);
             let weight = kb.exp(scaled);
-            kb.fselect(past, zero, weight)
+            kb.fselect(unseen, zero, weight)
         });
 
         // The block of queries (the last one moved back to end at the last token) and the head.
@@ -115,7 +134,31 @@ impl Attention {
         let q0 = kb.mul(wx, rows);
         let q0 = kb.umin(q0, last);
         let (n, dim) = (kb.cu(a.tokens), kb.cu(a.dim));
+        // The keys that count: all, or as many as the fifth buffer says (never more than there are).
+        let n = match limits {
+            Some(limits) => {
+                let zero = kb.cu(0);
+                let said = kb.load_u32(limits, zero);
+                kb.umin(said, n)
+            }
+            None => n,
+        };
+        // A causal block of queries stops at its last query's key: the blocks of keys after it are not walked.
+        let walked = if a.causal {
+            let end = kb.add(q0, rows);
+            kb.umin(n, end)
+        } else {
+            n
+        };
         let (in_stride, head_off) = (kb.cu(a.stride), kb.mul(head, dim));
+        // Where the head's keys and values are: its own, or those of its group.
+        let kv_off = if a.kv_group > 1 {
+            let group = kb.cu(a.kv_group);
+            let shared = kb.udiv(head, group);
+            kb.mul(shared, dim)
+        } else {
+            head_off
+        };
         let (q_first, k_first, v_first) = (kb.cu(a.q_at), kb.cu(a.k_at), kb.cu(a.v_at));
         let q_at = kb.mul(q0, in_stride);
         let q_at = kb.add(q_at, q_first);
@@ -135,9 +178,9 @@ impl Attention {
         let no_scores = kb.coop_const(t_s, zero);
 
         let (from, step) = (kb.cu(0), kb.cu(a.keys));
-        kb.for_range(from, n, step, |kb, k0| {
+        kb.for_range(from, walked, step, |kb, k0| {
             let row = kb.mul(k0, in_stride);
-            let row = kb.add(row, head_off);
+            let row = kb.add(row, kv_off);
             let (k_at, v_at) = (kb.add(row, k_first), kb.add(row, v_first));
             let queries = held.unwrap_or_else(|| kb.coop_load(t_q, q, q_at, in_stride, Layout::RowMajor));
             // (Number d of key c is at `c * stride + d`: the tile's columns are the keys.)
@@ -145,14 +188,14 @@ impl Attention {
             let scores = kb.coop_mul_add(t_s, queries, keys, no_scores);
             let mut s = kb.get(sums);
             let weights = if a.bounded {
-                let weights = kb.coop_map(t_s, scores, f_weight, &[k0]);
+                let weights = kb.coop_map(t_s, scores, f_weight, &[k0, q0, n]);
                 let block_total = kb.coop_reduce_rows(t_n, weights, f_add);
                 let t = kb.get(total);
                 let t = kb.coop_fadd(t_n, t, block_total);
                 kb.set(total, t);
                 weights
             } else {
-                let scores = kb.coop_map(t_s, scores, f_score, &[k0]);
+                let scores = kb.coop_map(t_s, scores, f_score, &[k0, q0, n]);
                 let block_largest = kb.coop_reduce_rows(t_n, scores, f_max);
                 let before = kb.get(largest);
                 let now = kb.coop_map(t_n, before, f_max_el, &[block_largest]);
@@ -216,7 +259,26 @@ mod tests {
             narrow: 32,
             bounded: false,
             reload: false,
+            kv_group: 1,
+            causal: false,
+            limit: false,
         };
+        // A language model's: keys shared by four heads, causal, the prompt's length read when run.
+        let lm = Attention {
+            heads: 32,
+            tokens: 512,
+            stride: 6144,
+            k_at: 4096,
+            v_at: 5120,
+            out_stride: 4096,
+            threads: 256,
+            keys: 64,
+            kv_group: 4,
+            causal: true,
+            limit: true,
+            ..a
+        };
+        assert_eq!((lm.kernel().buffers, Attention { bounded: true, ..lm }.kernel().buffers), (5, 5));
         for (bounded, reload) in [(false, false), (true, true)] {
             let k = Attention { bounded, reload, ..a }.kernel();
             assert_eq!(k.words[0], 0x0723_0203);

@@ -81,11 +81,11 @@ descriptions; nothing is built for it.
 - Memory: a block writes four buffers (the normed input, the queries, keys and values, the second layer's
   input, the result). In a whole model they are the same four for every block, and the normed input can be the
   result's buffer of the block before.
-- Kernels still to write for the first model: masks and a last block of keys that is not whole (tokens are
-  taken 128 at a time today); for the text encoder (Qwen3-4B), causal attention, its norms and biases; for the
-  VAE, convolutions as products over gathered patches, group norm, upsampling.
-- `diffuse-models`: FLUX.2 Klein 4B's transformer is laid out and checked against the published model's code
-  (`flux2::Klein`); its text encoder, VAE and sampler follow, each checked the same way on the same input.
+- Kernels still to write for the first model: a last block of queries that is not whole (tokens are taken 128
+  at a time today); for the VAE, convolutions as products over gathered patches, group norm, upsampling.
+- `diffuse-models`: FLUX.2 Klein 4B's transformer (`flux2::Klein`) and its text encoder (`qwen3::Qwen3`) are
+  laid out and checked against the reference implementations; `load::weights` fills a plan from a model's
+  file. Its VAE and sampler follow, each checked the same way on the same input.
 - `diffuse-cli`: `diffuse` the command; then the library's public face, and a Gear add-on helper around it.
 - Loading: what does not fit the card said before anything is loaded; a file read for the first time read past
   the system's cache when the disk is faster that way.

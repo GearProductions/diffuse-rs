@@ -22,6 +22,16 @@ pub struct Space {
     pub name: String,
     pub bytes: u64,
     pub kind: Kind,
+    /// For weights made of several of the file's tensors one after another (two layers a kernel reads as one):
+    /// their names in order. Empty for a buffer that is one tensor, its own name's.
+    pub parts: Vec<String>,
+}
+
+impl Space {
+    /// The tensors a weight buffer is filled with, in order.
+    pub fn tensors(&self) -> Vec<&str> {
+        if self.parts.is_empty() { vec![self.name.as_str()] } else { self.parts.iter().map(String::as_str).collect() }
+    }
 }
 
 /// One kernel run: which kernel, its workgroups, and for each buffer it binds, which buffer and from which byte.
@@ -53,8 +63,15 @@ impl Plan {
             assert!(self.buffers[i].bytes == bytes && self.buffers[i].kind == kind, "{name} was laid out differently before");
             return i;
         }
-        self.buffers.push(Space { name: name.to_string(), bytes, kind });
+        self.buffers.push(Space { name: name.to_string(), bytes, kind, parts: Vec::new() });
         self.buffers.len() - 1
+    }
+
+    /// A weight buffer made of several tensors of the file, one after another.
+    pub fn weights(&mut self, name: &str, parts: &[String], bytes: u64) -> usize {
+        let i = self.buffer(name, bytes, Kind::Weight);
+        self.buffers[i].parts = parts.to_vec();
+        i
     }
 
     /// The buffer of that name.

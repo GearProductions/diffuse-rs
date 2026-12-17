@@ -8,7 +8,7 @@
 
 use anyhow::Result;
 use diffuse_spirv::Elem;
-use diffuse_spirv::rows::{Gated, Norm, QkRope};
+use diffuse_spirv::rows::{Gated, Norm, QkRope, Side};
 use diffuse_vk::{Gpu, Step};
 
 /// A small generator of its own (xorshift), so that runs compare.
@@ -81,7 +81,19 @@ fn main() -> Result<()> {
     if let Some(folder) = args.iter().position(|a| a == "--spv").and_then(|i| args.get(i + 1)) {
         let norm = Norm { tokens, width, elem: Elem::Bf16, mods: Elem::F32, shift_at: 0, scale_at: width, eps: 1e-6 };
         let gated = Gated { tokens, width: 3 * width, stride: wide, a_at: 3 * width, out_stride: joined, out_at: width, elem: Elem::Bf16 };
-        let qk = QkRope { tokens, heads, dim, stride: wide, q_at: 0, k_at: width, elem: Elem::Bf16, scales: Elem::Bf16, eps: 1e-6 };
+        let qk = QkRope {
+            tokens,
+            heads,
+            dim,
+            stride: wide,
+            q_at: 0,
+            k_at: width,
+            elem: Elem::Bf16,
+            scales: Elem::Bf16,
+            eps: 1e-6,
+            halves: false,
+            side: Side::Both,
+        };
         for (name, kernel) in [("norm", norm.kernel()), ("gated", gated.kernel()), ("qk", qk.kernel())] {
             std::fs::write(format!("{folder}/{name}.spv"), bytemuck::cast_slice::<u32, u8>(&kernel.words))?;
         }
@@ -163,7 +175,19 @@ fn main() -> Result<()> {
         gpu.upload(&qs, 0, &scale_bytes[..2 * d])?;
         gpu.upload(&ks, 0, &scale_bytes[2 * d..])?;
         gpu.upload(&tb, 0, &floats(&turns))?;
-        let n = QkRope { tokens, heads, dim, stride: wide, q_at: 0, k_at: width, elem: Elem::Bf16, scales: Elem::Bf16, eps: 1e-6 };
+        let n = QkRope {
+            tokens,
+            heads,
+            dim,
+            stride: wide,
+            q_at: 0,
+            k_at: width,
+            elem: Elem::Bf16,
+            scales: Elem::Bf16,
+            eps: 1e-6,
+            halves: false,
+            side: Side::Both,
+        };
         let pipeline = gpu.pipeline(&n.kernel())?;
         let steps = [Step { pipeline: &pipeline, buffers: &[&x, &qs, &ks, &tb], groups: n.groups(), offsets: &[] }];
         let ms = time(&steps)?;

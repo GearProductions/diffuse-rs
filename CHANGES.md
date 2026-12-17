@@ -26,6 +26,13 @@
   one submission; `klein_pass` runs a pass on the model's weights and compares it with the published model's
   code under PyTorch: 163 ms against 220, 283 MB written against 670.
 
+- Models: FLUX.2 Klein's text encoder (`qwen3::Qwen3`: the 27 layers of Qwen3-4B whose states Klein reads);
+  `qwen3_states` makes a prompt's ids, runs the encoder on the model's weights and compares the states with
+  `transformers` under PyTorch: 19 ms against 87, 5.2 GB of weights against 7.7.
+- Kernels: a norm by the root mean square with learnt weights, RoPE pairing a head's halves, attention with
+  keys shared by a group of heads, a causal mask and a number of keys read when run, a product ending with a
+  plain sum.
+
 ### Performance
 
 - Loading: a model's kernels are compiled a thread each and kept on disk for the next run, and its weights read

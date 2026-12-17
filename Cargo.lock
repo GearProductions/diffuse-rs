@@ -61,6 +61,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "diffuse-spirv",
+ "diffuse-text",
  "diffuse-vk",
  "diffuse-weights",
  "half",

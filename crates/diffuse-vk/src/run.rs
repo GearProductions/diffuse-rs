@@ -65,7 +65,8 @@ impl Gpu {
     }
 
     /// Runs commands on the queue and waits for them.
-    unsafe fn submit(&self, record: impl FnOnce(vk::CommandBuffer)) -> Result<Duration> {
+    pub(crate) unsafe fn submit(&self, record: impl FnOnce(vk::CommandBuffer)) -> Result<Duration> {
+        let _one_at_a_time = self.busy.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let cmd = self.device.allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default().command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1),
@@ -105,6 +106,47 @@ impl Gpu {
             self.free(stage);
         }
         Ok(())
+    }
+
+    /// Fills buffers whole through one staging area, a batch of them at a time: `write` is handed each batch as
+    /// (the buffer's place in `to`, its bytes to fill) and fills them however it likes, on several threads or
+    /// straight from a file; the card then copies the batch. `stage` is the staging area's size, raised to the
+    /// largest buffer's.
+    pub fn fill_through(&self, to: &[&Buffer], stage: u64, mut write: impl FnMut(&mut [(usize, &mut [u8])]) -> Result<()>) -> Result<()> {
+        let Some(largest) = to.iter().map(|b| b.size).max() else { return Ok(()) };
+        let size = stage.max(largest);
+        unsafe {
+            let staging = self.raw_buffer(
+                size,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?;
+            let filled = (|| -> Result<()> {
+                let at = self.device.map_memory(staging.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?.cast::<u8>();
+                let mut next = 0;
+                while next < to.len() {
+                    // As many buffers as fit, each starting at a multiple of 4096 bytes: a file read past the
+                    // system's cache wants its destination so.
+                    let (mut batch, mut regions, mut used) = (Vec::new(), Vec::new(), 0u64);
+                    while next < to.len() && used + to[next].size <= size {
+                        batch.push((next, std::slice::from_raw_parts_mut(at.add(used as usize), to[next].size as usize)));
+                        regions.push((next, vk::BufferCopy::default().src_offset(used).size(to[next].size)));
+                        used = (used + to[next].size).next_multiple_of(4096);
+                        next += 1;
+                    }
+                    write(&mut batch)?;
+                    drop(batch);
+                    self.submit(|cmd| {
+                        for (i, region) in &regions {
+                            self.device.cmd_copy_buffer(cmd, staging.buffer, to[*i].buffer, std::slice::from_ref(region));
+                        }
+                    })?;
+                }
+                Ok(())
+            })();
+            self.free(staging);
+            filled
+        }
     }
 
     /// Reads `len` bytes of a buffer, from `offset`.
@@ -170,12 +212,31 @@ impl Gpu {
                 stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
             }
             let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
-            let pipeline = self
-                .device
-                .create_compute_pipelines(vk::PipelineCache::null(), &info, None)
-                .map_err(|(_, e)| anyhow!("the driver refused the kernel: {e}"))?[0];
+            let pipeline =
+                self.device.create_compute_pipelines(self.kernels, &info, None).map_err(|(_, e)| anyhow!("the driver refused the kernel: {e}"))?[0];
             Ok(Pipeline { module, set_layout, layout, pipeline, buffers: kernel.buffers })
         }
+    }
+
+    /// Hands several kernels to the driver at once, each on a thread of its own: the driver takes seconds over a
+    /// kernel of matrix products, and compiles as many at a time as it is given.
+    pub fn pipelines(&self, kernels: &[Kernel]) -> Result<Vec<Pipeline>> {
+        let made: Vec<Result<Pipeline>> = std::thread::scope(|threads| {
+            let started: Vec<_> = kernels.iter().map(|k| threads.spawn(move || self.pipeline(k))).collect();
+            started.into_iter().map(|t| t.join().unwrap_or_else(|_| Err(anyhow!("compiling a kernel panicked")))).collect()
+        });
+        if made.iter().all(|p| p.is_ok()) {
+            return Ok(made.into_iter().flatten().collect());
+        }
+        // One refused: the others are freed, and the first refusal is the answer.
+        let mut refusal = None;
+        for p in made {
+            match p {
+                Ok(p) => self.free_pipeline(p),
+                Err(e) => refusal = refusal.or(Some(e)),
+            }
+        }
+        Err(refusal.expect("one was refused"))
     }
 
     pub fn free_pipeline(&self, p: Pipeline) {

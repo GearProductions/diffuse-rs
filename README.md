@@ -34,6 +34,9 @@ One pass of FLUX.2 Klein 4B's transformer (the model's weights, 512 text and 409
 | PyTorch 2.10, bf16 | 219.6 | 0.0148 | 670 MB at its peak | 8680 MB reserved |
 | diffuse-rs, bf16 | 163.3 | 0.0149 | 283 MB | 7666 MB |
 
+The model is ready 2.3 s after the command starts (7.4 GB of weights on the card in 2 s, kernels compiled in
+0.01 s once the driver has seen them); PyTorch takes 10 to 15 s for the weights alone.
+
 The pieces it is made of:
 
 One product of the size of a transformer layer's (4096 tokens x 3072, times 3072 x 3072 outputs):

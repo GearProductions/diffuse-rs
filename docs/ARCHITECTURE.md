@@ -69,9 +69,11 @@ descriptions; nothing is built for it.
   way, the result), its kernels kept once, and the runs in order, each binding buffers from a byte of its
   choosing, so that a kernel works on some rows of a buffer. `Gpu::load` puts a plan on the card and
   `Gpu::run_plan` runs it as one submission. FLUX.2 Klein's transformer is 203 runs of 22 kernels over ten
-  buffers of the tokens' size. Still to do there: one allocation for a plan instead of one a buffer, kernels
-  compiled once and kept on disk (14 s for Klein's today), weights read straight into memory the card copies
-  from (11 s today).
+  buffers of the tokens' size. Its kernels are compiled a thread each, and what the driver made of them is kept
+  on disk by card and driver (`Gpu::keep_kernels`): 2.5 s the first time at a size, 0.01 s after. Weights are
+  read by several threads straight into memory the card copies from (`Gpu::fill_many`): 7.4 GB in 2 s. Still
+  to do there: one allocation for a plan instead of one a buffer; kernels that take their sizes when run, so
+  that a new image size compiles nothing.
 - The product, settled, is still 20 % behind PyTorch's (`BENCH.md`), at 225 to 235 TFLOPS against 275. A layer
   whose weights do not fit the cache is computed in panels of them (`Gemm::cached`); a layer whose rows are long
   (the block's second, 12288 numbers a row) is not helped by panels, and its inner size split in passes is to
@@ -85,8 +87,8 @@ descriptions; nothing is built for it.
 - `diffuse-models`: FLUX.2 Klein 4B's transformer is laid out and checked against the published model's code
   (`flux2::Klein`); its text encoder, VAE and sampler follow, each checked the same way on the same input.
 - `diffuse-cli`: `diffuse` the command; then the library's public face, and a Gear add-on helper around it.
-- Loading: weights read by several threads into memory the GPU copies from, in the order the model first uses
-  them; what does not fit the card said before anything is loaded.
+- Loading: what does not fit the card said before anything is loaded; a file read for the first time read past
+  the system's cache when the disk is faster that way.
 
 ## Attention
 

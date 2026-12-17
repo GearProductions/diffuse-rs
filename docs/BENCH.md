@@ -10,6 +10,43 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 17 December 2026 (loading: the model ready in 2.3 s; a second image size)
+
+The same machine, driver, model and reference as the section below. `klein_pass` now compiles a plan's kernels
+on a thread each, through a cache of what the driver made of them kept on disk by card and driver
+(`%LOCALAPPDATA%\diffuse-rs`, or `DIFFUSE_CACHE`), and fills the weights half a gigabyte at a time: eight
+threads read the file straight into memory the card copies from. `scripts/reference/klein_pass.py` times
+PyTorch's loading: the modules made, then `safetensors.torch.load_file(..., device="cuda")`, its fastest way,
+and the tensors handed to the model as they are. The weight file was in the system's cache on both sides.
+
+| Loading FLUX.2 Klein 4B's transformer | diffuse-rs | PyTorch 2.10 |
+|---|---:|---:|
+| Buffers allocated (158) | 0.13 to 0.17 s | |
+| Kernels compiled (22), first time at a size | 2.5 s | |
+| Kernels compiled, any later run | 0.01 s | |
+| 7.4 GB of weights from the file to the card | 1.8 to 2.1 s (3.7 to 4.3 GB/s) | 10.1; 14.6 s |
+| The model's modules made | | 27.0; 29.2 s |
+
+- Before this, the same loading took 14.2 s for the kernels (one after another, the first time the driver saw
+  them) and 11.3 s for the weights (a tensor at a time through a staging buffer made for each).
+- Of the 1.9 s for the weights, 1.1 s is reading the file through the system's cache and 0.8 s the card's
+  copies. Threads reading: 4: 2.40 s; 8: 1.81 to 2.11; 16: 1.94; 32: 2.39. Past the system's cache (`--direct`)
+  the test machine's disk gives 1.7 GB/s: 4.5 s.
+- A kernel holds its sizes, so a new image size compiles its kernels once (2.5 s), then never again.
+- PyTorch's 27 to 29 s making modules is the reference code initialising 4 billion weights it then replaces;
+  code that skips the initialisation avoids it, so the comparison that holds is the weights' 10 to 15 s.
+
+**A second size**, 256 text and 2304 image tokens (768 x 768), `klein_pass.py ... 256 48`:
+
+| | diffuse-rs | PyTorch 2.10 |
+|---|---:|---:|
+| The pass, settled, ms | 87.5; 87.7 (203 TFLOPS) | 109.2 |
+| Error against the same pass in f32 (result of rms 0.601) | 0.0116 (worst 0.057) | 0.0145 (worst 0.074) |
+| Written by the pass, MB | 163 | 377 at its peak |
+
+The pass takes 80 % of PyTorch's time at this size against 74 % at 1024 x 1024 (162.3 to 163.8 ms in seven more
+runs today, against 218.1 and 219.6): attention, where the lead is largest, is a smaller part of it.
+
 ## 17 December 2026 (FLUX.2 Klein's whole transformer, on the model's weights: three quarters of PyTorch's time)
 
 RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB), driver 621.61, Windows, the GPU otherwise idle (checked
@@ -43,7 +80,7 @@ plan of 203 kernel runs (22 kernels compiled) in one submission:
   blocks: 42 % of what PyTorch allocates at its peak.
 - Every attention's scores stay under 67.7 by the model's learnt scales, so the softmax keeps no largest score.
 - Not fast yet: making the buffers and compiling the kernels took 14.2 s, and copying the weights to the card
-  11.3 s. PyTorch's loading was not timed.
+  11.3 s. PyTorch's loading was not timed. (Both since done: the section above.)
 
 **One block on the model's weights.** `scripts/reference/klein_block.py` runs single-stream block N in PyTorch
 (bf16, and in doubles rounded nowhere); `klein_block <weights> <reference> --block N` compares:

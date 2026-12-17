@@ -16,12 +16,19 @@ txt = int(sys.argv[4]) if len(sys.argv) > 4 else 512
 side = int(sys.argv[5]) if len(sys.argv) > 5 else 64
 img, dt, dev = side * side, torch.bfloat16, "cuda"
 
+torch.zeros(1, device=dev)  # CUDA started before anything is timed
+start = time.perf_counter()
 model = flux2.Flux2(flux2.Klein4BParams())
-state = load_file(weights)
+made = time.perf_counter() - start
+# The weights straight to the card, the fastest way safetensors has, then handed to the model as they are.
+start = time.perf_counter()
+state = load_file(weights, device=dev)
 model.load_state_dict(state, strict=True, assign=True)
 del state
 model = model.to(dev).eval()
-assert next(model.parameters()).dtype == dt
+torch.cuda.synchronize()
+loaded = time.perf_counter() - start
+assert next(model.parameters()).dtype == dt and next(model.parameters()).is_cuda
 
 gen = torch.Generator(device="cpu").manual_seed(4321)
 x = torch.randn(1, img, 128, generator=gen).to(dt).to(dev)
@@ -61,6 +68,7 @@ with torch.no_grad():
 size = exact.pow(2).mean().sqrt().item()
 err = (out.float() - exact).pow(2).mean().sqrt().item()
 print(f"FLUX.2 Klein 4B, {txt} text + {img} image tokens, torch {torch.__version__}, {torch.cuda.get_device_name(0)}")
+print(f"loading: {made:.2f} s to make the model's modules, {loaded:.2f} s for the weights to the card")
 print(f"the pass: {ms:.2f} ms settled")
 print(f"memory: {held / 2**20:.0f} MB of weights and inputs, {(peak - held) / 2**20:.0f} MB more at the peak, {reserved / 2**20:.0f} MB held by PyTorch")
 print(f"result rms {size:.4f}; PyTorch in bf16 against f32: error {err:.5f}")

@@ -3,6 +3,8 @@
 use anyhow::{Context, Result, anyhow, bail};
 use ash::vk;
 use std::ffi::{CStr, c_void};
+use std::path::PathBuf;
+use std::sync::Mutex;
 
 /// A number type of the matrix units, as the driver names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -192,6 +194,22 @@ pub struct Gpu {
     pub(crate) queue: vk::Queue,
     pub(crate) pool: vk::CommandPool,
     pub(crate) mem_props: vk::PhysicalDeviceMemoryProperties,
+    /// What the driver made of the kernels it compiled, kept from a run to the next in `kernels_file`.
+    pub(crate) kernels: vk::PipelineCache,
+    kernels_file: Option<PathBuf>,
+    /// How many bytes of it the file held when it was read: more now means kernels worth keeping.
+    kernels_kept: usize,
+    /// Held while commands are recorded and run: the command pool and the queue take one thread at a time.
+    pub(crate) busy: Mutex<()>,
+}
+
+/// The folder for what is kept between runs: `DIFFUSE_CACHE`, else the user's cache folder.
+fn cache_folder() -> Option<PathBuf> {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    var("DIFFUSE_CACHE")
+        .or_else(|| var("LOCALAPPDATA").map(|p| p.join("diffuse-rs")))
+        .or_else(|| var("XDG_CACHE_HOME").map(|p| p.join("diffuse-rs")))
+        .or_else(|| var("HOME").map(|p| p.join(".cache").join("diffuse-rs")))
 }
 
 impl Gpu {
@@ -418,8 +436,50 @@ impl Gpu {
             )?;
             let push = ash::khr::push_descriptor::Device::new(&instance, &device);
             let mem_props = instance.get_physical_device_memory_properties(pdev);
-            Ok(Gpu { caps, _entry: entry, instance, pdev, device, push, queue, pool, mem_props })
+            // Compiled kernels are kept in a file by card and driver; the driver checks what it is handed, and a
+            // file it does not take is as good as none.
+            let kernels_file =
+                cache_folder().map(|f| f.join(format!("kernels-{:04x}-{:04x}-{:08x}.bin", props.vendor_id, props.device_id, props.driver_version)));
+            let kept = kernels_file.as_ref().and_then(|f| std::fs::read(f).ok()).unwrap_or_default();
+            let kernels = match device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(&kept), None) {
+                Ok(cache) => cache,
+                Err(_) => device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)?,
+            };
+            let kernels_kept = device.get_pipeline_cache_data(kernels).map(|d| d.len()).unwrap_or(0);
+            Ok(Gpu {
+                caps,
+                _entry: entry,
+                instance,
+                pdev,
+                device,
+                push,
+                queue,
+                pool,
+                mem_props,
+                kernels,
+                kernels_file,
+                kernels_kept,
+                busy: Mutex::new(()),
+            })
         }
+    }
+}
+
+impl Gpu {
+    /// Writes what the driver made of the kernels compiled so far to the cache file, if there is more than the
+    /// file held: the next run compiles them in a fraction of the time. Without a cache folder, nothing is kept.
+    pub fn keep_kernels(&self) -> Result<()> {
+        let Some(file) = &self.kernels_file else { return Ok(()) };
+        let data = unsafe { self.device.get_pipeline_cache_data(self.kernels)? };
+        if data.len() <= self.kernels_kept {
+            return Ok(());
+        }
+        let folder = file.parent().context("the kernels' file has no folder")?;
+        std::fs::create_dir_all(folder)?;
+        // Written beside, then renamed: a run stopped half-way leaves the old file whole.
+        let beside = file.with_extension(format!("{}.new", std::process::id()));
+        std::fs::write(&beside, &data)?;
+        std::fs::rename(&beside, file).with_context(|| format!("keeping the compiled kernels in {}", file.display()))
     }
 }
 
@@ -427,6 +487,7 @@ impl Drop for Gpu {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
+            self.device.destroy_pipeline_cache(self.kernels, None);
             self.device.destroy_command_pool(self.pool, None);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);

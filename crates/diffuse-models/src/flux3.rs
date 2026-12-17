@@ -95,10 +95,11 @@ impl Klein3 {
         let turns = p.buffer("turns", t as u64 * dim as u64 * 4, Kind::Input);
         let (a, b) = (p.buffer("tokens.a", rows_of(all, w), Kind::Scratch), p.buffer("tokens.b", rows_of(all, w), Kind::Scratch));
         let normed = p.buffer("normed", rows_of(all, w), Kind::Scratch);
-        // (An attention reads whole blocks of keys: past the last token of the text, or of a pass, to the end of
-        // that block.)
-        let slack = SingleBlock::key_slack(txt).max(SingleBlock::key_slack(t));
+        // (An attention reads whole blocks of keys: past the last token of the image, of the text or of a pass, to
+        // the end of the last block it walks. After the image that is the text's rows first.)
+        let slack = SingleBlock::key_slack(img).saturating_sub(txt).max(SingleBlock::key_slack(txt)).max(SingleBlock::key_slack(t));
         let qkv = p.buffer("qkv", rows_of(all + slack, 3 * w), Kind::Scratch);
+        p.zeros_from(qkv, rows_of(all, 3 * w));
         let joined = p.buffer("joined", rows_of(all, 4 * w), Kind::Scratch);
         let prediction = p.buffer("prediction", rows_of(batch * img, Self::LATENT), Kind::Output);
         let weight = |p: &mut Plan, name: &str, outs: u32, ins: u32| p.buffer(name, rows_of(outs, ins), Kind::Weight);

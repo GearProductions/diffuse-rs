@@ -96,6 +96,8 @@ fn main() -> Result<()> {
         causal: false,
         limit: false,
         parts: 1,
+        // `--walk n`: the keys are walked in a whole number of n blocks.
+        walk: arg("--walk", 1),
     };
     // `--spv file` writes the kernel for a validator and stops before any device is opened.
     if let Some(path) = text("--spv") {
@@ -117,7 +119,7 @@ fn main() -> Result<()> {
     let (mut v_bytes, v_vals) = fill(elem, count, &mut rng);
     // The padding a block of keys past the last token reads: ones, so that a key wrongly used would show.
     let one = if elem == Elem::F16 { half::f16::from_f32(1.0).to_bits() } else { half::bf16::from_f32(1.0).to_bits() };
-    for _ in 0..keys * heads * dim {
+    for _ in 0..a.slack().max(keys) * heads * dim {
         k_bytes.extend_from_slice(&one.to_le_bytes());
         v_bytes.extend_from_slice(&one.to_le_bytes());
     }

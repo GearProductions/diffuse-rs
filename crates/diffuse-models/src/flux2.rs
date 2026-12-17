@@ -85,13 +85,15 @@ impl SingleBlock {
     /// The scores a bounded softmax may be given: `exp` of them, summed over the keys, must fit a float.
     pub const BOUNDED_UNDER: f32 = 70.0;
 
-    /// Keys an attention takes at a time. It reads whole blocks of them: the buffer of queries, keys and values
-    /// goes on to the end of the last token's block (`key_slack` rows more, read and never used).
+    /// Keys an attention takes at a time, and the blocks of them its walk is a whole number of (`Attention::walk`).
+    /// It reads whole blocks: the buffer of queries, keys and values goes on to the end of the last block walked
+    /// (`key_slack` rows more, read and never used).
     pub const KEYS: u32 = 64;
+    pub const WALK: u32 = 8;
 
     /// Rows past `tokens` that an attention over them reads.
     pub fn key_slack(tokens: u32) -> u32 {
-        tokens.next_multiple_of(Self::KEYS) - tokens
+        tokens.next_multiple_of(Self::KEYS * Self::WALK) - tokens
     }
 
     /// A buffer's size in bytes.
@@ -151,6 +153,7 @@ impl SingleBlock {
             causal: false,
             limit: false,
             parts: 1,
+            walk: SingleBlock::WALK,
         };
         // The MLP's halves are 3 x width outputs each, a pair 3 x width rows apart in the weights.
         let pairs = Gemm { w_at: qkv, pair: qkv, out_stride: joined, out_at: width, ..Gemm::new(tokens, qkv, width, bf, half_tiles) }.cached();
@@ -245,6 +248,7 @@ impl Klein {
         let normed = p.buffer("normed", rows_of(all, w), Kind::Scratch);
         // (An attention reads whole blocks of keys: past the last pass's tokens, to the end of their block.)
         let qkv = p.buffer("qkv", rows_of(all + SingleBlock::key_slack(t), 3 * w), Kind::Scratch);
+        p.zeros_from(qkv, rows_of(all, 3 * w));
         let joined = p.buffer("joined", rows_of(all, 4 * w), Kind::Scratch);
         let prediction = p.buffer("prediction", rows_of(batch * img, Self::LATENT), Kind::Output);
         let weight = |p: &mut Plan, name: &str, outs: u32, ins: u32| p.buffer(name, rows_of(outs, ins), Kind::Weight);
@@ -300,6 +304,7 @@ impl Klein {
             causal: false,
             limit: false,
             parts: 1,
+            walk: SingleBlock::WALK,
         };
         for n in 0..Self::DOUBLE {
             for (s, (name, first, rows, mods)) in (0..batch).flat_map(|s| streams.map(|stream| (s, stream))) {
@@ -669,11 +674,11 @@ mod tests {
         let bytes = |name: &str| sampling.buffers[sampling.find(name).unwrap()].bytes;
         assert_eq!((bytes("vec"), bytes("steps"), bytes("state")), (50 * Klein::VEC_STEP, 50 * 256, 4096 * 128 * 4));
         // A picture whose tokens are no multiple of a block (1280 x 720 is 80 x 45): the same runs, and the keys'
-        // buffer goes on to the end of the last block of 64 keys (4112 tokens: 48 rows more).
+        // buffer goes on to the end of the last eight blocks of 64 keys (4112 tokens: 496 rows more).
         let odd = Klein { txt: 512, img: 3600, batch: 2, bounded: true, sampling: Some(4) }.plan();
         assert_eq!(odd.calls.len(), sampling.calls.len());
-        assert_eq!(odd.buffers[odd.find("qkv").unwrap()].bytes, (2 * 4112 + 48) * 9216 * 2);
-        assert_eq!((SingleBlock::key_slack(4608), SingleBlock::key_slack(4112), SingleBlock::key_slack(129)), (0, 48, 63));
+        assert_eq!(odd.buffers[odd.find("qkv").unwrap()].bytes, (2 * 4112 + 496) * 9216 * 2);
+        assert_eq!((SingleBlock::key_slack(4608), SingleBlock::key_slack(4112), SingleBlock::key_slack(129)), (0, 496, 383));
         // A distilled model's: one pass and a plain step, four times.
         let distilled = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: Some(4) }.plan();
         assert_eq!((distilled.calls.len(), distilled.bytes(Kind::Scratch)), (plan.calls.len() + 1, plan.bytes(Kind::Scratch)));

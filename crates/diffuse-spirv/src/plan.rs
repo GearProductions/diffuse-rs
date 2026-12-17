@@ -53,6 +53,8 @@ pub struct Plan {
     pub buffers: Vec<Space>,
     pub kernels: Vec<Kernel>,
     pub calls: Vec<Call>,
+    /// Buffers whose bytes from a place on start as zeros (the buffer, the first byte): see `zeros_from`.
+    pub zeros: Vec<(usize, u64)>,
 }
 
 impl Plan {
@@ -82,6 +84,16 @@ impl Plan {
         let i = self.weights(name, parts, bytes);
         self.buffers[i].rows = rows;
         i
+    }
+
+    /// The buffer's bytes from `at` (a multiple of 4) to its end start as zeros: rows a kernel reads and none
+    /// writes, which must hold numbers (an attention's last blocks of keys). A buffer's memory otherwise comes
+    /// holding whatever was there.
+    pub fn zeros_from(&mut self, buffer: usize, at: u64) {
+        assert!(at.is_multiple_of(4) && at <= self.buffers[buffer].bytes, "zeros start at a multiple of 4 bytes inside the buffer");
+        if at < self.buffers[buffer].bytes {
+            self.zeros.push((buffer, at));
+        }
     }
 
     /// The buffer of that name.

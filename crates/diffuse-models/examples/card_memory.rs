@@ -1,6 +1,6 @@
 //! What the driver counts of the card's memory for this process while FLUX.2 Klein's transformer is loaded,
 //! idle and sampling: the engine's own buffers are one number, the driver's count another, and this shows
-//! when they part. `card_memory <transformer.safetensors> [--steps 36] [--guided 1] [--idle 8] [--threads 8]`.
+//! when they part. `card_memory <transformer.safetensors> [--steps 36] [--rounds 2] [--guided 1] [--idle 8] [--threads 8]`.
 //! The text is all zeros (no text encoder is loaded): the latents mean nothing, the memory is what is read.
 //! `card_memory <text encoder.safetensors> --text 10` reads a prompt's states over and over for 10 seconds
 //! instead, with the text encoder alone on the card.
@@ -19,7 +19,7 @@ fn main() -> Result<()> {
     let file = WeightFile::open(args.get(1).context("give the transformer's file")?)?;
     let (steps, guided, idle, threads) = (number("--steps", 36), number("--guided", 0) == 1, number("--idle", 8), number("--threads", 8) as usize);
     let gpu = Gpu::open()?;
-    println!("{} (driver {})", gpu.caps.name, gpu.caps.driver);
+    println!("{} (driver {}), queue {}", gpu.caps.name, gpu.caps.driver, gpu.caps.queue);
     let start = Instant::now();
     let counted = |when: &str| {
         let heaps = gpu.heaps().unwrap_or_default();
@@ -64,13 +64,14 @@ fn main() -> Result<()> {
         let passes = if guided { 2 } else { 1 };
         let context = vec![0u8; (passes * klein::TEXT * Klein::CONTEXT * 2) as usize];
         let noise = klein::noise(1, (side * side * Klein::LATENT) as usize);
-        for round in 1..=2 {
+        for round in 1..=number("--rounds", 2) {
             let sampled = model.sample(&context, &noise, &Klein::schedule(steps, side * side), guided.then_some(4.0))?;
             println!(
                 "          sampling {round}: {steps} steps in {:.2} s; {}",
                 sampled.took.as_secs_f64(),
                 sampled.held_changes().unwrap_or_default()
             );
+            println!("          {}", sampled.slow_steps());
             wait(&format!("after sampling {round}"));
         }
     }

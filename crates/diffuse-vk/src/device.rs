@@ -88,6 +88,8 @@ pub struct Coop2 {
 pub struct Caps {
     pub name: String,
     pub driver: String,
+    /// The queue family the engine's work is sent to, in words.
+    pub queue: String,
     /// Bytes of the card's own memory.
     pub vram: u64,
     pub discrete: bool,
@@ -355,7 +357,8 @@ impl Gpu {
                     }
                 }
             }
-            let caps = Caps {
+            let mut caps = Caps {
+                queue: String::new(),
                 name: props.device_name_as_c_str().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
                 driver: driver.driver_info_as_c_str().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
                 vram: own_memory(pdev),
@@ -382,10 +385,14 @@ impl Gpu {
 
             // The device: what was found above, asked for by name.
             let families = instance.get_physical_device_queue_family_properties(pdev);
+            // The first family that computes. (NVIDIA has one that computes and does not draw; work sent there
+            // ran at the same speed on the same engine as Windows counts them: docs/BENCH.md, 17 December.)
             let family = families
                 .iter()
                 .position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE))
                 .ok_or_else(|| anyhow!("{}: no compute queue", caps.name))? as u32;
+            let draws = families[family as usize].queue_flags.contains(vk::QueueFlags::GRAPHICS);
+            caps.queue = format!("family {family} of {} ({})", families.len(), if draws { "it draws too" } else { "computing only" });
             let core = vk::PhysicalDeviceFeatures::default()
                 .shader_int16(have_core.shader_int16 == vk::TRUE)
                 .shader_int64(have_core.shader_int64 == vk::TRUE);

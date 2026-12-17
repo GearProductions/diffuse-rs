@@ -7,8 +7,9 @@ workstation GPU, as a library and a command the Gear apps can ship.
 
 It is at its beginning: a first model (FLUX.2 Klein 4B, as published and as distilled to 4 steps) runs whole
 on the model's weights, from a prompt to a picture: text encoder, sampling and decoder, each faster than
-PyTorch and in less memory. Two things are open and said below: the driver sets 6 GB of the card aside for the
-process beyond what the engine asks for, and two long samplings ended with the driver resetting the card.
+PyTorch. Three things are open and said below: the driver sets 6 GB or 12 GB of the card aside for the process
+beyond what the engine asks for, some runs are slowed with nothing else on the card, and three runs ended with
+the driver resetting the card's engine.
 
 ## Status
 
@@ -51,7 +52,7 @@ for the process while it samples:
 | | the base model, 50 steps at guidance 4 | the distilled model, 4 steps | final latents against the sampling in f32 (base; distilled) | the card's memory held |
 |---|---:|---:|---:|---:|
 | PyTorch 2.10, bf16 | 22.5 to 23.1 s | 1.22 to 1.31 s | 0.378; 0.356 | 18.5 GB (it keeps both models) |
-| diffuse-rs, bf16 | 16.8 to 19.0 s | 0.69 to 0.70 s | 0.333; 0.278 | 14.0 GB: 8.0 GB of the engine's and 6.0 GB the driver adds |
+| diffuse-rs, bf16 | 16.8 to 19.0 s | 0.69 to 0.70 s | 0.333; 0.278 | 14.0 GB (8.0 GB of the engine's and 6.0 GB the driver adds); 20 GB seen |
 
 The decoder, latents to a 1024 x 1024 picture:
 
@@ -63,10 +64,18 @@ The decoder, latents to a 1024 x 1024 picture:
 `diffuse image` with the distilled model writes a first 1024 x 1024 picture 7.9 s after the command starts
 (models read from the disk included) and three in 10.4 s (`--count 3`).
 
-**Open.** The driver's 6.0 GB appears a few seconds into any sustained work, whatever the model, and stays
-until the program ends; what it is for is not known. And two of seven 50-step samplings of the base model on
-17 December ended with the driver resetting the card's engine (the command stops with an error, the machine
-carries on); no shorter run has. `docs/BENCH.md` has what was measured about both.
+**Open**, all three on the one machine and driver tried (621.61), so not yet known to be the engine's or the
+driver's:
+
+- The driver adds 6.0 GB of the card to the process a few seconds into any sustained work, whatever the model,
+  and keeps it until the program ends. Twice it added a second block (20 GB held, more than PyTorch's 18.5).
+- A program that samples over and over is sometimes slowed, with nothing else on the card: 5.1 to 10.7 s for
+  the same 30 steps. The times in the tables are of runs that were not.
+- Three runs on 17 December ended with the driver resetting the card's engine: two 50-step samplings of the
+  base model out of seven, and one program sampling the distilled model six times over. The command stops with
+  an error and the machine carries on.
+
+`docs/BENCH.md` has what was measured about each.
 
 The model is ready 2.3 s after the command starts (7.4 GB of weights on the card in 2 s, kernels compiled in
 0.01 s once the driver has seen them); PyTorch takes 10 to 15 s for the weights alone.

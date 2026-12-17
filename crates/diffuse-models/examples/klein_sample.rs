@@ -103,6 +103,7 @@ fn main() -> Result<()> {
     );
     println!("from the command's start to the final latents: {:.2} s", whole.elapsed().as_secs_f64());
     card("after the sampling");
+    println!("the steps: {}", sampled.slow_steps());
     if let Some(counted) = sampled.held_changes() {
         println!("by the driver's count: {counted}");
     }

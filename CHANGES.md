@@ -36,6 +36,16 @@
   two passes and the guided step on the card, run once a step with nothing read back in between);
   `klein_sample` runs it and compares it with the published sampling loop under PyTorch: 50 steps in 17 to
   19 s against 23, 8 GB on the card against 16.5.
+- Kernels: convolutions on the matrix units (`gemm`'s `Conv`: an image held with a border of zeros, a 3 x 3
+  window read as nine shifts of the product, no patches gathered), and what a decoder needs between them
+  (`image`: group norm in three kernels, doubling, unpacking latents, adding an attention's result).
+- Models: FLUX.2's decoder (`flux2_vae::Decoder`), latents to a picture as one plan in three image buffers;
+  `image_check` checks its kernels against the CPU and `klein_decode` the whole against the published
+  autoencoder under PyTorch.
+- Models: `klein`, the text encoder, the sampling and the decoder run one after the other (`states`, `sample`,
+  `decode`), each model freed before the next is loaded; `klein_image` writes a picture from a prompt.
+- Command: `diffuse image "a prompt" -o picture.png --models <folder>` (`diffuse-cli`), the model's files found
+  by name in the folder; `diffuse models` says which are there, `diffuse gpu` names the card.
 
 ### Performance
 

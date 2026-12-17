@@ -95,6 +95,7 @@ fn main() -> Result<()> {
         kv_group: 1,
         causal: false,
         limit: false,
+        parts: 1,
     };
     // `--spv file` writes the kernel for a validator and stops before any device is opened.
     if let Some(path) = text("--spv") {

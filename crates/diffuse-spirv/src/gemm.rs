@@ -10,6 +10,7 @@
 //! - by workgroup (up to 256 threads, tiles of chosen sides): NVIDIA's second extension, where the driver cuts the
 //!   tile into the units' own and stages the loads through the workgroup's shared memory.
 
+use crate::image::Image;
 use crate::{CoopUse, Elem, Kb, Kernel, Layout, Scope};
 
 /// How the threads hold the tiles of a product.
@@ -73,6 +74,22 @@ pub struct Gemm {
     /// The end of a block: the sums added to a start read from a fourth buffer (`m` x `n`, of `C`'s type), as
     /// they are or gated. Rounded once.
     pub plus: Option<Plus>,
+    /// A bias: one more buffer, the last, holds a number an output (of `C`'s type), added to the sums.
+    pub bias: bool,
+    /// The product as a convolution: `A`, `C` and the start are images, a pixel a row.
+    pub conv: Option<Conv>,
+}
+
+/// A convolution over an image as a product. Each of the picture's and its border's pixels is a row (`m` is
+/// `image.pixels()`); the inner numbers are the window's pixels' channels, one pixel of the window after the
+/// other, each read at its fixed distance from the row's pixel, which the border of zeros makes right at the
+/// edges. `W` holds, for each pixel of the window (row by row), `n` rows of `k`: PyTorch's `[n][k][3][3]` with
+/// its two last sides brought first. The border of `C` is written as zeros.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Conv {
+    pub image: Image,
+    /// The window's pixels: 9 (3 x 3) or 1.
+    pub taps: u32,
 }
 
 /// What a product's sums are added to.
@@ -92,8 +109,24 @@ const CACHED_WEIGHTS: u64 = 6 << 20;
 impl Gemm {
     /// A plain product: all of `W`, `C` written row after row, in panels chosen for the cache.
     pub fn new(m: u32, n: u32, k: u32, elem: Elem, tiling: Tiling) -> Gemm {
-        let plain =
-            Gemm { m, n, k, a: elem, w: elem, acc: Elem::F32, out: elem, tiling, panel: 0, w_at: 0, out_stride: 0, out_at: 0, pair: 0, plus: None };
+        let plain = Gemm {
+            m,
+            n,
+            k,
+            a: elem,
+            w: elem,
+            acc: Elem::F32,
+            out: elem,
+            tiling,
+            panel: 0,
+            w_at: 0,
+            out_stride: 0,
+            out_at: 0,
+            pair: 0,
+            plus: None,
+            bias: false,
+            conv: None,
+        };
         plain.cached()
     }
 
@@ -104,7 +137,7 @@ impl Gemm {
     pub fn cached(self) -> Gemm {
         let t = self.tiling;
         let (across, down) = (self.n.div_ceil(t.cols * t.tn) as u64, self.m.div_ceil(t.rows * t.tm) as u64);
-        let pair = if self.pair == 0 { 1 } else { 2 };
+        let pair = if self.pair == 0 { 1 } else { 2 } * self.conv.map_or(1, |c| c.taps as u64);
         let w_bytes = pair * self.n as u64 * self.k as u64 * self.w.bytes() as u64;
         let a_bytes = self.m as u64 * self.k as u64 * self.a.bytes() as u64;
         let panel = (CACHED_WEIGHTS / (w_bytes / across)).max(1);
@@ -122,7 +155,7 @@ impl Gemm {
     }
 
     /// The kernel. Buffers: `A` (m x k), `W` (its outputs x k), `C` (m rows), then the start and the gates when
-    /// `plus`.
+    /// `plus`, then the bias.
     pub fn kernel(&self) -> Kernel {
         let (g, t) = (*self, self.tiling);
         assert!(g.k % t.depth == 0, "the inner size is walked a tile's depth at a time");
@@ -130,6 +163,20 @@ impl Gemm {
         assert!((g.pair == 0 && g.plus.is_none()) || g.acc == Elem::F32, "pairs and gates are computed in floats");
         let stride = if g.out_stride == 0 { g.n } else { g.out_stride };
         assert!(g.out_at + g.n <= stride, "the results must fit their rows");
+        let finished = g.bias || g.conv.is_some();
+        let plain = g.pair == 0 && g.acc == Elem::F32 && !matches!(g.plus, Some(Plus::Gated(_)));
+        assert!(!finished || plain, "a bias or an image's border goes with a plain sum");
+        if let Some(conv) = g.conv {
+            let whole = g.m == conv.image.pixels() && g.w_at == 0 && g.panel == 0;
+            assert!(whole && (conv.taps == 1 || conv.taps == 9), "a convolution is over an image's pixels, 1 x 1 or 3 x 3");
+        }
+        // An image's first pixel is `lead` pixels into its buffer; the window's pixels are read at these distances
+        // (in pixels of `A`, in numbers of `W`).
+        let lead = g.conv.map_or(0, |c| c.image.lead());
+        let taps: Vec<(u32, u32)> = match g.conv {
+            Some(Conv { image, taps: 9 }) => (0..9).map(|t| ((t / 3) * image.row + t % 3, t * g.n * g.k)).collect(),
+            _ => vec![(lead, 0)],
+        };
         let mut kb = Kb::new(t.threads);
         let a = kb.storage(g.a, true);
         let w = kb.storage(g.w, true);
@@ -139,6 +186,7 @@ impl Gemm {
             Some(Plus::Gated(at)) => Some((kb.storage(g.out, true), at)),
             _ => None,
         };
+        let bias = g.bias.then(|| kb.storage(g.out, true));
         let ta = kb.coop_ty(g.a, t.rows, t.depth, CoopUse::A, t.scope);
         let tb = kb.coop_ty(g.w, t.depth, t.cols, CoopUse::B, t.scope);
         let tc = kb.coop_ty(g.acc, t.rows, t.cols, CoopUse::Acc, t.scope);
@@ -165,7 +213,39 @@ impl Gemm {
             })
         });
         // start + sum, for one place of a tile: (row, column, sum, start).
-        let added = (g.plus == Some(Plus::Start)).then(|| kb.func(f32t, &[u32t, u32t, f32t, f32t], |kb, p| kb.fadd(p[2], p[3])));
+        let added = (g.plus == Some(Plus::Start) && !finished).then(|| kb.func(f32t, &[u32t, u32t, f32t, f32t], |kb, p| kb.fadd(p[2], p[3])));
+        // sum (+ start) + bias, and 0 on an image's border, for one place of a tile: (row, column, sum, the start
+        // if there is one, the tile's first row, the tile's first output).
+        let finish = finished.then(|| {
+            let (starts, image) = (start.is_some(), g.conv.map(|c| c.image));
+            let mut params = vec![u32t, u32t, f32t];
+            params.extend(starts.then_some(f32t));
+            params.extend([u32t, u32t]);
+            kb.func(f32t, &params, move |kb, p| {
+                let (mut v, rest) = (p[2], if starts { 4 } else { 3 });
+                if starts {
+                    v = kb.fadd(v, p[3]);
+                }
+                if let Some(bias) = bias {
+                    let at = kb.add(p[1], p[rest + 1]);
+                    let b = kb.load(bias, at);
+                    v = kb.fadd(v, b);
+                }
+                if let Some(image) = image {
+                    // (Unsigned: 0 - 1 is the largest number, so one test is both sides.)
+                    let (row, one, h, w, zero) = (kb.cu(image.row), kb.cu(1), kb.cu(image.height), kb.cu(image.width), kb.cf(0.0));
+                    let pixel = kb.add(p[0], p[rest]);
+                    let y = kb.udiv(pixel, row);
+                    let before = kb.mul(y, row);
+                    let x = kb.sub(pixel, before);
+                    let (y, x) = (kb.sub(y, one), kb.sub(x, one));
+                    let (rows, cols) = (kb.ult(y, h), kb.ult(x, w));
+                    let real = kb.and(rows, cols);
+                    v = kb.fselect(real, v, zero);
+                }
+                v
+            })
+        });
 
         // The block's first row and first output. The last block along each side is moved back to end where the
         // product ends: it computes again what its neighbour did, rather than past the end.
@@ -201,50 +281,56 @@ impl Gemm {
             }
         }
         let (from, step) = (kb.cu(0), kb.cu(t.depth));
-        kb.for_range(from, ck, step, |kb, q| {
-            let mut rows = Vec::new();
-            for i in 0..t.tm {
-                let off = kb.cu(t.rows * i * g.k);
-                let at = kb.add(a_base, off);
-                let at = kb.add(at, q);
-                rows.push(kb.coop_load(ta, a, at, ck, Layout::RowMajor));
-            }
-            let (mut cols, mut cols2) = (Vec::new(), Vec::new());
-            for j in 0..t.tn {
-                // (Inner number k of output n is at `n * k_size + k`: the tile's columns are the weights' rows.)
-                let off = kb.cu(t.cols * j * g.k);
-                let at = kb.add(w_base, off);
-                let at = kb.add(at, q);
-                cols.push(kb.coop_load(tb, w, at, ck, Layout::ColumnMajor));
-                if g.pair != 0 {
-                    let further = kb.cu(g.pair * g.k);
-                    let at = kb.add(at, further);
-                    cols2.push(kb.coop_load(tb, w, at, ck, Layout::ColumnMajor));
+        // (A convolution walks its inner numbers once for each pixel of the window.)
+        for (a_tap, w_tap) in taps {
+            kb.for_range(from, ck, step, |kb, q| {
+                let mut rows = Vec::new();
+                for i in 0..t.tm {
+                    let off = kb.cu((t.rows * i + a_tap) * g.k);
+                    let at = kb.add(a_base, off);
+                    let at = kb.add(at, q);
+                    rows.push(kb.coop_load(ta, a, at, ck, Layout::RowMajor));
                 }
-            }
-            for i in 0..t.tm {
+                let (mut cols, mut cols2) = (Vec::new(), Vec::new());
                 for j in 0..t.tn {
-                    let at = (i * t.tn + j) as usize;
-                    let s = kb.get(sums[at]);
-                    let s = kb.coop_mul_add(tc, rows[i as usize], cols[j as usize], s);
-                    kb.set(sums[at], s);
+                    // (Inner number k of output n is at `n * k_size + k`: the tile's columns are the weights' rows.)
+                    let off = kb.cu(t.cols * j * g.k + w_tap);
+                    let at = kb.add(w_base, off);
+                    let at = kb.add(at, q);
+                    cols.push(kb.coop_load(tb, w, at, ck, Layout::ColumnMajor));
                     if g.pair != 0 {
-                        let s = kb.get(seconds[at]);
-                        let s = kb.coop_mul_add(tc, rows[i as usize], cols2[j as usize], s);
-                        kb.set(seconds[at], s);
+                        let further = kb.cu(g.pair * g.k);
+                        let at = kb.add(at, further);
+                        cols2.push(kb.coop_load(tb, w, at, ck, Layout::ColumnMajor));
                     }
                 }
-            }
-        });
-        let start_base = kb.mul(m0, cn);
+                for i in 0..t.tm {
+                    for j in 0..t.tn {
+                        let at = (i * t.tn + j) as usize;
+                        let s = kb.get(sums[at]);
+                        let s = kb.coop_mul_add(tc, rows[i as usize], cols[j as usize], s);
+                        kb.set(sums[at], s);
+                        if g.pair != 0 {
+                            let s = kb.get(seconds[at]);
+                            let s = kb.coop_mul_add(tc, rows[i as usize], cols2[j as usize], s);
+                            kb.set(seconds[at], s);
+                        }
+                    }
+                }
+            });
+        }
+        // (An image's results and its start are `lead` pixels into their buffers.)
+        let lead = kb.cu(lead);
+        let m_first = kb.add(m0, lead);
+        let start_base = kb.mul(m_first, cn);
         let start_base = kb.add(start_base, n0);
         let cs = kb.cu(stride);
-        let c_base = kb.mul(m0, cs);
+        let c_base = kb.mul(m_first, cs);
         let c_base = kb.add(c_base, n0);
         for i in 0..t.tm {
             for j in 0..t.tn {
                 let at = (i * t.tn + j) as usize;
-                let mut s = kb.get(sums[at]);
+                let (mut s, mut extras) = (kb.get(sums[at]), Vec::new());
                 if let Some(pair) = pair {
                     let second = kb.get(seconds[at]);
                     s = kb.coop_map(tc, s, pair, &[second]);
@@ -262,7 +348,14 @@ impl Gemm {
                         s = kb.coop_map(tc, s, gated, &[x, first]);
                     } else if let Some(added) = added {
                         s = kb.coop_map(tc, s, added, &[x]);
+                    } else {
+                        extras.push(x);
                     }
+                }
+                if let Some(finish) = finish {
+                    let (row, col) = (kb.cu(t.rows * i), kb.cu(t.cols * j));
+                    extras.extend([kb.add(m0, row), kb.add(n0, col)]);
+                    s = kb.coop_map(tc, s, finish, &extras);
                 }
                 if g.out != g.acc {
                     s = kb.coop_convert(tout, s);

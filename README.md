@@ -87,6 +87,20 @@ product itself is still behind PyTorch's once the card has settled (3.5 ms again
 layer, 1.7 against 1.35 for the second) and is the next thing to win. The 8-bit products are what PyTorch does
 not do on this path. `docs/BENCH.md` has every number and how it was taken.
 
+## A picture from a prompt
+
+```
+diffuse image "A red fox asleep on a mossy stone wall at dawn" -o fox.png --models <folder>
+diffuse models --models <folder>     # which of the model's files are in the folder
+diffuse gpu                          # the card the engine would run on
+```
+
+One binary, `diffuse`, built by `cargo build --release`: no Python, no PyTorch, no CUDA toolkit, the GPU's
+driver only. `--models` (or the `DIFFUSE_MODELS` variable) names a folder that holds FLUX.2 Klein 4B's three
+files under their published names, in it or in folders inside it; a ComfyUI `models` folder is laid out right.
+`--size 1024x768`, `--steps`, `--guidance` and `--seed` are the options. The same steps are a library
+(`diffuse_models::klein`: `states`, `sample`, `decode`).
+
 ## Build and run
 
 ```
@@ -99,6 +113,8 @@ cargo run --release -p diffuse-models --example klein_block -- <weights> <refere
 cargo run --release -p diffuse-models --example klein_pass -- <weights> <reference>    # its whole transformer
 cargo run --release -p diffuse-models --example qwen3_states -- <weights> <reference>  # its text encoder
 cargo run --release -p diffuse-models --example klein_sample -- <qwen weights> <klein weights> <reference>  # a whole sampling
+cargo run --release -p diffuse-models --example image_check   # the decoder's kernels against the CPU
+cargo run --release -p diffuse-models --example klein_decode -- <vae weights> <reference>   # the decoder
 ```
 
 Windows first. Vulkan 1.3; the fast path needs a GPU whose driver offers cooperative matrices (NVIDIA RTX 20

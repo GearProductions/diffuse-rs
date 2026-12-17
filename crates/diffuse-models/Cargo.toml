@@ -11,12 +11,13 @@ rust-version.workspace = true
 [dependencies]
 anyhow.workspace = true
 diffuse-spirv.workspace = true
+diffuse-text.workspace = true
 diffuse-vk.workspace = true
 diffuse-weights.workspace = true
 
 [dev-dependencies]
-diffuse-text.workspace = true
 half.workspace = true
+png.workspace = true
 
 [lints]
 workspace = true

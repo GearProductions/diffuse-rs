@@ -12,6 +12,26 @@
 
 use crate::image::Image;
 use crate::{CoopUse, Elem, Kb, Kernel, Layout, Scope};
+use rspirv::spirv::LoopControl;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Whether this process's card runs a product's walk over the inner numbers faster as a rolled loop when the walk is
+/// not whole eights of blocks. The driver unrolls the loop (its bounds are constants); on a Quadro RTX 6000 the
+/// unrolled loop runs 2.5 to 3 times slower when the blocks are not a multiple of 8 (3840 inner numbers, 60
+/// blocks of 64: 24 TFLOPS; 4096: 68) and the rolled one does not (69), while on whole eights the unrolled loop is
+/// the faster (10240 inner numbers: 74 TFLOPS, rolled 59). Measured when the device is opened, which sets it
+/// before any plan is made; off, the kernels are as they were.
+static ROLLED: AtomicBool = AtomicBool::new(false);
+
+/// Sets whether a walk that is not whole eights of blocks stays rolled (`Gpu::open` does, from its measurement).
+pub fn set_rolled(rolled: bool) {
+    ROLLED.store(rolled, Ordering::Relaxed);
+}
+
+/// Whether a walk that is not whole eights of blocks stays rolled on this process's card.
+pub fn rolled() -> bool {
+    ROLLED.load(Ordering::Relaxed)
+}
 
 /// How the threads hold the tiles of a product.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -294,8 +314,11 @@ impl Gemm {
         }
         let (from, step) = (kb.cu(0), kb.cu(t.depth));
         // (A convolution walks its inner numbers once for each pixel of the window.)
+        // The walk over the inner numbers: left to the driver to unroll, or kept rolled where that is faster
+        // (`rolled`).
+        let control = if rolled() && !(g.k / t.depth).is_multiple_of(8) { LoopControl::DONT_UNROLL } else { LoopControl::NONE };
         for (a_tap, w_tap) in taps {
-            kb.for_range(from, ck, step, |kb, q| {
+            let walk = |kb: &mut Kb, q: u32| {
                 let mut rows = Vec::new();
                 for i in 0..t.tm {
                     let off = kb.cu((t.rows * i + a_tap) * g.k);
@@ -329,7 +352,8 @@ impl Gemm {
                         }
                     }
                 }
-            });
+            };
+            kb.for_range_with(from, ck, step, control, walk);
         }
         // (An image's results and its start are `lead` pixels into their buffers.)
         let lead = kb.cu(lead);

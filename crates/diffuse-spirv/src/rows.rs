@@ -141,6 +141,127 @@ impl RmsNorm {
     }
 }
 
+/// A norm by the root mean square with a learnt weight, times the timestep's `1 + scale`: what opens each half of
+/// a Z-Image block. Buffers: the tokens, the weights (`width` numbers), the modulation (the scale at `scale_at`),
+/// the result.
+#[derive(Clone, Copy, Debug)]
+pub struct RmsScale {
+    pub tokens: u32,
+    pub width: u32,
+    /// The type of the tokens and of the result.
+    pub elem: Elem,
+    /// The type of the weights and of the modulation.
+    pub weights: Elem,
+    pub scale_at: u32,
+    pub eps: f32,
+}
+
+impl RmsScale {
+    pub fn groups(&self) -> [u32; 3] {
+        [self.tokens, 1, 1]
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        let mut kb = Kb::new(THREADS);
+        let x = kb.storage(n.elem, true);
+        let weights = kb.storage(n.weights, true);
+        let mods = kb.storage(n.weights, true);
+        let out = kb.storage(n.elem, false);
+        let (token, me) = (kb.workgroup_id(0), kb.local_index());
+        let (width, step) = (kb.cu(n.width), kb.cu(THREADS));
+        let base = kb.mul(token, width);
+        let by = rms(&mut kb, x, base, width, step, me, n.width, n.eps);
+        let (scale_at, one) = (kb.cu(n.scale_at), kb.cf(1.0));
+        kb.for_range(me, width, step, |kb, i| {
+            let at = kb.add(base, i);
+            let (v, w) = (kb.load(x, at), kb.load(weights, i));
+            let s = kb.add(scale_at, i);
+            let s = kb.load(mods, s);
+            let s = kb.fadd(one, s);
+            let v = kb.fmul(v, by);
+            let v = kb.fmul(v, w);
+            let v = kb.fmul(v, s);
+            kb.store(out, at, v);
+        });
+        kb.finish()
+    }
+}
+
+/// What closes each half of a Z-Image block: `start + gate * w * y / rms(y)`, the layer's result `y` normed by
+/// its root mean square with learnt weights, gated by `tanh` of the timestep's gate (or not gated, in a block
+/// without modulation) and added to the block's stream. Buffers: the start, `y`, the weights (`width` numbers),
+/// the modulation where there is a gate (the gate at `gate_at`), the result.
+#[derive(Clone, Copy, Debug)]
+pub struct NormGateAdd {
+    pub tokens: u32,
+    pub width: u32,
+    pub elem: Elem,
+    pub weights: Elem,
+    pub gate_at: Option<u32>,
+    pub eps: f32,
+}
+
+impl NormGateAdd {
+    pub fn groups(&self) -> [u32; 3] {
+        [self.tokens, 1, 1]
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        let mut kb = Kb::new(THREADS);
+        let start = kb.storage(n.elem, true);
+        let y = kb.storage(n.elem, true);
+        let weights = kb.storage(n.weights, true);
+        let mods = n.gate_at.map(|_| kb.storage(n.weights, true));
+        let out = kb.storage(n.elem, false);
+        let (token, me) = (kb.workgroup_id(0), kb.local_index());
+        let (width, step) = (kb.cu(n.width), kb.cu(THREADS));
+        let base = kb.mul(token, width);
+        let by = rms(&mut kb, y, base, width, step, me, n.width, n.eps);
+        let gate_at = n.gate_at.map(|at| kb.cu(at));
+        kb.for_range(me, width, step, |kb, i| {
+            let at = kb.add(base, i);
+            let (v, w, s) = (kb.load(y, at), kb.load(weights, i), kb.load(start, at));
+            let v = kb.fmul(v, by);
+            let v = kb.fmul(v, w);
+            let v = match (mods, gate_at) {
+                (Some(mods), Some(gate_at)) => {
+                    let g = kb.add(gate_at, i);
+                    let g = kb.load(mods, g);
+                    let g = kb.tanh(g);
+                    kb.fmul(v, g)
+                }
+                _ => v,
+            };
+            let v = kb.fadd(s, v);
+            kb.store(out, at, v);
+        });
+        kb.finish()
+    }
+}
+
+/// `1 / sqrt(mean(x^2) + eps)` over a token's row starting at `base`, summed by the workgroup's one subgroup.
+#[allow(clippy::too_many_arguments)]
+fn rms(kb: &mut Kb, x: crate::Buf, base: u32, width: u32, step: u32, me: u32, numbers: u32, eps: f32) -> u32 {
+    let f32t = kb.ty(Elem::F32);
+    let (count, eps, zero) = (kb.cf(numbers as f32), kb.cf(eps), kb.cf(0.0));
+    let sum = kb.var(f32t);
+    kb.set(sum, zero);
+    kb.for_range(me, width, step, |kb, i| {
+        let at = kb.add(base, i);
+        let v = kb.load(x, at);
+        let (v2, s) = (kb.fmul(v, v), kb.get(sum));
+        let s = kb.fadd(s, v2);
+        kb.set(sum, s);
+    });
+    let mine = kb.get(sum);
+    let all = kb.subgroup_add(mine);
+    let mean = kb.fdiv(all, count);
+    let mean = kb.fadd(mean, eps);
+    kb.inv_sqrt(mean)
+}
+
 /// Which of the two a `QkRope` kernel works on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -396,6 +517,41 @@ impl Add {
     }
 }
 
+/// Rows copied as they are: `tokens` rows of `width` numbers. Buffers: the rows, where they go.
+#[derive(Clone, Copy, Debug)]
+pub struct Copy {
+    pub tokens: u32,
+    pub width: u32,
+    pub elem: Elem,
+}
+
+impl Copy {
+    pub fn groups(&self) -> [u32; 3] {
+        [self.width.div_ceil(THREADS * RUN), self.tokens, 1]
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        let mut kb = Kb::new(THREADS);
+        let from = kb.storage(n.elem, true);
+        let out = kb.storage(n.elem, false);
+        let (chunk, token, me) = (kb.workgroup_id(0), kb.workgroup_id(1), kb.local_index());
+        let (per_group, run, width, one) = (kb.cu(THREADS * RUN), kb.cu(RUN), kb.cu(n.width), kb.cu(1));
+        let first = kb.mul(chunk, per_group);
+        let mine = kb.mul(me, run);
+        let first = kb.add(first, mine);
+        let end = kb.add(first, run);
+        let end = kb.umin(end, width);
+        let row = kb.mul(token, width);
+        kb.for_range(first, end, one, |kb, i| {
+            let at = kb.add(row, i);
+            let v = kb.load(from, at);
+            kb.store(out, at, v);
+        });
+        kb.finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,5 +584,12 @@ mod tests {
         let plain = Guided { passes: 1, ..guided };
         assert_eq!((plain.kernel().buffers, plain.groups()), (4, [2048, 1, 1]));
         assert!(plain.kernel().words.len() < guided.kernel().words.len());
+        let scale = RmsScale { tokens: 4128, width: 3840, elem: Elem::Bf16, weights: Elem::Bf16, scale_at: 0, eps: 1e-5 };
+        assert_eq!((scale.kernel().buffers, scale.groups()), (4, [4128, 1, 1]));
+        let gated = NormGateAdd { tokens: 4128, width: 3840, elem: Elem::Bf16, weights: Elem::Bf16, gate_at: Some(3840), eps: 1e-5 };
+        let plain = NormGateAdd { gate_at: None, ..gated };
+        assert_eq!((gated.kernel().buffers, plain.kernel().buffers), (5, 4));
+        let copy = Copy { tokens: 128, width: 3840, elem: Elem::Bf16 };
+        assert_eq!((copy.kernel().buffers, copy.groups()), (2, [15, 128, 1]));
     }
 }

@@ -65,11 +65,11 @@ impl<'a> TextEncoder<'a> {
     pub fn load(gpu: &'a Gpu, file: &'a WeightFile, threads: usize) -> Result<Self> {
         let start = Instant::now();
         let mut bound = 0f32;
-        for (queries, keys) in Qwen3::attention_scales() {
+        for (queries, keys) in Qwen3::attention_scales(Qwen3::LAYERS) {
             let block = SingleBlock::klein(128, false);
             bound = bound.max(block.score_bound(&Qwen3::numbers(file.bytes(&queries)?), &Qwen3::numbers(file.bytes(&keys)?)));
         }
-        let held = Held::new(gpu, Qwen3 { tokens: TEXT, bounded: bound < SingleBlock::BOUNDED_UNDER }.plan())?;
+        let held = Held::new(gpu, Qwen3 { tokens: TEXT, bounded: bound < SingleBlock::BOUNDED_UNDER, states: Qwen3::KLEIN }.plan())?;
         let weights = load::weights(gpu, &held, file, threads)?;
         let turns: Vec<u8> = Qwen3::turns(TEXT).iter().flat_map(|v| v.to_le_bytes()).collect();
         gpu.fill(&held, "turns", &turns)?;

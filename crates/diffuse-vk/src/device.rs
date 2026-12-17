@@ -119,6 +119,9 @@ pub struct Caps {
     /// a product's results: measured when the device is opened (`Gpu::driver_rounds`). Where it does not, or
     /// where there is no bf16 to measure, the kernels round before they convert.
     pub bf16_nearest: bool,
+    /// Whether a product's walk over its inner numbers runs faster rolled when it is not whole eights of blocks
+    /// (`diffuse_spirv::gemm::rolled`): measured when the device is opened (`Gpu::rolled_walks`).
+    pub rolled_walks: bool,
 }
 
 impl Caps {
@@ -390,6 +393,7 @@ impl Gpu {
                 max_binding: props.limits.max_storage_buffer_range as u64,
                 offset_align: props.limits.min_storage_buffer_offset_alignment.max(1),
                 bf16_nearest: false,
+                rolled_walks: false,
             };
             if !has(ash::khr::push_descriptor::NAME) {
                 bail!("{}: the driver lacks VK_KHR_push_descriptor", caps.name);
@@ -504,6 +508,14 @@ impl Gpu {
                 Ok("driver") => false,
                 _ => !gpu.caps.bf16_nearest,
             };
+            // Whether the products' walks that are not whole eights of blocks stay rolled. (A way to look, not a
+            // setting: DIFFUSE_ROLLED=1 or =0 says it whatever is measured.)
+            gpu.caps.rolled_walks = match std::env::var("DIFFUSE_ROLLED").as_deref() {
+                Ok("1") => true,
+                Ok("0") => false,
+                _ => gpu.rolled_walks()?,
+            };
+            diffuse_spirv::gemm::set_rolled(gpu.caps.rolled_walks);
             Ok(gpu)
         }
     }

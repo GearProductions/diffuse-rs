@@ -37,6 +37,17 @@ impl Kb {
         let t = self.f32();
         self.b.ext_inst(t, None, self.glsl, 27, [Operand::IdRef(a)]).unwrap()
     }
+    /// `tanh`, as `1 - 2 / (exp(2a) + 1)`: exact enough for a gate, and 1 or -1 where `exp` overflows or
+    /// vanishes (never not-a-number).
+    pub fn tanh(&mut self, a: Word) -> Word {
+        let two = self.cf(2.0);
+        let one = self.cf(1.0);
+        let twice = self.fmul(a, two);
+        let e = self.exp(twice);
+        let e1 = self.fadd(e, one);
+        let part = self.fdiv(two, e1);
+        self.fsub(one, part)
+    }
     pub fn uge(&mut self, a: Word, b: Word) -> Word {
         self.b.u_greater_than_equal(self.t_bool, None, a, b).unwrap()
     }

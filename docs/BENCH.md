@@ -10,6 +10,41 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 17 December 2026 (Z-Image on its published weights; products that are not whole eights of blocks)
+
+Z-Image (base) from `Tongyi-MAI/Z-Image` at `04cc4abb` (created 23 January 2026, Apache-2.0): the transformer's
+two shards (9 973 727 144 and 2 336 146 728 bytes) checked against the published SHA-256 and loaded as they are.
+Quadro RTX 6000, driver 581.42, PyTorch 2.10.0+cu128 with diffusers 0.39.0 (`ZImageTransformer2DModel`,
+`ZImagePipeline`), `scripts/reference/zimage_ref.py` and `zimage_pass`. The prompts' states are made up (4 x a
+normal draw; the empty prompt 9 tokens, the prompt 40), so these check the transformer and the sampling, not a
+picture. Errors against the same computed in f32 on the CPU.
+
+| 512 x 512 (1024 image tokens), both prompts | diffuse-rs | PyTorch, bf16 |
+|---|---:|---:|
+| A guided pass (two passes), settled | 455 ms (60 TFLOPS) | 3503 ms |
+| Its error (velocities of rms 1.400) | 0.02409 | 0.02895 |
+| 4 guided steps at 5 (shift 6), the whole sampling | 1.77 s | 14.49 s |
+| Their latents' error (rms 1.372) | 0.708 | 0.838 |
+| Card memory | 11 738 MB of weights + 199 MB written | 12 690 MB at most in tensors |
+
+- The prompts' path (the caption's norm and layer, the context refiner) runs once a prompt (4.7 ms) and is
+  copied into the stream at each step; diffusers computes it again at every step.
+- The sampling's large errors are the guidance (5 times the difference of two passes) on made-up states
+  amplifying each side's rounding; diffuse-rs ends nearer the f32 sampling than PyTorch does, and its two
+  samplings gave the same latents.
+
+**Products that are not whole eights of blocks.** The first run took 1104 ms a pass, the products at 20 to 25
+TFLOPS where FLUX's run at 60 to 75 on this card. `gemm_bench` (2304 rows x 3840 outputs, 128 threads on a tile
+of 128 x 128 x 64) by inner size: 2560, 3072, 3584, 4096, 5120 and 7680 at 63 to 68 TFLOPS; 3328, 3840 and 4352
+at 24. Fast exactly when the walk is a multiple of 8 blocks of 64 (the same as the attention's keys above). The
+walk's bounds are constants and the driver unrolls it; with `LoopControl::DontUnroll` 3840 runs at 69 TFLOPS and
+4096 at 72, but 10240 (160 blocks) falls from 74 to 59. 256 threads on the same tile avoid the cliff too (58)
+but are slower everywhere else; splitting the walk into whole eights and the rest gave 50. So a walk that is not
+whole eights stays rolled, on cards where that measures at least a third faster when the device is opened
+(`Gpu::rolled_walks`, a product 3840 deep both ways: here it is, 0.99 against 2.81 ms); elsewhere the kernels
+are as they were. Z-Image's pass went from 1104 to 455 ms; every other check of the series ran as before (their
+products are whole eights).
+
 ## 17 December 2026 (FLUX 3 Image Klein on its published weights)
 
 The published weights, downloaded to the Quadro RTX 6000's machine at pinned versions and checked against the

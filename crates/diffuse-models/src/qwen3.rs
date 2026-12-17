@@ -1,7 +1,8 @@
 //! Qwen3 as a text encoder, written from the published model (the `transformers` implementation and the weight
-//! files): the language model FLUX.2 Klein reads its prompt through. Klein takes the tokens' states after layers
-//! 9, 18 and 27 of the 4B model's 36, so the plan runs 27 layers and loads no more: no embedding table (the
-//! prompt's rows are gathered on the CPU), no last nine layers, no last norm.
+//! files): the language model FLUX.2 Klein and Z-Image read their prompts through. Klein takes the tokens' states
+//! after layers 9, 18 and 27 of the 4B model's 36, Z-Image the state after layer 35; the plan runs as many layers
+//! as the last state read and loads no more: no embedding table (the prompt's rows are gathered on the CPU), no
+//! layers after it, no last norm.
 //!
 //! A layer, on tokens of 2560 numbers: a norm by the root mean square with learnt weights; queries (32 heads of
 //! 128), keys and values (8 heads, each shared by 4 heads of queries) from one product; queries and keys normed
@@ -24,6 +25,8 @@ pub struct Qwen3 {
     pub tokens: u32,
     /// True when every layer's scores stay under `SingleBlock::BOUNDED_UNDER` by the learnt scales.
     pub bounded: bool,
+    /// The layers whose results are read (`Qwen3::KLEIN`, `Qwen3::Z_IMAGE`): the plan runs to the last.
+    pub states: &'static [u32],
 }
 
 impl Qwen3 {
@@ -37,6 +40,9 @@ impl Qwen3 {
     /// number of layers run.
     pub const STATES: [u32; 3] = [9, 18, 27];
     pub const LAYERS: u32 = 27;
+    pub const KLEIN: &'static [u32] = &Self::STATES;
+    /// Z-Image reads the state after layer 35 (`hidden_states[-2]` of the 36).
+    pub const Z_IMAGE: &'static [u32] = &[35];
     /// The base of RoPE's frequencies.
     pub const THETA: f64 = 1_000_000.0;
 
@@ -97,11 +103,11 @@ impl Qwen3 {
         let norm = RmsNorm { tokens: t, width: w, elem: bf, weights: bf, eps: 1e-6 };
 
         let mut from = embeddings;
-        for n in 0..Self::LAYERS {
+        for n in 0..self.layers() {
             let layer = format!("model.layers.{n}");
             let weight = |p: &mut Plan, name: &str, bytes: u64| p.buffer(&format!("{layer}.{name}"), bytes, Kind::Weight);
             // The layer's result: one of the states Klein reads, or the buffer of the two the layer does not read.
-            let to = if Self::STATES.contains(&(n + 1)) {
+            let to = if self.states.contains(&(n + 1)) {
                 p.buffer(&format!("states.{}", n + 1), size(t, w), Kind::Output)
             } else if from == stream[0] {
                 stream[1]
@@ -146,12 +152,16 @@ impl Qwen3 {
         p
     }
 
+    /// Layers the plan runs: to the last state read.
+    pub fn layers(&self) -> u32 {
+        self.states.iter().copied().max().unwrap_or(0)
+    }
+
     /// The names of each layer's learnt scales of the queries and of the keys: with their values,
     /// `SingleBlock::score_bound` says whether the plan may be `bounded`.
-    pub fn attention_scales() -> Vec<(String, String)> {
-        (0..Self::LAYERS)
-            .map(|n| (format!("model.layers.{n}.self_attn.q_norm.weight"), format!("model.layers.{n}.self_attn.k_norm.weight")))
-            .collect()
+    /// `layers`: those the plan runs.
+    pub fn attention_scales(layers: u32) -> Vec<(String, String)> {
+        (0..layers).map(|n| (format!("model.layers.{n}.self_attn.q_norm.weight"), format!("model.layers.{n}.self_attn.k_norm.weight"))).collect()
     }
 
     /// The plan's `embeddings` buffer for a prompt's ids: their rows of the model's table
@@ -206,7 +216,7 @@ mod tests {
 
     #[test]
     fn the_text_encoder_is_27_layers_of_nine_kernels() {
-        let plan = Qwen3 { tokens: 512, bounded: false }.plan();
+        let plan = Qwen3 { tokens: 512, bounded: false, states: Qwen3::KLEIN }.plan();
         assert_eq!(plan.calls.len(), 27 * 9);
         // A layer's kernels are the same for every layer.
         assert_eq!(plan.kernels.len(), 8);
@@ -226,5 +236,9 @@ mod tests {
         let context = Qwen3::numbers(&Qwen3::context([&row(1.0), &row(2.0), &row(3.0)]));
         assert_eq!((context.len(), context[0], context[2560], context[7679]), (7680, 1.0, 2.0, 3.0));
         assert_eq!(Qwen3::numbers(&Qwen3::embeddings(&[1], &[row(5.0), row(6.0)].concat()))[0], 6.0);
+        // Z-Image's: 35 layers, one state.
+        let z = Qwen3 { tokens: 128, bounded: false, states: Qwen3::Z_IMAGE }.plan();
+        assert_eq!(z.calls.len(), 35 * 9);
+        assert_eq!(z.buffers.iter().filter(|b| b.kind == Kind::Output).map(|b| b.name.as_str()).collect::<Vec<_>>(), ["states.35"]);
     }
 }

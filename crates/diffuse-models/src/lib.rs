@@ -7,3 +7,4 @@ pub mod flux3;
 pub mod klein;
 pub mod load;
 pub mod qwen3;
+pub mod zimage;

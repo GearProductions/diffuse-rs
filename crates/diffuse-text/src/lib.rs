@@ -23,4 +23,4 @@ mod chat;
 mod pieces;
 
 pub use bpe::Tokenizer;
-pub use chat::{KLEIN_TEMPLATE, klein_prompt};
+pub use chat::{KLEIN_TEMPLATE, Z_IMAGE_TEMPLATE, klein_prompt, z_image_prompt};

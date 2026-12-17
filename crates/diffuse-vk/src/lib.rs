@@ -5,6 +5,7 @@
 //! its matrix units multiply, so that a kernel is chosen for the card and not hoped to run on it.
 
 mod device;
+mod fitting;
 mod plan;
 mod rounding;
 mod run;

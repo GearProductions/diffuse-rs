@@ -45,6 +45,20 @@ runs PyTorch's own choice of kernel). One pass, 240 text tokens; errors are agai
   were then 0.241 from the f32 one and 0.024 from each other, which measures the timestep's rounding and
   nothing else.
 
+**A whole sampling, against the published loop** (`src/flux3/sampling.py`: jumps of one pass for the distilled
+model, Euler steps of two passes guided at 4 for the base; schedule alpha 16 as published, 4 steps from the
+same noise; `klein3_pass.py sample`, then `klein3_pass` on the file it writes). 512 x 512, the same random
+weights; errors are of the final latents against the same loop in f32:
+
+| | PyTorch 2.10, bf16 (a second sampling) | diffuse-rs (first; second) | error: diffuse-rs; PyTorch | diffuse-rs against PyTorch |
+|---|---:|---:|---:|---:|
+| distilled, 240 text tokens | 6.13 s, 1534 ms a step | 0.74 s; 0.73 s (184 ms a step) | 0.19574; 0.19577 | 0.02134 |
+| base, two passes of 160 text tokens | 11.34 s, 2836 ms a step | 1.41 s; 1.42 s (354 ms a step) | 0.44959; 0.44970 | 0.06011 |
+
+The two samplings in one program give the same latents. The errors are large on both sides because the
+random weights' modulations were made four times larger: four steps of a sharp random model move far from
+where f32 goes, and they move the same way in both engines.
+
 **Attention was 2.5 times slower at this size than at FLUX.2's.** The first run of the 1024 x 1024 pass took
 926 to 934 ms, slower than PyTorch's halves. `klein3_pass --parts` (every run alone, summed by kernel and
 size) put 416 of 945 ms in the 28 attentions over 4336 tokens, at 16 TFLOPS, where the 5 over 4096 tokens ran

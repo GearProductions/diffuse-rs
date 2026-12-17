@@ -1,15 +1,16 @@
-//! One whole pass of FLUX 3 Image Klein's transformer, from a weight file in the published layout, against the
-//! reference implementation: `cargo run --release -p diffuse-models --example klein3_pass --
+//! One whole pass of FLUX 3 Image Klein's transformer, or a whole sampling where the reference file holds one, from
+//! a weight file in the published layout, against the reference implementation: `cargo run --release -p diffuse-models --example klein3_pass --
 //! <weights.safetensors> <reference.safetensors> [--reps 3] [--threads 8] [--parts]`.
 //!
 //! The reference file is written by the published model's code under PyTorch (`scripts/reference/klein3_pass.py`):
 //! seeded latents and prompt states, a timestep (and where the step lands, for a model distilled to jump), the
-//! predicted velocity in bf16 as the reference computes it, and the same pass in f32. This loads the model on the
+//! predicted velocity in bf16 as the reference computes it, and the same pass in f32; or, written by its `sample`,
+//! the noise, the schedule and the final latents of the published sampling loop in bf16 and in f32. This loads the model on the
 //! card, runs the pass, says how far each result is from the f32 one, then times it. It loads the GPU for several
 //! seconds and holds 11 GB of its memory: not for a machine whose GPU drives a display.
 
 use anyhow::{Context, Result, ensure};
-use diffuse_models::flux2::{SingleBlock, from_bf16};
+use diffuse_models::flux2::{self, SingleBlock, from_bf16, to_bf16};
 use diffuse_models::flux3::{Klein3, Times};
 use diffuse_models::load;
 use diffuse_spirv::plan::Kind;
@@ -25,7 +26,7 @@ fn f32s(bytes: &[u8]) -> Vec<f32> {
 }
 
 /// The root mean square of `a - b`, and the largest difference.
-fn apart(a: &[f32], b: &[f32]) -> (f64, f64) {
+fn apart_of(a: &[f32], b: &[f32]) -> (f64, f64) {
     let (mut sq, mut worst) = (0.0f64, 0.0f64);
     for (x, y) in a.iter().zip(b) {
         let d = (*x as f64 - *y as f64).abs();
@@ -48,6 +49,12 @@ fn main() -> Result<()> {
     };
     let (side, txt, passes) = (meta("side")?, meta("txt")?, meta("passes")?);
     let img = side * side;
+    // A sampling's schedule, where the reference file holds one.
+    let schedule: Vec<f64> = match reference.get("schedule") {
+        Some(_) => reference.bytes("schedule")?.as_chunks::<8>().0.iter().map(|b| f64::from_le_bytes(*b)).collect(),
+        None => Vec::new(),
+    };
+    let steps = schedule.len().saturating_sub(1) as u32;
 
     // Every attention's scores stay under a bound its learnt scales give: under 70, the softmax needs no largest score.
     let mut bound = 0f32;
@@ -56,7 +63,7 @@ fn main() -> Result<()> {
         let (queries, keys) = (bf16s(weights.bytes(&scales[0])?), bf16s(weights.bytes(&scales[1])?));
         bound = bound.max(SingleBlock::klein(128, false).score_bound(&queries, &keys));
     }
-    let model = Klein3 { txt, img, batch: passes, bounded: bound < SingleBlock::BOUNDED_UNDER, sampling: None };
+    let model = Klein3 { txt, img, batch: passes, bounded: bound < SingleBlock::BOUNDED_UNDER, sampling: (steps > 0).then_some(steps) };
     let plan = model.plan();
     let flops = plan.flops();
     let (held, written, given) = (plan.bytes(Kind::Weight), plan.bytes(Kind::Scratch) + plan.bytes(Kind::Output), plan.bytes(Kind::Input));
@@ -79,22 +86,68 @@ fn main() -> Result<()> {
         };
         let jump = if weights.get("ref_time_in.in_layer.weight").is_some() { Some(layers("ref_time_in")?) } else { None };
         let times = Times::new(layers("time_in")?, jump);
-        let (timestep, lands) = (f32s(reference.bytes("timestep")?)[0], f32s(reference.bytes("lands")?)[0]);
         println!("{}", if times.jumps() { "a model distilled to jump: its steps say where they land" } else { "a base model" });
         let turns: Vec<u8> = Klein3::turns(&Klein3::places(side, side, txt)).iter().flat_map(|v| v.to_le_bytes()).collect();
-        gpu.fill(&loaded, "latents", reference.bytes("x")?)?;
         gpu.fill(&loaded, "context", reference.bytes("ctx")?)?;
-        gpu.fill(&loaded, "vec", &times.vec(timestep, lands))?;
         gpu.fill(&loaded, "turns", &turns)?;
-
         let all = 0..loaded.plan.calls.len();
+
+        // A sampling: every step's vectors and its row given once, then the plan run once a step.
+        if steps > 0 {
+            let number = |name: &str| -> Result<f64> { Ok(reference.metadata().get(name).with_context(|| format!("no {name}"))?.parse()?) };
+            let (guidance, alpha) = (number("guidance")? as f32, number("alpha")?);
+            let own = Klein3::schedule(steps, alpha);
+            let apart = schedule.iter().zip(&own).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+            println!(
+                "{steps} steps at alpha {alpha}, guidance {guidance}: the engine's schedule is within {apart:.1e} of the reference's (used here)"
+            );
+            let vecs: Vec<u8> = schedule.windows(2).flat_map(|pair| times.vec(pair[0] as f32, pair[1] as f32)).collect();
+            gpu.fill(&loaded, "vec", &vecs)?;
+            gpu.fill(&loaded, "steps", &flux2::Klein::steps(&schedule, guidance))?;
+            let noise = f32s(reference.bytes("x")?);
+            let sample = || -> Result<(Vec<f32>, f64)> {
+                gpu.fill(&loaded, "state", &noise.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+                gpu.fill(&loaded, "latents", &noise.iter().flat_map(|v| to_bf16(*v).to_le_bytes()).collect::<Vec<u8>>())?;
+                let start = std::time::Instant::now();
+                for step in 0..steps as u64 {
+                    let shifts = [("vec", step * Klein3::VEC_STEP), ("steps", step * Klein3::STEP_ROW)];
+                    gpu.run_plan_shifted(&loaded, all.clone(), 1, &shifts)?;
+                }
+                Ok((f32s(&gpu.read(&loaded, "state")?), start.elapsed().as_secs_f64()))
+            };
+            let (ours, first) = sample()?;
+            let (again, second) = sample()?;
+            let (theirs, exact) = (f32s(reference.bytes("out")?), f32s(reference.bytes("exact")?));
+            ensure!(ours.len() == exact.len() && theirs.len() == exact.len(), "the reference's latents are not the sampling's size");
+            let size = (exact.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / exact.len() as f64).sqrt();
+            let ((us, _), (them, _), (between, _)) = (apart_of(&ours, &exact), apart_of(&theirs, &exact), apart_of(&ours, &theirs));
+            println!(
+                "the sampling: {first:.2} s, {:.1} ms a step; a second: {second:.2} s, {:.1} ms a step",
+                first * 1e3 / steps as f64,
+                second * 1e3 / steps as f64
+            );
+            println!("the final latents, of rms {size:.4}, against the same sampling in f32:");
+            println!("  diffuse-rs      error {us:.5}");
+            println!("  PyTorch, bf16   error {them:.5}");
+            println!(
+                "  diffuse-rs against PyTorch: {between:.5}; the second sampling's latents are {}",
+                if ours == again { "the same" } else { "others" }
+            );
+            println!("{}", if us.is_finite() && us < 0.5 * size && us <= 1.25 * them && ours == again { "right" } else { "WRONG" });
+            return Ok(());
+        }
+
+        let (timestep, lands) = (f32s(reference.bytes("timestep")?)[0], f32s(reference.bytes("lands")?)[0]);
+        gpu.fill(&loaded, "latents", reference.bytes("x")?)?;
+        gpu.fill(&loaded, "vec", &times.vec(timestep, lands))?;
+
         gpu.run_plan(&loaded, all.clone(), 1)?;
         let ours = bf16s(&gpu.read(&loaded, "prediction")?);
         let theirs = bf16s(reference.bytes("out")?);
         let exact = f32s(reference.bytes("exact")?);
         ensure!(ours.len() == exact.len() && theirs.len() == exact.len(), "the reference's results are not the pass's size");
         let size = (exact.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / exact.len() as f64).sqrt();
-        let ((us, us_worst), (them, them_worst), (between, _)) = (apart(&ours, &exact), apart(&theirs, &exact), apart(&ours, &theirs));
+        let ((us, us_worst), (them, them_worst), (between, _)) = (apart_of(&ours, &exact), apart_of(&theirs, &exact), apart_of(&ours, &theirs));
         println!("the predicted velocity, of rms {size:.4}, against the same pass in f32:");
         println!("  diffuse-rs      error {us:.5} (worst {us_worst:.4})");
         println!("  PyTorch, bf16   error {them:.5} (worst {them_worst:.4})");

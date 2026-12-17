@@ -4,6 +4,9 @@
 # compare with, and times the bf16 pass. Not part of the engine: it needs PyTorch and safetensors.
 #   python klein3_pass.py make <dit.py> <weights.safetensors> <base|flow>
 #   python klein3_pass.py pass <dit.py> <weights.safetensors> <out.safetensors> [text tokens] [image side in tokens]
+#   python klein3_pass.py sample <dit.py> <weights.safetensors> <out.safetensors> <sampling.py> [text tokens] [side] [steps]
+# `sample` runs the published sampling loop (src/flux3/sampling.py: guided steps of two passes for a base model,
+# jumps of one pass for a distilled one) from seeded noise, in bf16 as published and in f32, and times a second one.
 # `make` writes a model of random weights in the published file's layout (bf16, the same tensors): the published
 # weights sit behind a licence to accept, and the engine's layout can be checked without them. Its queries' and
 # keys' scales and its modulations are made large enough for the attention and the gates to matter.
@@ -11,7 +14,7 @@
 # same latents) and one where they are a model distilled to jump (it has `ref_time_in`).
 # KLEIN3_PASS_TYPE=float16 times the pass in halves instead and writes nothing: on a card without bf16 matrix
 # units PyTorch's bf16 is several times slower than its halves, and the halves are the fair time to beat.
-import contextlib, importlib.util, os, sys, time, torch
+import contextlib, importlib.util, os, sys, time, types, torch
 from safetensors.torch import load_file, save_file
 
 mode, dit_path, weights_path = sys.argv[1:4]
@@ -36,9 +39,11 @@ if mode == "make":
     print(f"{len(state)} tensors, {sum(v.numel() for v in state.values())} numbers written to {weights_path}")
     sys.exit(0)
 
-out_path = sys.argv[4]
-txt = int(sys.argv[5]) if len(sys.argv) > 5 else 240
-side = int(sys.argv[6]) if len(sys.argv) > 6 else 64
+out_path, rest = sys.argv[4], sys.argv[5:]
+sampling_path = rest.pop(0) if mode == "sample" else None
+txt = int(rest[0]) if len(rest) > 0 else 240
+side = int(rest[1]) if len(rest) > 1 else 64
+steps = int(rest[2]) if len(rest) > 2 else 4
 img, dev = side * side, "cuda"
 state = load_file(weights_path)
 flow = "ref_time_in.in_layer.weight" in state
@@ -75,6 +80,50 @@ def run(device, kind):
     ref = torch.full((passes,), lands, device=device) if flow else None
     return model(packed(device, kind), timesteps_ref=ref)
 
+def exact_device():
+    # The same in f32: on the card where it has the memory for the weights twice over, else on the CPU.
+    return dev if torch.cuda.get_device_properties(0).total_memory > 40 << 30 else "cpu"
+
+if mode == "sample":
+    assert kind == bf16, "the published loop samples in bf16"
+    # The published loop imports the model's file as flux3.dit: it is given the one already loaded.
+    package = types.ModuleType("flux3"); package.__path__ = []
+    sys.modules["flux3"], sys.modules["flux3.dit"] = package, dit
+    spec = importlib.util.spec_from_file_location("flux3.sampling", sampling_path)
+    sampling = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sampling)
+    alpha, guidance = 16.0, 4.0
+    schedule = sampling.timesteps(steps, alpha)
+    def sample(device, kind):
+        if flow:
+            return sampling.denoise_flow_map(model, packed(device, kind), schedule)
+        return sampling.denoise(model, packed(device, kind), schedule, guidance)
+    try:
+        out = sample(dev, bf16)
+    except RuntimeError as refusal:
+        if "No available kernel" not in str(refusal):
+            raise
+        print("cuDNN's attention is not available here: PyTorch's own choice of kernel is used")
+        dit.sdpa_kernel = lambda backend: contextlib.nullcontext()
+        out = sample(dev, bf16)
+    torch.cuda.synchronize(); start = time.perf_counter()
+    sample(dev, bf16)
+    torch.cuda.synchronize(); took = time.perf_counter() - start
+    print(f"a second sampling in bf16: {took:.2f} s, {took / steps * 1e3:.0f} ms a step ({steps} steps of {passes} passes, {txt} text + {img} "
+          f"image tokens, torch {torch.__version__}); {torch.cuda.max_memory_allocated() >> 20} MB at most in tensors")
+    exact_on = exact_device()
+    if exact_on == "cpu":
+        dit.sdpa_kernel = lambda backend: contextlib.nullcontext()
+    model = model.to(exact_on).float()
+    exact = sample(exact_on, torch.float32)
+    size = exact.float().pow(2).mean().sqrt().item()
+    print(f"the final latents, of rms {size:.4f}: bf16 against f32 {(out.float().cpu() - exact.float().cpu()).pow(2).mean().sqrt().item():.5f} (f32 on {exact_on})")
+    save_file({"x": x.float(), "ctx": ctx, "out": out.float().cpu(), "exact": exact.float().cpu(), "schedule": schedule.double()},
+              out_path, metadata={"side": str(side), "txt": str(txt), "passes": str(passes), "flow": str(int(flow)),
+                                  "steps": str(steps), "guidance": str(guidance), "alpha": str(alpha)})
+    print(f"written: {out_path}")
+    sys.exit(0)
+
 with torch.inference_mode():
     with torch.autocast("cuda", dtype=kind):
         try:
@@ -95,8 +144,7 @@ with torch.inference_mode():
           f"{torch.cuda.max_memory_allocated() >> 20} MB at most in tensors")
     if kind != bf16:
         sys.exit(0)
-    # The same in f32: on the card where it has the memory for the weights twice over, else on the CPU.
-    exact_on = dev if torch.cuda.get_device_properties(0).total_memory > 40 << 30 else "cpu"
+    exact_on = exact_device()
     model = model.to(exact_on).float()
     exact = run(exact_on, torch.float32)
 size = exact.float().pow(2).mean().sqrt().item()

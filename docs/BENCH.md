@@ -40,6 +40,16 @@ off. FLUX.2 Klein's transformer ends with a norm and stayed right (0.328 against
   the device decides it by measuring: at opening it runs a step and a small product with the kernels' rounding
   off and compares with the nearest (`Caps::bf16_nearest`, printed by `probe`). `probe` with the measurement
   takes 0.25 to 0.32 s in all on this machine.
+- On the first machine (driver 621.61) the measurement says the driver gives the nearest, the kernels'
+  rounding stays off and every result is the number it was: the distilled sampling 0.70 to 0.77 s with error
+  0.27845, the text encoder 19.5 ms with 0.225, a pass of the base model 163.2 ms with 0.0149, the decoder 66
+  to 71 ms with 0.00153, all right, no driver error.
+- Forced on there (`DIFFUSE_ROUND=kernel`) it costs nothing measurable (0.70 to 0.71 s, 164 ms a step) and
+  moves the results within what two bf16 computations differ by, either way: the distilled sampling to 0.232,
+  the text encoder's padding tokens from 0.225 to 0.266, a pass of the base model to 0.0153, four guided steps
+  of the base model from 0.194 to 0.232 (PyTorch's 0.186). The one difference in what is computed: an
+  attention's weights are then rounded before they are summed for the softmax. It stays off where the driver
+  rounds, so that machine's numbers are the ones already published.
 - Tried first, without effect on this driver: the two ways SPIR-V has of asking for it, the execution mode
   `RoundingModeRTE 16` (which the driver lists as supported) and the decoration `FPRoundingMode RTE` on the
   conversion. The numbers were cut all the same.

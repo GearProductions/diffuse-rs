@@ -182,9 +182,10 @@ pub struct Klein {
     /// step (the prompt and the empty prompt).
     pub batch: u32,
     pub bounded: bool,
-    /// For a guided sampling of so many steps (the batch is then 2: the empty prompt's pass, the prompt's): the
-    /// plan ends with the step itself, and holds every step's timestep vector, so that a sampling is the plan
-    /// run once a step with nothing read or written in between. `None` for a bare pass.
+    /// For a sampling of so many steps: the plan ends with the step itself, and holds every step's timestep
+    /// vector, so that a sampling is the plan run once a step with nothing read or written in between. With a
+    /// batch of 2 the step is guided (the empty prompt's pass, then the prompt's); with 1 it is plain, as a
+    /// model distilled to sample without guidance wants it. `None` for a bare pass.
     pub sampling: Option<u32>,
 }
 
@@ -400,15 +401,17 @@ impl Klein {
             p.call(format!("last layer, pass {s}"), g.kernel(), g.groups(), &binds, flops(&g));
         }
 
-        // A guided sampling's step: the latents kept in floats (`state`: given as the noise, read back as the
-        // result) move along the guided prediction and are written as the next pass's input. `steps` holds, for
-        // each step, `STEP_ROW` bytes that start with two floats: the step in time and the guidance.
+        // A sampling's step: the latents kept in floats (`state`: given as the noise, read back as the result)
+        // move along the prediction (the guided one of two passes, or one pass's own) and are written as the
+        // next pass's input. `steps` holds, for each step, `STEP_ROW` bytes that start with two floats: the step
+        // in time and the guidance.
         if self.sampling.is_some() {
-            assert!(batch == 2, "a guided step has two passes: the empty prompt's, then the prompt's");
+            assert!(batch <= 2, "a step has one pass, or two for guidance: the empty prompt's, then the prompt's");
             let state = p.buffer("state", img as u64 * Self::LATENT as u64 * 4, Kind::Input);
             let rows = p.buffer("steps", steps as u64 * Self::STEP_ROW, Kind::Input);
-            let step = Guided { numbers: img * Self::LATENT, elem: bf };
-            p.call("guided step", step.kernel(), step.groups(), &[(prediction, 0), (state, 0), (latents, 0), (rows, 0)], 0.0);
+            let step = Guided { numbers: img * Self::LATENT, elem: bf, passes: batch };
+            let name = if batch == 2 { "guided step" } else { "step" };
+            p.call(name, step.kernel(), step.groups(), &[(prediction, 0), (state, 0), (latents, 0), (rows, 0)], 0.0);
         }
         p
     }
@@ -639,6 +642,10 @@ mod tests {
         assert_eq!(sampling.calls.len(), pair.calls.len() + 1);
         let bytes = |name: &str| sampling.buffers[sampling.find(name).unwrap()].bytes;
         assert_eq!((bytes("vec"), bytes("steps"), bytes("state")), (50 * Klein::VEC_STEP, 50 * 256, 4096 * 128 * 4));
+        // A distilled model's: one pass and a plain step, four times.
+        let distilled = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: Some(4) }.plan();
+        assert_eq!((distilled.calls.len(), distilled.bytes(Kind::Scratch)), (plan.calls.len() + 1, plan.bytes(Kind::Scratch)));
+        assert_eq!(distilled.calls.last().unwrap().label, "step");
         let rows = Klein::steps(&[1.0, 0.75, 0.0], 4.0);
         assert_eq!(
             (rows.len(), &rows[..8], &rows[256..260]),

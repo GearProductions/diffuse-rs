@@ -226,7 +226,7 @@ fn main() -> Result<()> {
         gpu.upload(&p, 0, &predictions)?;
         gpu.upload(&s, 0, &floats(&state))?;
         gpu.upload(&step, 0, &floats(&[by, guidance]))?;
-        let g = Guided { numbers, elem: Elem::Bf16 };
+        let g = Guided { numbers, elem: Elem::Bf16, passes: 2 };
         let pipeline = gpu.pipeline(&g.kernel())?;
         let steps = [Step { pipeline: &pipeline, buffers: &[&p, &s, &next, &step], groups: g.groups(), offsets: &[] }];
         let ms = time(&steps)?;
@@ -243,6 +243,20 @@ fn main() -> Result<()> {
         if unrounded > 0 {
             println!("{unrounded} numbers of the next input are not the state rounded   WRONG");
         }
+        gpu.free_pipeline(pipeline);
+        // The same step with one pass (a distilled model's): along the prediction alone.
+        let g = Guided { numbers, elem: Elem::Bf16, passes: 1 };
+        let pipeline = gpu.pipeline(&g.kernel())?;
+        let steps = [Step { pipeline: &pipeline, buffers: &[&p, &s, &next, &step], groups: g.groups(), offsets: &[] }];
+        let ms = time(&steps)?;
+        gpu.upload(&s, 0, &floats(&state))?;
+        gpu.run(&steps, 1)?;
+        let moved = gpu.download(&s, 0, 4 * n as u64)?;
+        let mut diff = Diff::default();
+        for (i, got) in moved.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).enumerate() {
+            diff.add(got as f64, state[i] as f64 + by as f64 * bf16(&predictions, i));
+        }
+        diff.line("plain step", ms, (n * 12) as f64);
         gpu.free_pipeline(pipeline);
         for b in [p, s, next, step] {
             gpu.free(b);

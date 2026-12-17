@@ -2,6 +2,8 @@
 //! `cargo run --release -p diffuse-models --example klein_image -- <qwen_3_4b.safetensors>
 //! <flux-2-klein-base-4b.safetensors> <flux2-vae.safetensors> --prompt "..." --png picture.png
 //! [--seed 1] [--steps 50] [--guidance 4] [--width 1024] [--height 1024] [--threads 8]`.
+//! With `--distilled 1` the transformer's file is `flux-2-klein-4b.safetensors`, the model distilled to sample in
+//! 4 steps without guidance.
 //!
 //! The text encoder, the guided sampling and the decoder, one after the other on the card
 //! (`diffuse_models::klein`). The sides are multiples of 16, and the picture's `width * height / 256` tokens a
@@ -22,8 +24,10 @@ fn main() -> Result<()> {
     let paths: Vec<&String> = args.iter().skip(1).filter(|a| a.ends_with(".safetensors")).collect();
     ensure!(paths.len() == 3, "give the text encoder's weight file, the transformer's, then the autoencoder's");
     let (prompt, png_path) = (after("--prompt").context("give a --prompt")?, after("--png").context("give a --png to write")?);
-    let (width, height, steps, threads) = (number("--width", 1024), number("--height", 1024), number("--steps", 50), number("--threads", 8) as usize);
-    let guidance: f32 = after("--guidance").and_then(|v| v.parse().ok()).unwrap_or(4.0);
+    let distilled = number("--distilled", 0) == 1;
+    let (width, height, threads) = (number("--width", 1024), number("--height", 1024), number("--threads", 8) as usize);
+    let steps = number("--steps", if distilled { 4 } else { 50 });
+    let guidance: Option<f32> = (!distilled).then(|| after("--guidance").and_then(|v| v.parse().ok()).unwrap_or(4.0));
     let seed: u64 = after("--seed").and_then(|v| v.parse().ok()).unwrap_or(1);
     ensure!(width.is_multiple_of(16) && height.is_multiple_of(16), "the sides are multiples of 16");
     let (rows, cols) = (height / 16, width / 16);
@@ -33,15 +37,18 @@ fn main() -> Result<()> {
     let whole = Instant::now();
     let gpu = Gpu::open()?;
     println!("{} (driver {})", gpu.caps.name, gpu.caps.driver);
-    println!("\"{prompt}\", {width} x {height}, {steps} steps at guidance {guidance}, seed {seed}");
-    let (context, loading, encoding) = klein::states(&gpu, &encoder, &["", prompt], threads)?;
+    let how = guidance.map_or("without guidance".to_string(), |g| format!("at guidance {g}"));
+    println!("\"{prompt}\", {width} x {height}, {steps} steps {how}, seed {seed}");
+    let prompts: &[&str] = if distilled { &[prompt] } else { &["", prompt] };
+    let (context, loading, encoding) = klein::states(&gpu, &encoder, prompts, threads)?;
     println!("text encoder: ready in {:.2} s, the prompts' states in {:.0} ms", loading.ready.as_secs_f64(), encoding.as_secs_f64() * 1e3);
     let noise = klein::noise(seed, (rows * cols * Klein::LATENT) as usize);
     let sampled = klein::sample(&gpu, &transformer, &context, &noise, rows, cols, &Klein::schedule(steps, rows * cols), guidance, threads)?;
     let took = sampled.took.as_secs_f64();
     println!(
-        "transformer: ready in {:.2} s, {steps} steps in {took:.2} s ({:.0} ms a step)",
+        "transformer: ready in {:.2} s (weights {:.2} s), {steps} steps in {took:.2} s ({:.0} ms a step)",
         sampled.loading.ready.as_secs_f64(),
+        sampled.loading.weights.as_secs_f64(),
         took / steps as f64 * 1e3
     );
     let decoded = klein::decode(&gpu, &autoencoder, &sampled.latents, rows, cols)?;

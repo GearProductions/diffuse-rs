@@ -8,6 +8,8 @@
 #                          <out.safetensors> [steps] [image side in tokens] [prompt]
 # With KLEIN_SAMPLE_TIME_ONLY=1 in the environment it times the bf16 sampling and writes nothing: for timings
 # taken in turn with the engine's, the card as warm for one as for the other.
+# With KLEIN_SAMPLE_DISTILLED=1 the weights are the distilled model's (flux-2-klein-4b.safetensors) and the
+# sampling is sampling.py's `denoise`: one pass a step with the prompt's states, no guidance; give it 4 steps.
 import importlib.util, math, os, sys, time, torch
 from safetensors.torch import load_file, save_file
 from transformers import AutoTokenizer, Qwen3Config, Qwen3Model
@@ -21,6 +23,7 @@ steps = int(sys.argv[6]) if len(sys.argv) > 6 else 50
 side = int(sys.argv[7]) if len(sys.argv) > 7 else 64
 prompt = sys.argv[8] if len(sys.argv) > 8 else "A red fox asleep on a mossy stone wall at dawn, mist in the valley behind, 85 mm photograph"
 guidance, img, dt, dev, LENGTH = 4.0, side * side, torch.bfloat16, "cuda", 512
+distilled = bool(os.environ.get("KLEIN_SAMPLE_DISTILLED"))
 torch.zeros(1, device=dev)
 
 # The text encoder, as scripts/reference/qwen3_states.py makes it.
@@ -79,11 +82,22 @@ def denoise_cfg(model, img, img_ids, txt, txt_ids, timesteps, guidance):
         img = img + (t_prev - t_curr) * pred
     return img.chunk(2)[0]
 
+# sampling.py's `denoise`, without reference images (Klein has no guidance embedding: its guidance input is unused).
+def denoise(model, img, img_ids, txt, txt_ids, timesteps, guidance):
+    for t_curr, t_prev in zip(timesteps[:-1], timesteps[1:]):
+        t_vec = torch.full((img.shape[0],), t_curr, dtype=img.dtype, device=img.device)
+        pred = model(x=img, x_ids=img_ids, timesteps=t_vec, ctx=txt, ctx_ids=txt_ids, guidance=None)
+        img = img + (t_prev - t_curr) * pred
+    return img
+
+sample = denoise if distilled else denoise_cfg
+prompts = [prompt] if distilled else ["", prompt]
+
 gen = torch.Generator(device="cpu").manual_seed(2026)
 noise = torch.randn(1, img, 128, generator=gen)
 one = torch.arange(1)
 x_ids = torch.cartesian_prod(one, torch.arange(side), torch.arange(side), one).float()[None].to(dev)
-ctx_ids = torch.cartesian_prod(one, one, one, torch.arange(LENGTH)).float()[None].repeat(2, 1, 1).to(dev)
+ctx_ids = torch.cartesian_prod(one, one, one, torch.arange(LENGTH)).float()[None].repeat(len(prompts), 1, 1).to(dev)
 timesteps = get_schedule(steps, img)
 
 def sync():
@@ -91,12 +105,12 @@ def sync():
 
 with torch.no_grad():
     sync(); start = time.perf_counter()
-    ctx = states(encoder, ["", prompt])
+    ctx = states(encoder, prompts)
     sync(); encoded = time.perf_counter() - start
     torch.cuda.reset_peak_memory_stats()
     held = torch.cuda.memory_allocated()
     sync(); start = time.perf_counter()
-    out = denoise_cfg(model, noise.to(dt).to(dev), x_ids, ctx, ctx_ids, timesteps, guidance)
+    out = sample(model, noise.to(dt).to(dev), x_ids, ctx, ctx_ids, timesteps, guidance)
     sync(); sampled = time.perf_counter() - start
     peak, reserved = torch.cuda.max_memory_allocated(), torch.cuda.memory_reserved()
     if os.environ.get("KLEIN_SAMPLE_TIME_ONLY"):
@@ -104,18 +118,19 @@ with torch.no_grad():
         sys.exit(0)
     # The same in f32, the text encoder included: what both engines approximate.
     encoder = encoder.float()
-    ctx_exact = states(encoder, ["", prompt])
+    ctx_exact = states(encoder, prompts)
     del encoder
     torch.cuda.empty_cache()
     model = model.float()
-    exact = denoise_cfg(model, noise.to(dev), x_ids, ctx_exact, ctx_ids, timesteps, guidance)
+    exact = sample(model, noise.to(dev), x_ids, ctx_exact, ctx_ids, timesteps, guidance)
 
 size = exact.pow(2).mean().sqrt().item()
 err = (out.float() - exact).pow(2).mean().sqrt().item()
-print(f"FLUX.2 Klein 4B base, {steps} steps at guidance {guidance}, {LENGTH} text + {img} image tokens, torch {torch.__version__}, {torch.cuda.get_device_name(0)}")
-print(f"the two prompts' states: {encoded * 1e3:.0f} ms (the first calls of the encoder)")
+how = "distilled, " + str(steps) + " steps without guidance" if distilled else f"base, {steps} steps at guidance {guidance}"
+print(f"FLUX.2 Klein 4B {how}, {LENGTH} text + {img} image tokens, torch {torch.__version__}, {torch.cuda.get_device_name(0)}")
+print(f"the prompts' states ({len(prompts)}): {encoded * 1e3:.0f} ms (the first calls of the encoder)")
 print(f"the sampling: {sampled:.2f} s, {sampled / steps * 1e3:.1f} ms a step")
 print(f"memory: {held / 2**20:.0f} MB of weights (both models) and inputs, {(peak - held) / 2**20:.0f} MB more at the peak, {reserved / 2**20:.0f} MB held by PyTorch")
 print(f"final latents rms {size:.4f}; PyTorch in bf16 against f32: error {err:.5f}")
 save_file({"noise": noise[0], "ctx": ctx.cpu(), "timesteps": torch.tensor(timesteps, dtype=torch.float64), "out": out[0].cpu(), "exact": exact[0].cpu()},
-          out_path, metadata={"prompt": prompt, "guidance": str(guidance), "side": str(side)})
+          out_path, metadata={"prompt": prompt, "guidance": str(guidance), "side": str(side), "passes": str(len(prompts))})

@@ -96,9 +96,12 @@ diffuse gpu                          # the card the engine would run on
 ```
 
 One binary, `diffuse`, built by `cargo build --release`: no Python, no PyTorch, no CUDA toolkit, the GPU's
-driver only. `--models` (or the `DIFFUSE_MODELS` variable) names a folder that holds FLUX.2 Klein 4B's three
-files under their published names, in it or in folders inside it; a ComfyUI `models` folder is laid out right.
-`--size 1024x768`, `--steps`, `--guidance` and `--seed` are the options. The same steps are a library
+driver only. `--models` (or the `DIFFUSE_MODELS` variable) names a folder, or several, that hold FLUX.2 Klein 4B's three
+files under their published names, in them or in folders inside them; a ComfyUI `models` folder is laid out
+right. Two models are known: `klein`, distilled by its makers to sample in 4 steps without guidance
+(`flux-2-klein-4b.safetensors`), and `klein-base`, 50 guided steps (`flux-2-klein-base-4b.safetensors`); the
+first whose files are there is run, or the one `--model` names. `--size 1024x768`, `--steps`, `--guidance`
+(the base model's) and `--seed` are the options. The same steps are a library
 (`diffuse_models::klein`: `states`, `sample`, `decode`).
 
 ## Build and run

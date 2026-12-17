@@ -72,9 +72,11 @@ pub struct Sampled {
     pub written: u64,
 }
 
-/// A guided sampling from `noise` (`rows * cols` tokens of 128 floats) along `schedule` (`Klein::schedule`), with
-/// `context` the empty prompt's states then the prompt's (`states`). The transformer is loaded for this and freed
-/// after. Everything a step reads is on the card before the first step, and the latents are read once at the end.
+/// A sampling from `noise` (`rows * cols` tokens of 128 floats) along `schedule` (`Klein::schedule`). With a
+/// `guidance` (the base model), each step is two passes and `context` is the empty prompt's states then the
+/// prompt's (`states`); without (the model distilled to sample in four steps), one pass and the prompt's states
+/// alone. The transformer is loaded for this and freed after. Everything a step reads is on the card before the
+/// first step, and the latents are read once at the end.
 pub fn sample(
     gpu: &Gpu,
     file: &WeightFile,
@@ -83,13 +85,14 @@ pub fn sample(
     rows: u32,
     cols: u32,
     schedule: &[f64],
-    guidance: f32,
+    guidance: Option<f32>,
     threads: usize,
 ) -> Result<Sampled> {
     ensure!(schedule.len() >= 2, "a schedule is at least one step: two timesteps");
     let (start, img, steps) = (Instant::now(), rows * cols, schedule.len() as u32 - 1);
     ensure!(noise.len() == (img * Klein::LATENT) as usize, "the noise is not {img} tokens of {}", Klein::LATENT);
-    ensure!(context.len() == (2 * TEXT * Klein::CONTEXT * 2) as usize, "the context is not two prompts' states");
+    let passes = if guidance.is_some() { 2 } else { 1 };
+    ensure!(context.len() == (passes * TEXT * Klein::CONTEXT * 2) as usize, "the context is not the states of {passes} prompts");
     let mut bound = 0f32;
     for (queries, keys) in Klein::attention_scales() {
         let all = |names: &[String]| -> Result<Vec<f32>> {
@@ -97,7 +100,7 @@ pub fn sample(
         };
         bound = bound.max(SingleBlock::klein(128, false).score_bound(&all(&queries)?, &all(&keys)?));
     }
-    let plan = Klein { txt: TEXT, img, batch: 2, bounded: bound < SingleBlock::BOUNDED_UNDER, sampling: Some(steps) }.plan();
+    let plan = Klein { txt: TEXT, img, batch: passes, bounded: bound < SingleBlock::BOUNDED_UNDER, sampling: Some(steps) }.plan();
     let (flops, weights, written) = (plan.flops() * steps as f64, plan.bytes(Kind::Weight), plan.bytes(Kind::Scratch) + plan.bytes(Kind::Output));
     let loaded = gpu.load(plan)?;
     let result = (|| {
@@ -113,7 +116,7 @@ pub fn sample(
             started.into_iter().flat_map(|t| t.join().expect("a timestep's vector")).collect()
         });
         gpu.fill(&loaded, "vec", &vecs)?;
-        gpu.fill(&loaded, "steps", &Klein::steps(schedule, guidance))?;
+        gpu.fill(&loaded, "steps", &Klein::steps(schedule, guidance.unwrap_or(0.0)))?;
         gpu.fill(&loaded, "state", &noise.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
         gpu.fill(&loaded, "latents", &noise.iter().flat_map(|v| to_bf16(*v).to_le_bytes()).collect::<Vec<u8>>())?;
         let mut on_card = Duration::ZERO;
@@ -199,6 +202,8 @@ mod tests {
         for (rows, cols) in [(48u32, 64u32), (64, 48), (48, 48), (32, 32)] {
             let plan = Klein { txt: TEXT, img: rows * cols, batch: 2, bounded: true, sampling: Some(4) }.plan();
             assert_eq!(plan.calls.len(), 323, "{rows} x {cols}");
+            let distilled = Klein { txt: TEXT, img: rows * cols, batch: 1, bounded: true, sampling: Some(4) }.plan();
+            assert!(distilled.bytes(Kind::Scratch) < plan.bytes(Kind::Scratch), "{rows} x {cols}");
             assert_eq!(Klein::places(TEXT, rows, cols).len(), (TEXT + rows * cols) as usize, "{rows} x {cols}");
             assert_eq!(Klein::schedule(4, rows * cols).len(), 5);
         }

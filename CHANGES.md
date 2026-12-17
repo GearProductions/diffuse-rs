@@ -46,6 +46,10 @@
   `decode`), each model freed before the next is loaded; `klein_image` writes a picture from a prompt.
 - Command: `diffuse image "a prompt" -o picture.png --models <folder>` (`diffuse-cli`), the model's files found
   by name in the folder; `diffuse models` says which are there, `diffuse gpu` names the card.
+- Models: FLUX.2 Klein 4B as distilled by its makers to sample in 4 steps without guidance
+  (`flux-2-klein-4b.safetensors`): a sampling's plan with one pass and a plain step (`klein::sample` without a
+  guidance). `diffuse image` runs it when its file is there (`--model klein`, or `klein-base` for the base
+  model), and `--models` takes several folders.
 
 ### Performance
 

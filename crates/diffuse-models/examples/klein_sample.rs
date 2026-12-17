@@ -1,6 +1,8 @@
-//! A whole sampling of FLUX.2 Klein 4B (base) from a prompt to the final latents, against the reference:
+//! A whole sampling of FLUX.2 Klein 4B (the base model, or the one distilled to four steps without guidance)
+//! from a prompt to the final latents, against the reference:
 //! `cargo run --release -p diffuse-models --example klein_sample -- <qwen_3_4b.safetensors>
-//! <flux-2-klein-base-4b.safetensors> <reference.safetensors> [--threads 8] [--their-states]`.
+//! <the transformer's weights> <reference.safetensors> [--threads 8] [--their-states]`.
+//! The reference file says which sampling it is of (its `passes`: 2 with guidance, 1 without).
 //!
 //! The reference file is written by PyTorch (`scripts/reference/klein_sample.py`): a prompt, the noise, the
 //! timesteps, the final latents of the published model's guided sampling in bf16, and the same sampling in f32.
@@ -36,7 +38,10 @@ fn main() -> Result<()> {
     let (threads, their_states) = (number("--threads", 8) as usize, args.iter().any(|a| a == "--their-states"));
     let (encoder, weights, reference) = (WeightFile::open(paths[0])?, WeightFile::open(paths[1])?, WeightFile::open(paths[2])?);
     let meta = |name: &str| reference.metadata().get(name).with_context(|| format!("the reference file does not say its {name}"));
-    let (prompt, guidance, side): (&String, f32, u32) = (meta("prompt")?, meta("guidance")?.parse()?, meta("side")?.parse()?);
+    let (prompt, side): (&String, u32) = (meta("prompt")?, meta("side")?.parse()?);
+    // (A reference written before the distilled model was run says no `passes`: it is a guided one.)
+    let guided = reference.metadata().get("passes").is_none_or(|passes| passes == "2");
+    let guidance: Option<f32> = if guided { Some(meta("guidance")?.parse()?) } else { None };
     let timesteps: Vec<f64> = reference.bytes("timesteps")?.as_chunks::<8>().0.iter().map(|b| f64::from_le_bytes(*b)).collect();
     let (steps, img) = (timesteps.len() as u32 - 1, side * side);
     let noise = f32s(reference.bytes("noise")?);
@@ -48,12 +53,14 @@ fn main() -> Result<()> {
     let whole = Instant::now();
     let gpu = Gpu::open()?;
     println!("{} (driver {})", gpu.caps.name, gpu.caps.driver);
-    println!("\"{prompt}\", {steps} steps at guidance {guidance}, {} text + {img} image tokens", klein::TEXT);
+    let how = guidance.map_or("without guidance".to_string(), |g| format!("at guidance {g}"));
+    println!("\"{prompt}\", {steps} steps {how}, {} text + {img} image tokens", klein::TEXT);
+    let prompts: &[&str] = if guided { &["", prompt] } else { &[prompt] };
     // The empty prompt's states first, then the prompt's: a guided step's two passes.
     let context = if their_states {
         reference.bytes("ctx")?.to_vec()
     } else {
-        let (context, loading, encoding) = klein::states(&gpu, &encoder, &["", prompt], threads)?;
+        let (context, loading, encoding) = klein::states(&gpu, &encoder, prompts, threads)?;
         println!(
             "text encoder: ready in {:.2} s (kernels {:.2} s, weights {:.2} s); 2 prompts' states in {:.0} ms",
             loading.ready.as_secs_f64(),

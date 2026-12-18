@@ -137,6 +137,34 @@ impl Gpu {
         self.run_plan_shifted(loaded, calls, times, &[])
     }
 
+    /// Some of a plan's calls recorded once to run many times (`Gpu::repeated`): each run fills the buffer named
+    /// `input` whole and hands back the one named `output`.
+    pub fn repeat_plan<'a>(&'a self, loaded: &Loaded, calls: Range<usize>, input: &str, output: &str) -> Result<crate::Repeated<'a>> {
+        let calls = &loaded.plan.calls[calls];
+        let bound: Vec<Vec<&Buffer>> = calls.iter().map(|c| c.binds.iter().map(|(b, _)| &loaded.buffers[*b]).collect()).collect();
+        let offsets: Vec<Vec<u64>> = calls.iter().map(|c| c.binds.iter().map(|(_, at)| *at).collect()).collect();
+        let steps: Vec<Step> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, c)| Step { pipeline: &loaded.pipelines[c.kernel], buffers: &bound[i], groups: c.groups, offsets: &offsets[i] })
+            .collect();
+        self.repeated(&steps, &loaded.buffers[loaded.index(input)?], &loaded.buffers[loaded.index(output)?])
+    }
+
+    /// Some of a plan's calls, in the order given (a measurement of what a call costs among the others: the
+    /// plan without it).
+    pub fn run_listed(&self, loaded: &Loaded, listed: &[usize], times: u32) -> Result<Duration> {
+        let calls: Vec<&diffuse_spirv::plan::Call> = listed.iter().map(|&i| &loaded.plan.calls[i]).collect();
+        let bound: Vec<Vec<&Buffer>> = calls.iter().map(|c| c.binds.iter().map(|(b, _)| &loaded.buffers[*b]).collect()).collect();
+        let offsets: Vec<Vec<u64>> = calls.iter().map(|c| c.binds.iter().map(|(_, at)| *at).collect()).collect();
+        let steps: Vec<Step> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, c)| Step { pipeline: &loaded.pipelines[c.kernel], buffers: &bound[i], groups: c.groups, offsets: &offsets[i] })
+            .collect();
+        self.run(&steps, times)
+    }
+
     /// The same, with every binding of the buffers named starting so many bytes further: a buffer that holds a
     /// row for each step of a sampling is read at this step's row, and nothing is written between steps.
     pub fn run_plan_shifted(&self, loaded: &Loaded, calls: Range<usize>, times: u32, shifts: &[(&str, u64)]) -> Result<Duration> {

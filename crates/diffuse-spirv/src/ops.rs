@@ -145,6 +145,26 @@ impl Kb {
         let ptr = self.at(buf, index);
         self.b.load(t, None, ptr, None, []).unwrap()
     }
+    /// Sixteen bytes of a buffer of quads (`storage_quads`) at `index` (counted in quads), as four unsigned integers.
+    pub fn load_quad(&mut self, buf: crate::Buf, index: Word) -> [Word; 4] {
+        let t = self.b.type_vector(self.t_u32, 4);
+        let ptr = self.at(buf, index);
+        let v = self.b.load(t, None, ptr, None, []).unwrap();
+        [0, 1, 2, 3].map(|i| self.b.composite_extract(self.t_u32, None, v, [i]).unwrap())
+    }
+    /// The two bf16 numbers of an unsigned integer (the first in its low half, as memory holds them), as floats.
+    pub fn bf16_pair(&mut self, word: Word) -> (Word, Word) {
+        let f = self.f32();
+        let (sixteen, high) = (self.cu(16), self.cu(0xFFFF_0000));
+        let low = self.b.shift_left_logical(self.t_u32, None, word, sixteen).unwrap();
+        let top = self.b.bitwise_and(self.t_u32, None, word, high).unwrap();
+        (self.b.bitcast(f, None, low).unwrap(), self.b.bitcast(f, None, top).unwrap())
+    }
+    /// An unsigned integer's bits as a float.
+    pub fn as_float(&mut self, word: Word) -> Word {
+        let f = self.f32();
+        self.b.bitcast(f, None, word).unwrap()
+    }
     /// `if cond { a } else { b }`, floats.
     pub fn fselect(&mut self, cond: Word, a: Word, b: Word) -> Word {
         let t = self.f32();
@@ -205,6 +225,17 @@ impl Kb {
             return value;
         }
         let ours = self.rounds();
+        self.bf16_rounded(value, Some(ours))
+    }
+
+    /// The float nearest to `value` among those a bf16 holds, always: a number the reference rounds to bf16
+    /// in the middle of a computation, kept as a float (`nearest` leaves the rounding to a conversion that the device
+    /// may have measured as the nearest; here there is no conversion).
+    pub fn round_bf16(&mut self, value: Word) -> Word {
+        self.bf16_rounded(value, None)
+    }
+
+    fn bf16_rounded(&mut self, value: Word, ours: Option<Word>) -> Word {
         // A bf16 is the upper half of a float's bits. Adding just under half of the lowest bit kept, plus that
         // bit itself, carries into the kept bits exactly when the nearest is the next one up; the carry may run
         // into the exponent, which is the next power of two (or infinity), as it should.
@@ -220,7 +251,10 @@ impl Kb {
         // (Not a number stays what it was: the carry could turn its bits into a number's.)
         let nan = self.b.is_nan(b, None, value).unwrap();
         let number = self.b.logical_not(b, None, nan).unwrap();
-        let rounds = self.b.logical_and(b, None, ours, number).unwrap();
+        let rounds = match ours {
+            Some(ours) => self.b.logical_and(b, None, ours, number).unwrap(),
+            None => number,
+        };
         self.b.select(f, None, rounds, rounded, value).unwrap()
     }
 
@@ -282,6 +316,29 @@ impl Kb {
     /// Bitwise and, unsigned.
     pub fn band(&mut self, a: Word, b: Word) -> Word {
         self.b.bitwise_and(self.t_u32, None, a, b).unwrap()
+    }
+    /// `a >> by`, unsigned.
+    pub fn ushr(&mut self, a: Word, by: Word) -> Word {
+        self.b.shift_right_logical(self.t_u32, None, a, by).unwrap()
+    }
+    /// `a << by`.
+    pub fn ushl(&mut self, a: Word, by: Word) -> Word {
+        self.b.shift_left_logical(self.t_u32, None, a, by).unwrap()
+    }
+    /// `a | b`.
+    pub fn bor(&mut self, a: Word, b: Word) -> Word {
+        self.b.bitwise_or(self.t_u32, None, a, b).unwrap()
+    }
+    /// A float's bits as an unsigned integer.
+    pub fn bits(&mut self, value: Word) -> Word {
+        self.b.bitcast(self.t_u32, None, value).unwrap()
+    }
+    /// Sixteen bytes written to a buffer of quads (`storage_quads`) at `index` (counted in quads).
+    pub fn store_quad(&mut self, buf: crate::Buf, index: Word, words: [Word; 4]) {
+        let t = self.b.type_vector(self.t_u32, 4);
+        let v = self.b.composite_construct(t, None, words).unwrap();
+        let ptr = self.at(buf, index);
+        self.b.store(ptr, v, None, []).unwrap();
     }
     /// `a != b`, unsigned.
     pub fn une(&mut self, a: Word, b: Word) -> Word {

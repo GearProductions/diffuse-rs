@@ -1,7 +1,7 @@
 //! Buffers, pipelines, and runs of recorded steps.
 
 use crate::Gpu;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use ash::vk;
 use diffuse_spirv::Kernel;
 use std::sync::atomic::Ordering;
@@ -287,6 +287,12 @@ impl Gpu {
     /// Runs the steps in order, `times` over, as one submission, and waits. The time is the whole submission's, by
     /// the clock of this machine.
     pub fn run(&self, steps: &[Step], times: u32) -> Result<Duration> {
+        self.check(steps)?;
+        self.run_checked(steps, times)
+    }
+
+    /// Each step given as many buffers as its kernel reads, each binding starting where the device allows.
+    fn check(&self, steps: &[Step]) -> Result<()> {
         for s in steps {
             if s.buffers.len() as u32 != s.pipeline.buffers {
                 bail!("a kernel of {} buffers was given {}", s.pipeline.buffers, s.buffers.len());
@@ -300,6 +306,11 @@ impl Gpu {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Runs steps `times` over (see `check`).
+    fn run_checked(&self, steps: &[Step], times: u32) -> Result<Duration> {
         // The whole run is one submission, unless DIFFUSE_SUBMIT=n cuts it into submissions of n dispatches to
         // time them apart (cutting changes neither the usual speed nor the stalls: docs/BENCH.md, 17 December).
         let all: Vec<&Step> = (0..times).flat_map(|_| steps.iter()).collect();
@@ -324,53 +335,191 @@ impl Gpu {
 
     /// Some dispatches as one submission.
     fn run_part(&self, steps: &[&Step]) -> Result<Duration> {
+        unsafe { self.submit(|cmd| self.record(cmd, steps)) }
+    }
+
+    /// Records dispatches into a command buffer, each followed by a barrier: what a step wrote, the next may read.
+    pub(crate) unsafe fn record(&self, cmd: vk::CommandBuffer, steps: &[&Step]) {
         unsafe {
-            self.submit(|cmd| {
-                {
-                    for s in steps {
-                        self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, s.pipeline.pipeline);
-                        let infos: Vec<_> = s
-                            .buffers
-                            .iter()
-                            .enumerate()
-                            .map(|(i, b)| {
-                                let at = s.offsets.get(i).copied().unwrap_or(0);
-                                [vk::DescriptorBufferInfo::default().buffer(b.buffer).offset(at).range(vk::WHOLE_SIZE)]
-                            })
-                            .collect();
-                        let writes: Vec<_> = infos
-                            .iter()
-                            .enumerate()
-                            .map(|(i, info)| {
-                                vk::WriteDescriptorSet::default()
-                                    .dst_binding(i as u32)
-                                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                                    .buffer_info(info)
-                            })
-                            .collect();
-                        self.push.cmd_push_descriptor_set(cmd, vk::PipelineBindPoint::COMPUTE, s.pipeline.layout, 0, &writes);
-                        self.device.cmd_dispatch(cmd, s.groups[0], s.groups[1], s.groups[2]);
-                        // What a step wrote, the next may read.
-                        let barrier = [vk::MemoryBarrier::default()
-                            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
-                        self.device.cmd_pipeline_barrier(
-                            cmd,
-                            vk::PipelineStageFlags::COMPUTE_SHADER,
-                            vk::PipelineStageFlags::COMPUTE_SHADER,
-                            vk::DependencyFlags::empty(),
-                            &barrier,
-                            &[],
-                            &[],
-                        );
-                    }
+            for s in steps {
+                self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, s.pipeline.pipeline);
+                let infos: Vec<_> = s
+                    .buffers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| {
+                        let at = s.offsets.get(i).copied().unwrap_or(0);
+                        [vk::DescriptorBufferInfo::default().buffer(b.buffer).offset(at).range(vk::WHOLE_SIZE)]
+                    })
+                    .collect();
+                let writes: Vec<_> = infos
+                    .iter()
+                    .enumerate()
+                    .map(|(i, info)| {
+                        vk::WriteDescriptorSet::default().dst_binding(i as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(info)
+                    })
+                    .collect();
+                self.push.cmd_push_descriptor_set(cmd, vk::PipelineBindPoint::COMPUTE, s.pipeline.layout, 0, &writes);
+                self.device.cmd_dispatch(cmd, s.groups[0], s.groups[1], s.groups[2]);
+                let barrier = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+                self.device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &barrier,
+                    &[],
+                    &[],
+                );
+            }
+        }
+    }
+
+    /// Dispatches recorded once and run many times, each run given a few bytes and handing a buffer back (a
+    /// language model's step: the token in, the scores out). The bytes in and out pass through memory the CPU
+    /// keeps mapped, copied in the same submission as the dispatches: a run is one submission and one wait,
+    /// nothing allocated.
+    pub fn repeated(&self, steps: &[Step], input: &Buffer, output: &Buffer) -> Result<Repeated<'_>> {
+        self.check(steps)?;
+        unsafe {
+            let visible = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let into = self.raw_buffer(input.size, vk::BufferUsageFlags::TRANSFER_SRC, visible)?;
+            let from = match self
+                .raw_buffer(output.size, vk::BufferUsageFlags::TRANSFER_DST, visible | vk::MemoryPropertyFlags::HOST_CACHED)
+                .or_else(|_| self.raw_buffer(output.size, vk::BufferUsageFlags::TRANSFER_DST, visible))
+            {
+                Ok(b) => b,
+                Err(e) => {
+                    self.free(into);
+                    return Err(e);
                 }
-            })
+            };
+            let mut repeated = Repeated {
+                gpu: self,
+                cmd: vk::CommandBuffer::null(),
+                fence: vk::Fence::null(),
+                into_at: std::ptr::null_mut(),
+                from_at: std::ptr::null(),
+                sizes: (into.size, from.size),
+                mapped: Vec::new(),
+                into: Some(into),
+                from: Some(from),
+            };
+            for (b, at) in [(&repeated.into, 0), (&repeated.from, 1)] {
+                let b = b.as_ref().expect("made above");
+                let p = self.device.map_memory(b.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?.cast::<u8>();
+                repeated.mapped.push(b.memory);
+                if at == 0 {
+                    repeated.into_at = p;
+                } else {
+                    repeated.from_at = p;
+                }
+            }
+            let (into_buffer, from_buffer) = (repeated.into.as_ref().expect("made").buffer, repeated.from.as_ref().expect("made").buffer);
+            let _one_at_a_time = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+            repeated.fence = self.device.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            let cmd = self.device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default().command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1),
+            )?[0];
+            repeated.cmd = cmd;
+            self.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
+            let copy = |size| [vk::BufferCopy::default().size(size)];
+            self.device.cmd_copy_buffer(cmd, into_buffer, input.buffer, &copy(input.size));
+            let barrier = |src, dst| [vk::MemoryBarrier::default().src_access_mask(src).dst_access_mask(dst)];
+            self.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &barrier(vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE),
+                &[],
+                &[],
+            );
+            let all: Vec<&Step> = steps.iter().collect();
+            self.record(cmd, &all);
+            self.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &barrier(vk::AccessFlags::SHADER_WRITE, vk::AccessFlags::TRANSFER_READ),
+                &[],
+                &[],
+            );
+            self.device.cmd_copy_buffer(cmd, output.buffer, from_buffer, &copy(output.size));
+            self.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &barrier(vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::HOST_READ),
+                &[],
+                &[],
+            );
+            self.device.end_command_buffer(cmd)?;
+            Ok(repeated)
         }
     }
 
     /// The device's raw handle, for what this crate does not wrap yet.
     pub fn physical(&self) -> vk::PhysicalDevice {
         self.pdev
+    }
+}
+
+/// Dispatches recorded once, run as often as wanted (`Gpu::repeated`).
+pub struct Repeated<'a> {
+    gpu: &'a Gpu,
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    /// The mapped memory the input is written to and the output read from, and their sizes.
+    into_at: *mut u8,
+    from_at: *const u8,
+    sizes: (u64, u64),
+    mapped: Vec<vk::DeviceMemory>,
+    into: Option<Buffer>,
+    from: Option<Buffer>,
+}
+
+impl Repeated<'_> {
+    /// One run: `input` (the input buffer's bytes, whole) in, the output buffer's bytes back.
+    pub fn run(&mut self, input: &[u8]) -> Result<&[u8]> {
+        ensure!(input.len() as u64 == self.sizes.0, "the run takes {} bytes, it was given {}", self.sizes.0, input.len());
+        let gpu = self.gpu;
+        let _one_at_a_time = gpu.busy.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            std::ptr::copy_nonoverlapping(input.as_ptr(), self.into_at, input.len());
+            let cmds = [self.cmd];
+            gpu.device.queue_submit(gpu.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.fence)?;
+            let waited = gpu.device.wait_for_fences(&[self.fence], true, u64::MAX);
+            gpu.device.reset_fences(&[self.fence])?;
+            waited.context("the GPU did not finish the run (a kernel the driver rejected resets the device)")?;
+            Ok(std::slice::from_raw_parts(self.from_at, self.sizes.1 as usize))
+        }
+    }
+}
+
+impl Drop for Repeated<'_> {
+    fn drop(&mut self) {
+        let gpu = self.gpu;
+        {
+            let _one_at_a_time = gpu.busy.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                if self.cmd != vk::CommandBuffer::null() {
+                    gpu.device.free_command_buffers(gpu.pool, &[self.cmd]);
+                }
+                if self.fence != vk::Fence::null() {
+                    gpu.device.destroy_fence(self.fence, None);
+                }
+                for memory in &self.mapped {
+                    gpu.device.unmap_memory(*memory);
+                }
+            }
+        }
+        for b in [self.into.take(), self.from.take()].into_iter().flatten() {
+            gpu.free(b);
+        }
     }
 }

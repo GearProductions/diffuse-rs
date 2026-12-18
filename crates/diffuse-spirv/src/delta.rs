@@ -25,6 +25,17 @@ use crate::{Elem, Kb, Kernel};
 /// Threads of a workgroup here: one subgroup, so that a sum over the workgroup is one instruction.
 const THREADS: u32 = 32;
 
+/// What a layer keeps between calls when a language model writes its tokens one at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Carry {
+    /// Nothing: the tokens given are all there is.
+    None,
+    /// The prompt: start from nothing and keep the state reached after the last token (an extra buffer).
+    Keep,
+    /// One token after those kept (`tokens` is 1): start from the state kept, and keep the new one.
+    Step,
+}
+
 /// The convolution, the norms and the gates, a token and a head a workgroup. Buffers: what the product made
 /// (`tokens` rows of `stride` numbers: queries at 0, keys at `heads * dim`, values at `2 * heads * dim`, the
 /// `beta` gates' inputs at `b_at` and the decays' at `a_at`, a number a head); the convolution's taps (floats,
@@ -47,6 +58,10 @@ pub struct DeltaPrep {
     pub raw: bool,
     /// The type of the scan's input: f16 halves what the scan reads (the reference holds them in bf16).
     pub input: Elem,
+    /// The convolution's memory, an extra buffer last (of `elem`: the 3 rows before the next token of the
+    /// queries', keys' and values' channels, the oldest first): kept after the prompt's last token, or read and
+    /// moved on by one token.
+    pub carry: Carry,
 }
 
 impl DeltaPrep {
@@ -64,16 +79,49 @@ impl DeltaPrep {
         let scan = kb.storage(n.input, false);
         let gates = kb.storage(Elem::F32, false);
         let raw = n.raw.then(|| kb.storage(n.elem, false));
+        assert!(n.carry != Carry::Step || n.tokens == 1, "a step is one token");
+        assert!(n.carry == Carry::None || !n.reverse, "a language model's layers run forward");
+        let memory = (n.carry != Carry::None).then(|| kb.storage(n.elem, false));
+        let channels = kb.cu(3 * n.heads * n.dim);
         let (token, head, me) = (kb.workgroup_id(0), kb.workgroup_id(1), kb.local_index());
         let (stride, dim, width) = (kb.cu(n.stride), kb.cu(n.dim), kb.cu(n.heads * n.dim));
         let in_head = kb.mul(head, dim);
         let per = n.dim / THREADS;
         // A channel's convolution at this token: its 4 taps over the tokens before it (or after it, reversed),
         // past either end zeros; then SiLU.
-        let conv = |kb: &mut Kb, channel: u32| -> u32 {
+        // A step's moves of the memory, made once every channel has been read: a store before a later channel's
+        // reads of the same buffer would hold those reads back, one channel's round trip to memory after another.
+        let mut moves: Vec<(u32, u32)> = Vec::new();
+        let mut conv = |kb: &mut Kb, channel: u32| -> u32 {
             let (four, zero) = (kb.cu(4), kb.cf(0.0));
             let first_tap = kb.mul(channel, four);
             let mut sum = zero;
+            if let (Carry::Step, Some(memory)) = (n.carry, memory) {
+                // The three tokens before from the memory, this one from the product; then the memory moves on.
+                let mut rows: Vec<u32> = (0..3u32)
+                    .map(|j| {
+                        let r = kb.cu(j);
+                        let at = kb.mul(r, channels);
+                        let at = kb.add(at, channel);
+                        kb.load(memory, at)
+                    })
+                    .collect();
+                rows.push(kb.load(x, channel));
+                for (j, v) in rows.iter().enumerate() {
+                    let w = kb.cu(j as u32);
+                    let w = kb.add(first_tap, w);
+                    let w = kb.load(taps, w);
+                    let v = kb.fmul(w, *v);
+                    sum = kb.fadd(sum, v);
+                }
+                for j in 0..3u32 {
+                    let r = kb.cu(j);
+                    let at = kb.mul(r, channels);
+                    let at = kb.add(at, channel);
+                    moves.push((at, rows[j as usize + 1]));
+                }
+                return kb.silu(sum);
+            }
             for j in 0..4u32 {
                 let (d, w) = (kb.cu(3 - j), kb.cu(j));
                 let w = kb.add(first_tap, w);
@@ -93,6 +141,32 @@ impl DeltaPrep {
                 let at = kb.add(at, channel);
                 let v = kb.load(x, at);
                 let v = kb.fselect(seen, v, zero);
+                if let (3, Carry::Keep, Some(memory)) = (j, n.carry, memory) {
+                    // The last three tokens' numbers are what the next token's convolution reads first.
+                    let three = kb.cu(3);
+                    let later = kb.add(token, three);
+                    let tokens = kb.cu(n.tokens);
+                    let kept = kb.uge(later, tokens);
+                    kb.if_(kept, |kb| {
+                        let r = kb.sub(later, tokens);
+                        let at = kb.mul(r, channels);
+                        let at = kb.add(at, channel);
+                        kb.store(memory, at, v);
+                    });
+                    if n.tokens < 3 {
+                        // Fewer tokens than the memory holds: the rows before the first are zeros.
+                        let zero_u = kb.cu(0);
+                        let first = kb.ueq(token, zero_u);
+                        kb.if_(first, |kb| {
+                            for r in 0..3 - n.tokens {
+                                let r = kb.cu(r);
+                                let at = kb.mul(r, channels);
+                                let at = kb.add(at, channel);
+                                kb.store(memory, at, zero);
+                            }
+                        });
+                    }
+                }
                 let v = kb.fmul(w, v);
                 sum = kb.fadd(sum, v);
             }
@@ -112,6 +186,11 @@ impl DeltaPrep {
                 })
                 .collect();
             parts.push(numbers);
+        }
+        if let Some(memory) = memory {
+            for (at, v) in moves {
+                kb.store(memory, at, v);
+            }
         }
         // Divided by their length: `x / sqrt(sum(x^2) + 1e-6)`, the queries by `sqrt(dim)` too.
         let eps = kb.cf(1e-6);
@@ -205,6 +284,10 @@ pub struct DeltaScan {
     pub reverse: bool,
     /// The type of the scan's input (`DeltaPrep::input`).
     pub input: Elem,
+    /// The state, an extra buffer last (floats, a head's `dim` x `dim`, a value's number's column of the keys'
+    /// numbers after another, so that a subgroup's reads of a column are side by side): kept after the last token,
+    /// or read first and kept again.
+    pub carry: Carry,
 }
 
 /// What a step reads of its token.
@@ -220,7 +303,7 @@ struct Token {
 
 /// The sums over the subgroup of `values` (a number a column, as many columns as a power of two up to 32):
 /// thread `l` is given column `l / (32 / columns)`'s.
-fn transposed_sum(kb: &mut Kb, me: u32, values: Vec<u32>) -> u32 {
+pub(crate) fn transposed_sum(kb: &mut Kb, me: u32, values: Vec<u32>) -> u32 {
     let mut v = values;
     let mut mask = THREADS / 2;
     let zero = kb.cu(0);
@@ -263,15 +346,40 @@ impl DeltaScan {
         let scan = kb.storage(n.input, true);
         let gates = kb.storage(Elem::F32, true);
         let out = kb.storage(Elem::F32, false);
+        let kept = (n.carry != Carry::None).then(|| kb.storage(Elem::F32, false));
         let f32t = kb.ty(Elem::F32);
         let (block, head, me) = (kb.workgroup_id(0), kb.workgroup_id(1), kb.local_index());
         let per = (n.dim / THREADS) as usize;
         let cols = n.columns as usize;
         let state: Vec<Vec<crate::Var>> = (0..per).map(|_| (0..cols).map(|_| kb.var(f32t)).collect()).collect();
+        // Where this thread's numbers of the state are kept: row `me + 32 i`, column `block * columns + c`, a
+        // column's rows side by side.
+        let kept_at: Vec<Vec<u32>> = (0..per)
+            .map(|i| {
+                (0..cols)
+                    .map(|c| {
+                        let (dim, columns) = (kb.cu(n.dim), kb.cu(n.columns));
+                        let row = kb.cu(i as u32 * THREADS);
+                        let row = kb.add(row, me);
+                        let column = kb.mul(block, columns);
+                        let c = kb.cu(c as u32);
+                        let column = kb.add(column, c);
+                        let at = kb.mul(head, dim);
+                        let at = kb.add(at, column);
+                        let at = kb.mul(at, dim);
+                        kb.add(at, row)
+                    })
+                    .collect()
+            })
+            .collect();
         let zero = kb.cf(0.0);
-        for row in &state {
-            for v in row {
-                kb.set(*v, zero);
+        for (row, places) in state.iter().zip(&kept_at) {
+            for (v, at) in row.iter().zip(places) {
+                let start = match (n.carry, kept) {
+                    (Carry::Step, Some(kept)) => kb.load(kept, *at),
+                    _ => zero,
+                };
+                kb.set(*v, start);
             }
         }
         // This thread's column (of the workgroup's), and whether it writes it.
@@ -384,6 +492,14 @@ impl DeltaScan {
             .collect();
         let done = tokens.iter().map(|t| (t.out_at, step(&mut kb, t))).collect();
         write(&mut kb, done);
+        if let Some(kept) = kept {
+            for (row, places) in state.iter().zip(&kept_at) {
+                for (v, at) in row.iter().zip(places) {
+                    let v = kb.get(*v);
+                    kb.store(kept, *at, v);
+                }
+            }
+        }
         kb.finish()
     }
 }
@@ -405,11 +521,18 @@ mod tests {
             reverse: false,
             raw: false,
             input: Elem::F16,
+            carry: Carry::None,
         };
         assert_eq!((prep.kernel().buffers, prep.groups()), (5, [898, 16, 1]));
         let reversed = DeltaPrep { reverse: true, raw: true, ..prep };
+        for carry in [Carry::Keep, Carry::Step] {
+            let tokens = if carry == Carry::Step { 1 } else { 2 };
+            assert_eq!(DeltaPrep { carry, tokens, ..prep }.kernel().buffers, 6);
+            let scan = DeltaScan { tokens, heads: 16, dim: 128, columns: 4, ahead: 4, reverse: false, input: Elem::F16, carry };
+            assert_eq!(scan.kernel().buffers, 4);
+        }
         assert_eq!(reversed.kernel().buffers, 6);
-        let scan = DeltaScan { tokens: 898, heads: 16, dim: 128, columns: 4, ahead: 4, reverse: true, input: Elem::F16 };
+        let scan = DeltaScan { tokens: 898, heads: 16, dim: 128, columns: 4, ahead: 4, reverse: true, input: Elem::F16, carry: Carry::None };
         let k = scan.kernel();
         assert!(k.needs.subgroup && k.buffers == 3);
         assert_eq!(scan.groups(), [32, 16, 1]);

@@ -331,6 +331,7 @@ impl ZImage {
             halves: false,
             side: Side::Both,
             turned: dim,
+            position: false,
         };
         let scales = [weight(p, &of("attention.norm_q.weight"), rows_of(1, dim)), weight(p, &of("attention.norm_k.weight"), rows_of(1, dim))];
         let binds = [(b.qkv, at(3 * w)), (scales[0], 0), (scales[1], 0), (turns, first as u64 * dim as u64 * 4)];

@@ -4,6 +4,17 @@
 
 ### Features
 
+- Command: `diffuse music "a caption" -o song.wav [--lyrics ...] [--seconds 60]` makes a song with ACE Music V1
+  Flash ("ACE Music", https://acemusic.ai): its language model plans the song and writes its music tokens, the DiT
+  renders them window by window, the decoder makes 48 kHz stereo, mastered to -16 LUFS in 24 bits as its makers'
+  pipeline does. A 40 s song in 21 to 26 s and 3.0 GB of the card on a Quadro RTX 6000 against their pipeline's
+  68 to 74 s and 9.6 GB; checked against their DiT, decoder and master (the master the same to the bit).
+- Models: ACE Music V1 Flash's looped language model (`ace_lm`, Qwen3.5 2B, 24 layers visited 32 times): its
+  layers' weights at 4 bits as its makers' runtime packs them by default (a token 5.5 ms against their runtime's
+  4.4 alone and 10.5 in their pipeline), or as published (`--lm-bits 16`: 8.4 ms against 9.1, Transformers 71.8).
+- Kernels: a product of one row by a 4-bit weight (`Gemv::int4`), a 4-bit weight unpacked to bf16 for a prompt's
+  products (`Unpack4`), a norm folded into a bf16 product; a plan's step recorded once and run again with its
+  input and output in the same submission (`Gpu::repeat_plan`).
 - Models: ACE Music V1 Flash's DiT and its two text encoders ("ACE Music", https://acemusic.ai; `ace_dit`): the
   Qwen3.5 towers' Gated DeltaNet layers (a recurrence over the tokens, either way), their gated attention and the
   learnt refiner rows, the request's texts and tokens and the makers' seeded noise as their code makes them. A pass

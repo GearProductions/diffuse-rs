@@ -7,6 +7,11 @@
 //! loaded once for all of them.
 //!   diffuse upscale picture.png -o larger.png [--scale 4] [--creativity 4] [--models <folder>] [--threads 8]
 //!                                          a picture 1, 2 or 4 times larger (Kandinsky ImageSR 2.0; 1 corrects it)
+//!   diffuse music "a caption" -o song.wav [--lyrics lyrics.txt] [--seconds 60] [--bpm 120] [--key "C major"]
+//!                 [--time-signature 4] [--language en] [--seed 1] [--lm-bits 4|16] [--models <folder>] [--threads 8]
+//!                                          a song with ACE Music V1 Flash ("ACE Music", https://acemusic.ai):
+//!                                          its folder, ACE-Music-V1-Flash, as published; its language model's
+//!                                          weights at 4 bits as its makers' runtime runs it, or at 16 as published
 //!   diffuse models [--models <folder>]     which of each model's files are in the folder
 //!   diffuse gpu                            the card the engine would run on
 //!
@@ -92,8 +97,11 @@ const UPSCALER: [(&str, &str); 2] = [
 
 const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base|z-image] [--size 1024x1024] [--steps 4] [--guidance 4] [--seed 1] [--count 1]
 diffuse upscale picture.png -o larger.png [--scale 4] [--creativity 4] [--models <folder>]
+diffuse music \"a caption\" -o song.wav [--lyrics lyrics.txt|\"the lyrics\"] [--seconds 60] [--bpm 120] [--key \"C major\"] [--time-signature 4] [--language en] [--seed 1] [--lm-bits 4|16] [--models <folder>]
 diffuse models [--models <folder>]
-diffuse gpu";
+diffuse gpu
+
+Music by ACE Music V1 Flash: \"ACE Music\", https://acemusic.ai (the ACE Music v1 Flash Community License Agreement).";
 
 impl Model {
     /// Its files under `folders`, in the order of `files`, or what is missing of them.
@@ -400,6 +408,105 @@ fn upscale(words: &Words) -> Result<()> {
     Ok(())
 }
 
+/// The folder of ACE Music V1 Flash as its makers publish it.
+const ACE_MUSIC: &str = "ACE-Music-V1-Flash";
+
+/// ACE Music V1 Flash's folder: the one named so that holds its language model's.
+fn ace_music_folder(folders: &[PathBuf]) -> Option<PathBuf> {
+    find_in(folders, &format!("{ACE_MUSIC}/lm")).and_then(|lm| lm.parent().map(Path::to_path_buf))
+}
+
+fn music(words: &Words) -> Result<()> {
+    words.only(&[
+        "-o",
+        "--out",
+        "--lyrics",
+        "--seconds",
+        "--bpm",
+        "--key",
+        "--time-signature",
+        "--language",
+        "--seed",
+        "--lm-bits",
+        "--models",
+        "--threads",
+        "--keep",
+    ])?;
+    ensure!(words.plain.len() == 2, "one caption, in quotes\n{USAGE}");
+    let out = words.option(&["-o", "--out"]).context("say where to write the song: -o song.wav")?;
+    let lyrics = match words.option(&["--lyrics"]) {
+        Some(l) if Path::new(l).is_file() => std::fs::read_to_string(l).with_context(|| format!("{l} cannot be read"))?,
+        Some(l) => l.replace("\\n", "\n"),
+        None => String::new(),
+    };
+    let seconds = words.option(&["--seconds"]).map(|s| s.parse::<f32>().with_context(|| format!("--seconds is a number, not {s}"))).transpose()?;
+    let bpm = words.option(&["--bpm"]).map(|s| s.parse::<u32>().with_context(|| format!("--bpm is a whole number, not {s}"))).transpose()?;
+    // Without --seed, one of the clock's: written out, so that the song can be made again.
+    let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64 % (1 << 32)).unwrap_or(1);
+    let seed: u64 = words.number("--seed", clock)?;
+    let threads: usize = words.number("--threads", 8)?;
+    // The language model's weights: 4 bits as its makers' runtime packs them by default, or 16 as published.
+    let lm_bits: u32 = words.number("--lm-bits", diffuse_models::ace_music::LM_BITS)?;
+    ensure!(lm_bits == 4 || lm_bits == 16, "--lm-bits is 4 or 16, not {lm_bits}");
+    let folders = words.models()?;
+    let folder = ace_music_folder(&folders).with_context(|| format!("ACE Music V1 Flash's folder ({ACE_MUSIC}) is not under {}", shown(&folders)))?;
+    let request = diffuse_models::ace_music::Request {
+        caption: words.plain[1].clone(),
+        lyrics,
+        seconds,
+        bpm,
+        key: words.option(&["--key"]).map(str::to_string),
+        time_signature: words.option(&["--time-signature"]).map(str::to_string),
+        language: words.option(&["--language"]).map(str::to_string),
+        seed,
+        lm_bits,
+    };
+    std::fs::File::create(out).with_context(|| format!("{out} cannot be written"))?;
+    let gpu = Gpu::open()?;
+    eprintln!(
+        "ACE Music V1 Flash (\"ACE Music\", https://acemusic.ai), seed {seed}, its language model at {lm_bits} bits, on {} (driver {})",
+        gpu.caps.name, gpu.caps.driver
+    );
+    let song = diffuse_models::ace_music::make(&gpu, &folder, &request, threads, &mut |line| eprintln!("{line}"))?;
+    let (bytes, gain) = diffuse_models::ace_music::master(&song.samples, threads);
+    if let Some(keep) = words.option(&["--keep"]) {
+        kept(Path::new(keep), &song, seed)?;
+    }
+    let partial = PathBuf::from(format!("{out}.partial"));
+    std::fs::write(&partial, bytes).with_context(|| format!("{} cannot be written", partial.display()))?;
+    std::fs::rename(&partial, out).with_context(|| format!("{out} cannot be written"))?;
+    eprintln!(
+        "{out}: {:.1} s of 48 kHz stereo, 24-bit, at -16 LUFS (a gain of {:.2} dB)",
+        song.samples.len() as f64 / 2.0 / 48_000.0,
+        20.0 * gain.log10()
+    );
+    Ok(())
+}
+
+/// What a song was made of, for checking it against its makers' pipeline: `song.txt` (the seed, the plan, the
+/// condition, the windows and the codes), `song.f32` (the samples before the master) and each window's latents.
+fn kept(folder: &Path, song: &diffuse_models::ace_music::Song, seed: u64) -> Result<()> {
+    std::fs::create_dir_all(folder).with_context(|| format!("{} cannot be made", folder.display()))?;
+    let c = &song.condition;
+    let mut text = format!("seed {seed}\n");
+    for (key, value) in [("bpm", &c.bpm), ("keyscale", &c.key), ("timesignature", &c.time_signature), ("language", &c.language)] {
+        text += &format!("{key} {}\n", value.as_deref().unwrap_or(""));
+    }
+    text += &format!("duration {}\n", c.seconds);
+    text += &format!("windows {}\n", song.windows.iter().map(|w| format!("{}-{}", w.start, w.end)).collect::<Vec<_>>().join(" "));
+    text += &format!("codes {}\n", song.codes.iter().map(u32::to_string).collect::<Vec<_>>().join(" "));
+    text += &format!("caption {}\n", c.caption.replace('\n', " "));
+    std::fs::write(folder.join("song.txt"), text)?;
+    std::fs::write(folder.join("plan.txt"), &song.plan)?;
+    std::fs::write(folder.join("lyrics.txt"), &c.lyrics)?;
+    let floats = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    std::fs::write(folder.join("song.f32"), floats(&song.samples))?;
+    for (i, w) in song.windows.iter().enumerate() {
+        std::fs::write(folder.join(format!("window{i}.f32")), floats(&w.latents))?;
+    }
+    Ok(())
+}
+
 fn models(words: &Words) -> Result<()> {
     words.only(&["--models"])?;
     let folders = words.models()?;
@@ -413,6 +520,10 @@ fn models(words: &Words) -> Result<()> {
                 None => println!("  {what:<13} missing: {name}"),
             }
         }
+    }
+    match ace_music_folder(&folders) {
+        Some(path) => println!("music (ACE Music V1 Flash, \"ACE Music\", https://acemusic.ai): {}", path.display()),
+        None => println!("music (ACE Music V1 Flash, \"ACE Music\", https://acemusic.ai): missing: {ACE_MUSIC}"),
     }
     println!("upscale (Kandinsky ImageSR 2.0): x1, x2 or x4, creativity 0 to 8");
     for (what, name) in UPSCALER {
@@ -439,6 +550,11 @@ fn main() -> Result<()> {
     match words.plain.first().map(String::as_str) {
         Some("image") => image(&words),
         Some("upscale") => upscale(&words),
+        Some("music") => music(&words),
+        Some("--version" | "version") => {
+            println!("diffuse {}\nMusic by ACE Music V1 Flash: \"ACE Music\", https://acemusic.ai", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         Some("models") => models(&words),
         Some("gpu") => gpu(&words),
         _ => bail!("{USAGE}"),

@@ -3,6 +3,8 @@
 
 pub mod ace_decoder;
 pub mod ace_dit;
+pub mod ace_lm;
+pub mod ace_music;
 pub mod flux2;
 pub mod flux2_vae;
 pub mod flux3;

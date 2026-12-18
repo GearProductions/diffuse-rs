@@ -7,8 +7,10 @@
 
 pub mod attention;
 mod build;
+pub mod decode;
 pub mod delta;
 pub mod gemm;
+pub mod gemv;
 pub mod image;
 pub mod plan;
 pub mod rows;

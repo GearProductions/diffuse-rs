@@ -351,6 +351,7 @@ fn layer(b: &mut Build, pass: Pass, visit: u32, physical: u32, from: usize, to: 
             halves: true,
             side: Side::Queries,
             turned: Tower::TURNED,
+            norm: true,
             position: one,
         };
         let mut binds = vec![(qkv, 0), (scales[0], 0), (scales[1], 0), (turns, 0)];

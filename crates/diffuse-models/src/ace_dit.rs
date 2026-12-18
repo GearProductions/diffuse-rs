@@ -204,6 +204,7 @@ fn tower(b: &mut Build, t: Tower, prefix: &str, tokens: u32, rows: u32, from: us
                 halves: true,
                 side: Side::Queries,
                 turned: Tower::TURNED,
+                norm: true,
                 position: false,
             };
             let binds = [(qkv, 0), (scales[0], 0), (scales[1], 0), (turns, 0)];

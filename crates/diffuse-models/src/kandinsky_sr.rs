@@ -147,6 +147,7 @@ impl KandinskySr {
                 halves: false,
                 side: Side::Both,
                 turned: Self::DIM,
+                norm: true,
                 position: false,
             };
             let scales = [

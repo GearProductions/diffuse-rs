@@ -5,12 +5,16 @@
 //!     reference's inputs, against its vectors and its velocity; in 8 bits with a scale for each `group` numbers
 //! `cargo run --release -p diffuse-models --example qwen_check -- vae <vae folder> <vae.safetensors>`
 //!     the reference's picture encoded and its latents decoded, against its latents and its picture
+//! `cargo run --release -p diffuse-models --example qwen_check -- text <model folder> <text.safetensors> "<prompt>"`
+//!     the prompt's tokens, the picture as the vision tower reads it, the tower's merged patches and the language
+//!     model's last states, each against the reference's, then all of it from the picture and the prompt alone
 //!
 //! The transformer's weights are 41 GB in bf16: the 8-bit pass holds 14 GB of them on the card.
 
 use anyhow::{Context as _, Result, ensure};
 use diffuse_models::flux2::{from_bf16, to_bf16};
 use diffuse_models::qwen_image::{Modulation, QwenImage, WIDTH};
+use diffuse_models::qwen_image_pipeline::DROPPED;
 use diffuse_models::qwen_image_pipeline::{Transformer, modulation};
 use diffuse_models::qwen_vae;
 use diffuse_vk::Gpu;
@@ -22,6 +26,7 @@ fn floats(file: &WeightFile, name: &str) -> Result<Vec<f32>> {
     let bytes = file.bytes(name)?;
     Ok(match t.dtype {
         diffuse_weights::Dtype::BF16 => bytes.as_chunks::<2>().0.iter().map(|b| from_bf16(u16::from_le_bytes(*b))).collect(),
+        diffuse_weights::Dtype::U8 => bytes.iter().map(|b| *b as f32).collect(),
         diffuse_weights::Dtype::I64 => bytes.as_chunks::<8>().0.iter().map(|b| i64::from_le_bytes(*b) as f32).collect(),
         _ => bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect(),
     })
@@ -90,8 +95,117 @@ fn vae(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn text(args: &[String]) -> Result<()> {
+    use diffuse_models::qwen_image_pipeline::{TextEncoder, prompt_ids, vision_picture};
+    use diffuse_models::qwen25vl::{PATCH, Vision};
+    let folder = std::path::Path::new(&args[1]);
+    let reference = WeightFile::open(&args[2])?;
+    let prompt = &args[3];
+    let ints = |name: &str| -> Result<Vec<u32>> { Ok(floats(&reference, name)?.iter().map(|v| *v as u32).collect()) };
+    let grid = ints("grid")?;
+    let tower = Vision { rows: grid[1], cols: grid[2] };
+    // The reference's picture (8-bit, uint8 in its file) and its patches as three planes.
+    let rgb = reference.bytes("rgb")?.to_vec();
+    let shape = &reference.get("rgb").context("no rgb")?.shape;
+    let (height, width) = (shape[0] as u32, shape[1] as u32);
+    let rows = floats(&reference, "pixel_values")?;
+    let (h, w) = ((tower.rows * PATCH) as usize, (tower.cols * PATCH) as usize);
+    let mut planes = vec![0f32; 3 * h * w];
+    let (_, mw) = tower.merged();
+    for (i, patch) in rows.as_chunks::<1176>().0.iter().enumerate() {
+        let (m, q) = (i as u32 / 4, i as u32 % 4);
+        let (py, px) = ((2 * (m / mw) + q / 2) as usize, (2 * (m % mw) + q % 2) as usize);
+        for c in 0..3 {
+            for y in 0..14 {
+                for x in 0..14 {
+                    planes[(c * h + py * 14 + y) * w + px * 14 + x] = patch[c * 392 + y * 14 + x];
+                }
+            }
+        }
+    }
+    let gpu = Gpu::open()?;
+    println!("{} (driver {}); a picture of {width} x {height} read as {} x {} patches", gpu.caps.name, gpu.caps.driver, tower.rows, tower.cols);
+
+    let (ours, our_planes) = vision_picture(&rgb, height, width);
+    let (d, worst) = apart(&our_planes, &planes);
+    println!("the picture as the tower reads it: {} x {} patches, {d:.4} of rms from the processor's (worst {worst:.3})", ours.rows, ours.cols);
+    let mut encoder = TextEncoder::load(&gpu, folder, tower, 8)?;
+    println!("the text encoder ready in {:.1} s", encoder.loading.as_secs_f64());
+    let want_ids = ints("input_ids")?;
+    let ids = prompt_ids(&encoder.tokenizer, prompt, tower.merged());
+    println!("the prompt's {} tokens {} the processor's {}", ids.len(), if ids == want_ids { "are" } else { "are NOT" }, want_ids.len());
+
+    // The tower's numbers after its patches' layer and some blocks, against the reference's (in the tower's
+    // order both; the reference's patch layer's output is in the processor's order).
+    for (label, name) in [
+        ("{0}: second layer and sum", "vision.block.0"),
+        ("{1}: second layer and sum", "vision.block.1"),
+        ("{6}: second layer and sum", "vision.block.6"),
+        ("{7}: second layer and sum", "vision.block.7"),
+        ("{8}: second layer and sum", "vision.block.8"),
+        ("{31}: second layer and sum", "vision.block.31"),
+    ] {
+        let n: u32 = name.rsplit('.').next().unwrap().parse()?;
+        let label = label.replace(&format!("{{{n}}}"), &n.to_string());
+        let Some(end) = encoder.vision_calls().iter().position(|c| *c == label) else { continue };
+        let x = encoder.picture_to(&planes, end + 1, "x")?;
+        let (d, worst) = apart(&bf16s(&x), &floats(&reference, name)?);
+        println!("  the tower after block {n}: {d:.4} of rms (worst {worst:.3})");
+        if let Ok(exact) = floats(&reference, &format!("{name}.f32")) {
+            let (ours, _) = apart(&bf16s(&x), &exact);
+            let (theirs, _) = apart(&floats(&reference, name)?, &exact);
+            println!("    from the tower in floats: ours {ours:.4}, the reference's {theirs:.4}");
+        }
+    }
+    let begun = Instant::now();
+    let merged = encoder.picture(&planes)?;
+    let took = begun.elapsed();
+    let (d, worst) = apart(&bf16s(&merged), &floats(&reference, "merged")?);
+    println!("the vision tower in {:.0} ms: {d:.4} of rms from the reference's merged patches (worst {worst:.3})", took.as_secs_f64() * 1e3);
+    if let Ok(exact) = floats(&reference, "merged.f32") {
+        let (ours, _) = apart(&bf16s(&merged), &exact);
+        let (theirs, _) = apart(&floats(&reference, "merged")?, &exact);
+        println!("  from the tower in floats: ours {ours:.4}, the reference's {theirs:.4}");
+    }
+    let begun = Instant::now();
+    let states = encoder.states(&want_ids, &merged)?;
+    let took = begun.elapsed();
+    let want = floats(&reference, "states")?;
+    let (d, worst) = apart(&bf16s(&states), &want);
+    println!("the language model in {:.0} ms: {d:.4} of rms from the reference's last states (worst {worst:.2})", took.as_secs_f64() * 1e3);
+    let past = DROPPED * diffuse_models::qwen25vl::WIDTH as usize;
+    let (d, _) = apart(&bf16s(&states)[past..], &want[past..]);
+    println!("  past the template's first 64 tokens (what the transformer reads): {d:.4}");
+    let (d, _) = apart(&floats(&reference, "states_1d")?[past..], &want[past..]);
+    println!("  (the reference placing the picture's tokens on one axis, as diffusers with transformers 5 does: {d:.4} from it)");
+
+    // The language model alone: the reference's merged patches in.
+    let theirs: Vec<u8> = floats(&reference, "merged")?.iter().flat_map(|v| to_bf16(*v).to_le_bytes()).collect();
+    let alone = encoder.states(&want_ids, &theirs)?;
+    let (d, worst) = apart(&bf16s(&alone)[past..], &want[past..]);
+    println!("the language model on the reference's merged patches: {d:.4} of rms past the first 64 (worst {worst:.2})");
+    let (one_d, _) = apart(&bf16s(&alone)[past..], &floats(&reference, "states_1d")?[past..]);
+    println!("  (from the reference's one-axis states: {one_d:.4})");
+    // Against the text encoder in floats, if a run of it is beside the reference (`text32`).
+    let exact_path = std::path::Path::new(&args[2]).with_extension("f32.safetensors");
+    if let Ok(exact_file) = WeightFile::open(&exact_path) {
+        let exact = floats(&exact_file, "states")?;
+        let (ours, _) = apart(&bf16s(&states)[past..], &exact[past..]);
+        let (theirs, _) = apart(&want[past..], &exact[past..]);
+        println!("from the text encoder in floats, past the first 64: ours {ours:.4}, the reference's {theirs:.4}");
+    }
+    let our_merged = encoder.picture(&our_planes)?;
+    let context = encoder.context(prompt, &our_merged)?;
+    let (d, _) = apart(&bf16s(&context), &want[past..]);
+    println!("from the picture and the prompt alone: {d:.4} of rms from the reference's");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "text") && args.len() >= 4 {
+        return text(&args);
+    }
     if args.first().is_some_and(|a| a == "vae") && args.len() >= 3 {
         return vae(&args);
     }

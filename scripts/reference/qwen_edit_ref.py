@@ -3,6 +3,8 @@ qwen_check example to compare with. Not part of the engine: it needs PyTorch, di
 
   python qwen_edit_ref.py pass <transformer folder> <out.safetensors> [rows] [cols] [text] [sigma]
   python qwen_edit_ref.py vae <vae folder> <out.safetensors> [height] [width]
+  python qwen_edit_ref.py text <model folder> <out.safetensors> <picture> <prompt>
+  python qwen_edit_ref.py text32 <model folder> <out.safetensors> <text.safetensors>
 
 `pass`: one pass of the transformer in bf16 (its blocks streamed from the CPU: the model is larger than the card)
 on seeded inputs: the noise's tokens and a picture's (rows x cols each, 64 numbers a token), a prompt's states
@@ -11,6 +13,15 @@ timestep's vector `temb`, block 0's `mod.0.img` and `mod.0.txt` and the output's
 
 `vae`: a picture made of waves and edges (height x width, -1 to 1) encoded in bf16, the mode of its latents
 normalised and packed as the pipeline packs them (`tokens`), and those tokens decoded (`decoded`, cut to -1..1).
+
+`text`: the picture (its top 1024 x 680, as `rgb`) and the prompt read as `QwenImageEditPlusPipeline` reads them:
+the picture resized to the condition's size, the processor's `input_ids` and `pixel_values`, the vision tower's
+`merged` patches, and the text encoder's last states with the picture's tokens placed on three axes (`states`, the
+model's way: `mm_token_type_ids` given) and on one (`states_1d`: what the pipeline gets from transformers 5, which
+does not place them when it is not given those ids).
+
+`text32`: the same inputs (a `text` run's file) through the text encoder in float32 on the CPU: `states`, what bf16's
+rounding is measured against.
 """
 import sys
 import time
@@ -21,7 +32,87 @@ from safetensors.torch import save_file
 
 mode, folder, out = sys.argv[1:4]
 dev, bf16 = torch.device("cuda"), torch.bfloat16
-assert mode in ("pass", "vae"), mode
+assert mode in ("pass", "vae", "text", "text32"), mode
+
+if mode == "text32":
+    from safetensors.torch import load_file
+    from transformers import Qwen2_5_VLForConditionalGeneration
+
+    given = load_file(sys.argv[4])
+    ids = given["input_ids"][None]
+    model = Qwen2_5_VLForConditionalGeneration.from_pretrained(f"{folder}/text_encoder", torch_dtype=torch.float32).eval()
+    torch.set_num_threads(max(1, (torch.get_num_threads())))
+    start = time.time()
+    with torch.inference_mode():
+        states = model(
+            input_ids=ids,
+            attention_mask=torch.ones_like(ids),
+            pixel_values=given["pixel_values"],
+            image_grid_thw=given["grid"][None],
+            mm_token_type_ids=(ids == 151655).int(),
+            output_hidden_states=True,
+        ).hidden_states[-1][0]
+    print(f"float32 on the CPU: {time.time() - start:.0f} s")
+    save_file({"states": states.contiguous()}, out)
+    sys.exit(0)
+
+if mode == "text":
+    import math
+    from PIL import Image
+    from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration
+
+    picture_path, prompt = sys.argv[4], sys.argv[5]
+    image = Image.open(picture_path).convert("RGB").crop((0, 0, 1024, 680))
+    w, h = image.size
+    cw = math.sqrt(384 * 384 * w / h)
+    ch = cw / (w / h)
+    cw, ch = round(cw / 32) * 32, round(ch / 32) * 32
+    condition = image.resize((cw, ch), resample=Image.LANCZOS)
+    template = "<|im_start|>system\nDescribe the key features of the input image (color, shape, size, texture, objects, background), then explain how the user's text instruction should alter or modify the image. Generate a new image that meets the user's requirements while maintaining consistency with the original input where appropriate.<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n"
+    text = template.format("Picture 1: <|vision_start|><|image_pad|><|vision_end|>" + prompt)
+    processor = AutoProcessor.from_pretrained(f"{folder}/processor")
+    inputs = processor(text=[text], images=[condition], padding=True, return_tensors="pt").to(dev)
+    model = Qwen2_5_VLForConditionalGeneration.from_pretrained(f"{folder}/text_encoder", torch_dtype=bf16).to(dev).eval()
+    seen = {}
+    def keep(name):
+        def hook(module, args, output):
+            output = output[0] if isinstance(output, tuple) else output
+            seen.setdefault(name, output.detach().float().cpu().contiguous())
+        return hook
+    visual = model.model.visual
+    visual.patch_embed.register_forward_hook(keep("vision.patches"))
+    for n in (0, 1, 6, 7, 8, 31):
+        visual.blocks[n].register_forward_hook(keep(f"vision.block.{n}"))
+    with torch.inference_mode():
+        merged = model.model.visual(inputs["pixel_values"].to(bf16), grid_thw=inputs["image_grid_thw"]).pooler_output
+        common = dict(input_ids=inputs["input_ids"], attention_mask=inputs["attention_mask"], pixel_values=inputs["pixel_values"], image_grid_thw=inputs["image_grid_thw"], output_hidden_states=True)
+        states = model(**common, mm_token_type_ids=inputs["mm_token_type_ids"]).hidden_states[-1][0]
+        model.model.rope_deltas = None
+        states_1d = model(**common).hidden_states[-1][0]
+    # The same tower in floats: how far bf16's rounding alone takes the reference.
+    import copy
+    tower = copy.deepcopy(visual).float()
+    for module in tower.modules():
+        module._forward_hooks.clear()
+    for n in (8, 31):
+        tower.blocks[n].register_forward_hook(keep(f"vision.block.{n}.f32"))
+    with torch.inference_mode():
+        seen["merged.f32"] = tower(inputs["pixel_values"].float(), grid_thw=inputs["image_grid_thw"]).pooler_output.float().cpu().contiguous()
+    del tower
+    import numpy as np
+    save_file({
+        "rgb": torch.from_numpy(np.asarray(image).copy()),
+        "condition": torch.from_numpy(np.asarray(condition).copy()),
+        "input_ids": inputs["input_ids"][0].cpu().contiguous(),
+        "pixel_values": inputs["pixel_values"].float().cpu().contiguous(),
+        "grid": inputs["image_grid_thw"][0].cpu().contiguous(),
+        "merged": merged.float().cpu().contiguous(),
+        "states": states.float().cpu().contiguous(),
+        "states_1d": states_1d.float().cpu().contiguous(),
+        **seen,
+    }, out)
+    print("tokens", inputs["input_ids"].shape[1], "grid", inputs["image_grid_thw"].tolist(), "condition", cw, ch)
+    sys.exit(0)
 
 if mode == "vae":
     from diffusers import AutoencoderKLQwenImage

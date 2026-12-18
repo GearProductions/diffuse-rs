@@ -129,6 +129,7 @@ impl Gemma4 {
                 halves: true,
                 side: Side::Queries,
                 turned: dim,
+                norm: true,
                 position: false,
             };
             let scales = [weight(&mut p, "self_attn.q_norm.weight", size(1, dim)), weight(&mut p, "self_attn.k_norm.weight", size(1, dim))];

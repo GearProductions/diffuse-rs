@@ -273,6 +273,7 @@ impl QwenImage {
                     halves: false,
                     side: Side::Both,
                     turned: DIM,
+                    norm: true,
                     position: false,
                 };
                 let (qs, ks) = (

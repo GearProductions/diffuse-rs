@@ -95,6 +95,7 @@ fn main() -> Result<()> {
             halves: false,
             side: Side::Both,
             turned: dim,
+            norm: true,
             position: false,
         };
         for (name, kernel) in [("norm", norm.kernel()), ("gated", gated.kernel()), ("qk", qk.kernel())] {
@@ -191,6 +192,7 @@ fn main() -> Result<()> {
             halves: false,
             side: Side::Both,
             turned: dim,
+            norm: true,
             position: false,
         };
         let pipeline = gpu.pipeline(&n.kernel())?;

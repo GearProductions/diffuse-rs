@@ -13,7 +13,10 @@ through Vulkan, with kernels it writes itself as SPIR-V. Read `docs/ARCHITECTURE
   reads today.
 - **`CHANGES.md`:** one line per change a user, a script or an agent would notice, under `## Unreleased`.
 - **Pure Rust.** No Python, no C or C++ to compile, no CUDA toolkit, no runtime to install. What the display
-  driver ships (Vulkan) is the only thing called. A new dependency is a pure-Rust crate, and few of them.
+  driver ships (Vulkan; NVIDIA's CUDA driver interface; Metal on a Mac) is the only thing called. A new
+  dependency is a pure-Rust crate, and few of them.
+- **Every GPU, NVIDIA fastest.** Backends sit behind one description of the operations (`docs/ARCHITECTURE.md`,
+  "Backends"): another vendor's backend never slows NVIDIA's path, and NVIDIA's may use what only NVIDIA has.
 - **Measured, not quoted.** A speed goes into `docs/BENCH.md` with its date, machine, driver, sizes and the
   command that took it, next to the reference it is compared with, taken on the same machine the same day.
   Nothing else compiles or runs on the GPU while timing. A card runs faster for a moment after resting: a time

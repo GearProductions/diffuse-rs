@@ -11,7 +11,7 @@ use anyhow::Result;
 use diffuse_models::flux2::{from_bf16, to_bf16};
 use diffuse_models::flux2_vae::window_first;
 use diffuse_spirv::attention::Attention;
-use diffuse_spirv::gemm::{Conv, Gemm, Plus, Tiling};
+use diffuse_spirv::gemm::{Conv, Gemm, Plus, Tiling, Window};
 use diffuse_spirv::image::{Doubled, GroupNorm, GroupStats, GroupSums, Image, Spread, Unpatched};
 use diffuse_spirv::{Elem, Kernel};
 use diffuse_vk::{Buffer, Gpu, Step};
@@ -157,7 +157,7 @@ fn main() -> Result<()> {
         let (image, elem) = (Image::new(30, 38), Elem::Bf16);
         let sums = GroupSums { image, channels: 128, sets: 32, elem };
         let conv = Gemm {
-            conv: Some(Conv { image, taps: 9 }),
+            conv: Some(Conv { image, window: Window::ALL }),
             bias: true,
             plus: Some(Plus::Start),
             panel: 0,
@@ -207,7 +207,7 @@ fn main() -> Result<()> {
         let bb = b.holding(&window_first(&bias, &[outs as u64], held))?;
         let out = b.dirty(image.bytes(held as u32, bf))?;
         let g = Gemm {
-            conv: Some(Conv { image, taps: (side * side) as u32 }),
+            conv: Some(Conv { image, window: if side == 3 { Window::ALL } else { Window::ONE } }),
             bias: true,
             plus: starts.then_some(Plus::Start),
             panel: 0,

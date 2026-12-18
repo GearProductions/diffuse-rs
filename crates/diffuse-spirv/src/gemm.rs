@@ -111,8 +111,29 @@ pub struct Gemm {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Conv {
     pub image: Image,
-    /// The window's pixels: 9 (3 x 3) or 1.
-    pub taps: u32,
+    /// The window's pixels, as a rectangle of the 3 x 3 around the row's pixel.
+    pub window: Window,
+}
+
+/// Which pixels around a pixel a convolution reads: a rectangle of the 3 x 3 centred on it, its first row and
+/// column (0 above or left of the pixel, 1 its own, 2 below or right) and its height and width. A 3 x 3
+/// convolution reads all nine (`ALL`), a 1 x 1 the pixel alone (`ONE`); a phase of a transposed convolution
+/// reads 2 x 2 or 3 x 2 of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Window {
+    pub y: u32,
+    pub x: u32,
+    pub height: u32,
+    pub width: u32,
+}
+
+impl Window {
+    pub const ALL: Window = Window { y: 0, x: 0, height: 3, width: 3 };
+    pub const ONE: Window = Window { y: 1, x: 1, height: 1, width: 1 };
+    /// The window's pixels.
+    pub fn taps(&self) -> u32 {
+        self.height * self.width
+    }
 }
 
 /// What a product's sums are added to.
@@ -161,7 +182,7 @@ impl Gemm {
     pub fn cached(self) -> Gemm {
         let t = self.tiling;
         let (across, down) = (self.n.div_ceil(t.cols * t.tn) as u64, self.m.div_ceil(t.rows * t.tm) as u64);
-        let pair = if self.pair == 0 { 1 } else { 2 } * self.conv.map_or(1, |c| c.taps as u64);
+        let pair = if self.pair == 0 { 1 } else { 2 } * self.conv.map_or(1, |c| c.window.taps() as u64);
         let w_bytes = pair * self.n as u64 * self.k as u64 * self.w.bytes() as u64;
         let a_bytes = self.m as u64 * self.k as u64 * self.a.bytes() as u64;
         let panel = (CACHED_WEIGHTS / (w_bytes / across)).max(1);
@@ -193,14 +214,16 @@ impl Gemm {
         assert!(!g.gelu || (plain && !finished && g.plus.is_none()), "GELU goes with a plain product");
         if let Some(conv) = g.conv {
             let whole = g.m == conv.image.pixels() && g.w_at == 0 && g.panel == 0;
-            assert!(whole && (conv.taps == 1 || conv.taps == 9), "a convolution is over an image's pixels, 1 x 1 or 3 x 3");
+            let w = conv.window;
+            assert!(whole && w.taps() >= 1 && w.y + w.height <= 3 && w.x + w.width <= 3, "a convolution is over an image's pixels, inside 3 x 3");
         }
         // An image's first pixel is `lead` pixels into its buffer; the window's pixels are read at these distances
         // (in pixels of `A`, in numbers of `W`).
+        // (The window's top left pixel is `lead` pixels before the row's: a row up and a pixel left.)
         let lead = g.conv.map_or(0, |c| c.image.lead());
         let taps: Vec<(u32, u32)> = match g.conv {
-            Some(Conv { image, taps: 9 }) => (0..9).map(|t| ((t / 3) * image.row + t % 3, t * g.n * g.k)).collect(),
-            _ => vec![(lead, 0)],
+            Some(Conv { image, window: w }) => (0..w.taps()).map(|t| ((w.y + t / w.width) * image.row + w.x + t % w.width, t * g.n * g.k)).collect(),
+            None => vec![(0, 0)],
         };
         let mut kb = Kb::new(t.threads);
         let a = kb.storage(g.a, true);
@@ -330,25 +353,29 @@ impl Gemm {
         // The walk over the inner numbers: left to the driver to unroll, or kept rolled where that is faster
         // (`rolled`).
         let control = if rolled() && !(g.k / t.depth).is_multiple_of(8) { LoopControl::DONT_UNROLL } else { LoopControl::NONE };
-        // A 3 x 3 convolution on a card that keeps uneven walks rolled: its nine walks as one rolled loop, the
-        // window's pixel worked out from the count. On a Quadro RTX 6000 (driver 581.42) nine walks of 2 to 8 blocks
-        // ran at 21 to 47 TFLOPS (128 to 512 channels), one walk of 18 to 72 blocks at 74 to 81, rolled; unrolled
-        // it was no faster than the nine (`docs/BENCH.md`). Other cards keep the nine walks measured on them.
+        // A convolution of several pixels on a card that keeps uneven walks rolled: its walks as one rolled loop,
+        // the window's pixel worked out from the count. On a Quadro RTX 6000 (driver 581.42) nine walks of 2 to 8
+        // blocks ran at 21 to 47 TFLOPS (128 to 512 channels), one walk of 18 to 72 blocks at 74 to 81, rolled;
+        // unrolled it was no faster than the nine (`docs/BENCH.md`). Other cards keep the walks measured on them.
         let one_walk = match g.conv {
-            Some(Conv { image, taps: 9 }) if rolled() => Some(image),
+            Some(Conv { image, window }) if rolled() && window.taps() > 1 => Some((image, window)),
             _ => None,
         };
-        if let Some(image) = one_walk {
-            let all = kb.cu(9 * g.k);
+        if let Some((image, window)) = one_walk {
+            let all = kb.cu(window.taps() * g.k);
             kb.for_range_with(from, all, step, LoopControl::DONT_UNROLL, |kb, q| {
-                // The window's pixel and the channel: tap = q / k, ch = q - tap k; its distance (tap / 3) row + tap % 3.
+                // The window's pixel and the channel: tap = q / k, ch = q - tap k; its distance from the window's
+                // top left (y + tap / width) row + x + tap % width.
                 let tap = kb.udiv(q, ck);
                 let before = kb.mul(tap, ck);
                 let ch = kb.sub(q, before);
-                let three = kb.cu(3);
-                let ty = kb.udiv(tap, three);
-                let ty3 = kb.mul(ty, three);
-                let tx = kb.sub(tap, ty3);
+                let width = kb.cu(window.width);
+                let ty = kb.udiv(tap, width);
+                let tyw = kb.mul(ty, width);
+                let tx = kb.sub(tap, tyw);
+                let (y0, x0) = (kb.cu(window.y), kb.cu(window.x));
+                let ty = kb.add(ty, y0);
+                let tx = kb.add(tx, x0);
                 let row = kb.cu(image.row);
                 let a_tap = kb.mul(ty, row);
                 let a_tap = kb.add(a_tap, tx);
@@ -485,12 +512,14 @@ mod tests {
 
     #[test]
     fn a_product_assembles_to_a_module_with_its_header() {
-        let g = Gemm { a: Elem::F16, w: Elem::F16, out: Elem::F16, ..product(256, 256, 64, Tiling::subgroup(2, 2, 16)) };
+        let g = Gemm { a: Elem::F16, w: Elem::F16, out: Elem::F32, ..product(256, 256, 64, Tiling::subgroup(2, 2, 16)) };
         let k = g.kernel();
         assert_eq!(k.words[0], 0x0723_0203);
         assert_eq!(k.buffers, 3);
         assert!(k.needs.coop && !k.needs.bf16 && !k.needs.f8 && !k.needs.coop2);
         assert_eq!(g.groups(), [8, 8, 1]);
+        // Results written as f16 are rounded to the nearest number by number, which takes the second extension.
+        assert!(Gemm { out: Elem::F16, ..g }.kernel().needs.coop2);
     }
 
     #[test]

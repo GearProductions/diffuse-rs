@@ -95,7 +95,7 @@ pub struct Kb {
     local_id: Option<Word>,
     helpers: Vec<Helper>,
     /// The function that rounds one element of a matrix (`coop_nearest`), once a kernel has asked for it.
-    nearest_fn: Option<Word>,
+    nearest_fn: Vec<(Elem, Word)>,
     /// The setting `ROUNDS`, once the kernel rounds anything.
     rounds: Option<Word>,
 }
@@ -147,7 +147,7 @@ impl Kb {
             wg_id: None,
             local_id: None,
             helpers: Vec::new(),
-            nearest_fn: None,
+            nearest_fn: Vec::new(),
             rounds: None,
         };
         kb.cap(Capability::Shader);

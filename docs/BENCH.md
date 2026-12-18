@@ -10,6 +10,34 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 18 December 2026, night (ACE Music V1 Flash's audio decoder: a 5.1 s chunk in 104 ms against 108 compiled and 186)
+
+Quadro RTX 6000, driver 581.42; ACE-Music/ACE-Music-V1-Flash at `24af681c` (published 11 December 2026, the ACE
+Music v1 Flash Community License; "ACE Music", https://acemusic.ai), `decoder/`; the makers' model code from their
+repository at `929bfb75` (`audio_decoder_model.py`, loaded as their `audio_decoder.py` loads it) under PyTorch
+2.10.0+cu128 (`scripts/reference/ace_decoder_ref.py`; `ace_decode` on its file).
+
+Normal latents (seed 0, then 1000 frames of seed 1). The makers' pipeline runs the network in f16 on a GPU, its
+inverse STFT in f32; both are judged against the network in f32 (no TF32):
+
+| | diffuse-rs | PyTorch, f16 |
+|---|---:|---:|
+| A chunk of 128 frames (5.1 s), the network, settled | 104.4 ms (48 TFLOPS of 4.96 TFLOP) | 186.0 ms; compiled (TorchInductor, the pipeline's default) 107.6 ms |
+| The spectra against f32 (rms 4.18) | 0.0082 | 0.0152 |
+| The wave against f32 (rms 0.103) | 0.00019 | 0.00035 |
+| A song of 1000 frames (40 s), 11 chunks, against f32 (rms 0.110) | 0.00020 | 0.00035 |
+| The song decoded | 1.36 s (1.13 on the card; the inverse STFT, 0.29 s on 8 threads, beside it) | |
+| Ready, the weights read and converted | 1.3 s | |
+
+First written, the network was 4 times further from f32 than PyTorch's f16 (spectra 0.063): this driver's
+conversion to f16 cuts toward zero, as its conversion to bf16 does. Rounded to the nearest in the kernel (as bf16
+already was), it is half PyTorch's error. Keeping the 7 x 7 head's 98 taps as floats instead of f16 changed
+nothing (0.00822 against 0.00823).
+
+The network's runs alone (`--parts`): the transposed convolutions' phases 60 to 78 TFLOPS, the 3 x 3 ones 77 to
+84, the projections 43 to 52; the Snake activations, the phases put in place and the head's taps gathered (memory
+alone) 26 ms of the 102.
+
 ## 18 December 2026, evening (convolutions as one rolled walk: FLUX's decoders 1.7 times faster, the upscale 11.1 s)
 
 The same card and driver. A 3 x 3 convolution walked its sum nine times, once a pixel of the window, each walk

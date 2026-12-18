@@ -14,9 +14,9 @@ diffuse-spirv.workspace = true
 diffuse-text.workspace = true
 diffuse-vk.workspace = true
 diffuse-weights.workspace = true
+half.workspace = true
 
 [dev-dependencies]
-half.workspace = true
 png.workspace = true
 
 [lints]

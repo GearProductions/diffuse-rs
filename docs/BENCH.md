@@ -10,6 +10,50 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 18 December 2026, late night (ACE Music V1 Flash's DiT: a pass in 58 ms against 476, a window of 32 passes in 1.9 s against 15.7)
+
+Quadro RTX 6000, driver 581.42; ACE-Music/ACE-Music-V1-Flash at `24af681c` (published 11 December 2026, the ACE
+Music v1 Flash Community License; "ACE Music", https://acemusic.ai), `dit/`; the makers' `AceMusicFlashDiT` from
+their repository at `929bfb75`, run as it is (its Gated DeltaNet on PyTorch, no fla kernels on Windows; attention
+by `sdpa`; its text encoders in bf16, `ACEMUSIC_ENCODER_BITS=0`) under PyTorch 2.10.0+cu128 and transformers 5.15.0
+(`scripts/reference/ace_dit_ref.py`; `ace_dit` on its file).
+
+One request (a caption, short lyrics, 30 s, 120 bpm, "4", C major, en: 75 prompt and 53 lyric tokens, both the
+same as the makers' tokenizer gives), 768 frames of random music tokens and value (seed 5): 898 tokens through the
+DiT's 24 layers. Judged against the makers' code in f32 (no TF32):
+
+| | diffuse-rs | PyTorch, bf16 |
+|---|---:|---:|
+| The prompt encoder's states against f32 (rms 3.96) | 0.0373 | 0.0458 |
+| The lyric encoder's states against f32 (rms 0.287) | 0.00124 | 0.00149 |
+| A pass at t = 0.6 against f32 (rms 1.26) | 0.01158 | 0.01119 |
+| A window, 16 midpoint intervals (32 passes), from our own states, against f32 (rms 0.469) | 0.0035 | 0.0029 |
+| A pass, settled | 57.8 ms (44 TFLOPS of 2.52 TFLOP) | 476.0 ms |
+| The window | 1.91 s (0.28 to 0.31 s of it the time rows, made on the CPU) | 15.69 s |
+| An encoder's run | 13 to 14 ms | |
+| Ready, the weights read and folded | 1.4 s | |
+
+The makers' seeded noise (Threefry2x32 and the inverse error function, as MLX draws it) made in Rust: 97 745 of
+98 304 numbers the same to the bit, the others one step of the last digit apart (2.4e-7).
+
+The pass's runs alone (`--parts`, first version 70.6 ms): the gated MLP 16.4 ms (66 TFLOPS), the Gated DeltaNet's
+recurrence 15.4, its projection 10.2 (53 TFLOPS), the MLP's down projection and sum 9.5, attention 4.9. The
+recurrence walks the 898 tokens one after another, so it is latency, not arithmetic: a subgroup of 32 threads
+holds some columns of a head's 128 x 128 state and makes two sums over the rows a token.
+
+| The recurrence's 18 runs | ms |
+|---|---:|
+| 2 columns a subgroup, each sum on its own (first version), 8 tokens read ahead | 15.0 |
+| the same, 1 / 4 / 8 / 16 columns | 18.2 / 27.3 / 34.7 / 80.8 |
+| the columns' sums made together, each exchange halving what a thread holds: 2 columns, 1 ahead | 12.5 |
+| the same, 4 columns 4 ahead (kept) | 8.3 |
+| the same, 4 columns 8 ahead / 2 columns 8 ahead / 8 columns 4 ahead | 11.9 / 9.6 / 10.7 |
+| 4 columns 4 ahead, its input held in f16 instead of f32 | 8.4 |
+
+Attention in blocks of 64 queries instead of 128 (enough workgroups at 900 tokens): 4.9 to 4.2 ms. The norms'
+rows held in the threads, read once: 1.0 ms each kind. A pass 70.6 to 58 ms. FLUX.2's, Qwen3's and Z-Image's checks
+(`series.ps1`) unchanged by the attention and RoPE kernels' new cases.
+
 ## 18 December 2026, night (ACE Music V1 Flash's audio decoder: a 5.1 s chunk in 104 ms against 108 compiled and 186)
 
 Quadro RTX 6000, driver 581.42; ACE-Music/ACE-Music-V1-Flash at `24af681c` (published 11 December 2026, the ACE

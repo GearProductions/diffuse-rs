@@ -4,6 +4,13 @@
 
 ### Features
 
+- Models: ACE Music V1 Flash's DiT and its two text encoders ("ACE Music", https://acemusic.ai; `ace_dit`): the
+  Qwen3.5 towers' Gated DeltaNet layers (a recurrence over the tokens, either way), their gated attention and the
+  learnt refiner rows, the request's texts and tokens and the makers' seeded noise as their code makes them. A pass
+  in 58 ms on a Quadro RTX 6000 against their 476, a window of 32 passes in 1.9 s against 15.7, as close to f32.
+- Kernels: the Gated DeltaNet's convolution and gates (`delta::DeltaPrep`) and recurrence (`delta::DeltaScan`); a
+  gated RMS norm, a sigmoid gate, attention to learnt rows (`rows::Refine`); RoPE over the first part of a head
+  only (`QkRope::turned`); a wide head split in parts with keys shared by several heads.
 - Models: ACE Music V1 Flash's audio decoder ("ACE Music", https://acemusic.ai; `ace_decoder`): a song's latents to
   48 kHz stereo, chunk by chunk as the makers' player decodes them, the card's next chunk computed while the CPU
   makes the last one's samples. 128 frames (5.1 s) in 104 ms on a Quadro RTX 6000 against the makers' network's

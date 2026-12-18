@@ -104,6 +104,8 @@ fn main() -> Result<()> {
         parts,
         // `--walk n`: the keys are walked in a whole number of n blocks.
         walk: arg("--walk", 1),
+        kv_tokens: 0,
+        kv_stride: 0,
     };
     // `--spv file` writes the kernel for a validator and stops before any device is opened.
     if let Some(path) = text("--spv") {

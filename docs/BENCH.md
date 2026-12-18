@@ -10,6 +10,55 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 18 December 2026, evening (LTX-2.5 distilled: 49 frames of 768 x 512 with sound in 98 s against its makers' pipeline's 203 s)
+
+Quadro RTX 6000, driver 581.42, 36 threads, 64 GB of memory, the files on a Samsung 980 (NVMe); Lightricks/LTX-2.5
+at `69ecadd4` (the LTX-2.x Community License), the split files its makers' distilled pipeline reads, each checked
+against its published SHA-256; their code (Lightricks/LTX-2 at `c3a7efb1`, 24 November 2026, Apache-2.0) under
+PyTorch 2.10.0+cu128, driven by `scripts/reference/ltx_ref.py`. Their `DistilledPipeline` does not fit this card
+with its bf16 weights (42 GB of transformer, 26 GB of text encoder): it runs with their own CPU offload
+(`OffloadMode.CPU`, the weights streamed from memory). The engine holds the transformer in 8 bits (a scale for
+every 128 numbers, packed as it loads). The prompt (37 tokens): `ref/fox.txt`, a fox running through snow at dusk.
+
+| 49 frames of 768 x 512 at 24 a second, 11 steps | diffuse-rs (`diffuse video`, seed 10) | the makers' pipeline (seed 10) |
+|---|---:|---:|
+| The prompt (Gemma 4 loaded and run, the connectors) | 20.2 s | |
+| The transformer loaded (42 GB read and packed to 8 bits) | 43.0 s | |
+| 8 steps at 384 x 256, the upsampler, 3 steps at 768 x 512 | 22.5 s (passes of 0.69 s, then 1.87 s) | |
+| Both decoders loaded, and the decoding | 11.7 s (the decoding 0.7 s, the sound 0.09 s) | |
+| In all | 97.5 s | 203.4 s |
+| The card's memory, most above the desktop's | 21.0 GB | 8.8 GB (its weights in the CPU's memory) |
+
+The time is loading: the passes are 11 s of it. Neither file fits the system's cache beside the other (64 GB), so
+each run reads 68 GB from the disk; the 8-bit weights are read on a thread of their own beside the packing
+(18.9 s of reading, 27.2 of packing on 8 threads, 10.4 of sending to the card; one after the other, 54 s).
+
+The parts, each against the makers' code on the same inputs (`ltx_check`):
+
+| Part | diffuse-rs | Against the makers' code |
+|---|---:|---|
+| A transformer pass, 672 video tokens and 51 of sound | 686 ms | each step's denoised latents from their latents: 1.4 to 7.5 % of rms apart (the 8 bits; 0.4 to 1.4 % for the sound) |
+| A pass, 2688 video tokens and 51 of sound | 1870 ms | 1.3 to 5.1 % (1.9 to 6.1 before the fix below) |
+| The sampler (ancestral Euler, both stages' noising) | | from their latents and noise: 1 348 992 numbers of 1 348 992 the same |
+| The latent upsampler, 7 x 8 x 12 to 7 x 16 x 24 | 47 ms | 0.037 of rms from the f32 result (their bf16 0.039) |
+| The video decoder, 49 frames of 768 x 512 | 697 ms | PSNR 52.6 dB against f32 (their bf16 55.1; the f32 result cut to bytes 53.0) |
+| The sound: decoder, vocoder, bandwidth extension (96 480 samples at 48 kHz) | 72 ms on the card, 18 on the CPU | the spectrogram 52.6 dB; the vocoders from their spectrograms 66.4 dB (16 kHz) and 69.1 dB (the extension) |
+
+Each 16 kHz sample depends on the decoder's bf16 rounding more than on anything else: their bf16 decoder's sound
+is 17.9 dB from their f32 decoder's, ours 17.6 dB; their log-mel spectrograms 32.7 dB, ours 32.4.
+
+The whole run with their noise draws (`ltx_check run`): the 8-bit products' differences, compounded over 11
+steps of an ancestral sampler, leave the last video latent 0.36 of rms from theirs and the frames at PSNR 21.8 dB
+(the same scene, the fox at another point of its stride); with a scale for every 32 numbers (`--group 32`, 1.7
+GB more), 23.8 dB.
+
+**Found on the way:** runs of the second stage gave other results each time. The panels of a product (blocks of
+outputs sized for the cache) did not divide the 32 blocks across, and the last panel's 4 spare workgroups were
+moved back onto the last block: a product adding to its stream in place added its sums to the last 128 columns
+up to five times whenever those workgroups did not run at the same moment, which at 2688 rows they often did
+not. Panels now divide the blocks (`Gemm::cached`, `gemm_race`); two runs now give the same bytes at every stage,
+and with no spare workgroups Ideogram 4.6 dev's step went from 1639 to 1600 ms (same card, same prompt, seed 1).
+
 ## 18 December 2026, morning (Ideogram 4.6 dev: a 1024 x 1024 picture in 28 s against its makers' code's 264 s)
 
 Quadro RTX 6000, driver 581.42; ideogram-ai/Ideogram-4.6-dev at `3293483f` (published 1 December 2026, updated

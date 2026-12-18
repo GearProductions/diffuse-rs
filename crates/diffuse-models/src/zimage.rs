@@ -361,6 +361,8 @@ impl ZImage {
                 limit: limit.is_some(),
                 parts: 1,
                 walk: SingleBlock::WALK,
+                kv_tokens: 0,
+                kv_stride: 0,
             };
             let q = rows_of(start, 3 * w);
             let mut binds = vec![(b.qkv, q), (b.qkv, q), (b.qkv, q), (b.attended, rows_of(start, w))];

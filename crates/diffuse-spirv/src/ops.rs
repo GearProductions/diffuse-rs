@@ -115,6 +115,21 @@ impl Kb {
         let h = self.fmul(a, half);
         self.fmul(h, e1)
     }
+    /// GELU by its tanh approximation (PyTorch's `approximate="tanh"`, Gemma's and LTX's):
+    /// `x / 2 * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 x^3)))`.
+    pub fn gelu_tanh(&mut self, a: Word) -> Word {
+        let (k, c) = (self.cf((2.0 / std::f32::consts::PI).sqrt()), self.cf(0.044715));
+        let a2 = self.fmul(a, a);
+        let a3 = self.fmul(a2, a);
+        let cube = self.fmul(a3, c);
+        let inner = self.fadd(a, cube);
+        let inner = self.fmul(inner, k);
+        let t = self.tanh(inner);
+        let (one, half) = (self.cf(1.0), self.cf(0.5));
+        let t1 = self.fadd(one, t);
+        let h = self.fmul(a, half);
+        self.fmul(h, t1)
+    }
     /// `a > b`, floats (false if either is not a number).
     pub fn fgt(&mut self, a: Word, b: Word) -> Word {
         let t = self.t_bool;
@@ -168,6 +183,12 @@ impl Kb {
     /// `if cond { a } else { b }`, floats.
     pub fn fselect(&mut self, cond: Word, a: Word, b: Word) -> Word {
         let t = self.f32();
+        self.b.select(t, None, cond, a, b).unwrap()
+    }
+
+    /// `if cond { a } else { b }`, unsigned integers.
+    pub fn uselect(&mut self, cond: Word, a: Word, b: Word) -> Word {
+        let t = self.t_u32;
         self.b.select(t, None, cond, a, b).unwrap()
     }
 

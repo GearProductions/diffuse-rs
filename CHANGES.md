@@ -3,6 +3,12 @@
 ## Unreleased
 
 ### Features
+- Command: `diffuse video` makes a clip and its sound with LTX-2.5 distilled from a prompt: Gemma 4 reads it, the
+  transformer (8 bits in memory, 20 GB) samples video and sound together at half the size in 8 steps, the latent
+  upsampler doubles the video's, 3 more steps at the size, then both autoencoders and the vocoder with its
+  bandwidth extension decode. Written as AVI (uncompressed) or, through ffmpeg, as MP4, MOV, MKV or WebM. 49
+  frames of 768 x 512 in 98 s on a Quadro RTX 6000 (most of it loading) against the makers' pipeline's 203 s;
+  each part checked against their code, the sampler's arithmetic bit for bit.
 
 - Command: `diffuse image --model ideogram` makes a picture with Ideogram 4.6 dev (its published folder,
   `Ideogram-4.6-dev`): the text tower of Qwen3-VL-8B reads the prompt, the transformer samples in 12 steps without
@@ -157,6 +163,15 @@
 
 ### Fixes
 
+- A product adding its sums to a stream in place could add them two to five times to the last block of the
+  stream's columns: its panels of blocks did not divide the blocks across, and the last panel's spare workgroups
+  were moved back onto its last block. Harmless while they ran at the same moment (every product small enough to
+  be on the card at once), wrong and different from run to run when not (LTX-2.5's second stage). Panels now
+  divide the blocks across (`Gemm::cached`); no workgroup is spare, which also saves their work (Ideogram 4.6
+  dev's step: 1639 to 1600 ms). `gemm_race` checks it.
+- A submission's kernels read what the submissions before it wrote only by chance: each now starts with a
+  barrier after them and ends with one for the CPU, as Vulkan asks (a fence lets the CPU go on; it does not make
+  the card's later reads see the writes).
 - A prompt's states were 7 to 8 % off on a card whose driver cuts a float to bf16 instead of giving the nearest
   (a Quadro RTX 6000 on driver 581.42), and every picture with them: the engine measures how the driver rounds
   when it opens a device (`Caps::bf16_nearest`, printed by `probe`) and the kernels round by themselves where

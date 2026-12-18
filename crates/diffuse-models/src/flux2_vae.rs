@@ -90,7 +90,7 @@ impl Build {
     fn conv(&mut self, name: &str, image: Image, taps: u32, ins: u32, outs: u32, from: usize, to: usize, start: Option<usize>) {
         let window = if taps == 9 { Window::ALL } else { Window::ONE };
         let g = Gemm {
-            conv: Some(Conv { image, window }),
+            conv: Some(Conv::new(image, window)),
             bias: true,
             plus: start.map(|_| Plus::Start),
             panel: 0,
@@ -148,6 +148,8 @@ impl Build {
             limit: false,
             parts: w / 128,
             walk: SingleBlock::WALK,
+            kv_tokens: 0,
+            kv_stride: 0,
         };
         let binds = [(qkv, 0), (qkv, 0), (qkv, 0), (attended, 0)];
         // (The scores are computed once a part of the head.)

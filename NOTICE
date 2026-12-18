@@ -22,3 +22,19 @@ Ideogram 4.6 dev, which `diffuse image --model ideogram` runs:
   model's code (ideogram-oss/ideogram4.6 at commit 8d4685de). The latents' statistics in
   crates/diffuse-models/src/ideogram.rs (LATENT_SHIFT, LATENT_SCALE) are copied from that code's
   src/ideogram4/latent_norm.py, under the Apache License 2.0.
+
+LTX-2.5 (Lightricks), which `diffuse video` runs:
+
+  LTX-2.5's weights are under the LTX-2.x Community License Agreement, Copyright Lightricks Ltd.: free for
+  entities under US$10,000,000 of yearly revenue, a paid licence above. Its use restrictions (Section 4 and
+  Attachment A, the acceptable use policy) bind whoever runs the model through this engine, and a distribution
+  that carries the model's files carries the agreement with them.
+
+  A copy of the agreement is in licenses/LTX-2.x-Community-License.txt, as published with the model's code
+  (Lightricks/LTX-2 at commit c3a7efb1, LICENSE-2_x; the model card links it). The engine was written from that
+  code (ltx-core and ltx-pipelines), under the Apache License 2.0. Its text encoder, a Gemma 4 12B with
+  projections, comes with the model's files. The transformer's products are packed to 8 bits in memory as it
+  loads; no packed file is written.
+
+  The makers' pipeline can stamp its outputs with VideoSeal and AudioSeal when given their marking pack; it does
+  not by default, and neither does this engine. Nothing the model's files carry is removed.

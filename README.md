@@ -29,6 +29,7 @@ ended with the driver resetting the card's engine.
 | Z-Image (base, Apache-2.0) | `diffuse image --model z-image`: a prompt to a PNG; the text encoder's states, a guided pass and FLUX.1's decoder each match diffusers' under PyTorch; a 512 x 512 picture of 50 guided steps in 28 s against diffusers' 192 on a Quadro RTX 6000 |
 | Kandinsky ImageSR 2.0 (upscaling, MIT) | `diffuse upscale`: a PNG 1, 2 or 4 times larger; encoder, transformer and decoder each match the makers' pipeline under PyTorch; 512 x 512 to 2048 x 2048 in 11.1 s against 79 (45 in f32) on a Quadro RTX 6000 |
 | Ideogram 4.6 dev (pictures, the Ideogram Non-Commercial Model Agreement) | `diffuse image --model ideogram`: a prompt to a PNG; the text encoder (Qwen3-VL-8B's text tower), a pass of the transformer and the sampling each checked against the makers' code; a 1024 x 1024 picture in 28 s and 18.2 GB against their code's 264 s and 23.1 GB on a Quadro RTX 6000. Text to image: editing from reference pictures and the magic prompt are not done |
+| LTX-2.5 distilled (video with sound, the LTX-2.x Community License) | `diffuse video`: a prompt to a clip with its sound; Gemma 4's text tower and the connectors, a pass of the transformer (in 8 bits), the sampler (bit for bit), the latent upsampler, the video autoencoder and the sound's decoder, vocoder and bandwidth extension each checked against the makers' code; 49 frames of 768 x 512 in 98 s and 21 GB against their pipeline's 203 s (with its weights streamed from the CPU, 8.8 GB) on a Quadro RTX 6000. Text to video: from a picture, retakes and LoRAs are not done |
 | ACE Music V1 Flash (songs, [ACE Music](https://acemusic.ai) community licence) | `diffuse music`: a caption and lyrics to a mastered song; the looped language model (at 4 bits as its makers' runtime runs it, or as published), the DiT with its text encoders and the audio decoder each checked against the makers' code; a 40 s song in 21 to 26 s and 3.0 GB against their pipeline's 68 to 74 s and 9.6 GB on a Quadro RTX 6000 |
 
 ## Measured
@@ -189,6 +190,23 @@ the same song again (without it, one is drawn and printed). `--lm-bits 16` runs 
 instead of packed to 4 bits as its makers' runtime runs it by default. The licence lets the model be used in a
 product, with its name shown, but not a service whose main purpose is making music for others without ACE's own
 agreement, and not to train other models on its output; `NOTICE` says what a distribution carries.
+
+## A clip
+
+```
+diffuse video "A red vintage convertible drives along a coastal road at sunset" -o clip.mp4 --size 768x512 --frames 121 --models <folder>
+```
+
+LTX-2.5 by Lightricks, its distilled pipeline from its published files (`Lightricks/LTX-2.5`: the transformer, the
+Gemma 4 text encoder with its projections, the latent upsampler and both autoencoders, found by name under
+`--models`). The video and its 48 kHz stereo sound are sampled together: 8 steps at half the size, the latent
+upsampled, 3 steps at the size. The sides are multiples of 64, the frames one more than a multiple of 8 (121 is
+5 s at the default 24 a second). A `.avi` is written here, uncompressed; `.mp4`, `.mov`, `.mkv` and `.webm` are
+encoded by ffmpeg when it is on the PATH. The transformer is held in 8 bits (a scale for every 128 numbers;
+`--group 32` is a little closer to the bf16 model for 1.7 GB more). The noise is this engine's, so a seed does
+not give the makers' clip for that seed. The weights are under the LTX-2.x Community License: free under US$10M
+of yearly revenue, with its use restrictions; `NOTICE` says what a distribution carries. The makers' pipeline can
+mark its outputs (VideoSeal, AudioSeal) when given their marking pack; it does not by default, nor does this.
 
 ## Build and run
 

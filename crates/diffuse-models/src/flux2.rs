@@ -182,6 +182,8 @@ impl SingleBlock {
             limit: false,
             parts: 1,
             walk: SingleBlock::WALK,
+            kv_tokens: 0,
+            kv_stride: 0,
         };
         // The MLP's halves are 3 x width outputs each, a pair 3 x width rows apart in the weights.
         let pairs = Gemm { w_at: qkv, pair: qkv, out_stride: joined, out_at: width, ..Gemm::new(tokens, qkv, width, bf, half_tiles) }.cached();
@@ -334,6 +336,8 @@ impl Klein {
             limit: false,
             parts: 1,
             walk: SingleBlock::WALK,
+            kv_tokens: 0,
+            kv_stride: 0,
         };
         for n in 0..Self::DOUBLE {
             for (s, (name, first, rows, mods)) in (0..batch).flat_map(|s| streams.map(|stream| (s, stream))) {

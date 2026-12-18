@@ -103,7 +103,7 @@ impl Build {
         to: (usize, u64),
     ) {
         let g = Gemm {
-            conv: Some(Conv { image, window }),
+            conv: Some(Conv::new(image, window)),
             bias: bias.is_some(),
             plus: start.map(|_| Plus::Start),
             panel: 0,
@@ -400,7 +400,7 @@ impl AudioDecoder {
             Recipe::Head { name: "output_conv.weight".into(), held: Self::HEAD_HELD },
         );
         let g = Gemm {
-            conv: Some(Conv { image, window: Window::ONE }),
+            conv: Some(Conv::new(image, Window::ONE)),
             panel: 0,
             ..Gemm::new(image.pixels(), Self::HEAD_HELD, w, E, Self::tiling(Self::HEAD_HELD))
         };

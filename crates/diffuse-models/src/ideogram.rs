@@ -320,6 +320,8 @@ impl Ideogram {
             limit: false,
             parts,
             walk: SingleBlock::WALK,
+            kv_tokens: 0,
+            kv_stride: 0,
         }
     }
 

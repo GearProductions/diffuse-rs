@@ -287,6 +287,119 @@ impl NormGateAdd {
     }
 }
 
+/// What closes each half of a Gemma 4 layer ("sandwich" norms: a norm after the layer as well as before):
+/// `start + w * y / rms(y)`, then, where the layer has one, the whole times its learnt scalar (rounded to the
+/// stream's type in between, as the reference rounds the sum). Buffers: the start, `y`, the weights (`width`
+/// numbers, then the scalar when `scalar`), the result; with `also`, a second place for the result, rows of
+/// `also.0` numbers at `also.1` of each (a state the model's reader takes, laid beside the others).
+#[derive(Clone, Copy, Debug)]
+pub struct Sandwich {
+    pub tokens: u32,
+    pub width: u32,
+    pub elem: Elem,
+    pub weights: Elem,
+    pub eps: f32,
+    pub scalar: bool,
+    pub also: Option<(u32, u32)>,
+}
+
+impl Sandwich {
+    pub fn groups(&self) -> [u32; 3] {
+        [self.tokens, 1, 1]
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        let mut kb = Kb::new(THREADS);
+        let start = kb.storage(n.elem, true);
+        let y = kb.storage(n.elem, true);
+        let weights = kb.storage(n.weights, true);
+        let out = kb.storage(n.elem, false);
+        let also = n.also.map(|_| kb.storage(n.elem, false));
+        let (token, me) = (kb.workgroup_id(0), kb.local_index());
+        let (width, step) = (kb.cu(n.width), kb.cu(THREADS));
+        let base = kb.mul(token, width);
+        let by = rms(&mut kb, y, base, width, step, me, n.width, n.eps);
+        let scalar = n.scalar.then(|| kb.load(weights, width));
+        let also_base = n.also.map(|(stride, at)| {
+            let (stride, at) = (kb.cu(stride), kb.cu(at));
+            let row = kb.mul(token, stride);
+            kb.add(row, at)
+        });
+        kb.for_range(me, width, step, |kb, i| {
+            let at = kb.add(base, i);
+            let (v, w, s) = (kb.load(y, at), kb.load(weights, i), kb.load(start, at));
+            let v = kb.fmul(v, by);
+            let v = kb.fmul(v, w);
+            let mut v = kb.fadd(s, v);
+            if let Some(scalar) = scalar {
+                let summed = kb.nearest(n.elem, v);
+                v = kb.fmul(summed, scalar);
+            }
+            kb.store(out, at, v);
+            if let (Some(also), Some(also_base)) = (also, also_base) {
+                let at = kb.add(also_base, i);
+                kb.store(also, at, v);
+            }
+        });
+        kb.finish()
+    }
+}
+
+/// Each token's `width` numbers divided by their root mean square, times the learnt weights where there are any,
+/// and times `times`, into rows of `out_stride` numbers at `out_at` of each (in place when the result is the
+/// tokens' own buffer with `out_stride` = `width`). Buffers: the tokens, the weights when `weights`, the result.
+#[derive(Clone, Copy, Debug)]
+pub struct NormTo {
+    pub tokens: u32,
+    pub width: u32,
+    pub elem: Elem,
+    pub weights: Option<Elem>,
+    pub eps: f32,
+    pub times: f32,
+    pub out_stride: u32,
+    pub out_at: u32,
+}
+
+impl NormTo {
+    pub fn groups(&self) -> [u32; 3] {
+        [self.tokens, 1, 1]
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        let mut kb = Kb::new(THREADS);
+        let x = kb.storage(n.elem, true);
+        let weights = n.weights.map(|elem| kb.storage(elem, true));
+        let out = kb.storage(n.elem, false);
+        let (token, me) = (kb.workgroup_id(0), kb.local_index());
+        let (width, step) = (kb.cu(n.width), kb.cu(THREADS));
+        let base = kb.mul(token, width);
+        let by = rms(&mut kb, x, base, width, step, me, n.width, n.eps);
+        let by = if n.times == 1.0 {
+            by
+        } else {
+            let times = kb.cf(n.times);
+            kb.fmul(by, times)
+        };
+        let (stride, out_at) = (kb.cu(n.out_stride), kb.cu(n.out_at));
+        let row = kb.mul(token, stride);
+        let out_base = kb.add(row, out_at);
+        kb.for_range(me, width, step, |kb, i| {
+            let at = kb.add(base, i);
+            let v = kb.load(x, at);
+            let mut v = kb.fmul(v, by);
+            if let Some(weights) = weights {
+                let w = kb.load(weights, i);
+                v = kb.fmul(v, w);
+            }
+            let to = kb.add(out_base, i);
+            kb.store(out, to, v);
+        });
+        kb.finish()
+    }
+}
+
 /// `1 / sqrt(mean(x^2) + eps)` over a token's row starting at `base`, summed by the workgroup's one subgroup.
 #[allow(clippy::too_many_arguments)]
 fn rms(kb: &mut Kb, x: crate::Buf, base: u32, width: u32, step: u32, me: u32, numbers: u32, eps: f32) -> u32 {
@@ -669,6 +782,381 @@ impl Copy {
             let at = kb.add(row, i);
             let v = kb.load(from, at);
             kb.store(out, at, v);
+        });
+        kb.finish()
+    }
+}
+
+/// What a `Modulate` norms its rows by first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NormBy {
+    /// Nothing: the rows as they are.
+    None,
+    /// The root mean square, no weights.
+    Rms,
+    /// The mean taken away, then the standard deviation (a layer norm without weights).
+    Layer,
+}
+
+/// A row normed (without weights) and modulated by a timestep's vectors, as LTX's blocks take their inputs:
+/// `norm(x) * (1 + scale) + shift`, each step rounded to the rows' type as the reference rounds it. Buffers: the
+/// rows, the scale (`width` numbers), the shift, the result.
+#[derive(Clone, Copy, Debug)]
+pub struct Modulate {
+    pub tokens: u32,
+    pub width: u32,
+    pub elem: Elem,
+    pub norm: NormBy,
+    pub eps: f32,
+}
+
+impl Modulate {
+    pub fn groups(&self) -> [u32; 3] {
+        [self.tokens, 1, 1]
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        let mut kb = Kb::new(THREADS);
+        let x = kb.storage(n.elem, true);
+        let scale = kb.storage(n.elem, true);
+        let shift = kb.storage(n.elem, true);
+        let out = kb.storage(n.elem, false);
+        let (token, me) = (kb.workgroup_id(0), kb.local_index());
+        let (width, step) = (kb.cu(n.width), kb.cu(THREADS));
+        let base = kb.mul(token, width);
+        let f32t = kb.ty(Elem::F32);
+        let (zero, one, count, eps) = (kb.cf(0.0), kb.cf(1.0), kb.cf(n.width as f32), kb.cf(n.eps));
+        // The mean (a layer norm), then the root mean square about it.
+        let mean = if n.norm == NormBy::Layer {
+            let sum = kb.var(f32t);
+            kb.set(sum, zero);
+            kb.for_range(me, width, step, |kb, i| {
+                let at = kb.add(base, i);
+                let v = kb.load(x, at);
+                let s = kb.get(sum);
+                let s = kb.fadd(s, v);
+                kb.set(sum, s);
+            });
+            let mine = kb.get(sum);
+            let all = kb.subgroup_add(mine);
+            kb.fdiv(all, count)
+        } else {
+            zero
+        };
+        let by = if n.norm == NormBy::None {
+            one
+        } else {
+            let sum = kb.var(f32t);
+            kb.set(sum, zero);
+            kb.for_range(me, width, step, |kb, i| {
+                let at = kb.add(base, i);
+                let v = kb.load(x, at);
+                let v = kb.fsub(v, mean);
+                let v2 = kb.fmul(v, v);
+                let s = kb.get(sum);
+                let s = kb.fadd(s, v2);
+                kb.set(sum, s);
+            });
+            let mine = kb.get(sum);
+            let all = kb.subgroup_add(mine);
+            let var = kb.fdiv(all, count);
+            let var = kb.fadd(var, eps);
+            kb.inv_sqrt(var)
+        };
+        kb.for_range(me, width, step, |kb, i| {
+            let at = kb.add(base, i);
+            let v = kb.load(x, at);
+            let v = if n.norm == NormBy::None {
+                v
+            } else {
+                let centred = kb.fsub(v, mean);
+                let normed = kb.fmul(centred, by);
+                kb.round_bf16(normed)
+            };
+            let (sc, sh) = (kb.load(scale, i), kb.load(shift, i));
+            let times = kb.fadd(one, sc);
+            let times = kb.round_bf16(times);
+            let v = kb.fmul(v, times);
+            let v = kb.round_bf16(v);
+            let v = kb.fadd(v, sh);
+            kb.store(out, at, v);
+        });
+        kb.finish()
+    }
+}
+
+/// A timestep's modulation added to each block's learnt table, for every step of a sampling at once: for step `s`
+/// and table `b`, `round(round(table[b]) + vectors[s])` (the tables are floats, rounded to the vectors' type first as
+/// the reference casts them). Buffers: the tables (`tables` x `width` floats), the vectors (`steps` rows of
+/// `stride` numbers, these from `at`), the results (`steps` x `tables` x `width`).
+#[derive(Clone, Copy, Debug)]
+pub struct AdaRows {
+    pub tables: u32,
+    pub steps: u32,
+    pub width: u32,
+    pub stride: u32,
+    pub at: u32,
+    pub elem: Elem,
+}
+
+impl AdaRows {
+    pub fn groups(&self) -> [u32; 3] {
+        [self.width.div_ceil(THREADS * RUN), self.tables, self.steps]
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        let mut kb = Kb::new(THREADS);
+        let tables = kb.storage(Elem::F32, true);
+        let vectors = kb.storage(n.elem, true);
+        let out = kb.storage(n.elem, false);
+        let (chunk, table, step, me) = (kb.workgroup_id(0), kb.workgroup_id(1), kb.workgroup_id(2), kb.local_index());
+        let (per_group, run, width, one) = (kb.cu(THREADS * RUN), kb.cu(RUN), kb.cu(n.width), kb.cu(1));
+        let first = kb.mul(chunk, per_group);
+        let mine = kb.mul(me, run);
+        let first = kb.add(first, mine);
+        let end = kb.add(first, run);
+        let end = kb.umin(end, width);
+        let table_row = kb.mul(table, width);
+        let (stride, at) = (kb.cu(n.stride), kb.cu(n.at));
+        let vector_row = kb.mul(step, stride);
+        let vector_row = kb.add(vector_row, at);
+        let tables_n = kb.cu(n.tables);
+        let out_row = kb.mul(step, tables_n);
+        let out_row = kb.add(out_row, table);
+        let out_row = kb.mul(out_row, width);
+        kb.for_range(first, end, one, |kb, i| {
+            let (ta, va, oa) = (kb.add(table_row, i), kb.add(vector_row, i), kb.add(out_row, i));
+            let t = kb.load(tables, ta);
+            let t = kb.round_bf16(t);
+            let v = kb.load(vectors, va);
+            let v = kb.fadd(t, v);
+            kb.store(out, oa, v);
+        });
+        kb.finish()
+    }
+}
+
+/// LTX's queries or keys made ready for attention, in place: a token's `width` numbers (all its heads at once)
+/// divided by their root mean square and multiplied by learnt weights, then, with `turns`, each head turned by its
+/// own angles (LTX's "split" RoPE: a head's first half paired with its second, each pair of each head at its own
+/// frequency). Buffers: the rows (`stride` numbers a token, these from `at`), the weights (`width`), the turns when
+/// `turns` (floats: for each token, `width / 2` pairs of cosine and sine, head after head).
+#[derive(Clone, Copy, Debug)]
+pub struct NormRope {
+    pub tokens: u32,
+    pub width: u32,
+    pub dim: u32,
+    pub stride: u32,
+    pub at: u32,
+    pub elem: Elem,
+    pub weights: Elem,
+    pub eps: f32,
+    pub turns: bool,
+}
+
+impl NormRope {
+    pub fn groups(&self) -> [u32; 3] {
+        [self.tokens, 1, 1]
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        assert!(n.width.is_multiple_of(n.dim) && n.dim.is_multiple_of(2), "whole heads of pairs");
+        let mut kb = Kb::new(THREADS);
+        let x = kb.storage(n.elem, false);
+        let weights = kb.storage(n.weights, true);
+        let turns = n.turns.then(|| kb.storage(Elem::F32, true));
+        let (token, me) = (kb.workgroup_id(0), kb.local_index());
+        let (stride, at, width, step) = (kb.cu(n.stride), kb.cu(n.at), kb.cu(n.width), kb.cu(THREADS));
+        let row = kb.mul(token, stride);
+        let base = kb.add(row, at);
+        let by = rms(&mut kb, x, base, width, step, me, n.width, n.eps);
+        match turns {
+            None => kb.for_range(me, width, step, |kb, i| {
+                let at = kb.add(base, i);
+                let (v, w) = (kb.load(x, at), kb.load(weights, i));
+                let v = kb.fmul(v, by);
+                let v = kb.fmul(v, w);
+                kb.store(x, at, v);
+            }),
+            Some(turns) => {
+                let (pairs, half, two, one) = (kb.cu(n.width / 2), kb.cu(n.dim / 2), kb.cu(2), kb.cu(1));
+                let turn_row = kb.mul(token, width);
+                kb.for_range(me, pairs, step, |kb, g| {
+                    // Pair `g` is number `j` of head `h`'s first half, with its fellow in the second.
+                    let h = kb.udiv(g, half);
+                    let h_half = kb.mul(h, half);
+                    let j = kb.sub(g, h_half);
+                    let h_start = kb.mul(h_half, two);
+                    let i0 = kb.add(h_start, j);
+                    let i1 = kb.add(i0, half);
+                    let (at0, at1) = (kb.add(base, i0), kb.add(base, i1));
+                    let (a, b) = (kb.load(x, at0), kb.load(x, at1));
+                    let (wa, wb) = (kb.load(weights, i0), kb.load(weights, i1));
+                    let (a, b) = (kb.fmul(a, by), kb.fmul(b, by));
+                    let (a, b) = (kb.fmul(a, wa), kb.fmul(b, wb));
+                    let t = kb.mul(g, two);
+                    let t = kb.add(turn_row, t);
+                    let t1 = kb.add(t, one);
+                    let (cos, sin) = (kb.load(turns, t), kb.load(turns, t1));
+                    let (ac, bs, as_, bc) = (kb.fmul(a, cos), kb.fmul(b, sin), kb.fmul(a, sin), kb.fmul(b, cos));
+                    let (ra, rb) = (kb.fsub(ac, bs), kb.fadd(as_, bc));
+                    kb.store(x, at0, ra);
+                    kb.store(x, at1, rb);
+                });
+            }
+        }
+        kb.finish()
+    }
+}
+
+/// LTX's gated attention: each head's result times `2 sigmoid(logit)`, the head's logit the product of the
+/// attention's input row with the head's row of the gates' weights, plus the head's bias (each rounded to the
+/// rows' type as the reference rounds them). In place on the results. Buffers: the attention's input (`width`
+/// numbers a token), the gates' weights (`heads` x `width`), their bias (`heads`), the results (`heads` x `dim` a
+/// token).
+#[derive(Clone, Copy, Debug)]
+pub struct HeadGates {
+    pub tokens: u32,
+    pub width: u32,
+    pub heads: u32,
+    pub dim: u32,
+    pub elem: Elem,
+}
+
+impl HeadGates {
+    pub fn groups(&self) -> [u32; 3] {
+        [self.tokens, 1, 1]
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        let mut kb = Kb::new(THREADS);
+        let input = kb.storage(n.elem, true);
+        let weights = kb.storage(n.elem, true);
+        let bias = kb.storage(n.elem, true);
+        let out = kb.storage(n.elem, false);
+        let (token, me) = (kb.workgroup_id(0), kb.local_index());
+        let (width, dim, heads, step, one) = (kb.cu(n.width), kb.cu(n.dim), kb.cu(n.heads), kb.cu(THREADS), kb.cu(1));
+        let zero_u = kb.cu(0);
+        let row = kb.mul(token, width);
+        let out_width = kb.cu(n.heads * n.dim);
+        let out_row = kb.mul(token, out_width);
+        let f32t = kb.ty(Elem::F32);
+        let (zero, two) = (kb.cf(0.0), kb.cf(2.0));
+        kb.for_range(zero_u, heads, one, |kb, h| {
+            let sum = kb.var(f32t);
+            kb.set(sum, zero);
+            let w_row = kb.mul(h, width);
+            kb.for_range(me, width, step, |kb, i| {
+                let (xa, wa) = (kb.add(row, i), kb.add(w_row, i));
+                let (v, w) = (kb.load(input, xa), kb.load(weights, wa));
+                let p = kb.fmul(v, w);
+                let s = kb.get(sum);
+                let s = kb.fadd(s, p);
+                kb.set(sum, s);
+            });
+            let mine = kb.get(sum);
+            let all = kb.subgroup_add(mine);
+            let b = kb.load(bias, h);
+            let logit = kb.fadd(all, b);
+            let logit = kb.round_bf16(logit);
+            let gate = kb.sigmoid(logit);
+            let gate = kb.round_bf16(gate);
+            let gate = kb.fmul(gate, two);
+            let head_start = kb.mul(h, dim);
+            let head_start = kb.add(out_row, head_start);
+            kb.for_range(me, dim, step, |kb, j| {
+                let at = kb.add(head_start, j);
+                let v = kb.load(out, at);
+                let v = kb.fmul(v, gate);
+                kb.store(out, at, v);
+            });
+        });
+        kb.finish()
+    }
+}
+
+/// LTX's connectors' padding: every row from the prompt's length on replaced by a learnt register, row `p` by
+/// register `p % registers`. Buffers: the registers (`registers` x `width`), the prompt's length (the first of
+/// unsigned integers), the rows.
+#[derive(Clone, Copy, Debug)]
+pub struct Registers {
+    pub tokens: u32,
+    pub width: u32,
+    pub registers: u32,
+    pub elem: Elem,
+}
+
+impl Registers {
+    pub fn groups(&self) -> [u32; 3] {
+        [self.tokens, 1, 1]
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        let mut kb = Kb::new(THREADS);
+        let registers = kb.storage(n.elem, true);
+        let length = kb.storage(Elem::U32, true);
+        let out = kb.storage(n.elem, false);
+        let (token, me) = (kb.workgroup_id(0), kb.local_index());
+        let (width, step, count, zero) = (kb.cu(n.width), kb.cu(THREADS), kb.cu(n.registers), kb.cu(0));
+        let prompt = kb.load_u32(length, zero);
+        let padding = kb.uge(token, prompt);
+        kb.if_(padding, |kb| {
+            let which = kb.udiv(token, count);
+            let which = kb.mul(which, count);
+            let which = kb.sub(token, which);
+            let (from, to) = (kb.mul(which, width), kb.mul(token, width));
+            kb.for_range(me, width, step, |kb, i| {
+                let (a, b) = (kb.add(from, i), kb.add(to, i));
+                let v = kb.load(registers, a);
+                kb.store(out, b, v);
+            });
+        });
+        kb.finish()
+    }
+}
+
+/// Rows copied into rows of another length: `tokens` rows of `width` numbers, each to `out_at` of a row of
+/// `out_stride` (a state laid beside others). Buffers: the rows, where they go.
+#[derive(Clone, Copy, Debug)]
+pub struct CopyTo {
+    pub tokens: u32,
+    pub width: u32,
+    pub elem: Elem,
+    pub out_stride: u32,
+    pub out_at: u32,
+}
+
+impl CopyTo {
+    pub fn groups(&self) -> [u32; 3] {
+        [self.width.div_ceil(THREADS * RUN), self.tokens, 1]
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        let mut kb = Kb::new(THREADS);
+        let from = kb.storage(n.elem, true);
+        let out = kb.storage(n.elem, false);
+        let (chunk, token, me) = (kb.workgroup_id(0), kb.workgroup_id(1), kb.local_index());
+        let (per_group, run, width, one) = (kb.cu(THREADS * RUN), kb.cu(RUN), kb.cu(n.width), kb.cu(1));
+        let first = kb.mul(chunk, per_group);
+        let mine = kb.mul(me, run);
+        let first = kb.add(first, mine);
+        let end = kb.add(first, run);
+        let end = kb.umin(end, width);
+        let row = kb.mul(token, width);
+        let (stride, out_at) = (kb.cu(n.out_stride), kb.cu(n.out_at));
+        let out_row = kb.mul(token, stride);
+        let out_row = kb.add(out_row, out_at);
+        kb.for_range(first, end, one, |kb, i| {
+            let at = kb.add(row, i);
+            let v = kb.load(from, at);
+            let to = kb.add(out_row, i);
+            kb.store(out, to, v);
         });
         kb.finish()
     }

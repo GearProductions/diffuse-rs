@@ -157,7 +157,7 @@ fn main() -> Result<()> {
         let (image, elem) = (Image::new(30, 38), Elem::Bf16);
         let sums = GroupSums { image, channels: 128, sets: 32, elem };
         let conv = Gemm {
-            conv: Some(Conv { image, window: Window::ALL }),
+            conv: Some(Conv::new(image, Window::ALL)),
             bias: true,
             plus: Some(Plus::Start),
             panel: 0,
@@ -207,7 +207,7 @@ fn main() -> Result<()> {
         let bb = b.holding(&window_first(&bias, &[outs as u64], held))?;
         let out = b.dirty(image.bytes(held as u32, bf))?;
         let g = Gemm {
-            conv: Some(Conv { image, window: if side == 3 { Window::ALL } else { Window::ONE } }),
+            conv: Some(Conv::new(image, if side == 3 { Window::ALL } else { Window::ONE })),
             bias: true,
             plus: starts.then_some(Plus::Start),
             panel: 0,
@@ -375,6 +375,8 @@ fn main() -> Result<()> {
             limit: false,
             parts: 4,
             walk: 1,
+            kv_tokens: 0,
+            kv_stride: 0,
         };
         let (bq, out) = (b.holding(&bf16s(&qkv))?, b.dirty((tokens * w * 2) as u64)?);
         b.run(&attention.kernel(), attention.groups(), &[&bq, &bq, &bq, &out])?;

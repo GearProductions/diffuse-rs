@@ -1,0 +1,963 @@
+//! LTX-2.5 on the card: its parts loaded from the published files (`Lightricks/LTX-2.5`), each laid out for a
+//! prompt's length or a video's size.
+
+use crate::gemma4::Gemma4;
+use crate::klein::{Held, Loading};
+use crate::load;
+use crate::ltx::{Connector, PromptPath};
+use crate::ltx_transformer::Transformer as Layout;
+use crate::ltx_video::{Upsampler as UpsamplerPlan, VideoDecoder};
+use anyhow::{Context as _, Result, ensure};
+use diffuse_spirv::gemm::pack_int8;
+use diffuse_spirv::plan::Kind;
+use diffuse_text::SentencePiece;
+use diffuse_vk::Gpu;
+use diffuse_weights::WeightFile;
+use std::time::Instant;
+
+/// The tokenizer the text encoder's file carries (`tokenizer_json`).
+pub fn tokenizer(file: &WeightFile) -> Result<SentencePiece> {
+    let json = std::str::from_utf8(file.bytes("tokenizer_json")?).context("the text encoder's tokenizer is not text")?;
+    SentencePiece::from_json(json)
+}
+
+/// Gemma 4's text tower on the card, laid out for prompts of up to so many tokens.
+pub struct TextEncoder<'a> {
+    held: Held<'a>,
+    file: &'a WeightFile,
+    model: Gemma4,
+    pub loading: Loading,
+}
+
+impl<'a> TextEncoder<'a> {
+    /// For prompts of up to `tokens` tokens, `<bos>` included (taken 128 at a time).
+    pub fn load(gpu: &'a Gpu, file: &'a WeightFile, tokens: u32, threads: usize) -> Result<Self> {
+        let start = Instant::now();
+        let model = Gemma4 { tokens: Gemma4::rows(tokens) };
+        let held = Held::new(gpu, model.plan())?;
+        let weights = load::weights(gpu, &held, file, threads)?;
+        gpu.fill(&held, "ones", &Gemma4::ones())?;
+        let loading = Loading { ready: start.elapsed(), compiling: held.compiling, weights: weights.took };
+        Ok(TextEncoder { held, file, model, loading })
+    }
+
+    /// The 49 states of a prompt's ids (`Gemma4::ids`): for each token, its 49 rows of 3840 bf16 one after another.
+    pub fn states(&self, ids: &[u32]) -> Result<Vec<u8>> {
+        let (gpu, loaded) = (self.held.gpu, &*self.held);
+        ensure!(
+            !ids.is_empty() && ids.len() <= self.model.tokens as usize,
+            "the encoder is laid out for prompts of 1 to {} tokens",
+            self.model.tokens
+        );
+        let table = self.file.bytes("model.embed_tokens.weight")?;
+        gpu.fill(loaded, "embeddings", &self.model.embeddings(ids, table))?;
+        let [local, global] = self.model.turns(ids.len() as u32);
+        let bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        gpu.fill(loaded, "turns.local", &bytes(&local))?;
+        gpu.fill(loaded, "turns.global", &bytes(&global))?;
+        gpu.fill(loaded, "prompt", &(ids.len() as u32).to_le_bytes())?;
+        gpu.run_plan(loaded, 0..loaded.plan.calls.len(), 1)?;
+        let mut states = gpu.read(loaded, "states")?;
+        states.truncate(ids.len() * (Gemma4::STATES * Gemma4::WIDTH) as usize * 2);
+        Ok(states)
+    }
+}
+
+/// The prompt's way from Gemma's states to the transformer (`PromptPath`) on the card, laid out for prompts of up
+/// to so many tokens: the features' projections (from the text encoder's file) and both connectors (from the
+/// transformer's).
+pub struct Prompt<'a> {
+    held: Held<'a>,
+    model: PromptPath,
+    pub loading: Loading,
+}
+
+/// What the transformer reads of a prompt: 1024 rows of 4096 bf16 for the video, of 2048 for the audio.
+pub struct Context {
+    pub video: Vec<u8>,
+    pub audio: Vec<u8>,
+}
+
+impl<'a> Prompt<'a> {
+    /// `files` are the text encoder's file and the transformer's, in that order.
+    pub fn load(gpu: &'a Gpu, files: &[WeightFile], tokens: u32, threads: usize) -> Result<Self> {
+        let start = Instant::now();
+        ensure!(files.len() == 2, "the text encoder's file and the transformer's");
+        let model = PromptPath { tokens: Gemma4::rows(tokens) };
+        let held = Held::new(gpu, model.plan())?;
+        let weights = load::weights_from(gpu, &held, files, threads)?;
+        for c in [Connector::VIDEO, Connector::AUDIO] {
+            let name = c.name;
+            let file = files[0].bytes(&format!("text_embedding_projection.{name}_aggregate_embed.weight"))?;
+            gpu.fill(&held, &format!("features.{name}"), &c.features_weights(file, threads))?;
+            let scales: Vec<u8> = std::iter::repeat_n(c.scale.to_le_bytes(), c.width as usize).flatten().collect();
+            gpu.fill(&held, &format!("features.{name}.scales"), &scales)?;
+            let turns: Vec<u8> = c.turns().iter().flat_map(|v| v.to_le_bytes()).collect();
+            gpu.fill(&held, &format!("turns.{name}"), &turns)?;
+        }
+        let loading = Loading { ready: start.elapsed(), compiling: held.compiling, weights: weights.took };
+        Ok(Prompt { held, model, loading })
+    }
+
+    /// The context of a prompt's states (`TextEncoder::states`).
+    pub fn context(&self, states: &[u8]) -> Result<Context> {
+        let (gpu, loaded) = (self.held.gpu, &*self.held);
+        let row = (Gemma4::STATES * Gemma4::WIDTH) as usize * 2;
+        let tokens = states.len() / row;
+        ensure!(tokens >= 1 && tokens * row == states.len() && tokens <= self.model.tokens as usize, "states of 1 to {} tokens", self.model.tokens);
+        let mut padded = states.to_vec();
+        padded.resize(self.model.tokens as usize * row, 0);
+        gpu.fill(loaded, "states", &padded)?;
+        gpu.fill(loaded, "prompt", &(tokens as u32).to_le_bytes())?;
+        gpu.run_plan(loaded, 0..loaded.plan.calls.len(), 1)?;
+        Ok(Context { video: gpu.read(loaded, "video")?, audio: gpu.read(loaded, "audio")? })
+    }
+}
+
+/// LTX's transformer on the card, laid out for one size of video and audio and a stage's steps.
+pub struct Transformer<'a> {
+    held: Held<'a>,
+    pub model: Layout,
+    pub loading: Loading,
+    /// Bytes of weights on the card.
+    pub weights: u64,
+    /// The first frame's learnt vector (`keyframes_abs_pos_embedding`), for another size's `start.video`.
+    keyframe: Vec<u8>,
+    fps: f32,
+    /// Where the 8-bit weights' load went.
+    pub packed: Packed,
+}
+
+/// The time the 8-bit weights took: reading their bf16 rows (on a thread of its own, beside the rest), packing
+/// them, sending them to the card.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Packed {
+    pub reading: std::time::Duration,
+    pub packing: std::time::Duration,
+    pub sending: std::time::Duration,
+}
+
+impl<'a> Transformer<'a> {
+    /// The transformer of `file` (the published bf16 one; in 8 bits as `model` says, packed here), with a prompt's
+    /// context, for video at `fps` frames a second.
+    pub fn load(gpu: &'a Gpu, file: &WeightFile, model: Layout, context: &Context, fps: f32, threads: usize) -> Result<Self> {
+        let start = Instant::now();
+        let held = Held::new(gpu, model.plan())?;
+        let filled = load::weights(gpu, &held, file, threads)?;
+        let mut weights = filled.bytes;
+        // The 8-bit products: each buffer's tensors packed one after another, rows by rows. A thread reads the
+        // next buffer's bf16 rows while this one is packed and sent to the card.
+        let quantized: Vec<(String, Vec<String>)> = held
+            .plan
+            .buffers
+            .iter()
+            .filter(|b| b.kind == Kind::Input && b.name.ends_with(".codes"))
+            .map(|b| (b.name.trim_end_matches(".codes").to_string(), b.parts.clone()))
+            .collect();
+        let (mut reading, mut packing, mut sending) = (std::time::Duration::ZERO, std::time::Duration::ZERO, std::time::Duration::ZERO);
+        std::thread::scope(|scope| -> Result<()> {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(Vec<u8>, Vec<usize>, std::time::Duration)>>(1);
+            let read = &quantized;
+            scope.spawn(move || {
+                for (_, parts) in read {
+                    let begun = Instant::now();
+                    let result = (|| -> Result<(Vec<u8>, Vec<usize>)> {
+                        let tensors: Vec<_> = parts
+                            .iter()
+                            .map(|p| file.get(p).with_context(|| format!("the transformer has no tensor named {p}")))
+                            .collect::<Result<_>>()?;
+                        let mut rows = vec![0u8; tensors.iter().map(|t| t.len as usize).sum()];
+                        let mut jobs = Vec::new();
+                        let mut rest = &mut rows[..];
+                        for t in &tensors {
+                            let (part, after) = rest.split_at_mut(t.len as usize);
+                            jobs.push((t.offset, part));
+                            rest = after;
+                        }
+                        file.read_many(jobs, &diffuse_weights::ReadOptions { threads, ..Default::default() })?;
+                        let widths = tensors.iter().map(|t| t.shape.last().copied().unwrap_or(0) as usize).collect();
+                        Ok((rows, widths))
+                    })();
+                    let failed = result.is_err();
+                    if tx.send(result.map(|(rows, widths)| (rows, widths, begun.elapsed()))).is_err() || failed {
+                        return;
+                    }
+                }
+            });
+            for (name, parts) in &quantized {
+                let (rows, widths, took) = rx.recv().context("the transformer's reader stopped")??;
+                reading += took;
+                let begun = Instant::now();
+                let (mut codes, mut scales) = (Vec::new(), Vec::new());
+                let mut at = 0;
+                for (part, k) in parts.iter().zip(widths) {
+                    ensure!(k > 0, "{part} has no rows");
+                    let len = file.get(part).map(|t| t.len as usize).unwrap_or(0);
+                    let (c, s) = pack_int8(&rows[at..at + len], k, model.group as usize, threads);
+                    at += len;
+                    codes.extend(c);
+                    scales.extend(s);
+                }
+                let scales: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+                packing += begun.elapsed();
+                let begun = Instant::now();
+                gpu.fill(&held, &format!("{name}.codes"), &codes)?;
+                gpu.fill(&held, &format!("{name}.scales"), &scales)?;
+                sending += begun.elapsed();
+                weights += (codes.len() + scales.len()) as u64;
+            }
+            Ok(())
+        })?;
+        let packed = Packed { reading, packing, sending };
+        let to_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let [video, cross, audio] = model.turns(fps);
+        gpu.fill(&held, "turns.video", &to_bytes(&video))?;
+        gpu.fill(&held, "turns.video_cross", &to_bytes(&cross))?;
+        gpu.fill(&held, "turns.audio", &to_bytes(&audio))?;
+        let keyframe = file.bytes("model.diffusion_model.keyframes_abs_pos_embedding")?.to_vec();
+        gpu.fill(&held, "start.video", &model.video_start(&keyframe))?;
+        gpu.fill(&held, "counts", &model.counts())?;
+        gpu.fill(&held, "context.video", &context.video)?;
+        gpu.fill(&held, "context.audio", &context.audio)?;
+        let loading = Loading { ready: start.elapsed(), compiling: held.compiling, weights: filled.took };
+        Ok(Transformer { held, model, loading, weights, keyframe, fps, packed })
+    }
+
+    /// The same transformer laid out for another size (the second stage's), its weights and the prompt's context
+    /// kept on the card: what depends on the size is made again.
+    pub fn restage(&mut self, model: Layout) -> Result<()> {
+        ensure!(model.group == self.model.group && model.exact == self.model.exact, "a stage of the same weights");
+        let keep = |space: &diffuse_spirv::plan::Space| {
+            space.kind == Kind::Weight || space.name.ends_with(".codes") || space.name.ends_with(".scales") || space.name.starts_with("context.")
+        };
+        self.held.replan(model.plan(), keep)?;
+        let (gpu, held) = (self.held.gpu, &*self.held);
+        let to_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let [video, cross, audio] = model.turns(self.fps);
+        gpu.fill(held, "turns.video", &to_bytes(&video))?;
+        gpu.fill(held, "turns.video_cross", &to_bytes(&cross))?;
+        gpu.fill(held, "turns.audio", &to_bytes(&audio))?;
+        gpu.fill(held, "start.video", &model.video_start(&self.keyframe))?;
+        gpu.fill(held, "counts", &model.counts())?;
+        self.model = model;
+        Ok(())
+    }
+
+    /// The timestep's vectors for a stage's noise levels (at most `model.steps`): run once before its passes.
+    pub fn prepare(&self, sigmas: &[f32]) -> Result<()> {
+        ensure!(sigmas.len() <= self.model.steps as usize, "the transformer is laid out for {} steps", self.model.steps);
+        let (gpu, loaded) = (self.held.gpu, &*self.held);
+        gpu.fill(loaded, "time.input", &Layout::time_input(sigmas))?;
+        gpu.run_plan(loaded, 0..self.model.preparing(), 1)?;
+        Ok(())
+    }
+
+    /// The streams after block `block` of a pass at the first prepared level (tokens x width bf16 each): to find
+    /// where a pass parts from the reference's.
+    pub fn streams_after(&self, block: u32, video: &[u8], audio: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+        let (gpu, loaded) = (self.held.gpu, &*self.held);
+        let m = self.model;
+        let row = 128 * 2;
+        let pad = |x: &[u8], rows: u32| {
+            let mut v = x.to_vec();
+            v.resize(rows as usize * row, 0);
+            v
+        };
+        gpu.fill(loaded, "latent.video", &pad(video, m.video_rows()))?;
+        gpu.fill(loaded, "latent.audio", &pad(audio, m.audio_rows()))?;
+        let prefix = format!("{block} ");
+        let end = loaded.plan.calls.iter().rposition(|c| c.label.starts_with(&prefix)).context("no such block")? + 1;
+        gpu.run_plan(loaded, m.preparing()..end, 1)?;
+        let mut v = gpu.read(loaded, "stream.video")?;
+        v.truncate(m.video_tokens() as usize * 4096 * 2);
+        let mut a = gpu.read(loaded, "stream.audio")?;
+        a.truncate(m.audio as usize * 2048 * 2);
+        Ok((v, a))
+    }
+
+    /// Block `block` alone on streams given (video tokens x 4096 bf16, audio tokens x 2048), at the first prepared
+    /// level: the streams after it. To tell a block's own error from what the blocks before it handed on.
+    pub fn block_alone(&self, block: u32, video: &[u8], audio: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+        let (gpu, loaded) = (self.held.gpu, &*self.held);
+
+        let pad = |x: &[u8], bytes: u64| {
+            let mut v = x.to_vec();
+            v.resize(bytes as usize, 0);
+            v
+        };
+        let bytes = |name: &str| loaded.plan.buffers.iter().find(|b| b.name == name).map(|b| b.bytes).unwrap_or(0);
+        gpu.fill(loaded, "stream.video", &pad(video, bytes("stream.video")))?;
+        gpu.fill(loaded, "stream.audio", &pad(audio, bytes("stream.audio")))?;
+        let prefix = format!("{block} ");
+        let calls = &loaded.plan.calls;
+        let first = calls.iter().position(|c| c.label.starts_with(&prefix)).context("no such block")?;
+        let end = calls.iter().rposition(|c| c.label.starts_with(&prefix)).context("no such block")? + 1;
+        gpu.run_plan(loaded, first..end, 1)?;
+        let mut v = gpu.read(loaded, "stream.video")?;
+        v.truncate(video.len());
+        let mut a = gpu.read(loaded, "stream.audio")?;
+        a.truncate(audio.len());
+        Ok((v, a))
+    }
+
+    /// A buffer as it is right after the call labelled `label` of a pass at the first prepared level, from the
+    /// start of the pass: to find where a pass parts from the reference's.
+    pub fn after(&self, label: &str, buffer: &str, video: &[u8], audio: &[u8]) -> Result<Vec<u8>> {
+        let (gpu, loaded) = (self.held.gpu, &*self.held);
+        let m = self.model;
+        let pad = |x: &[u8], rows: u32| {
+            let mut v = x.to_vec();
+            v.resize(rows as usize * 256, 0);
+            v
+        };
+        gpu.fill(loaded, "latent.video", &pad(video, m.video_rows()))?;
+        gpu.fill(loaded, "latent.audio", &pad(audio, m.audio_rows()))?;
+        let end = loaded.plan.calls.iter().position(|c| c.label == label).with_context(|| format!("no call labelled {label}"))? + 1;
+        // (A call of the preparation: from the start of it.)
+        let start = if end <= m.preparing() { 0 } else { m.preparing() };
+        gpu.run_plan(loaded, start..end, 1)?;
+        gpu.read(loaded, buffer)
+    }
+
+    /// For a check: the pass at step `step` run from its start to call `end` (of the pass) `times` times, as one
+    /// submission; how many different results there were (of the buffers the last call binds, the weights aside).
+    pub fn distinct_results(&self, step: usize, video: &[u8], audio: &[u8], end: usize, times: usize) -> Result<usize> {
+        use std::hash::{Hash as _, Hasher as _};
+        let (gpu, loaded) = (self.held.gpu, &*self.held);
+        let m = self.model;
+        let pad = |x: &[u8], rows: u32| {
+            let mut v = x.to_vec();
+            v.resize(rows as usize * 256, 0);
+            v
+        };
+        let shifts = m.shifts();
+        let by: Vec<(&str, u64)> = shifts.names.iter().zip(shifts.bytes).map(|(n, b)| (*n, b * step as u64)).collect();
+        let end = m.preparing().saturating_add(end).min(loaded.plan.calls.len());
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..times {
+            gpu.fill(loaded, "latent.video", &pad(video, m.video_rows()))?;
+            gpu.fill(loaded, "latent.audio", &pad(audio, m.audio_rows()))?;
+            gpu.run_plan_shifted(loaded, m.preparing()..end, 1, &by)?;
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for (buffer, _) in &loaded.plan.calls[end - 1].binds {
+                let space = &loaded.plan.buffers[*buffer];
+                if space.kind == Kind::Weight || space.name.ends_with(".codes") || space.name.ends_with(".scales") {
+                    continue;
+                }
+                gpu.read(loaded, &space.name)?.hash(&mut h);
+            }
+            seen.insert(h.finish());
+        }
+        Ok(seen.len())
+    }
+
+    /// For a check: the pass at step `step` run to call `calls.start`, then each call of `calls` run `trials` times
+    /// alone from the same state (the buffers it binds written back before each); the calls whose results were
+    /// not all the same, with how many different ones.
+    pub fn racing_calls(
+        &self,
+        step: usize,
+        video: &[u8],
+        audio: &[u8],
+        calls: std::ops::Range<usize>,
+        trials: usize,
+    ) -> Result<Vec<(String, usize)>> {
+        use std::hash::{Hash as _, Hasher as _};
+        let (gpu, loaded) = (self.held.gpu, &*self.held);
+        let m = self.model;
+        let pad = |x: &[u8], rows: u32| {
+            let mut v = x.to_vec();
+            v.resize(rows as usize * 256, 0);
+            v
+        };
+        let shifts = m.shifts();
+        let by: Vec<(&str, u64)> = shifts.names.iter().zip(shifts.bytes).map(|(n, b)| (*n, b * step as u64)).collect();
+        gpu.fill(loaded, "latent.video", &pad(video, m.video_rows()))?;
+        gpu.fill(loaded, "latent.audio", &pad(audio, m.audio_rows()))?;
+        let first = m.preparing();
+        gpu.run_plan_shifted(loaded, first..first + calls.start, 1, &by)?;
+        let mut racing = Vec::new();
+        for c in calls {
+            let c = first + c;
+            if c >= loaded.plan.calls.len() {
+                break;
+            }
+            let mut names: Vec<String> = Vec::new();
+            for (buffer, _) in &loaded.plan.calls[c].binds {
+                let space = &loaded.plan.buffers[*buffer];
+                if space.kind != Kind::Weight && !space.name.ends_with(".codes") && !space.name.ends_with(".scales") && !names.contains(&space.name) {
+                    names.push(space.name.clone());
+                }
+            }
+            let saved: Vec<Vec<u8>> = names.iter().map(|n| gpu.read(loaded, n)).collect::<Result<_>>()?;
+            // The buffers the call changes: only those are written back and compared.
+            gpu.run_plan_shifted(loaded, c..c + 1, 1, &by)?;
+            let mut changed = Vec::new();
+            for (n, before) in names.iter().zip(&saved) {
+                if gpu.read(loaded, n)? != *before {
+                    changed.push((n.clone(), before));
+                }
+            }
+            let mut seen = std::collections::HashSet::new();
+            for _ in 0..trials {
+                for (n, bytes) in &changed {
+                    gpu.fill(loaded, n, bytes)?;
+                }
+                gpu.run_plan_shifted(loaded, c..c + 1, 1, &by)?;
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                for (n, _) in &changed {
+                    gpu.read(loaded, n)?.hash(&mut h);
+                }
+                seen.insert(h.finish());
+            }
+            if seen.len() > 1 {
+                racing.push((format!("{} (call {})", loaded.plan.calls[c].label, c - first), seen.len()));
+            }
+        }
+        Ok(racing)
+    }
+
+    /// The label of call `index` of a pass.
+    pub fn label(&self, index: usize) -> String {
+        self.held.plan.calls.get(self.model.preparing() + index).map(|c| c.label.clone()).unwrap_or_default()
+    }
+
+    /// One pass at step `step` of the prepared levels: the velocities of the video's and the audio's latents
+    /// (tokens x 128 bf16 each), and the time on the card.
+    pub fn pass(&self, step: usize, video: &[u8], audio: &[u8]) -> Result<(Vec<u8>, Vec<u8>, std::time::Duration)> {
+        let (gpu, loaded) = (self.held.gpu, &*self.held);
+        let m = self.model;
+        let row = 128 * 2;
+        ensure!(
+            video.len() == m.video_tokens() as usize * row && audio.len() == m.audio as usize * row,
+            "latents of the size the transformer is laid out for"
+        );
+        let pad = |x: &[u8], rows: u32| {
+            let mut v = x.to_vec();
+            v.resize(rows as usize * row, 0);
+            v
+        };
+        gpu.fill(loaded, "latent.video", &pad(video, m.video_rows()))?;
+        gpu.fill(loaded, "latent.audio", &pad(audio, m.audio_rows()))?;
+        let shifts = m.shifts();
+        let by: Vec<(&str, u64)> = shifts.names.iter().zip(shifts.bytes).map(|(n, b)| (*n, b * step as u64)).collect();
+        let took = gpu.run_plan_shifted(loaded, m.preparing()..loaded.plan.calls.len(), 1, &by)?;
+        let mut v = gpu.read(loaded, "velocity.video")?;
+        v.truncate(video.len());
+        let mut a = gpu.read(loaded, "velocity.audio")?;
+        a.truncate(audio.len());
+        Ok((v, a, took))
+    }
+}
+
+/// The video autoencoder's decoder on the card, for latents of one size.
+pub struct Decoder<'a> {
+    held: Held<'a>,
+    pub model: VideoDecoder,
+    pub loading: Loading,
+}
+
+impl<'a> Decoder<'a> {
+    /// From the convolutional autoencoder's file.
+    pub fn load(gpu: &'a Gpu, file: &WeightFile, model: VideoDecoder) -> Result<Self> {
+        let start = Instant::now();
+        let held = Held::new(gpu, model.plan())?;
+        let weights = crate::ltx_video::weights(gpu, &held, file, file)?;
+        let loading = Loading { ready: start.elapsed(), compiling: held.compiling, weights };
+        Ok(Decoder { held, model, loading })
+    }
+
+    /// The frames of a latent (`frames x rows x cols` tokens of 128 bf16): `VideoDecoder::frames`' bytes, and the
+    /// time on the card.
+    pub fn decode(&self, latent: &[u8]) -> Result<(Vec<u8>, std::time::Duration)> {
+        let (gpu, loaded) = (self.held.gpu, &*self.held);
+        gpu.fill(loaded, "latent", latent)?;
+        let took = gpu.run_plan(loaded, 0..loaded.plan.calls.len(), 1)?;
+        let patches = gpu.read(loaded, "patches")?;
+        Ok((self.model.frames(&patches), took))
+    }
+
+    /// The decoder's last numbers before they are frames (`patches`), for a check.
+    pub fn patches(&self, latent: &[u8]) -> Result<Vec<u8>> {
+        let (gpu, loaded) = (self.held.gpu, &*self.held);
+        gpu.fill(loaded, "latent", latent)?;
+        gpu.run_plan(loaded, 0..loaded.plan.calls.len(), 1)?;
+        gpu.read(loaded, "patches")
+    }
+}
+
+/// The latent upsampler on the card, for latents of one size.
+pub struct Upsampler<'a> {
+    held: Held<'a>,
+    pub model: UpsamplerPlan,
+    pub loading: Loading,
+}
+
+impl<'a> Upsampler<'a> {
+    /// From the upsampler's file, with the statistics of the video autoencoder's.
+    pub fn load(gpu: &'a Gpu, file: &WeightFile, vae: &WeightFile, model: UpsamplerPlan) -> Result<Self> {
+        let start = Instant::now();
+        let held = Held::new(gpu, model.plan())?;
+        let weights = crate::ltx_video::weights(gpu, &held, file, vae)?;
+        let loading = Loading { ready: start.elapsed(), compiling: held.compiling, weights };
+        Ok(Upsampler { held, model, loading })
+    }
+
+    /// A latent twice as many pixels (`frames x 2 rows x 2 cols` tokens), and the time on the card.
+    pub fn upsample(&self, latent: &[u8]) -> Result<(Vec<u8>, std::time::Duration)> {
+        let (gpu, loaded) = (self.held.gpu, &*self.held);
+        gpu.fill(loaded, "latent", latent)?;
+        let took = gpu.run_plan(loaded, 0..loaded.plan.calls.len(), 1)?;
+        Ok((gpu.read(loaded, "upsampled")?, took))
+    }
+}
+
+/// A sound decoded, each stage kept: the 16 kHz sound (clamped), the extension's spectrogram, its residual, and
+/// the 48 kHz result (left and right); the time on the card and on the CPU.
+pub struct Sound {
+    pub wave16: [Vec<f32>; 2],
+    pub mel: Vec<[Vec<f32>; 2]>,
+    pub residual: [Vec<f32>; 2],
+    pub samples: [Vec<f32>; 2],
+    pub card: std::time::Duration,
+    pub cpu: std::time::Duration,
+}
+
+/// A sound's left and right samples.
+pub type Stereo = [Vec<f32>; 2];
+
+/// The sound decoder on the card (`ltx_audio`), for latents of one length.
+pub struct SoundDecoder<'a> {
+    vocoder: Held<'a>,
+    extension: Held<'a>,
+    pub model: crate::ltx_audio::AudioDecoder,
+    /// The extension's STFT bases and mel filters (floats, from the file).
+    basis: Vec<f32>,
+    filters: Vec<f32>,
+    threads: usize,
+    pub loading: Loading,
+}
+
+impl<'a> SoundDecoder<'a> {
+    pub fn load(gpu: &'a Gpu, file: &WeightFile, model: crate::ltx_audio::AudioDecoder, threads: usize) -> Result<Self> {
+        let start = Instant::now();
+        let (built, extended) = (model.vocoder(), model.extension());
+        let vocoder = Held::new(gpu, built.plan)?;
+        let extension = Held::new(gpu, extended.plan)?;
+        let mut weights = crate::ltx_audio::weights(gpu, &vocoder, &built.recipes, file)?;
+        weights += crate::ltx_audio::weights(gpu, &extension, &extended.recipes, file)?;
+        let floats = |name: &str| -> Result<Vec<f32>> {
+            Ok(file
+                .bytes(name)
+                .with_context(|| format!("{}: no tensor {name}", file.path().display()))?
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| crate::flux2::from_bf16(u16::from_le_bytes(*b)))
+                .collect())
+        };
+        let basis = floats("vocoder.mel_stft.stft_fn.forward_basis")?;
+        let filters = floats("vocoder.mel_stft.mel_basis")?;
+        let loading = Loading { ready: start.elapsed(), compiling: vocoder.compiling + extension.compiling, weights };
+        Ok(SoundDecoder { vocoder, extension, model, basis, filters, threads, loading })
+    }
+
+    /// The decoder's spectrogram as the vocoder read it (rows of [left, right] bins), from the last decode.
+    pub fn spectrogram(&self) -> Result<Vec<[Vec<f32>; 2]>> {
+        let bytes = self.vocoder.gpu.read(&self.vocoder, "mel")?;
+        let numbers: Vec<f32> = bytes.as_chunks::<2>().0.iter().map(|b| half::f16::from_bits(u16::from_le_bytes(*b)).to_f32()).collect();
+        let (rows, pad) = (self.model.rows() as usize, 32usize);
+        Ok((0..rows).map(|r| [0, 1].map(|s| numbers[((pad + r) * 2 + s) * 64..((pad + r) * 2 + s + 1) * 64].to_vec())).collect())
+    }
+
+    /// A decoder layer's result, for a check: the plan run to the last call whose label starts with `label` (a
+    /// convolution), its result's `frames x bins` pixels of `channels`, channels first.
+    pub fn probe(&self, latent: &[u8], label: &str, frames: u32, bins: u32, channels: u32) -> Result<Vec<f32>> {
+        let (gpu, vocoder) = (self.vocoder.gpu, &*self.vocoder);
+        let last = vocoder.plan.calls.iter().rposition(|c| c.label.starts_with(label)).with_context(|| format!("no call {label}"))?;
+        gpu.fill(vocoder, "latent", latent)?;
+        gpu.run_plan(vocoder, 0..last + 1, 1)?;
+        let (buffer, at) = vocoder.plan.calls[last].binds[2];
+        let bytes = gpu.read(vocoder, &vocoder.plan.buffers[buffer].name)?;
+        let video = diffuse_spirv::video::Video::new(frames, 1, bins);
+        let image = video.image;
+        let mut out = vec![0f32; (channels * frames * bins) as usize];
+        for c in 0..channels {
+            for f in 0..frames {
+                for m in 0..bins {
+                    let i = at as usize + (((f * image.pixels() + image.at(0, m)) * channels + c) * 2) as usize;
+                    out[((c * frames + f) * bins + m) as usize] = crate::flux2::from_bf16(u16::from_le_bytes([bytes[i], bytes[i + 1]]));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// A vocoder layer's result, for a check: the plan run to the last call whose label starts with `label`, its
+    /// result's `len` rows of `channels` (of `elem`, from `row` on of the buffer it writes), channels first.
+    /// From `extension_mel` when given, the extension's plan.
+    #[allow(clippy::too_many_arguments)]
+    pub fn probe_line(
+        &self,
+        latent: &[u8],
+        extension_mel: Option<&[[Vec<f32>; 2]]>,
+        label: &str,
+        len: u32,
+        channels: u32,
+        elem: diffuse_spirv::Elem,
+        row: u32,
+    ) -> Result<Vec<f32>> {
+        let gpu = self.vocoder.gpu;
+        let vocoder = if extension_mel.is_some() && !latent.is_empty() { &*self.extension } else { &*self.vocoder };
+        let last = vocoder.plan.calls.iter().rposition(|c| c.label.starts_with(label)).with_context(|| format!("no call {label}"))?;
+        // (An empty latent: the vocoder from the spectrogram given, its plan from its first convolution.)
+        let mut first = 0;
+        match extension_mel {
+            Some(mel) if latent.is_empty() => {
+                gpu.fill(vocoder, "mel", &crate::ltx_audio::AudioDecoder::mel_line(mel, false))?;
+                first = vocoder.plan.calls.iter().position(|c| c.label.starts_with("vocoder.vocoder.conv_pre")).context("no vocoder")?;
+            }
+            Some(mel) => gpu.fill(vocoder, "mel", &crate::ltx_audio::AudioDecoder::mel_line(mel, self.model.split))?,
+            None => gpu.fill(vocoder, "latent", latent)?,
+        }
+        gpu.run_plan(vocoder, first..last + 1, 1)?;
+        let call = &vocoder.plan.calls[last];
+        // A product writes its third buffer, an elementwise kernel its last.
+        let (buffer, _) = if label.ends_with("Snake") || label.ends_with("mean") { *call.binds.last().unwrap() } else { call.binds[2] };
+        let bytes = gpu.read(vocoder, &vocoder.plan.buffers[buffer].name)?;
+        let eb = elem.bytes() as usize;
+        let mut out = vec![0f32; (len * channels) as usize];
+        for r in 0..len as usize {
+            for c in 0..channels as usize {
+                let i = ((row as usize + r) * channels as usize + c) * eb;
+                out[c * len as usize + r] = match elem {
+                    diffuse_spirv::Elem::F32 => f32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()),
+                    _ => half::f16::from_bits(u16::from_le_bytes([bytes[i], bytes[i + 1]])).to_f32(),
+                };
+            }
+        }
+        Ok(out)
+    }
+
+    /// The vocoders alone from a given spectrogram (rows of [left, right] bins, as the decoder makes them), for a
+    /// check: the 16 kHz sound (not clamped) and the extension's residual from a given spectrogram of its own.
+    pub fn vocode(&self, mel: &[[Vec<f32>; 2]], extension_mel: &[[Vec<f32>; 2]]) -> Result<(Stereo, Stereo)> {
+        let (gpu, vocoder, extension) = (self.vocoder.gpu, &*self.vocoder, &*self.extension);
+        let sides = |bytes: &[u8]| -> [Vec<f32>; 2] {
+            let all: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            [0, 1].map(|s| all.as_chunks::<16>().0.iter().map(|row| row[s]).collect())
+        };
+        let first = vocoder.plan.calls.iter().position(|c| c.label.starts_with("vocoder.vocoder.conv_pre")).context("no vocoder")?;
+        gpu.fill(vocoder, "mel", &crate::ltx_audio::AudioDecoder::mel_line(mel, false))?;
+        gpu.run_plan(vocoder, first..vocoder.plan.calls.len(), 1)?;
+        let wave16 = sides(&gpu.read(vocoder, "wave")?);
+        gpu.fill(extension, "mel", &crate::ltx_audio::AudioDecoder::mel_line(extension_mel, self.model.split))?;
+        gpu.run_plan(extension, 0..extension.plan.calls.len(), 1)?;
+        Ok((wave16, sides(&gpu.read(extension, "residual")?)))
+    }
+
+    /// The sound of a latent (`tokens` tokens of 128 bf16, as the transformer makes them).
+    pub fn decode(&self, latent: &[u8]) -> Result<Sound> {
+        let (gpu, vocoder, extension) = (self.vocoder.gpu, &*self.vocoder, &*self.extension);
+        // Two numbers of each row of 16: the left and the right.
+        let sides = |bytes: &[u8]| -> [Vec<f32>; 2] {
+            let all: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            [0, 1].map(|s| all.as_chunks::<16>().0.iter().map(|row| row[s]).collect())
+        };
+        gpu.fill(vocoder, "latent", latent)?;
+        let mut card = gpu.run_plan(vocoder, 0..vocoder.plan.calls.len(), 1)?;
+        let wave16 = sides(&gpu.read(vocoder, "wave")?).map(|s| s.into_iter().map(|v| v.clamp(-1.0, 1.0)).collect::<Vec<f32>>());
+        let start = Instant::now();
+        let mel = crate::ltx_audio::spectrogram(&wave16, &self.basis, &self.filters, self.threads);
+        let mut cpu = start.elapsed();
+        gpu.fill(extension, "mel", &crate::ltx_audio::AudioDecoder::mel_line(&mel, self.model.split))?;
+        card += gpu.run_plan(extension, 0..extension.plan.calls.len(), 1)?;
+        let residual = sides(&gpu.read(extension, "residual")?);
+        let start = Instant::now();
+        let samples = [0, 1].map(|s| {
+            let skip = crate::ltx_audio::resampled(&wave16[s]);
+            residual[s].iter().zip(skip).map(|(r, k)| crate::flux2::from_bf16(crate::flux2::to_bf16((r + k).clamp(-1.0, 1.0)))).collect()
+        });
+        cpu += start.elapsed();
+        Ok(Sound { wave16, mel, residual, samples, card, cpu })
+    }
+}
+
+/// The distilled pipeline's noise levels: the first stage's (at half the size), then the second's (at the size,
+/// from the first's result upsampled and noised again to its first level).
+pub const STAGE1: [f32; 9] = [1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0];
+pub const STAGE2: [f32; 4] = [0.909375, 0.725, 0.421875, 0.0];
+
+/// Where the sampler's noise comes from: each draw `numbers` normal numbers as bf16 bytes, in the makers' order
+/// (the first stage's video and audio; at each step but the last, its video's then its audio's; the second stage's
+/// video and audio; its steps').
+pub trait Noise {
+    fn draw(&mut self, numbers: usize) -> Vec<u8>;
+}
+
+/// Normal numbers of a seed (xoshiro256++ seeded by splitmix64, Box-Muller), rounded to bf16 as the makers' noise is
+/// drawn. Not their numbers: PyTorch's generator on a GPU is its own.
+pub struct Gaussian {
+    state: [u64; 4],
+}
+
+impl Gaussian {
+    pub fn new(seed: u64) -> Gaussian {
+        let mut z = seed;
+        let mut next = || {
+            z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut x = z;
+            x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^ (x >> 31)
+        };
+        Gaussian { state: [next(), next(), next(), next()] }
+    }
+
+    fn next(&mut self) -> u64 {
+        let s = &mut self.state;
+        let out = (s[0].wrapping_add(s[3])).rotate_left(23).wrapping_add(s[0]);
+        let t = s[1] << 17;
+        s[2] ^= s[0];
+        s[3] ^= s[1];
+        s[1] ^= s[2];
+        s[0] ^= s[3];
+        s[2] ^= t;
+        s[3] = s[3].rotate_left(45);
+        out
+    }
+
+    /// A number in (0, 1].
+    fn unit(&mut self) -> f64 {
+        ((self.next() >> 11) as f64 + 1.0) / (1u64 << 53) as f64
+    }
+}
+
+impl Noise for Gaussian {
+    fn draw(&mut self, numbers: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(numbers * 2);
+        while out.len() < numbers * 2 {
+            let (r, angle) = ((-2.0 * self.unit().ln()).sqrt(), std::f64::consts::TAU * self.unit());
+            for v in [r * angle.cos(), r * angle.sin()] {
+                if out.len() < numbers * 2 {
+                    out.extend(crate::flux2::to_bf16(v as f32).to_le_bytes());
+                }
+            }
+        }
+        out
+    }
+}
+
+/// bf16 bytes as floats.
+fn floats(bytes: &[u8]) -> impl Iterator<Item = f32> + '_ {
+    bytes.as_chunks::<2>().0.iter().map(|b| crate::flux2::from_bf16(u16::from_le_bytes(*b)))
+}
+
+/// A latent noised to level `level` from `latent` (both bf16): `torch.lerp(latent, noise, level)` in floats as a GPU
+/// computes it for a level of a half or more (`noise - (noise - latent) (1 - level)`), rounded to bf16.
+pub fn renoised(latent: &[u8], noise: &[u8], level: f32) -> Vec<u8> {
+    let rest = 1.0 - level;
+    floats(latent)
+        .zip(floats(noise))
+        .flat_map(|(x, n)| {
+            let v = if level >= 0.5 { n - (n - x) * rest } else { x + level * (n - x) };
+            crate::flux2::to_bf16(v).to_le_bytes()
+        })
+        .collect()
+}
+
+/// One ancestral Euler step (eta 1) from level `sigma` to `next` (not 0): `ltx-core`'s `EulerAncestralDiffusionStep`
+/// in floats, rounded to bf16.
+pub fn ancestral(latent: &[u8], denoised: &[u8], sigma: f32, next: f32, noise: &[u8]) -> Vec<u8> {
+    let ratio = 1.0 + (next / sigma - 1.0);
+    let down = next * ratio;
+    let down_ratio = down / sigma;
+    let (alpha_next, alpha_down) = (1.0 - next, 1.0 - down);
+    let renoise = (next * next - down * down * (alpha_next * alpha_next) / (alpha_down * alpha_down)).max(0.0).sqrt();
+    let scale = alpha_next / alpha_down;
+    floats(latent)
+        .zip(floats(denoised))
+        .zip(floats(noise))
+        .flat_map(|((x, d), n)| {
+            let v = down_ratio * x + (1.0 - down_ratio) * d;
+            crate::flux2::to_bf16(scale * v + n * renoise).to_le_bytes()
+        })
+        .collect()
+}
+
+/// A stage of the sampler from `video` and `audio` (tokens x 128 bf16, already noised to the first level): each
+/// level a pass, the denoised latents, an ancestral step to the next level; the last level's denoised latents. Logs
+/// each step through `log`.
+pub fn stage(
+    transformer: &Transformer,
+    sigmas: &[f32],
+    mut video: Vec<u8>,
+    mut audio: Vec<u8>,
+    noise: &mut dyn Noise,
+    log: &mut dyn FnMut(String),
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let steps = sigmas.len() - 1;
+    transformer.prepare(&sigmas[..steps])?;
+    for (i, pair) in sigmas.windows(2).enumerate() {
+        let (sigma, next) = (pair[0], pair[1]);
+        let (v, a, took) = transformer.pass(i, &video, &audio)?;
+        let (dv, da) = (Layout::denoised(&video, &v, sigma), Layout::denoised(&audio, &a, sigma));
+        log(format!("step {}/{steps} at {sigma}: {:.0} ms", i + 1, took.as_secs_f64() * 1e3));
+        if next == 0.0 {
+            return Ok((dv, da));
+        }
+        let (nv, na) = (noise.draw(video.len() / 2), noise.draw(audio.len() / 2));
+        video = ancestral(&video, &dv, sigma, next, &nv);
+        audio = ancestral(&audio, &da, sigma, next, &na);
+    }
+    Ok((video, audio))
+}
+
+/// What to make: a prompt, the video's size (sides multiples of 64, frames one more than a multiple of 8), its
+/// frames a second, and the seed of its noise.
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub prompt: String,
+    pub width: u32,
+    pub height: u32,
+    pub frames: u32,
+    pub fps: f32,
+    pub seed: u64,
+    /// The transformer's 8-bit weights: a scale for each `group` numbers of a row (`Layout::GROUP`, or 32 for
+    /// results closer to the bf16 model's, 1.7 GB more).
+    pub group: u32,
+}
+
+impl Request {
+    /// The audio's latent frames: the video's seconds at 25 a second, rounded as Python rounds
+    /// (`AudioLatentShape.from_video_pixel_shape`).
+    pub fn audio_tokens(&self) -> u32 {
+        (self.frames as f64 / self.fps as f64 * 25.0).round_ties_even() as u32
+    }
+
+    /// The first stage's transformer layout (half the size), with its steps.
+    fn first(&self) -> Layout {
+        Layout {
+            frames: (self.frames - 1) / 8 + 1,
+            rows: self.height / 64,
+            cols: self.width / 64,
+            audio: self.audio_tokens(),
+            steps: STAGE1.len() as u32 - 1,
+            group: self.group,
+            exact: &[],
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        ensure!(
+            self.width.is_multiple_of(64) && self.height.is_multiple_of(64) && self.width >= 128 && self.height >= 128,
+            "the sides are multiples of 64, 128 or more: {}x{} is not",
+            self.width,
+            self.height
+        );
+        ensure!(self.frames % 8 == 1, "the frames are one more than a multiple of 8 (49, 97, 121...): {} is not", self.frames);
+        ensure!(self.fps > 0.0 && self.audio_tokens() >= 1, "at least a twenty-fifth of a second");
+        Ok(())
+    }
+}
+
+/// A clip: its frames (`count` pictures of `width x height` RGB bytes, one after another) and its sound (48 kHz,
+/// left and right).
+pub struct Clip {
+    pub frames: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub count: u32,
+    pub fps: f32,
+    pub sound: [Vec<f32>; 2],
+}
+
+/// LTX-2.5's distilled two-stage pipeline (`DistilledPipeline`): the prompt read by Gemma 4 and the connectors; the
+/// video and its sound sampled at half the size (8 levels), the video's latent upsampled and both noised again
+/// and sampled at the size (3 levels); both decoded. `files` are the text encoder's, the transformer's, the
+/// upsampler's, the video autoencoder's and the audio autoencoder's. Each part is on the card only while it runs.
+/// The noise is this engine's (`Gaussian`), so a seed's video is not the makers' for that seed.
+pub fn make(gpu: &Gpu, files: &[WeightFile; 5], request: &Request, threads: usize, log: &mut dyn FnMut(String)) -> Result<Clip> {
+    request.check()?;
+    let start = Instant::now();
+    let ids = Gemma4::ids(&tokenizer(&files[0])?, &request.prompt);
+    let states = TextEncoder::load(gpu, &files[0], ids.len() as u32, threads)?.states(&ids)?;
+    // (The connectors read the text encoder's file and the transformer's.)
+    let context = Prompt::load(gpu, &files[..2], ids.len() as u32, threads)?.context(&states)?;
+    log(format!("the prompt ({} tokens) read in {:.1} s", ids.len(), start.elapsed().as_secs_f64()));
+
+    let start = Instant::now();
+    let first = request.first();
+    let mut transformer = Transformer::load(gpu, &files[1], first, &context, request.fps, threads)?;
+    let p = transformer.packed;
+    log(format!(
+        "the transformer ready in {:.1} s ({:.1} GB on the card; its bf16 weights {:.1} s, the 8-bit ones read in {:.1} s beside packing {:.1} s and sending {:.1} s)",
+        start.elapsed().as_secs_f64(),
+        transformer.weights as f64 / 1e9,
+        transformer.loading.weights.as_secs_f64(),
+        p.reading.as_secs_f64(),
+        p.packing.as_secs_f64(),
+        p.sending.as_secs_f64()
+    ));
+    // The makers' two generators: the first stage's, then the second's.
+    let mut noise = Gaussian::new(request.seed.wrapping_add(10_000));
+    let (tokens, audio_numbers) = (first.video_tokens() as usize * 128, first.audio as usize * 128);
+    // (Noised to level 1 from nothing: the noise itself.)
+    let (video, audio) = (noise.draw(tokens), noise.draw(audio_numbers));
+    let (video, audio) = stage(&transformer, &STAGE1, video, audio, &mut noise, log)?;
+    let upsampled = {
+        let model = UpsamplerPlan { frames: first.frames, rows: first.rows, cols: first.cols };
+        Upsampler::load(gpu, &files[2], &files[3], model)?.upsample(&video)?.0
+    };
+    let second = Layout { rows: 2 * first.rows, cols: 2 * first.cols, steps: STAGE2.len() as u32 - 1, ..first };
+    transformer.restage(second)?;
+    let mut noise = Gaussian::new(request.seed.wrapping_add(20_000));
+    let (nv, na) = (noise.draw(upsampled.len() / 2), noise.draw(audio.len() / 2));
+    let (video, audio) = (renoised(&upsampled, &nv, STAGE2[0]), renoised(&audio, &na, STAGE2[0]));
+    let (video, audio) = stage(&transformer, &STAGE2, video, audio, &mut noise, log)?;
+    drop(transformer);
+    log(format!("sampled in {:.1} s", start.elapsed().as_secs_f64()));
+
+    let start = Instant::now();
+    let model = VideoDecoder { frames: second.frames, rows: second.rows, cols: second.cols };
+    let (frames, _) = Decoder::load(gpu, &files[3], model)?.decode(&video)?;
+    let sound = SoundDecoder::load(gpu, &files[4], crate::ltx_audio::AudioDecoder::new(first.audio), threads)?.decode(&audio)?;
+    log(format!("decoded in {:.1} s", start.elapsed().as_secs_f64()));
+    let (count, height, width) = model.pixels();
+    Ok(Clip { frames, width, height, count, fps: request.fps, sound: sound.samples })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(width: u32, height: u32, frames: u32) -> Request {
+        Request { prompt: String::new(), width, height, frames, fps: 24.0, seed: 1, group: Layout::GROUP }
+    }
+
+    #[test]
+    fn a_request_s_sizes_are_the_makers() {
+        // The reference's run: 49 frames at 24 a second, 51 audio tokens; 121 frames, 126.
+        assert_eq!((request(768, 512, 49).audio_tokens(), request(768, 512, 121).audio_tokens()), (51, 126));
+        let first = request(768, 512, 49).first();
+        assert_eq!((first.frames, first.rows, first.cols, first.steps), (7, 8, 12, 8));
+        assert!(request(768, 512, 49).check().is_ok() && request(1024, 576, 121).check().is_ok());
+        for wrong in [request(760, 512, 49), request(768, 512, 48), request(64, 512, 49)] {
+            assert!(wrong.check().is_err(), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn noise_is_normal_and_level_one_is_the_noise_itself() {
+        let noise = Gaussian::new(7).draw(100_000);
+        let values: Vec<f32> = floats(&noise).collect();
+        let mean = values.iter().sum::<f32>() / values.len() as f32;
+        let variance = values.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / values.len() as f32;
+        assert!(mean.abs() < 0.02 && (variance - 1.0).abs() < 0.02, "mean {mean}, variance {variance}");
+        assert_eq!(Gaussian::new(7).draw(64), noise[..128], "a seed's noise is the same every time");
+        assert_ne!(Gaussian::new(8).draw(64), noise[..128]);
+        let latent = Gaussian::new(9).draw(1000);
+        assert_eq!(renoised(&latent, &noise[..2000], 1.0), noise[..2000]);
+        assert_eq!(renoised(&latent, &noise[..2000], 0.0), latent);
+    }
+}

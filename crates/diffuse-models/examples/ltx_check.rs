@@ -1,0 +1,783 @@
+//! LTX-2.5 on the card against its makers' code (`scripts/reference/ltx_ref.py`), part by part:
+//!
+//! `cargo run --release -p diffuse-models --example ltx_check -- states <text encoder .safetensors> <states.safetensors> [prompt file]`
+//!     Gemma's 49 states of the reference's prompt ids against the reference's; with the prompt, whether this
+//!     engine's tokenizer gives the reference's ids
+//! `... -- prompt <text encoder> <transformer .safetensors> <states.safetensors>`
+//!     the features and connectors on the reference's states, then on this engine's own, against the reference's
+//!     context
+//! `... -- pass <transformer> <video.safetensors> <step> [--group 128]`
+//!     one pass of the transformer on the latents the reference gave it at that step (`ltx_ref.py video`), its
+//!     prediction against the reference's; in 8 bits with a scale for each `group` numbers (0: bf16, which needs
+//!     a card of 48 GB)
+//!
+//! The text encoder holds 22 GB of the card's memory and loads it for seconds: not for a machine whose GPU drives a
+//! display.
+
+use anyhow::{Context as _, Result, bail, ensure};
+use diffuse_models::flux2::from_bf16;
+use diffuse_models::gemma4::Gemma4;
+use diffuse_models::ltx_pipeline::{Context, Decoder, Prompt, SoundDecoder, TextEncoder, Transformer, Upsampler, tokenizer};
+use diffuse_models::ltx_transformer::Transformer as Layout;
+use diffuse_models::ltx_video::VideoDecoder;
+use diffuse_vk::Gpu;
+use diffuse_weights::WeightFile;
+use std::time::Instant;
+
+fn bf16s(bytes: &[u8]) -> Vec<f32> {
+    bytes.as_chunks::<2>().0.iter().map(|b| from_bf16(u16::from_le_bytes(*b))).collect()
+}
+
+/// The root mean square of `a - b`, and the largest difference.
+fn apart(a: &[f32], b: &[f32]) -> (f64, f64) {
+    let (mut sq, mut worst) = (0.0f64, 0.0f64);
+    for (x, y) in a.iter().zip(b) {
+        let d = (*x as f64 - *y as f64).abs();
+        sq += d * d;
+        worst = worst.max(d);
+    }
+    ((sq / a.len() as f64).sqrt(), worst)
+}
+
+fn rms(a: &[f32]) -> f64 {
+    (a.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / a.len() as f64).sqrt()
+}
+
+fn ids_of(reference: &WeightFile) -> Result<Vec<u32>> {
+    Ok(reference.bytes("ids")?.as_chunks::<4>().0.iter().map(|b| i32::from_le_bytes(*b) as u32).collect())
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    ensure!(
+        args.len() >= 3,
+        "states <text encoder> <reference.safetensors> [prompt file] | prompt <text encoder> <transformer> <reference.safetensors>"
+    );
+    let threads = 8;
+    match args[0].as_str() {
+        "states" => {
+            let (file, reference) = (WeightFile::open(&args[1])?, WeightFile::open(&args[2])?);
+            let theirs = ids_of(&reference)?;
+            println!("{} prompt tokens", theirs.len());
+            if let Some(path) = args.get(3) {
+                let prompt = std::fs::read_to_string(path)?;
+                let mine = Gemma4::ids(&tokenizer(&file)?, &prompt);
+                println!(
+                    "the tokenizer: {}",
+                    if mine == theirs { "the same ids".to_string() } else { format!("OTHER ids: {mine:?} against {theirs:?}") }
+                );
+            }
+            let gpu = Gpu::open()?;
+            println!("{} (driver {})", gpu.caps.name, gpu.caps.driver);
+            let encoder = TextEncoder::load(&gpu, &file, theirs.len() as u32, threads)?;
+            println!("the encoder ready in {:.2} s (weights {:.2} s)", encoder.loading.ready.as_secs_f64(), encoder.loading.weights.as_secs_f64());
+            let start = Instant::now();
+            let states = encoder.states(&theirs)?;
+            let first = start.elapsed();
+            let start = Instant::now();
+            for _ in 0..3 {
+                encoder.states(&theirs)?;
+            }
+            println!(
+                "the prompt read in {:.0} ms the first time, {:.0} ms after",
+                first.as_secs_f64() * 1e3,
+                start.elapsed().as_secs_f64() * 1e3 / 3.0
+            );
+            let (ours, want) = (bf16s(&states), bf16s(reference.bytes("states")?));
+            ensure!(ours.len() == want.len(), "{} numbers here, {} in the reference", ours.len(), want.len());
+            let (states_n, width) = (Gemma4::STATES as usize, Gemma4::WIDTH as usize);
+            let tokens = ours.len() / (states_n * width);
+            for n in 0..states_n {
+                let pick = |all: &[f32]| -> Vec<f32> { (0..tokens).flat_map(|t| all[(t * states_n + n) * width..][..width].to_vec()).collect() };
+                let (a, b) = (pick(&ours), pick(&want));
+                let (d, worst) = apart(&a, &b);
+                println!("state {n:2} (rms {:9.3}): {:.5} apart ({:.4} of rms), worst {:.3}", rms(&b), d, d / rms(&b), worst);
+            }
+        }
+        "prompt" => {
+            let files = vec![WeightFile::open(&args[1])?, WeightFile::open(&args[2])?];
+            let reference = WeightFile::open(args.get(3).map(String::as_str).unwrap_or_default())?;
+            let theirs = ids_of(&reference)?;
+            let gpu = Gpu::open()?;
+            println!("{} (driver {}); {} prompt tokens", gpu.caps.name, gpu.caps.driver, theirs.len());
+            // This engine's states first, the text encoder freed before the connectors load.
+            let ours = {
+                let encoder = TextEncoder::load(&gpu, &files[0], theirs.len() as u32, threads)?;
+                encoder.states(&theirs)?
+            };
+            let prompt = Prompt::load(&gpu, &files, theirs.len() as u32, threads)?;
+            println!("the connectors ready in {:.2} s (weights {:.2} s)", prompt.loading.ready.as_secs_f64(), prompt.loading.weights.as_secs_f64());
+            let (want_video, want_audio) = (bf16s(reference.bytes("video")?), bf16s(reference.bytes("audio")?));
+            for (label, states) in [("the reference's states", reference.bytes("states")?.to_vec()), ("this engine's states", ours)] {
+                let start = Instant::now();
+                let context = prompt.context(&states)?;
+                let took = start.elapsed();
+                let (video, audio) = (bf16s(&context.video), bf16s(&context.audio));
+                let ((v, vw), (a, aw)) = (apart(&video, &want_video), apart(&audio, &want_audio));
+                println!(
+                    "from {label} ({:.0} ms): video (rms {:.3}) {v:.5} apart ({:.4} of rms, worst {vw:.3}); audio (rms {:.3}) {a:.5} apart ({:.4} of rms, worst {aw:.3})",
+                    took.as_secs_f64() * 1e3,
+                    rms(&want_video),
+                    v / rms(&want_video),
+                    rms(&want_audio),
+                    a / rms(&want_audio)
+                );
+                // The prompt's rows alone, where the registers do not dilute the difference.
+                let n = theirs.len();
+                let (vp, ap) = (apart(&video[..n * 4096], &want_video[..n * 4096]).0, apart(&audio[..n * 2048], &want_audio[..n * 2048]).0);
+                println!(
+                    "    the prompt's {n} rows: video {:.4} of rms, audio {:.4}",
+                    vp / rms(&want_video[..n * 4096]),
+                    ap / rms(&want_audio[..n * 2048])
+                );
+            }
+        }
+        "run" => {
+            // The whole distilled pipeline against the reference's run, from its prompt's context and with its
+            // noise: run <transformer> <upsampler> <video vae> <audio vae> <reference>.
+            let files: Vec<WeightFile> = args[1..5].iter().map(WeightFile::open).collect::<Result<_>>()?;
+            let reference = WeightFile::open(&args[5])?;
+            let key = |name: String| -> Result<&[u8]> { reference.bytes(&name) };
+            let compare = |label: &str, ours: &[u8], want: &[u8]| {
+                let (o, w) = (bf16s(ours), bf16s(want));
+                let same = o.iter().zip(&w).filter(|(a, b)| a == b).count();
+                let (d, worst) = apart(&o, &w);
+                println!("  {label}: {:.4} of rms apart (worst {worst:.3}), {:.1} % the same", d / rms(&w), 100.0 * same as f64 / w.len() as f64);
+            };
+            // The sampler's arithmetic alone, on the reference's own latents: each step's latent from the one
+            // before, its denoised latent and its noise; the second stage's start from the first's result.
+            let sigma = |i: usize| -> Result<f32> { Ok(f32::from_le_bytes(key(format!("step.{i}.sigma"))?.try_into()?)) };
+            let mut draw = 2;
+            let mut exact = (0usize, 0usize);
+            for i in 0..10 {
+                if i == 7 {
+                    draw += 2;
+                    continue;
+                }
+                let next = sigma(i + 1)?;
+                for stream in ["video", "audio"] {
+                    let (x, x0) = (key(format!("step.{i}.{stream}"))?, key(format!("step.{i}.{stream}_x0"))?);
+                    let ours = diffuse_models::ltx_pipeline::ancestral(x, x0, sigma(i)?, next, key(format!("noise.{draw}"))?);
+                    let want = key(format!("step.{}.{stream}", i + 1))?;
+                    exact.0 += ours.iter().zip(want).filter(|(a, b)| a == b).count() / 2;
+                    exact.1 += want.len() / 2;
+                    draw += 1;
+                }
+            }
+            let audio_start = diffuse_models::ltx_pipeline::renoised(key("step.7.audio_x0".into())?, key("noise.17".into())?, sigma(8)?);
+            println!("the sampler's steps from the reference's latents: {} of {} numbers the same", exact.0, exact.1);
+            compare("the second stage's audio, noised again", &audio_start, key("step.8.audio".into())?);
+
+            let gpu = Gpu::open()?;
+            println!("{} (driver {})", gpu.caps.name, gpu.caps.driver);
+            let start = Instant::now();
+            let audio_tokens = (key("step.0.audio".into())?.len() / 256) as u32;
+            let group: u32 =
+                args.iter().position(|a| a == "--group").and_then(|i| args.get(i + 1)).map(|v| v.parse()).transpose()?.unwrap_or(Layout::GROUP);
+            let first = Layout { frames: 7, rows: 8, cols: 12, audio: audio_tokens, steps: 8, group, exact: &[] };
+            let context = Context { video: key("context.video".into())?.to_vec(), audio: key("context.audio".into())?.to_vec() };
+            let mut transformer = Transformer::load(&gpu, &files[0], first, &context, 24.0, threads)?;
+            println!("the transformer ready in {:.2} s", transformer.loading.ready.as_secs_f64());
+            // The reference's draws, one after another.
+            struct Replay<'a>(&'a WeightFile, usize);
+            impl diffuse_models::ltx_pipeline::Noise for Replay<'_> {
+                fn draw(&mut self, numbers: usize) -> Vec<u8> {
+                    let bytes = self.0.bytes(&format!("noise.{}", self.1)).expect("the reference's noise").to_vec();
+                    assert_eq!(bytes.len(), numbers * 2, "noise.{} is not of the latent's size", self.1);
+                    self.1 += 1;
+                    bytes
+                }
+            }
+            // Each step alone, from the reference's own latents: its denoised latents against the reference's.
+            let teacher = |transformer: &Transformer, steps: std::ops::Range<usize>| -> Result<()> {
+                let sigmas: Vec<f32> = steps.clone().map(sigma).collect::<Result<_>>()?;
+                transformer.prepare(&sigmas)?;
+                for (j, i) in steps.enumerate() {
+                    let (x, a) = (key(format!("step.{i}.video"))?, key(format!("step.{i}.audio"))?);
+                    let (v, va, _) = transformer.pass(j, x, a)?;
+                    compare(&format!("step {i} alone, video"), &Layout::denoised(x, &v, sigmas[j]), key(format!("step.{i}.video_x0"))?);
+                    compare(&format!("step {i} alone, audio"), &Layout::denoised(a, &va, sigmas[j]), key(format!("step.{i}.audio_x0"))?);
+                }
+                Ok(())
+            };
+            // `--race n`: whether whole passes give the same result every time, at both stages, and which of a
+            // stage-2 pass's calls from the 160th to the nth do not when run alone again and again.
+            if let Some(i) = args.iter().position(|a| a == "--race") {
+                let n: usize = args[i + 1].parse()?;
+                transformer.prepare(&STAGE1[..8])?;
+                println!(
+                    "stage 1, whole passes: {} different results in 8",
+                    transformer.distinct_results(0, key("step.0.video".into())?, key("step.0.audio".into())?, usize::MAX, 8)?
+                );
+                transformer.restage(Layout { rows: 16, cols: 24, steps: 3, ..first })?;
+                transformer.prepare(&STAGE2[..3])?;
+                let (v, a) = (key("step.8.video".into())?, key("step.8.audio".into())?);
+                println!("stage 2, whole passes: {} different results in 8", transformer.distinct_results(0, v, a, usize::MAX, 8)?);
+                // Calls 160 to n alone, 24 times each from the same state.
+                for (label, d) in transformer.racing_calls(0, v, a, 160..n, 24)? {
+                    println!("stage 2: {label}: {d} different results in 24");
+                }
+                println!("stage 2: calls 160 to {n} each tried");
+                return Ok(());
+            }
+            if args.iter().any(|a| a == "--steps") {
+                teacher(&transformer, 0..8)?;
+                transformer.restage(Layout { rows: 16, cols: 24, steps: 3, ..first })?;
+                teacher(&transformer, 8..11)?;
+                return Ok(());
+            }
+            // `--dump dir`: each part's result as a file, to compare two runs byte for byte.
+            let dump_dir = args.iter().position(|a| a == "--dump").map(|i| args[i + 1].clone());
+            let dump = |name: &str, bytes: &[u8]| -> Result<()> {
+                if let Some(dir) = &dump_dir {
+                    std::fs::create_dir_all(dir)?;
+                    std::fs::write(format!("{dir}/{name}.bin"), bytes)?;
+                }
+                Ok(())
+            };
+            if dump_dir.is_some() {
+                transformer.prepare(&STAGE1[..8])?;
+                let (v, a, _) = transformer.pass(0, key("step.0.video".into())?, key("step.0.audio".into())?)?;
+                dump("pass0_video", &v)?;
+                dump("pass0_audio", &a)?;
+                let (v, a, _) = transformer.pass(0, key("step.0.video".into())?, key("step.0.audio".into())?)?;
+                dump("pass0_video_again", &v)?;
+                dump("pass0_audio_again", &a)?;
+            }
+            let mut noise = Replay(&reference, 0);
+            let mut log = |line: String| println!("  {line}");
+            use diffuse_models::ltx_pipeline::{Noise as _, STAGE1, STAGE2, renoised, stage};
+            // The first stage starts from pure noise (level 1).
+            let (v0, a0) = (noise.draw(672 * 128), noise.draw(audio_tokens as usize * 128));
+            let (v0, a0) = (renoised(&vec![0; v0.len()], &v0, 1.0), renoised(&vec![0; a0.len()], &a0, 1.0));
+            compare("stage 1's start, video", &v0, key("step.0.video".into())?);
+            let (video, audio) = stage(&transformer, &STAGE1, v0, a0, &mut noise, &mut log)?;
+            dump("stage1_video", &video)?;
+            dump("stage1_audio", &audio)?;
+            compare("stage 1's video", &video, key("step.7.video_x0".into())?);
+            compare("stage 1's audio", &audio, key("step.7.audio_x0".into())?);
+            let upsampled = {
+                let model = diffuse_models::ltx_video::Upsampler { frames: 7, rows: 8, cols: 12 };
+                let up = Upsampler::load(&gpu, &files[1], &files[2], model)?;
+                up.upsample(&video)?.0
+            };
+            dump("upsampled", &upsampled)?;
+            transformer.restage(Layout { rows: 16, cols: 24, steps: 3, ..first })?;
+            let (v8, a8) = (noise.draw(upsampled.len() / 2), noise.draw(audio.len() / 2));
+            let (v8, a8) = (renoised(&upsampled, &v8, STAGE2[0]), renoised(&audio, &a8, STAGE2[0]));
+            compare("stage 2's start, video", &v8, key("step.8.video".into())?);
+            compare("stage 2's start, audio", &a8, key("step.8.audio".into())?);
+            let (video, audio) = stage(&transformer, &STAGE2, v8, a8, &mut noise, &mut log)?;
+            dump("stage2_video", &video)?;
+            dump("stage2_audio", &audio)?;
+            compare("the video's latent", &video, key("step.10.video_x0".into())?);
+            compare("the audio's latent", &audio, key("step.10.audio_x0".into())?);
+            drop(transformer);
+            println!("sampled in {:.1} s, transformer load included", start.elapsed().as_secs_f64());
+            let (frames, took) = Decoder::load(&gpu, &files[2], VideoDecoder { frames: 7, rows: 16, cols: 24 })?.decode(&video)?;
+            dump("frames", &frames)?;
+            let want = bf16s(key("frames".into())?);
+            let ours: Vec<f32> = frames.iter().map(|v| *v as f32 / 255.0).collect();
+            let d = apart(&ours, &want).0;
+            println!("decoded in {:.0} ms: PSNR {:.1} dB against the reference's frames", took.as_secs_f64() * 1e3, 10.0 * (1.0 / (d * d)).log10());
+            let sound = SoundDecoder::load(&gpu, &files[3], diffuse_models::ltx_audio::AudioDecoder::new(audio_tokens), threads)?.decode(&audio)?;
+            let want: Vec<f32> = key("waveform".into())?.as_chunks::<4>().0.iter().map(|x| f32::from_le_bytes(*x)).collect();
+            let ours: Vec<f32> = sound.samples.concat();
+            dump("sound", &ours.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+            ensure!(ours.len() == want.len(), "{} samples, the reference {}", ours.len(), want.len());
+            let noise: f64 = ours.iter().zip(&want).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
+            let signal: f64 = want.iter().map(|b| (*b as f64).powi(2)).sum();
+            println!(
+                "the sound in {:.0} ms: SNR {:.1} dB against the reference's",
+                (sound.card + sound.cpu).as_secs_f64() * 1e3,
+                10.0 * (signal / noise).log10()
+            );
+            // The first and the middle frame, to look at.
+            let size = 512 * 768 * 3;
+            for frame in [0usize, 24] {
+                let mut ppm = b"P6\n768 512\n255\n".to_vec();
+                ppm.extend_from_slice(&frames[frame * size..(frame + 1) * size]);
+                std::fs::write(format!("ref/run_{frame}.ppm"), ppm)?;
+            }
+        }
+        "pass" => {
+            let (file, reference) = (WeightFile::open(&args[1])?, WeightFile::open(&args[2])?);
+            let step: usize = args[3].parse()?;
+            // `--group g`: a scale for each g numbers of a row (0: bf16).
+            let group: u32 =
+                args.iter().position(|a| a == "--group").and_then(|i| args.get(i + 1)).map(|v| v.parse()).transpose()?.unwrap_or(Layout::GROUP);
+            let (video, audio) = (reference.bytes(&format!("step.{step}.video"))?, reference.bytes(&format!("step.{step}.audio"))?);
+            let sigma = f32::from_le_bytes(reference.bytes(&format!("step.{step}.sigma"))?.try_into()?);
+            // The sizes of the reference's run (768 x 512, 49 frames): stage 1 at half.
+            let (rows, cols) = if video.len() / 256 == 7 * 8 * 12 { (8, 12) } else { (16, 24) };
+            // `--exact a,b`: products whose name holds one of these stay in bf16.
+            let exact: &'static [&'static str] = match args.iter().position(|a| a == "--exact") {
+                Some(i) => {
+                    Box::leak(args[i + 1].split(',').map(|e| &*Box::leak(e.to_string().into_boxed_str())).collect::<Vec<_>>().into_boxed_slice())
+                }
+                None => &[],
+            };
+            let model = Layout { frames: 7, rows, cols, audio: (audio.len() / 256) as u32, steps: 1, group, exact };
+            ensure!(model.video_tokens() as usize * 256 == video.len(), "the reference is not of the size this check knows");
+            let gpu = Gpu::open()?;
+            println!("{} (driver {}); {} video tokens, {} audio, sigma {sigma}", gpu.caps.name, gpu.caps.driver, model.video_tokens(), model.audio);
+            let context = Context { video: reference.bytes("context.video")?.to_vec(), audio: reference.bytes("context.audio")?.to_vec() };
+            let transformer = Transformer::load(&gpu, &file, model, &context, 24.0, threads)?;
+            println!(
+                "the transformer ready in {:.2} s (weights {:.2} s; {:.2} GB on the card)",
+                transformer.loading.ready.as_secs_f64(),
+                transformer.loading.weights.as_secs_f64(),
+                transformer.weights as f64 / 1e9
+            );
+            transformer.prepare(&[sigma])?;
+            // `--deep file block`: the inputs of that block's video layers (`LTX_DEEP` of `ltx_ref.py`), token by token.
+            if let Some(i) = args.iter().position(|a| a == "--deep") {
+                let deep = WeightFile::open(&args[i + 1])?;
+                let b: u32 = args[i + 2].parse()?;
+                let t = model.video_tokens() as usize;
+                let layers = [
+                    ("deep.attn1.in", "video: norm", "normed.video", 4096),
+                    ("deep.attn1.heads", "video: heads' gates", "attended.video", 4096),
+                    ("deep.attn2.in", "video: text, norm", "normed.video", 4096),
+                    ("deep.attn2.heads", "video: text, heads' gates", "qkv.video", 4096),
+                    ("deep.a2v.in", "video: audio to video, norm", "normed.video", 4096),
+                    ("deep.a2v.heads", "video: cross, heads' gates", "cross_out.video", 2048),
+                    ("deep.ff.in", "video: feed-forward, norm", "normed.video", 4096),
+                    ("deep.ff.hidden", "video: feed-forward", "hidden.video", 16384),
+                ];
+                // The step's modulation vectors, bit for bit.
+                for (stream, w) in [("video", 4096usize), ("audio", 2048)] {
+                    let ours =
+                        bf16s(&transformer.after(&format!("{stream}: the output's modulation"), &format!("modulation.{stream}"), video, audio)?);
+                    for (key, at, rows) in [("adaln", 0, 9), ("prompt", 9, 2), ("cross", 11, 4), ("gate", 15, 1), ("embedding", 16, 1)] {
+                        let Ok(want) = deep.bytes(&format!("mod.{stream}.{key}")) else { continue };
+                        let want = bf16s(want);
+                        let ours = &ours[at * w..][..rows * w];
+                        let same = ours.iter().zip(&want).filter(|(a, b)| a == b).count();
+                        let (d, worst) = apart(ours, &want);
+                        println!(
+                            "mod.{stream}.{key:9} {same} of {} the same; {:.5} of rms {:.3} (worst {worst:.4})",
+                            want.len(),
+                            d / rms(&want),
+                            rms(&want)
+                        );
+                    }
+                }
+                for (key, label, buffer, width) in layers {
+                    let want = bf16s(deep.bytes(key)?);
+                    let ours = bf16s(&transformer.after(&format!("{b} {label}"), buffer, video, audio)?);
+                    let ours = &ours[..t * width];
+                    let (d, worst) = apart(ours, &want);
+                    // The token furthest from the reference, relative to its own size.
+                    let (token, rel) = (0..t)
+                        .map(|k| {
+                            let (o, w) = (&ours[k * width..][..width], &want[k * width..][..width]);
+                            (k, apart(o, w).0 / rms(w).max(1e-6))
+                        })
+                        .fold((0, 0.0), |best, x| if x.1 > best.1 { x } else { best });
+                    let t538 = apart(&ours[538 * width..][..width], &want[538 * width..][..width]).0 / rms(&want[538 * width..][..width]);
+                    println!(
+                        "{key:18} {:.4} of rms {:.3} (worst {worst:.3}); token {token} the furthest at {rel:.4}; token 538 at {t538:.4}",
+                        d / rms(&want),
+                        rms(&want)
+                    );
+                }
+                return Ok(());
+            }
+            // `--alone file`: each block the file holds the one before of, run alone from the reference's streams.
+            if let Some(i) = args.iter().position(|a| a == "--alone") {
+                let blocks = WeightFile::open(&args[i + 1])?;
+                for b in 1..Layout::BLOCKS {
+                    let (Ok(in_v), Ok(want_v)) = (blocks.bytes(&format!("block.{}.video", b - 1)), blocks.bytes(&format!("block.{b}.video"))) else {
+                        continue;
+                    };
+                    let (in_a, want_a) = (blocks.bytes(&format!("block.{}.audio", b - 1))?, blocks.bytes(&format!("block.{b}.audio"))?);
+                    let (v, a) = transformer.block_alone(b, in_v, in_a)?;
+                    let (v, a, want_v, want_a, in_v) = (bf16s(&v), bf16s(&a), bf16s(want_v), bf16s(want_a), bf16s(in_v));
+                    // What the block adds, ours against the reference's.
+                    let added: Vec<f32> = v.iter().zip(&in_v).map(|(x, y)| x - y).collect();
+                    let want_added: Vec<f32> = want_v.iter().zip(&in_v).map(|(x, y)| x - y).collect();
+                    println!(
+                        "block {b:2} alone: video {:.4} of rms {:.3}, what it adds {:.4} of rms {:.3}; audio {:.4}",
+                        apart(&v, &want_v).0 / rms(&want_v),
+                        rms(&want_v),
+                        apart(&added, &want_added).0 / rms(&want_added),
+                        rms(&want_added),
+                        apart(&a, &want_a).0 / rms(&want_a)
+                    );
+                }
+                return Ok(());
+            }
+            // `--blocks file`: the streams after each block the file holds (`LTX_BLOCKS` of `ltx_ref.py`).
+            if let Some(i) = args.iter().position(|a| a == "--blocks") {
+                let blocks = WeightFile::open(&args[i + 1])?;
+                for b in 0..Layout::BLOCKS {
+                    let Ok(want_v) = blocks.bytes(&format!("block.{b}.video")) else { continue };
+                    let want_a = blocks.bytes(&format!("block.{b}.audio"))?;
+                    let (v, a) = transformer.streams_after(b, video, audio)?;
+                    let (v, a, want_v, want_a) = (bf16s(&v), bf16s(&a), bf16s(want_v), bf16s(want_a));
+                    let (dv, wv) = apart(&v, &want_v);
+                    let (da, wa) = apart(&a, &want_a);
+                    println!(
+                        "block {b:2}: video {:.4} of rms {:.3} (worst {wv:.3}), audio {:.4} of rms {:.3} (worst {wa:.3})",
+                        dv / rms(&want_v),
+                        rms(&want_v),
+                        da / rms(&want_a),
+                        rms(&want_a)
+                    );
+                    // Where the video is furthest, and the largest values there.
+                    let (at, _) = v
+                        .iter()
+                        .zip(&want_v)
+                        .enumerate()
+                        .fold((0, 0.0f32), |best, (i, (x, y))| if (x - y).abs() > best.1 { (i, (x - y).abs()) } else { best });
+                    let big = want_v.iter().filter(|x| x.abs() > 100.0).count();
+                    let token_rms = |x: &[f32], t: usize| rms(&x[t * 4096..][..4096]);
+                    let t = at / 4096;
+                    println!(
+                        "    furthest at token {t} channel {}: {} against {}; that token's rms {:.2} against {:.2}; {big} values over 100",
+                        at % 4096,
+                        v[at],
+                        want_v[at],
+                        token_rms(&v, t),
+                        token_rms(&want_v, t)
+                    );
+                }
+                return Ok(());
+            }
+            let (v, a, first) = transformer.pass(0, video, audio)?;
+            let took = (0..2).map(|_| transformer.pass(0, video, audio).map(|r| r.2)).collect::<Result<Vec<_>>>()?.into_iter().min().unwrap_or(first);
+            println!(
+                "a pass: {:.0} ms the first time, {:.0} ms after ({:.1} TFLOPS)",
+                first.as_secs_f64() * 1e3,
+                took.as_secs_f64() * 1e3,
+                model.flops() / took.as_secs_f64() / 1e12
+            );
+            for (label, latent, velocity, key) in [("video", video, &v, "video_x0"), ("audio", audio, &a, "audio_x0")] {
+                let ours = bf16s(&Layout::denoised(latent, velocity, sigma));
+                let want = bf16s(reference.bytes(&format!("step.{step}.{key}"))?);
+                let (d, worst) = apart(&ours, &want);
+                // The prediction's own size, and how far the latents it was given are from it (what a step moves).
+                let given = bf16s(latent);
+                println!(
+                    "{label} prediction (rms {:.4}): {d:.5} apart ({:.4} of rms, worst {worst:.3}); the input is {:.4} from it",
+                    rms(&want),
+                    d / rms(&want),
+                    apart(&given, &want).0
+                );
+                // The video frame by frame: a part of the model that differs on some frames shows here.
+                if label == "video" {
+                    let per = (model.rows * model.cols * 128) as usize;
+                    let frames: Vec<String> = (0..model.frames as usize)
+                        .map(|f| format!("{:.3}", apart(&ours[f * per..][..per], &want[f * per..][..per]).0 / rms(&want[f * per..][..per])))
+                        .collect();
+                    println!("    by frame: {}", frames.join(" "));
+                }
+            }
+        }
+        "upsample" | "decode" => {
+            // The reference's latents are channels first (`[128][frames][rows][cols]`); the plans take tokens.
+            let tokens = |bytes: &[u8], shape: &[u64]| -> Vec<u8> {
+                let (c, f, h, w) = (shape[0] as usize, shape[1] as usize, shape[2] as usize, shape[3] as usize);
+                let mut out = vec![0u8; bytes.len()];
+                for ch in 0..c {
+                    for p in 0..f * h * w {
+                        let (from, to) = (2 * (ch * f * h * w + p), 2 * (p * c + ch));
+                        out[to..to + 2].copy_from_slice(&bytes[from..from + 2]);
+                    }
+                }
+                out
+            };
+            let gpu = Gpu::open()?;
+            println!("{} (driver {})", gpu.caps.name, gpu.caps.driver);
+            if args[0] == "upsample" {
+                let (file, vae, reference) = (WeightFile::open(&args[1])?, WeightFile::open(&args[2])?, WeightFile::open(&args[3])?);
+                let shape = reference.get("upsampler.in").context("no upsampler.in")?.shape.clone();
+                let model = diffuse_models::ltx_video::Upsampler { frames: shape[1] as u32, rows: shape[2] as u32, cols: shape[3] as u32 };
+                let up = Upsampler::load(&gpu, &file, &vae, model)?;
+                println!("the upsampler ready in {:.2} s", up.loading.ready.as_secs_f64());
+                let input = tokens(reference.bytes("upsampler.in")?, &shape);
+                let (ours, first) = up.upsample(&input)?;
+                let (_, took) = up.upsample(&input)?;
+                let want = tokens(reference.bytes("upsampler.out")?, &reference.get("upsampler.out").context("no upsampler.out")?.shape);
+                let (ours, want) = (bf16s(&ours), bf16s(&want));
+                let (d, worst) = apart(&ours, &want);
+                println!(
+                    "upsampled in {:.1} ms ({:.1} the first time): {:.4} of rms {:.3} apart (worst {worst:.3})",
+                    took.as_secs_f64() * 1e3,
+                    first.as_secs_f64() * 1e3,
+                    d / rms(&want),
+                    rms(&want)
+                );
+                // Against the exact numbers (`ltx_ref.py exact`), if given: ours, and the reference's own bf16 runs.
+                if let Some(exact) = args.get(4) {
+                    let exact = WeightFile::open(exact)?;
+                    let shape = exact.get("upsampler.f32").context("no upsampler.f32")?.shape.clone();
+                    let floats = |name: &str| -> Result<Vec<f32>> {
+                        let b = exact.bytes(name)?;
+                        let all: Vec<f32> = b.as_chunks::<4>().0.iter().map(|x| f32::from_le_bytes(*x)).collect();
+                        // channels first to tokens
+                        let (c, n) = (shape[0] as usize, all.len() / shape[0] as usize);
+                        Ok((0..n * c).map(|i| all[(i % c) * n + i / c]).collect())
+                    };
+                    let truth = floats("upsampler.f32")?;
+                    let size = rms(&truth);
+                    println!(
+                        "  against f32: ours {:.4}, the reference's bf16 {:.4}, its saved run {:.4} (of rms)",
+                        apart(&ours, &truth).0 / size,
+                        apart(&floats("upsampler.bf16")?, &truth).0 / size,
+                        apart(&want, &truth).0 / size
+                    );
+                }
+            } else {
+                let (vae, reference) = (WeightFile::open(&args[1])?, WeightFile::open(&args[2])?);
+                let latent = reference.bytes("step.10.video_x0")?;
+                let model = VideoDecoder { frames: 7, rows: 16, cols: 24 };
+                ensure!(latent.len() == 7 * 16 * 24 * 256, "the reference's last latent is not 7 x 16 x 24");
+                let decoder = Decoder::load(&gpu, &vae, model)?;
+                println!(
+                    "the decoder ready in {:.2} s (weights {:.2} s)",
+                    decoder.loading.ready.as_secs_f64(),
+                    decoder.loading.weights.as_secs_f64()
+                );
+                let (frames, first) = decoder.decode(latent)?;
+                let (_, took) = decoder.decode(latent)?;
+                // The reference's frames, 0 to 1 in bf16, against ours as bytes over 255.
+                let want = bf16s(reference.bytes("frames")?);
+                let ours: Vec<f32> = frames.iter().map(|v| *v as f32 / 255.0).collect();
+                let (d, worst) = apart(&ours, &want);
+                let (f, h, w) = model.pixels();
+                let psnr = 10.0 * (1.0 / (d * d)).log10();
+                println!(
+                    "decoded {f} frames of {w} x {h} in {:.0} ms ({:.0} the first time): {d:.4} apart (worst {worst:.3}), PSNR {psnr:.1} dB",
+                    took.as_secs_f64() * 1e3,
+                    first.as_secs_f64() * 1e3
+                );
+                if let Some(exact) = args.get(3) {
+                    let exact = WeightFile::open(exact)?;
+                    let floats = |name: &str| -> Result<Vec<f32>> {
+                        Ok(exact.bytes(name)?.as_chunks::<4>().0.iter().map(|x| f32::from_le_bytes(*x)).collect())
+                    };
+                    let truth = floats("frames.f32")?;
+                    let psnr = |a: &[f32]| 10.0 * (1.0 / apart(a, &truth).0.powi(2)).log10();
+                    // (Ours are bytes: the truth's own truncation to bytes, for scale.)
+                    let truncated: Vec<f32> = truth.iter().map(|v| (v.clamp(0.0, 1.0) * 255.0).floor() / 255.0).collect();
+                    println!(
+                        "  PSNR against f32: ours {:.1} dB, the reference's bf16 {:.1}, its saved run {:.1}; f32 truncated to bytes {:.1}",
+                        psnr(&ours),
+                        psnr(&floats("frames.bf16")?),
+                        psnr(&want),
+                        psnr(&truncated)
+                    );
+                }
+                // The first and the middle frame as pictures, ours and the reference's, to look at.
+                for (label, data) in [("ours", frames.clone()), ("reference", want.iter().map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8).collect())] {
+                    for frame in [0usize, (f / 2) as usize] {
+                        let size = (h * w * 3) as usize;
+                        let path = format!("ref/fox_{label}_{frame}.ppm");
+                        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+                        ppm.extend_from_slice(&data[frame * size..(frame + 1) * size]);
+                        std::fs::write(&path, ppm)?;
+                    }
+                }
+            }
+        }
+        "sound" => {
+            // sound <audio vae> <video reference> [<audio reference>] [--snake-bf16] [--single]: the last audio latent decoded,
+            // against the reference's waveform; with the audio reference (`ltx_ref.py audio`), stage by stage.
+            let (file, reference) = (WeightFile::open(&args[1])?, WeightFile::open(&args[2])?);
+            let gpu = Gpu::open()?;
+            println!("{} (driver {})", gpu.caps.name, gpu.caps.driver);
+            let latent = reference.bytes("step.10.audio_x0")?;
+            let tokens = (latent.len() / 256) as u32;
+            let mut model = diffuse_models::ltx_audio::AudioDecoder::new(tokens);
+            model.snake_rounded = args.iter().any(|a| a == "--snake-bf16");
+            model.split = !args.iter().any(|a| a == "--single");
+            let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
+            let decoder = SoundDecoder::load(&gpu, &file, model, threads)?;
+            println!(
+                "the sound decoder ready in {:.2} s (weights {:.2} s)",
+                decoder.loading.ready.as_secs_f64(),
+                decoder.loading.weights.as_secs_f64()
+            );
+            let _ = decoder.decode(latent)?;
+            let sound = decoder.decode(latent)?;
+            let floats = |f: &WeightFile, name: &str| -> Result<Vec<f32>> {
+                Ok(f.bytes(name)?.as_chunks::<4>().0.iter().map(|x| f32::from_le_bytes(*x)).collect())
+            };
+            // Signal to noise, in dB: the reference's power over the difference's.
+            let snr = |ours: &[f32], want: &[f32]| {
+                let (signal, noise): (f64, f64) =
+                    ours.iter().zip(want).fold((0.0, 0.0), |(s, n), (a, b)| (s + (*b as f64).powi(2), n + ((a - b) as f64).powi(2)));
+                10.0 * (signal / noise.max(1e-30)).log10()
+            };
+            let both = |s: &[Vec<f32>; 2]| -> Vec<f32> { s.concat() };
+            let want = floats(&reference, "waveform")?;
+            let ours = both(&sound.samples);
+            let worst = ours.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            println!(
+                "{} tokens: {} samples at 48 kHz, card {:.1} ms, CPU {:.1} ms; against the reference: SNR {:.1} dB, worst {worst:.4}",
+                tokens,
+                sound.samples[0].len(),
+                sound.card.as_secs_f64() * 1e3,
+                sound.cpu.as_secs_f64() * 1e3,
+                snr(&ours, &want)
+            );
+            if let Some(stages) = args.get(3).filter(|a| !a.starts_with("--")) {
+                let stages = WeightFile::open(stages)?;
+                // The decoder's spectrogram: [side][row][bin] in the reference, rows of [left, right] ours.
+                let by_side =
+                    |rows: &[[Vec<f32>; 2]]| -> Vec<f32> { [0, 1].iter().flat_map(|&s| rows.iter().flat_map(move |r| r[s].clone())).collect() };
+                let t = tokens;
+                for (name, frames, bins, channels) in [
+                    ("conv_in", t, 16, 512),
+                    ("mid.block_1.conv2", t, 16, 512),
+                    ("mid.block_2.conv2", t, 16, 512),
+                    ("up.2.block.0.conv2", t, 16, 512),
+                    ("up.2.upsample.conv", 2 * t - 1, 32, 512),
+                    ("up.1.block.0.conv2", 2 * t - 1, 32, 256),
+                    ("up.1.upsample.conv", 4 * t - 3, 64, 256),
+                    ("up.0.block.2.conv2", 4 * t - 3, 64, 128),
+                    ("conv_out", 4 * t - 3, 64, 2),
+                ] {
+                    let key = format!("probe.audio_vae.decoder.{}", name.trim_end_matches(".conv2").trim_end_matches(".conv"));
+                    let want = floats(&stages, &key)?;
+                    // (conv_out's 16 channels on the card, the first two the file's.)
+                    let wide = if channels == 2 { 16 } else { channels };
+                    let ours = decoder.probe(latent, &format!("audio_vae.decoder.{name}"), frames, bins, wide)?;
+                    let ours = &ours[..want.len()];
+                    println!("  {name}: SNR {:.1} dB (rms {:.3})", snr(ours, &want), rms(&want));
+                }
+                println!("  spectrogram: SNR {:.1} dB", snr(&by_side(&decoder.spectrogram()?), &floats(&stages, "mel")?));
+                use diffuse_spirv::Elem::{F16, F32};
+                let r = 4 * tokens - 3;
+                let v = "vocoder.vocoder";
+                for (key, label, len, channels, elem, row) in [
+                    ("conv_pre", format!("{v}.conv_pre: convolution"), r, 1536, F32, 32),
+                    ("ups.0", format!("{v}.ups.0: transposed"), 5 * r, 768, F32, 32),
+                    ("resblocks.0.acts1.0", format!("{v}.resblocks.0.acts1.0: Snake"), 5 * r, 768, F16, 32),
+                    ("resblocks.0.convs1.0", format!("{v}.resblocks.0.convs1.0: convolution"), 5 * r, 768, F32, 32),
+                    ("resblocks.0", format!("{v}.resblocks.0.convs2.2: convolution"), 5 * r, 768, F32, 32),
+                    ("resblocks.1", format!("{v}.resblocks.1.convs2.2: convolution"), 5 * r, 768, F32, 32),
+                    ("ups.1", format!("{v}.ups.1: transposed"), 10 * r, 384, F32, 32),
+                    ("resblocks.17", format!("{v}.resblocks.17.convs2.2: convolution"), 160 * r, 32, F32, 32),
+                    ("act_post", format!("{v}.act_post: Snake"), 160 * r, 32, F16, 32),
+                    ("conv_post", format!("{v}.conv_post: convolution"), 160 * r, 16, F32, 0),
+                ] {
+                    let want = floats(&stages, &format!("probe.{v}.{key}"))?;
+                    let ours = decoder.probe_line(latent, None, &label, len, channels, elem, row)?;
+                    // (The card's channels past the file's are padding.)
+                    let ours = &ours[..want.len()];
+                    println!("  {key}: SNR {:.1} dB (rms {:.3}, ours {:.3})", snr(ours, &want), rms(&want), rms(ours));
+                }
+                println!("  16 kHz: SNR {:.1} dB", snr(&both(&sound.wave16), &floats(&stages, "wave16")?));
+                // The vocoders alone, from the reference's own spectrograms ([side][row][bin] there).
+                let rows_of = |flat: Vec<f32>, rows: usize| -> Vec<[Vec<f32>; 2]> {
+                    (0..rows).map(|r| [0, 1].map(|s| flat[(s * rows + r) * 64..(s * rows + r + 1) * 64].to_vec())).collect()
+                };
+                let r16 = (4 * tokens - 3) as usize;
+                let (wave16, residual) = decoder.vocode(&rows_of(floats(&stages, "mel")?, r16), &rows_of(floats(&stages, "bwe_mel")?, 2 * r16))?;
+                println!(
+                    "  from the reference's spectrograms: 16 kHz SNR {:.1} dB, residual SNR {:.1} dB",
+                    snr(&both(&wave16), &floats(&stages, "wave16")?),
+                    snr(&both(&residual), &floats(&stages, "residual")?)
+                );
+                let ref_mel = rows_of(floats(&stages, "mel")?, r16);
+                let v = "vocoder.vocoder";
+                let r = r16 as u32;
+                for (key, label, len, channels) in [
+                    ("ups.0", format!("{v}.ups.0: transposed"), 5 * r, 768),
+                    ("resblocks.0", format!("{v}.resblocks.0.convs2.2: convolution"), 5 * r, 768),
+                    ("resblocks.1", format!("{v}.resblocks.1.convs2.2: convolution"), 5 * r, 768),
+                    ("ups.1", format!("{v}.ups.1: transposed"), 10 * r, 384),
+                ] {
+                    let want = floats(&stages, &format!("probe.{v}.{key}"))?;
+                    let ours = decoder.probe_line(&[], Some(&ref_mel), &label, len, channels, F32, 32)?;
+                    println!("  vocoder from theirs, {key}: SNR {:.1} dB", snr(&ours[..want.len()], &want));
+                }
+                let bwe_mel = rows_of(floats(&stages, "bwe_mel")?, 2 * r16);
+                let e = "vocoder.bwe_generator";
+                let r = 2 * r16 as u32;
+                for (key, label, len, channels, elem, row) in [
+                    ("conv_pre", format!("{e}.conv_pre: convolution"), r, 512, F32, 32),
+                    ("ups.0", format!("{e}.ups.0: transposed"), 6 * r, 256, F32, 32),
+                    ("resblocks.0", format!("{e}.resblocks.0.convs2.2: convolution"), 6 * r, 256, F32, 32),
+                    ("resblocks.1", format!("{e}.resblocks.1.convs2.2: convolution"), 6 * r, 256, F32, 32),
+                    ("resblocks.2", format!("{e}.resblocks.2.convs2.2: convolution"), 6 * r, 256, F32, 32),
+                    ("ups.1", format!("{e}.ups.1: transposed"), 30 * r, 128, F32, 32),
+                    ("ups.4", format!("{e}.ups.4: transposed"), 240 * r, 16, F32, 32),
+                    ("conv_post", format!("{e}.conv_post: convolution"), 240 * r, 16, F32, 0),
+                ] {
+                    let want = floats(&stages, &format!("probe.{e}.{key}"))?;
+                    let ours = decoder.probe_line(latent, Some(&bwe_mel), &label, len, channels, elem, row)?;
+                    let ours = &ours[..want.len()];
+                    println!("  extension {key}: SNR {:.1} dB (rms {:.4}, ours {:.4})", snr(ours, &want), rms(&want), rms(ours));
+                    if key == "resblocks.1" {
+                        // Where the error is: by tenths of the line, and the worst channels.
+                        let (len, ch) = (len as usize, channels as usize);
+                        let tenths: Vec<String> = (0..10)
+                            .map(|t| {
+                                let (a, b) = (t * len / 10, (t + 1) * len / 10);
+                                let (o, w): (Vec<f32>, Vec<f32>) =
+                                    (0..ch.min(want.len() / len)).flat_map(|c| (a..b).map(move |r| c * len + r)).map(|i| (ours[i], want[i])).unzip();
+                                format!("{:.0}", snr(&o, &w))
+                            })
+                            .collect();
+                        let mut by_channel: Vec<(f64, usize)> =
+                            (0..ch).map(|c| (snr(&ours[c * len..(c + 1) * len], &want[c * len..(c + 1) * len]), c)).collect();
+                        by_channel.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+                        println!("    by tenths: {} dB; worst channels {:?}", tenths.join(" "), &by_channel[..6]);
+                    }
+                }
+                println!("  extension's spectrogram: SNR {:.1} dB", snr(&by_side(&sound.mel), &floats(&stages, "bwe_mel")?));
+                println!("  residual: SNR {:.1} dB", snr(&both(&sound.residual), &floats(&stages, "residual")?));
+                println!(
+                    "  48 kHz against the float vocoder: SNR {:.1} dB (the reference's own: {:.1} dB)",
+                    snr(&ours, &floats(&stages, "waveform.float")?),
+                    snr(&want, &floats(&stages, "waveform.float")?)
+                );
+                // Against their run with a float32 decoder: bf16's noise, ours and theirs.
+                let exact = floats(&stages, "waveform.decoder_f32")?;
+                println!("  against their float32 decoder: ours SNR {:.1} dB, their bf16 one {:.1} dB", snr(&ours, &exact), snr(&want, &exact));
+                // What one hears: log-mel spectrograms of the 48 kHz sounds (the extension's filters), compared.
+                let halves = |v: &[f32]| -> [Vec<f32>; 2] { [v[..v.len() / 2].to_vec(), v[v.len() / 2..].to_vec()] };
+                let basis = WeightFile::open(&args[1])?;
+                let get = |n: &str| -> Result<Vec<f32>> { Ok(bf16s(basis.bytes(n)?)) };
+                let (b, f) = (get("vocoder.mel_stft.stft_fn.forward_basis")?, get("vocoder.mel_stft.mel_basis")?);
+                let mels = |v: &[f32]| -> Vec<f32> { by_side(&diffuse_models::ltx_audio::spectrogram(&halves(v), &b, &f, threads)) };
+                let (theirs_mel, exact_mel) = (mels(&want), mels(&exact));
+                println!(
+                    "  log-mel of the 48 kHz sound: ours against theirs SNR {:.1} dB; against their float32 decoder: ours {:.1} dB, theirs {:.1} dB",
+                    snr(&mels(&ours), &theirs_mel),
+                    snr(&mels(&ours), &exact_mel),
+                    snr(&theirs_mel, &exact_mel)
+                );
+            }
+            // The sound, to listen to: 16-bit stereo WAV.
+            let mut wav = Vec::new();
+            let n = sound.samples[0].len() as u32;
+            for (tag, v) in [(b"RIFF", 36 + 4 * n), (b"WAVE", 0), (b"fmt ", 16)] {
+                wav.extend_from_slice(tag);
+                if tag != b"WAVE" {
+                    wav.extend(v.to_le_bytes());
+                }
+            }
+            wav.extend(1u16.to_le_bytes());
+            wav.extend(2u16.to_le_bytes());
+            wav.extend(48000u32.to_le_bytes());
+            wav.extend((48000u32 * 4).to_le_bytes());
+            wav.extend(4u16.to_le_bytes());
+            wav.extend(16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend((4 * n).to_le_bytes());
+            for i in 0..n as usize {
+                for s in &sound.samples {
+                    wav.extend(((s[i].clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+                }
+            }
+            std::fs::write("ref/fox_ours.wav", wav)?;
+        }
+        other => bail!("{other}: states, prompt, pass, upsample, decode or sound"),
+    }
+    Ok(())
+}

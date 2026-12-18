@@ -1,6 +1,25 @@
+diffuse-rs is under the Apache License 2.0 (LICENSE). Its kernels, models and command are its own code, written
+from each model's published description and reference implementation; what it carries from others is listed here.
+
+The Qwen3 tokenizer's files in assets/tokenizers/qwen3 (vocab.json, merges.txt, tokenizer_config.json) are byte
+for byte as the Qwen team publishes them with Qwen3-4B, under the Apache License 2.0.
+
 diffuse-rs ships no model weights: each model is read from its makers' published files, which the user downloads
 under the model's own licence. A distribution that carries a model's files with the engine carries that model's
 notices too. They are below, by model.
+
+FLUX.2 Klein 4B (Black Forest Labs), which `diffuse image` runs, base and distilled: its weights and its reference code
+(github.com/black-forest-labs/flux2) are under the Apache License 2.0.
+
+FLUX 3 Image Klein (Black Forest Labs), whose transformer and sampling the engine runs (the examples; the command does
+not yet): its weights are under the FLUX Kommunity licence, which binds whoever runs them (free under US$5M of yearly
+revenue). A distribution that carries its files carries that licence.
+
+Z-Image (Tongyi-MAI), which `diffuse image --model z-image` runs: its weights and code are under the Apache License
+2.0. It reads FLUX.1's autoencoder as Z-Image's folder publishes it.
+
+Kandinsky ImageSR 2.0 (kandinskylab), which `diffuse upscale` runs: its weights and code are under the MIT License.
+The timesteps it samples at are read from its weight file.
 
 ACE Music V1 Flash ("ACE Music", https://acemusic.ai), which `diffuse music` runs:
 

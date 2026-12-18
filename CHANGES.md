@@ -3,6 +3,11 @@
 ## Unreleased
 
 ### Features
+- Licence: diffuse-rs is under the Apache License 2.0 (`LICENSE`); `NOTICE` names every model's licence and what
+  the repository carries from others (the Qwen3 tokenizer's files).
+- README: one table of every model's speed beside what it was measured against, with the cards' caveats; ComfyUI
+  is not measured yet, so nothing is claimed against it.
+
 - Command: `diffuse edit <picture> "<instruction>" -o <edited.png> [--model 2511|2509]` edits a picture with
   Qwen-Image-Edit 2511 or 2509 (Apache-2.0), as `QwenImageEditPlusPipeline` does: the picture encoded by the Wan
   autoencoder, the prompt read with it by Qwen2.5-VL-7B and its vision tower (the picture's places on three axes, as

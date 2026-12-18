@@ -5,7 +5,7 @@ members = ["crates/diffuse-cli", "crates/diffuse-models", "crates/diffuse-spirv"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "LicenseRef-Proprietary"
+license = "Apache-2.0"
 publish = false
 repository = "https://github.com/GearProductions/diffuse-rs"
 rust-version = "1.99"

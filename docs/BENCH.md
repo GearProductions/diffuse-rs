@@ -10,6 +10,33 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 18 December 2026, evening (convolutions as one rolled walk: FLUX's decoders 1.7 times faster, the upscale 11.1 s)
+
+The same card and driver. A 3 x 3 convolution walked its sum nine times, once a pixel of the window, each walk
+channels / 64 blocks long (2 at 128 channels, 8 at 512). As one walk of 9 x channels / 64 blocks, the window's
+pixel worked out from the count, rolled (`ksr_tile --parts`, each run alone, the least of three):
+
+| Convolution (`ksr_tile --parts`) | Nine walks | One walk, unrolled | One walk, rolled |
+|---|---:|---:|---:|
+| 128 to 128 channels, 1024 x 1024 (decoder, 7 runs) | 109 ms (20 TFLOPS) | 107 ms (21) | 30 ms (74) |
+| 256 to 256, 512 x 512 (decoder, 7 runs) | 88 ms (25) | 78 ms (29) | 29 ms (78) |
+| 512 to 512, 256 x 256 (decoder, 7 runs) | 46 ms (47) | 29 ms (74) | 27 ms (80) |
+| 512 to 512, 128 x 128 (decoder, 10 runs) | 17 ms (45) | 12 ms (66) | 10 ms (74) |
+| 256 to 128, 1024 x 1024 (decoder, 1 run) | 33 ms (37) | 53 ms (23) | 15 ms (81) |
+
+The results are the same to the last digit (`ksr_tile`'s errors against f32 unchanged). Taken where the device's
+measurement keeps uneven walks rolled (`Gpu::rolled_walks`, this card); a card that unrolls them keeps the nine
+walks, not measured again here.
+
+| | Before | After |
+|---|---:|---:|
+| FLUX.2's decoder, 1024 x 1024 (the series' `decode 1024`; error 0.00153 both) | 462 ms | 269 ms |
+| FLUX.2's decoder, 960 x 960 | 398 ms | 232 ms |
+| FLUX.1's encoder, a 1024 x 1024 tile (`ksr_tile`) | 267 ms | 165 ms |
+| FLUX.1's decoder, a 1024 x 1024 tile | 462 ms | 271 ms |
+| Kandinsky ImageSR, a tile through all three | 1496 ms | 1225 ms |
+| `diffuse upscale` 512 x 512 to 2048 x 2048 (5.19 levels rms from f32 both) | 13.8 s | 11.1 s (15.0 s from the command) |
+
 ## 18 December 2026, later (Kandinsky ImageSR 2.0 in 13.8 s: the softmax shifted, results read through cached memory)
 
 The same card, files and picture as the section below. Two changes:

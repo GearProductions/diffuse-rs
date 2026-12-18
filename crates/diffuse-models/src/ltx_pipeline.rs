@@ -79,6 +79,34 @@ pub struct Context {
     pub audio: Vec<u8>,
 }
 
+impl Context {
+    /// A context made once and kept in a file, as an IC-LoRA trained on one caption ships it (the makers'
+    /// `--text-embeddings`, read by `hdr_ic_lora._load_video_context`): `video_context` (or `video_prompt_embeds`),
+    /// 1024 x 4096 bf16, and `audio_context` (or `audio_prompt_embeds`) if there is one.
+    pub fn open(path: &std::path::Path) -> Result<Context> {
+        let file = WeightFile::open(path)?;
+        let read = |names: [&str; 2], width: usize| -> Result<Option<Vec<u8>>> {
+            let Some(name) = names.into_iter().find(|n| file.get(n).is_some()) else {
+                return Ok(None);
+            };
+            let t = file.get(name).expect("found");
+            ensure!(t.dtype == diffuse_weights::Dtype::BF16, "{}: {name} is {}, bf16 is expected", path.display(), t.dtype.name());
+            let rows = t.shape.iter().product::<u64>() as usize / width;
+            ensure!(
+                t.shape.last() == Some(&(width as u64)) && rows == 1024,
+                "{}: {name} is {:?}, 1024 rows of {width} are expected",
+                path.display(),
+                t.shape
+            );
+            Ok(Some(file.bytes(name)?.to_vec()))
+        };
+        let video = read(["video_context", "video_prompt_embeds"], 4096)?
+            .with_context(|| format!("{} holds no video_context (or video_prompt_embeds)", path.display()))?;
+        let audio = read(["audio_context", "audio_prompt_embeds"], 2048)?.unwrap_or_default();
+        Ok(Context { video, audio })
+    }
+}
+
 impl<'a> Prompt<'a> {
     /// `files` are the text encoder's file and the transformer's, in that order.
     pub fn load(gpu: &'a Gpu, files: &[WeightFile], tokens: u32, threads: usize) -> Result<Self> {
@@ -260,12 +288,15 @@ impl<'a> Transformer<'a> {
         let [video, cross, audio] = model.turns(fps);
         gpu.fill(&held, "turns.video", &to_bytes(&video))?;
         gpu.fill(&held, "turns.video_cross", &to_bytes(&cross))?;
-        gpu.fill(&held, "turns.audio", &to_bytes(&audio))?;
         let keyframe = file.bytes("model.diffusion_model.keyframes_abs_pos_embedding")?.to_vec();
         gpu.fill(&held, "start.video", &model.video_start(&keyframe))?;
         gpu.fill(&held, "counts", &model.counts())?;
         gpu.fill(&held, "context.video", &context.video)?;
-        gpu.fill(&held, "context.audio", &context.audio)?;
+        // (Without audio its buffers are read by no call.)
+        if model.audio != 0 {
+            gpu.fill(&held, "turns.audio", &to_bytes(&audio))?;
+            gpu.fill(&held, "context.audio", &context.audio)?;
+        }
         let loading = Loading { ready: start.elapsed(), compiling: held.compiling, weights: filled.took };
         Ok(Transformer { held, model, loading, weights, keyframe, fps, packed, first: std::cell::Cell::new(0), guide_strength: 1.0 })
     }
@@ -314,7 +345,9 @@ impl<'a> Transformer<'a> {
         let [video, cross, audio] = model.turns(self.fps);
         gpu.fill(held, "turns.video", &to_bytes(&video))?;
         gpu.fill(held, "turns.video_cross", &to_bytes(&cross))?;
-        gpu.fill(held, "turns.audio", &to_bytes(&audio))?;
+        if model.audio != 0 {
+            gpu.fill(held, "turns.audio", &to_bytes(&audio))?;
+        }
         gpu.fill(held, "start.video", &model.video_start(&self.keyframe))?;
         gpu.fill(held, "counts", &model.counts())?;
         self.model = model;
@@ -540,14 +573,21 @@ impl<'a> Transformer<'a> {
             v
         };
         gpu.fill(loaded, "latent.video", &pad(video, m.video_rows()))?;
-        gpu.fill(loaded, "latent.audio", &pad(audio, m.audio_rows()))?;
+        if m.audio != 0 {
+            gpu.fill(loaded, "latent.audio", &pad(audio, m.audio_rows()))?;
+        }
         let shifts = m.shifts();
         let by: Vec<(&str, u64)> = shifts.names.iter().zip(shifts.bytes).map(|(n, b)| (*n, b * step as u64)).collect();
         let took = gpu.run_plan_shifted(loaded, m.preparing()..loaded.plan.calls.len(), 1, &by)?;
         let mut v = gpu.read(loaded, "velocity.video")?;
         v.truncate(m.video_tokens() as usize * row);
-        let mut a = gpu.read(loaded, "velocity.audio")?;
-        a.truncate(audio.len());
+        let a = if m.audio == 0 {
+            Vec::new()
+        } else {
+            let mut a = gpu.read(loaded, "velocity.audio")?;
+            a.truncate(audio.len());
+            a
+        };
         Ok((v, a, took))
     }
 }
@@ -572,8 +612,20 @@ impl<'a> Encoder<'a> {
     /// The latent of frames (`VideoEncoder::pixels` of them, red, green and blue bytes): `frames x rows x cols`
     /// tokens of 128 bf16, normalised, and the time on the card.
     pub fn encode(&self, rgb: &[u8]) -> Result<(Vec<u8>, std::time::Duration)> {
+        self.encode_pixels(&self.model.pixels_of(rgb)?)
+    }
+
+    /// `encode` of frames read as `source` says: bytes as they are, or bytes in an HDR working space.
+    fn encode_as(&self, rgb: &[u8], source: Option<crate::hdr::Source>) -> Result<(Vec<u8>, std::time::Duration)> {
+        match source {
+            None => self.encode(rgb),
+            Some(source) => self.encode_pixels(&self.model.pixels_of_values(&crate::hdr::working_frames(source, rgb))?),
+        }
+    }
+
+    fn encode_pixels(&self, pixels: &[u8]) -> Result<(Vec<u8>, std::time::Duration)> {
         let (gpu, loaded) = (self.held.gpu, &*self.held);
-        gpu.fill(loaded, "pixels", &self.model.pixels_of(rgb)?)?;
+        gpu.fill(loaded, "pixels", pixels)?;
         let took = gpu.run_plan(loaded, 0..loaded.plan.calls.len(), 1)?;
         Ok((gpu.read(loaded, "latent")?, took))
     }
@@ -584,10 +636,20 @@ impl<'a> Encoder<'a> {
     /// (in time fading in from 0, `compute_trapezoidal_mask_1d(..., True)`; in space not), added up in floats and
     /// divided by the weights' sum. With one tile, `encode`'s latent.
     pub fn encode_tiled(&self, rgb: &[u8], tiles: &Grid) -> Result<(Vec<u8>, std::time::Duration)> {
+        self.encode_tiled_as(rgb, tiles, None)
+    }
+
+    /// `encode_tiled` of SDR frames in an HDR working space (ACEScct, as the makers' HDR pipeline encodes its
+    /// reference), each tile's pixels made from its bytes as it is encoded, so the frames are never all floats.
+    pub fn encode_tiled_working(&self, rgb: &[u8], tiles: &Grid, source: crate::hdr::Source) -> Result<(Vec<u8>, std::time::Duration)> {
+        self.encode_tiled_as(rgb, tiles, Some(source))
+    }
+
+    fn encode_tiled_as(&self, rgb: &[u8], tiles: &Grid, source: Option<crate::hdr::Source>) -> Result<(Vec<u8>, std::time::Duration)> {
         let m = self.model;
         ensure!(tiles.tile() == [m.frames, m.rows, m.cols], "the encoder is laid out for the tiles");
         if tiles.tiles().len() == 1 {
-            return self.encode(rgb);
+            return self.encode_as(rgb, source);
         }
         let [f, r, c] = tiles.shape.map(|v| v as usize);
         let (height, width) = (32 * r, 32 * c);
@@ -620,7 +682,7 @@ impl<'a> Encoder<'a> {
                     crop[to..to + pw * 3].copy_from_slice(&rgb[from..from + pw * 3]);
                 }
             }
-            let (latent, t) = self.encode(&crop)?;
+            let (latent, t) = self.encode_as(&crop, source)?;
             took += t;
             let [wf, wr, wc] = [0, 1, 2].map(|a| &masks[a][tile[a]]);
             let (tr, tc) = (m.rows as usize, m.cols as usize);
@@ -684,6 +746,28 @@ impl<'a> Decoder<'a> {
     /// is not 1 where frames are shared. Frames are made into bytes as soon as no later tile reaches them. With one
     /// tile, `decode`'s frames.
     pub fn decode_tiled(&self, latent: &[u8], tiles: &Grid) -> Result<(Vec<u8>, std::time::Duration)> {
+        let [f, r, c] = tiles.shape.map(|v| v as usize);
+        let frame = 32 * r * 32 * c * 3;
+        let mut out = vec![0u8; (8 * (f - 1) + 1) * frame];
+        let took = self.decode_tiled_with(latent, tiles, false, &mut |t, values| {
+            for (o, v) in out[t * frame..(t + 1) * frame].iter_mut().zip(values) {
+                *o = crate::ltx_video::byte(*v);
+            }
+            Ok(())
+        })?;
+        Ok((out, took))
+    }
+
+    /// `decode_tiled`, each frame handed to `emit` (its index, then `height x width x 3` values, -1 to 1) as soon as
+    /// no later tile reaches it, so that a long video's frames are never all held. With `float`, the decoder's last
+    /// numbers as floats; else rounded to bf16 as the makers' bf16 decoder makes them.
+    pub fn decode_tiled_with(
+        &self,
+        latent: &[u8],
+        tiles: &Grid,
+        float: bool,
+        emit: &mut dyn FnMut(usize, &[f32]) -> Result<()>,
+    ) -> Result<std::time::Duration> {
         let m = self.model;
         ensure!(tiles.tile() == [m.frames, m.rows, m.cols], "the decoder is laid out for the tiles");
         let (gpu, loaded) = (self.held.gpu, &*self.held);
@@ -709,7 +793,6 @@ impl<'a> Decoder<'a> {
             sum
         });
         let frame = height * width * 3;
-        let mut out = vec![0u8; count * frame];
         let mut open: std::collections::BTreeMap<usize, Vec<f32>> = std::collections::BTreeMap::new();
         let mut took = std::time::Duration::ZERO;
         for (ti, (t0, wt)) in masks[0].iter().enumerate() {
@@ -717,7 +800,10 @@ impl<'a> Decoder<'a> {
                 for (ci, (x0, wx)) in masks[2].iter().enumerate() {
                     gpu.fill(loaded, "latent", &tiles.gather(latent, 128 * 2, [ti, ri, ci]))?;
                     took += gpu.run_plan(loaded, 0..loaded.plan.calls.len(), 1)?;
-                    let values = m.values(&gpu.read(loaded, "patches")?);
+                    let mut values = m.values(&gpu.read(loaded, "patches")?);
+                    if !float {
+                        values.iter_mut().for_each(|v| *v = crate::ltx_video::bf16(*v));
+                    }
                     let (th, tw) = (wy.len(), wx.len());
                     for (k, &a) in wt.iter().enumerate() {
                         if a == 0.0 {
@@ -740,20 +826,20 @@ impl<'a> Decoder<'a> {
             let done = masks[0].get(ti + 1).map_or(count, |next| next.0);
             let whole: Vec<usize> = open.range(..done).map(|(t, _)| *t).collect();
             for t in whole {
-                let sum = open.remove(&t).expect("an open frame");
+                let mut sum = open.remove(&t).expect("an open frame");
                 for y in 0..height {
                     for x in 0..width {
                         let weight = sums[0][t] * sums[1][y] * sums[2][x];
                         for ch in 0..3 {
-                            let at = (y * width + x) * 3 + ch;
-                            out[t * frame + at] = crate::ltx_video::byte(sum[at] / weight);
+                            sum[(y * width + x) * 3 + ch] /= weight;
                         }
                     }
                 }
+                emit(t, &sum)?;
             }
         }
         ensure!(open.is_empty(), "every frame made");
-        Ok((out, took))
+        Ok(took)
     }
 }
 
@@ -1412,6 +1498,104 @@ pub fn make(gpu: &Gpu, files: &[WeightFile; 5], request: &Request, threads: usiz
     log(format!("decoded in {:.1} s{}", start.elapsed().as_secs_f64(), if n > 1 { format!(" ({n} tiles)") } else { String::new() }));
     let (count, height, width) = VideoDecoder { frames: shape[0], rows: shape[1], cols: shape[2] }.pixels();
     Ok(Clip { frames, width, height, count, fps: request.fps, sound: sound.samples })
+}
+
+/// What the makers' HDR IC-LoRA pipeline makes (`HDRICLoraPipeline`): an SDR video's HDR in ACEScct. The source's
+/// frames are RGB bytes at the size it is made at (sides multiples of 32, frames one more than a multiple of 8:
+/// padded by the caller as the makers pad, by reflection and by the last frame again).
+pub struct HdrRequest {
+    pub source: Vec<u8>,
+    /// What the source's values are (`--input-colorspace`).
+    pub space: crate::hdr::Source,
+    pub width: u32,
+    pub height: u32,
+    pub frames: u32,
+    /// Frames a second it plays at (the transformer's clock is held to 30 above that, as the makers hold it).
+    pub fps: f32,
+    pub seed: u64,
+    pub group: u32,
+    pub tiling: Tiling,
+    /// The IC-LoRA (at 1, as the makers fix it) and the context it was trained on (`--text-embeddings`).
+    pub lora: std::path::PathBuf,
+    pub embedding: std::path::PathBuf,
+}
+
+impl HdrRequest {
+    fn check(&self) -> Result<()> {
+        ensure!(
+            self.width.is_multiple_of(32) && self.height.is_multiple_of(32) && self.width >= 64 && self.height >= 64,
+            "the sides are multiples of 32, 64 or more: {}x{} is not",
+            self.width,
+            self.height
+        );
+        ensure!(self.frames % 8 == 1, "the frames are one more than a multiple of 8: {} is not", self.frames);
+        ensure!(self.source.len() == (self.width * self.height * 3) as usize * self.frames as usize, "the source's frames are the video's size");
+        self.tiling.check()
+    }
+}
+
+/// The makers' HDR IC-LoRA pipeline without its seam keyframes (`HDRICLoraPipeline` with `keyframe_strength=None`,
+/// their `--no-keyframes`): the source in ACEScct encoded as the IC-LoRA's reference; one stage of the distilled
+/// levels from noise at the size, video alone (no audio modality), the context read from the LoRA's file of it, the
+/// LoRA at 1; the latent decoded by the convolutional decoder with its last numbers in floats. Each frame goes to
+/// `emit` as soon as it is decoded: its index and `height x width x 3` ACEScct codes (`[0, 1]`). `files` are the
+/// transformer's and the video autoencoder's. Tiled as `request.tiling` says, the windows fused at every step.
+pub fn make_hdr(
+    gpu: &Gpu,
+    files: &[WeightFile; 2],
+    request: &HdrRequest,
+    threads: usize,
+    log: &mut dyn FnMut(String),
+    emit: &mut dyn FnMut(usize, &[f32]) -> Result<()>,
+) -> Result<()> {
+    request.check()?;
+    let context = Context::open(&request.embedding)?;
+    let shape = [(request.frames - 1) / 8 + 1, request.height / 32, request.width / 32];
+
+    let start = Instant::now();
+    let guide = {
+        // (Whole where it fits the decoder's tiles, else in them.)
+        let tiles = Grid::new(shape, DECODE_TILE, DECODE_OVERLAP)?;
+        let [f, r, c] = tiles.tile();
+        let encoder = Encoder::load(gpu, &files[1], VideoEncoder { frames: f, rows: r, cols: c })?;
+        encoder.encode_tiled_working(&request.source, &tiles, request.space)?.0
+    };
+    log(format!("the source in ACEScct, encoded in {:.1} s", start.elapsed().as_secs_f64()));
+
+    let start = Instant::now();
+    let lora = LoraWeights::open(&request.lora, 1.0)?;
+    let tiles = request.tiling.second(shape)?;
+    let [frames, rows, cols] = tiles.tile();
+    let layout =
+        Layout { frames, rows, cols, audio: 0, steps: STAGE1.len() as u32 - 1, group: request.group, exact: &[], reference: true, lora: lora.lora };
+    let n = tiles.tiles().len();
+    if n > 1 {
+        log(format!("{n} tiles of {} frames, {} x {} pixels", 8 * (frames - 1) + 1, 32 * cols, 32 * rows));
+    }
+    // (`_conditioning_fps`: the transformer's clock at most 30 a second.)
+    let clock = if request.fps > 30.0 { 30.0 } else { request.fps };
+    let transformer = Transformer::load(gpu, &files[0], layout, &context, clock, threads)?;
+    transformer.lora(&lora)?;
+    log(format!("the transformer ready in {:.1} s ({:.1} GB on the card)", start.elapsed().as_secs_f64(), transformer.weights as f64 / 1e9));
+
+    let start = Instant::now();
+    let mut noise = Gaussian::new(request.seed.wrapping_add(10_000));
+    let video = noise.draw(shape.iter().product::<u32>() as usize * 128);
+    let (video, _) = stage(&transformer, &tiles, &STAGE1, video, Vec::new(), Some(&guide), &mut noise, log)?;
+    drop(transformer);
+    log(format!("sampled in {:.1} s", start.elapsed().as_secs_f64()));
+
+    let start = Instant::now();
+    let tiles = Grid::new(shape, DECODE_TILE, DECODE_OVERLAP)?;
+    let [f, r, c] = tiles.tile();
+    let decoder = Decoder::load(gpu, &files[1], VideoDecoder { frames: f, rows: r, cols: c })?;
+    decoder.decode_tiled_with(&video, &tiles, true, &mut |t, values| {
+        // (`from_vae_range`: the codes are the decoded values to [0, 1].)
+        let codes: Vec<f32> = values.iter().map(|v| ((v + 1.0) / 2.0).clamp(0.0, 1.0)).collect();
+        emit(t, &codes)
+    })?;
+    log(format!("decoded in {:.1} s", start.elapsed().as_secs_f64()));
+    Ok(())
 }
 
 #[cfg(test)]

@@ -65,19 +65,27 @@ impl Build {
     /// one) into `to`'s frames, with its bias, added to `start`'s frames if there is one.
     #[allow(clippy::too_many_arguments)]
     fn conv(&mut self, name: &str, video: Video, depth: u32, ins: u32, outs: u32, from: usize, to: usize, start: Option<usize>) {
-        self.grow(to, video.bytes(outs, BF));
+        self.conv_to(name, video, depth, ins, outs, from, to, start, BF);
+    }
+
+    /// `conv` with its results (and its bias, and `start`) in `out`'s numbers.
+    #[allow(clippy::too_many_arguments)]
+    fn conv_to(&mut self, name: &str, video: Video, depth: u32, ins: u32, outs: u32, from: usize, to: usize, start: Option<usize>, out: Elem) {
+        self.grow(to, video.bytes(outs, out));
         let g = Gemm {
             conv: Some(Conv::video(video.image, Window::ALL, video.frames, depth)),
             bias: true,
             plus: start.map(|_| Plus::Start),
             panel: 0,
+            out,
             ..Gemm::new(video.image.pixels() * video.frames, outs, ins, BF, tiling(outs, ins))
         };
         let weights = self.p.buffer(&format!("{name}.weight"), (depth * 9 * outs * ins) as u64 * 2, Kind::Weight);
-        let bias = self.p.buffer(&format!("{name}.bias"), outs as u64 * 2, Kind::Weight);
+        // (A bias of floats is made floats as it loads: `weights`.)
+        let bias = self.p.buffer(&format!("{name}.bias"), outs as u64 * out.bytes() as u64, Kind::Weight);
         let a_at = if depth == 3 { 0 } else { video.slot_bytes(1, ins, BF) };
-        let mut binds = vec![(from, a_at), (weights, 0), (to, video.slot_bytes(1, outs, BF))];
-        binds.extend(start.map(|s| (s, video.slot_bytes(1, outs, BF))));
+        let mut binds = vec![(from, a_at), (weights, 0), (to, video.slot_bytes(1, outs, out))];
+        binds.extend(start.map(|s| (s, video.slot_bytes(1, outs, out))));
         binds.push((bias, 0));
         let flops = 2.0 * (video.frames * video.image.height * video.image.width) as f64 * (depth * 9 * outs) as f64 * ins as f64;
         self.p.call(format!("{name}: convolution"), g.kernel(), g.groups(), &binds, flops);
@@ -187,27 +195,31 @@ impl VideoDecoder {
             }
         }
         b.pixel_norm("decoder.conv_norm_out", video, 128, x, normed);
-        b.conv("decoder.conv_out.conv", video, 3, 128, 48, normed, wide, None);
-        let out = VideoOut { video, channels: 48, normalize: false, elem: BF };
+        // The last convolution's sums kept in floats, not rounded to bf16: what an HDR video's log codes need (a
+        // bf16 step at the top of ACEScct is ten units of linear light).
+        let float = b.p.buffer("float", 0, Kind::Scratch);
+        b.conv_to("decoder.conv_out.conv", video, 3, 128, 48, normed, float, None, Elem::F32);
+        let out = VideoOut { video, channels: 48, normalize: false, elem: Elem::F32 };
         let pixels = (video.frames * video.image.height * video.image.width) as u64;
-        let patches = b.p.buffer("patches", pixels * 48 * 2, Kind::Output);
-        b.p.call("the frames", out.kernel(), out.groups(), &[(wide, 0), (stats, 0), (patches, 0)], 0.0);
+        let patches = b.p.buffer("patches", pixels * 48 * 4, Kind::Output);
+        b.p.call("the frames", out.kernel(), out.groups(), &[(float, 0), (stats, 0), (patches, 0)], 0.0);
         b.p
     }
 
     /// The frames from the plan's `patches`: `frames x height x width x 3` bytes, red, green, blue, as the
-    /// reference makes them (`(x + 1) / 2` in bf16, held to 0..1, times 255 truncated).
+    /// reference makes them (its last convolution's results in bf16, `(x + 1) / 2` in bf16, held to 0..1, times 255
+    /// truncated).
     pub fn frames(&self, patches: &[u8]) -> Vec<u8> {
-        self.values(patches).into_iter().map(byte).collect()
+        self.values(patches).into_iter().map(|v| byte(bf16(v))).collect()
     }
 
-    /// The decoded values (-1 to 1) of `patches`, as frames of pixels of three colours.
+    /// The decoded values (-1 to 1) of `patches` (floats), as frames of pixels of three colours.
     pub fn values(&self, patches: &[u8]) -> Vec<f32> {
         let r = self.result();
         let (f, h, w) = (r.frames as usize, r.image.height as usize, r.image.width as usize);
         let (height, width) = (4 * h, 4 * w);
         let mut out = vec![0f32; f * height * width * 3];
-        let value = |at: usize| crate::flux2::from_bf16(u16::from_le_bytes([patches[2 * at], patches[2 * at + 1]]));
+        let value = |at: usize| f32::from_le_bytes([patches[4 * at], patches[4 * at + 1], patches[4 * at + 2], patches[4 * at + 3]]);
         for t in 0..f {
             for y in 0..h {
                 for x in 0..w {
@@ -225,6 +237,11 @@ impl VideoDecoder {
         }
         out
     }
+}
+
+/// A float rounded to bf16, as the makers' bf16 decoder holds its results.
+pub fn bf16(v: f32) -> f32 {
+    crate::flux2::from_bf16(crate::flux2::to_bf16(v))
 }
 
 /// A decoded value (-1 to 1) as a byte, as the makers make it in bf16: `(v + 1) / 2`, clamped, times 255, truncated.
@@ -428,13 +445,24 @@ impl VideoEncoder {
     /// (`x / 127.5 - 1` rounded to bf16), patched into 4 x 4 pixels of 48 channels (channel `colour * 16 + column * 4
     /// + row`), in the plan's layout with copies of the first frame before it and of the last after.
     pub fn pixels_of(&self, rgb: &[u8]) -> Result<Vec<u8>> {
+        let value: Vec<[u8; 2]> = (0..256).map(|v| crate::flux2::to_bf16(v as f32 / 127.5 - 1.0).to_le_bytes()).collect();
+        self.pixels_with(rgb.len(), &|at| value[rgb[at] as usize])
+    }
+
+    /// `pixels_of` for frames of working-space values (`[0, 1]`, as the makers' HDR pipeline gives its encoder
+    /// ACEScct codes): each `2 v - 1` in bf16 (`to_vae_range`).
+    pub fn pixels_of_values(&self, values: &[f32]) -> Result<Vec<u8>> {
+        self.pixels_with(values.len(), &|at| crate::flux2::to_bf16(values[at] * 2.0 - 1.0).to_le_bytes())
+    }
+
+    /// The plan's `pixels` from `count` numbers of frames (`frames x height x width x 3`), `value` the bf16 of each.
+    fn pixels_with(&self, count: usize, value: &dyn Fn(usize) -> [u8; 2]) -> Result<Vec<u8>> {
         let (f, h, w) = self.pixels();
         let (f, h, w) = (f as usize, h as usize, w as usize);
-        ensure!(rgb.len() == f * h * w * 3, "{f} frames of {w} x {h} pixels are {} bytes, not {}", f * h * w * 3, rgb.len());
+        ensure!(count == f * h * w * 3, "{f} frames of {w} x {h} pixels are {} numbers, not {count}", f * h * w * 3);
         let video = self.input();
         let mut out = vec![0u8; Self::bytes(video, 48) as usize];
         let before = (Self::BEFORE * video.image.pixels()) as usize;
-        let value: Vec<[u8; 2]> = (0..256).map(|v| crate::flux2::to_bf16(v as f32 / 127.5 - 1.0).to_le_bytes()).collect();
         // Slot s (from -BEFORE to frames) shows frame s - 1 held to the frames.
         for slot in -(Self::BEFORE as i64)..=f as i64 {
             let frame = (slot - 1).clamp(0, f as i64 - 1) as usize;
@@ -445,9 +473,8 @@ impl VideoEncoder {
                     for c in 0..3 {
                         for r in 0..4 {
                             for q in 0..4 {
-                                let v = rgb[((frame * h + 4 * y + q) * w + 4 * x + r) * 3 + c];
                                 let to = (at + c * 16 + r * 4 + q) * 2;
-                                out[to..to + 2].copy_from_slice(&value[v as usize]);
+                                out[to..to + 2].copy_from_slice(&value(((frame * h + 4 * y + q) * w + 4 * x + r) * 3 + c));
                             }
                         }
                     }
@@ -517,9 +544,10 @@ mod tests {
         // The convolutions: in, two in each residual block, four spreads, out.
         let convs = plan.buffers.iter().filter(|b| b.kind == Kind::Weight && b.name.ends_with(".weight")).count();
         assert_eq!(convs, 1 + 2 * (2 + 2 + 4 + 6 + 4) + 4 + 1);
-        // The file's decoder, every number of it (its header's count), and the statistics.
+        // The file's decoder, every number of it (its header's count), and the statistics; the last convolution's
+        // 48 biases are held as floats, as its output is.
         let numbers: u64 = plan.buffers.iter().filter(|b| b.kind == Kind::Weight).map(|b| b.bytes / 2).sum();
-        assert_eq!(numbers, 407_169_072 + 256);
+        assert_eq!(numbers - 48, 407_169_072 + 256);
     }
 
     #[test]

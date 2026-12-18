@@ -37,7 +37,10 @@ LTX-2.5 (Lightricks), which `diffuse video` runs:
   loads; no packed file is written.
 
   The IC-LoRAs Lightricks publishes for LTX-2.5 (Lightricks/LTX-2.5-22b-IC-LoRA-*, which `diffuse video --lora`
-  reads; Refine-Details was checked at revision 92ff7368) are under the same agreement.
+  reads; Refine-Details was checked at revision 92ff7368) are under the same agreement. So is the SDR-to-HDR
+  IC-LoRA and its scene embedding (Lightricks/LTX-2.5-22b-IC-LoRA-SDR-To-HDR, revision d634dfb6), which
+  `diffuse hdr` reads; its colour transforms (ACEScct, the Rec.709/AP1/BT.2020 matrices, HLG) were written from
+  the makers' pipeline (ltx_pipelines/hdr_ic_lora.py and its media_io, Lightricks/LTX-2 at commit c3a7efb1).
 
   The makers' pipeline can stamp its outputs with VideoSeal and AudioSeal when given their marking pack; it does
   not by default, and neither does this engine. Nothing the model's files carry is removed.

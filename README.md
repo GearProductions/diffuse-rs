@@ -243,6 +243,26 @@ the size from noise, as Refine-Details is run. A guide whose LoRA asks for a sma
 (`reference_downscale_factor`) is not supported yet. 1536 x 1024, 49 frames refined in 1024 x 576 windows in 320 s
 on a Quadro RTX 6000.
 
+### SDR to HDR
+
+```
+diffuse hdr source.mp4 -o source_hdr.mp4 [--exr-colorspace acescg|acescct|srgb_linear] [--exr-depth 16|32] \
+    [--tile-frames 49 --frame-overlap 24] --models <folder>
+```
+
+Lightricks' SDR-to-HDR IC-LoRA (`Lightricks/LTX-2.5-22b-IC-LoRA-SDR-To-HDR`, revision d634dfb6, the same Community
+License) as their HDR pipeline runs it, without its seam keyframes (their `--no-keyframes`): the source is read by
+ffmpeg at its own size, padded as they pad it (by reflection to multiples of 32, by its last frame to 8k + 1 frames)
+and taken to ACEScct (`--input-colorspace srgb_gamma`, display-referred sRGB, by default; `srgb` for linear
+Rec.709), encoded as the IC-LoRA's reference; one stage of the 8 distilled steps from noise, video alone, the
+context the LoRA's file of it gives (no text encoder); the convolutional decoder ends in floats (a bf16 step at
+code 1 is about 10 units of light). Out come a BT.2020 HLG master (10-bit HEVC by ffmpeg's libx265, their settings)
+and its EXR frames beside it (`source_hdr_acescg_exr/frame_00000.exr`, half floats with ZIP, ACEScg by default).
+A long clip goes through windows of frames fused at every step (`--tile-frames`); `--tile` splits the picture too.
+768 x 512, 49 frames in 72 s on a Quadro RTX 6000 against their pipeline's 274 s; 241 frames in fused windows hold
+their exposure as the whole clip does (docs/BENCH.md). The seam keyframes of their default recipe, and the diffusion
+decoder that reads them, are not done yet.
+
 ## Build and run
 
 ```

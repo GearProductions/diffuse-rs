@@ -23,6 +23,8 @@ ash = { version = "0.38", default-features = false, features = ["loaded", "std"]
 bytemuck = { version = "1.25", features = ["derive"] }
 half = { version = "2.7", features = ["bytemuck"] }
 memmap2 = "0.9"
+# The ZIP blocks of the EXR frames the HDR pipeline writes (already in the tree, through png).
+miniz_oxide = "0.8"
 # The pictures the examples write.
 png = "0.18"
 # SPIR-V written from Rust: the kernels need instructions no shading language front end in Rust emits yet

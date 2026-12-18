@@ -91,6 +91,7 @@ dependencies = [
  "diffuse-vk",
  "diffuse-weights",
  "half",
+ "miniz_oxide 0.8.9",
  "png",
 ]
 

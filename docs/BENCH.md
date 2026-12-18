@@ -10,6 +10,50 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 18 December 2026, latest (LTX-2.5 SDR to HDR: 768 x 512 x 49 in 72 s against its makers' pipeline's 274 s; 241 frames in fused windows hold their exposure)
+
+Quadro RTX 6000, driver 581.42; Lightricks/LTX-2.5 at `69ecadd4`, the IC-LoRA Lightricks/LTX-2.5-22b-IC-LoRA-SDR-To-
+HDR at `d634dfb6` (`ltx-2.5-22b-ic-lora-sdr-to-hdr-1.0.safetensors`, SHA-256 `0b39eac0...`, and its scene embedding
+`...-scene-emb.safetensors`, `63c03987...`; the LTX-2.x Community License); their code at `c3a7efb1`
+(`HDRICLoraPipeline` with `keyframe_strength=None`, their `--no-keyframes`, the convolutional autoencoder, their CPU
+offload) driven by `scripts/reference/ltx_ref.py hdr`. The source: `ref/guide49.mp4` (768 x 512, 49 frames, 24 a
+second), read as display-referred sRGB.
+
+| 768 x 512, 49 frames, seed 10 | diffuse-rs (`ltx_check hdr-run`, `make_hdr`) | the makers' |
+|---|---:|---:|
+| A step (2688 tokens of the clip, 2688 of the source, no sound) | 3.47 s | 26.8 s (streamed from the CPU) |
+| The pipeline, loads included | 71.7 s | 273.9 s |
+| The card's memory, most | 16.0 GB | 12.0 GB (the weights in the CPU's memory) |
+| Apart in ACEScct codes | 32.81 dB (seed 11: 32.76) | |
+| Mean code | 0.2862 (seed 11: 0.2868) | 0.2847 |
+
+The noise is not theirs; another seed of ours lands as far from their frames, so what is left is the noise's. The
+parts on their inputs:
+
+| Part | Against the makers' code |
+|---|---|
+| The source in ACEScct, encoded (bf16 in, 0.90 s) | 1.28 % (rms) from their float32 encode; the same bytes encoded as SDR are 36.8 % away |
+| A pass, video only, with the LoRA and the scene embedding (their latents at step 6) | 1.81 % of rms (the 8 bits); 3.39 s |
+| The decoder's last numbers in floats (`ltx_check decode` on the evening's fox) | 58.6 dB from their float32 decode (their bf16 55.1); the bytes path unchanged at 52.6 dB, 699 ms |
+
+`diffuse hdr` itself on that clip cropped to 750 x 500 and 45 frames (padded to 768 x 512 x 49 and cropped back): 75.3
+s with the HLG master (HEVC Main 10, BT.2020, ARIB STD-B67, limited range, as ffprobe reads it) and 45 EXRs ffmpeg
+reads (ACEScg luminance up to 53.5; 1 % of pixels above 1).
+
+A long clip, `ref/long.mp4` (241 frames), whole (as the makers' pipeline samples it) and in windows of 49 frames
+sharing 24 fused at every step (`--tile-frames 49 --frame-overlap 24`: 7 windows, a window every 32 frames). Exposure
+as the long-video study measured it (mean log2 of the HDR luminance less that of the source's linear luminance, over
+the source's mid-tones; `scripts/reference/hdr_long_metrics.py`):
+
+| 768 x 512, 241 frames | whole | fused windows |
+|---|---:|---:|
+| In all | 272.4 s, 18.4 GB | 295.0 s, 16.0 GB |
+| Exposure, first 24 frames to last 24 | +0.542 to +0.491 (-0.051 stops) | +0.544 to +0.525 (-0.018) |
+| Frame-to-frame change, median; at the windows' starts, most | 0.0092; 0.0197 (2.1x) | 0.0105; 0.0155 (1.5x) |
+| Apart from the whole run | | 39.96 dB in ACEScct; 0.043 stops of exposure on average, 0.152 at most |
+
+No step at the windows' starts: the change there is the clip's own (the whole run's at the same frames is as large).
+
 ## 18 December 2026, late (LTX-2.5 with an IC-LoRA: Refine-Details at 768 x 512 x 49 in 130 s against its makers' pipeline's 347 s)
 
 Quadro RTX 6000, driver 581.42; Lightricks/LTX-2.5 at `69ecadd4`, the IC-LoRA Lightricks/LTX-2.5-22b-IC-LoRA-Refine-

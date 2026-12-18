@@ -15,12 +15,18 @@
 //!     the video decoder or the upsampler at a size (in latent cells) against itself on fewer rows, frame by frame:
 //!     a size that goes wrong only when large shows here
 //!
-//! `... -- iclora <transformer> <lora .safetensors> <iclora.safetensors> <step> [--bare]`
+//! `... -- iclora <transformer> <lora .safetensors> <iclora.safetensors> <step> [--bare] [--context <file>]`
 //!     one pass with an IC-LoRA and its guide's tokens (`ltx_ref.py iclora`: one stage at 768 x 512, 49 frames) on
 //!     the latents the reference gave it at that step, its prediction of the video's tokens against the reference's;
 //!     with `--bare`, the model without the LoRA and the guide, to show how far they move it
 //! `... -- encode <video vae> <frames .rgb> <frames> <height> <width> <encode.safetensors>`
 //!     the video encoder on raw frames (`ltx_ref.py encode`'s) against the reference's encodes in float32 and bf16
+//! `... -- hdr-encode <video vae> <frames .rgb> <frames> <height> <width> <hdr.safetensors>`
+//!     the source of `ltx_ref.py hdr` (its raw frames at its size) in ACEScct through the encoder, against the
+//!     reference's tokens of it (the last half of its first step's video)
+//! `... -- hdr-run <transformer> <video vae> <lora> <scene embedding> <frames .rgb> <frames> <height> <width> <hdr.safetensors> [--seed 10]`
+//!     the whole HDR pipeline (`ltx_pipeline::make_hdr`, no seam keyframes) on that source, its ACEScct frames
+//!     against the reference's: apart in codes and in stops of light, frame by frame
 //!
 //! The text encoder holds 22 GB of the card's memory and loads it for seconds: not for a machine whose GPU drives a
 //! display.
@@ -427,6 +433,80 @@ fn main() -> Result<()> {
                 100.0 * dw / size
             );
         }
+        "hdr-encode" => {
+            let (file, rgb, reference) = (WeightFile::open(&args[1])?, std::fs::read(&args[2])?, WeightFile::open(&args[6])?);
+            let [f, h, w]: [u32; 3] = [args[3].parse()?, args[4].parse()?, args[5].parse()?];
+            let model = VideoEncoder { frames: (f - 1) / 8 + 1, rows: h / 32, cols: w / 32 };
+            let gpu = Gpu::open()?;
+            let encoder = Encoder::load(&gpu, &file, model)?;
+            let tiles = Grid::new([model.frames, model.rows, model.cols], [model.frames, model.rows, model.cols], [0, 0, 0])?;
+            let (latent, took) = encoder.encode_tiled_working(&rgb, &tiles, diffuse_models::hdr::Source::SrgbGamma)?;
+            let ours = bf16s(&latent);
+            let all = bf16s(reference.bytes("step.0.video")?);
+            ensure!(all.len() == 2 * ours.len(), "the reference's first step is not the video's tokens and the source's");
+            let theirs = &all[ours.len()..];
+            let size = rms(theirs);
+            let (d, worst) = apart(&ours, theirs);
+            println!(
+                "encoded in {:.3} s; ours against theirs (their float32 encode in bf16): {:.2} % of rms {size:.3}, worst {worst:.3}",
+                took.as_secs_f64(),
+                100.0 * d / size
+            );
+            // And as the SDR path would have it: how far the colour transform moves the tokens.
+            let (plain, _) = encoder.encode(&rgb)?;
+            println!("the bytes encoded as SDR are {:.1} % from theirs", 100.0 * apart(&bf16s(&plain), theirs).0 / size);
+        }
+        "hdr-run" => {
+            let files = [WeightFile::open(&args[1])?, WeightFile::open(&args[2])?];
+            let rgb = std::fs::read(&args[5])?;
+            let [f, h, w]: [u32; 3] = [args[6].parse()?, args[7].parse()?, args[8].parse()?];
+            let reference = WeightFile::open(&args[9])?;
+            let seed: u64 = args.iter().position(|a| a == "--seed").and_then(|i| args.get(i + 1)).map(|v| v.parse()).transpose()?.unwrap_or(10);
+            let theirs: Vec<f32> = reference.bytes("frames")?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            let per = (w * h * 3) as usize;
+            ensure!(theirs.len() == per * f as usize, "the reference's frames are not {f} of {w} x {h}");
+            let request = diffuse_models::ltx_pipeline::HdrRequest {
+                source: rgb,
+                space: diffuse_models::hdr::Source::SrgbGamma,
+                width: w,
+                height: h,
+                frames: f,
+                fps: 24.0,
+                seed,
+                group: Layout::GROUP,
+                tiling: diffuse_models::ltx_pipeline::Tiling::new(0, 0, 0),
+                lora: args[3].clone().into(),
+                embedding: args[4].clone().into(),
+            };
+            let gpu = Gpu::open()?;
+            let start = Instant::now();
+            let mut ours = vec![0f32; theirs.len()];
+            diffuse_models::ltx_pipeline::make_hdr(&gpu, &files, &request, threads, &mut |line| println!("{line}"), &mut |t, codes| {
+                ours[t * per..][..per].copy_from_slice(codes);
+                Ok(())
+            })?;
+            println!("the pipeline in {:.1} s", start.elapsed().as_secs_f64());
+            // In codes (ACEScct, [0, 1]): PSNR with a peak of 1; in light, the difference of log2 of the linear
+            // values over the source's range (above 2^-10), in stops.
+            let psnr = |a: &[f32], b: &[f32]| -10.0 * (a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).sum::<f64>() / a.len() as f64).log10();
+            let stops = |a: &[f32], b: &[f32]| {
+                let lin = |c: f32| diffuse_models::hdr::acescct_inverse(c).max(1.0 / 1024.0).log2() as f64;
+                (a.iter().zip(b).map(|(x, y)| (lin(*x) - lin(*y)).abs()).sum::<f64>()) / a.len() as f64
+            };
+            let mean = |a: &[f32]| a.iter().map(|&x| x as f64).sum::<f64>() / a.len() as f64;
+            println!(
+                "ours against theirs: {:.2} dB in codes, {:.3} stops apart on average; mean code {:.4} against {:.4}; their largest {:.4}, ours {:.4}",
+                psnr(&ours, &theirs),
+                stops(&ours, &theirs),
+                mean(&ours),
+                mean(&theirs),
+                theirs.iter().copied().fold(0.0, f32::max),
+                ours.iter().copied().fold(0.0, f32::max)
+            );
+            let by: Vec<String> =
+                (0..f as usize).step_by(4).map(|t| format!("{t}:{:.1}", psnr(&ours[t * per..][..per], &theirs[t * per..][..per]))).collect();
+            println!("by frame (dB): {}", by.join(" "));
+        }
         "decoder-size" => {
             // The decoder at a size against itself at a smaller one: decoder-size <video vae> <reference> f r c.
             // A latent of f x r x c made of the reference's last latent repeated, decoded whole, and its first
@@ -511,7 +591,8 @@ fn main() -> Result<()> {
             let lora = LoraWeights::open(std::path::Path::new(&args[2]), 1.0)?;
             let step: usize = args[4].parse()?;
             let bare = args.iter().any(|a| a == "--bare");
-            let (all, audio) = (reference.bytes(&format!("step.{step}.video"))?, reference.bytes(&format!("step.{step}.audio"))?);
+            // (A video-only run, the HDR pipeline's, has no audio.)
+            let (all, audio) = (reference.bytes(&format!("step.{step}.video"))?, reference.bytes(&format!("step.{step}.audio")).unwrap_or(&[]));
             let sigma = f32::from_le_bytes(reference.bytes(&format!("step.{step}.sigma"))?.try_into()?);
             let mask: Vec<f32> = reference.bytes(&format!("step.{step}.mask"))?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
             let model = Layout {
@@ -541,7 +622,13 @@ fn main() -> Result<()> {
                 "{} (driver {}); {} video tokens and the guide's {}, {} audio, sigma {sigma}",
                 gpu.caps.name, gpu.caps.driver, n, n, model.audio
             );
-            let context = Context { video: reference.bytes("context.video")?.to_vec(), audio: reference.bytes("context.audio")?.to_vec() };
+            // `--context file`: the context from a file of it (the HDR LoRA's scene embedding) in place of the reference's.
+            let context = match args.iter().position(|a| a == "--context") {
+                Some(i) => Context::open(std::path::Path::new(&args[i + 1]))?,
+                None => {
+                    Context { video: reference.bytes("context.video")?.to_vec(), audio: reference.bytes("context.audio").unwrap_or(&[]).to_vec() }
+                }
+            };
             let transformer = Transformer::load(&gpu, &file, model, &context, 24.0, threads)?;
             if !bare {
                 let begun = Instant::now();
@@ -560,6 +647,8 @@ fn main() -> Result<()> {
             println!("a pass: {:.0} ms the first time, {:.0} ms after", first.as_secs_f64() * 1e3, took.as_secs_f64() * 1e3);
             for (label, latent, velocity, key, count) in
                 [("video", &all[..n * 256], &v, "video_x0", n * 128), ("audio", audio, &a, "audio_x0", audio.len() / 2)]
+                    .into_iter()
+                    .filter(|x| !x.1.is_empty())
             {
                 let ours = bf16s(&Layout::denoised(latent, velocity, sigma));
                 let want = bf16s(reference.bytes(&format!("step.{step}.{key}"))?);
@@ -850,6 +939,20 @@ fn main() -> Result<()> {
                         psnr(&want),
                         psnr(&truncated)
                     );
+                    // The decoder's last numbers in floats (the HDR pipeline's), against the truth unrounded, and
+                    // the same numbers rounded to bf16 as the SDR path rounds them.
+                    let tiles = Grid::new([7, 16, 24], [7, 16, 24], [0, 0, 0])?;
+                    let mut float = vec![0f32; truth.len()];
+                    let per = (w * h * 3) as usize;
+                    decoder.decode_tiled_with(latent, &tiles, true, &mut |t, values| {
+                        for (o, v) in float[t * per..][..per].iter_mut().zip(values) {
+                            *o = ((v + 1.0) / 2.0).clamp(0.0, 1.0);
+                        }
+                        Ok(())
+                    })?;
+                    let rounded: Vec<f32> =
+                        float.iter().map(|v| ((diffuse_models::ltx_video::bf16(v * 2.0 - 1.0) + 1.0) / 2.0).clamp(0.0, 1.0)).collect();
+                    println!("  in floats: ours {:.1} dB; rounded to bf16 {:.1}", psnr(&float), psnr(&rounded));
                 }
                 // The first and the middle frame as pictures, ours and the reference's, to look at.
                 for (label, data) in [("ours", frames.clone()), ("reference", want.iter().map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8).collect())] {

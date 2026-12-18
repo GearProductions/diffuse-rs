@@ -15,6 +15,7 @@ diffuse-text.workspace = true
 diffuse-vk.workspace = true
 diffuse-weights.workspace = true
 half.workspace = true
+miniz_oxide.workspace = true
 
 [dev-dependencies]
 png.workspace = true

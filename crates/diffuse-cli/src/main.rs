@@ -31,6 +31,18 @@
 //!                                          size and cropped), seen by the first stage and, when the windows
 //!                                          split the picture, by the second; `--stages 1` samples once at the
 //!                                          size, from noise (Refine-Details' recipe)
+//!   diffuse hdr clip.mp4 -o clip_hdr.mp4 [--input-colorspace srgb_gamma|srgb] [--exr-colorspace acescg|acescct|
+//!                 srgb_linear] [--exr-depth 16|32] [--frames 385] [--seed 10] [--group 128] [--tile 1024x576]
+//!                 [--tile-overlap 512x288] [--tile-frames 49] [--frame-overlap 24] [--models <folder>] [--threads 8]
+//!                                          an SDR video's HDR with LTX-2.5's SDR-to-HDR IC-LoRA
+//!                                          (`Lightricks/LTX-2.5-22b-IC-LoRA-SDR-To-HDR`, the LTX-2 Community
+//!                                          License), as its makers' pipeline makes it without its seam keyframes:
+//!                                          a BT.2020 HLG master (10-bit HEVC, by ffmpeg) and its EXR frames beside
+//!                                          it (`clip_hdr_acescg_exr/`, half floats as the makers write, or 32-bit
+//!                                          floats with `--exr-depth 32`). The
+//!                                          source is read by ffmpeg at its size (padded to multiples of 32 and to
+//!                                          8k+1 frames, as the makers pad it, and cropped back); `--tile` and
+//!                                          `--tile-frames` sample it in windows fused at every step
 //!   diffuse models [--models <folder>]     which of each model's files are in the folder
 //!   diffuse gpu                            the card the engine would run on
 //!
@@ -136,6 +148,15 @@ const LTX: [(&str, &str); 5] = [
     ("audio vae", "ltx-2.5-audio-vae-bf16.safetensors"),
 ];
 
+/// The HDR pipeline's files: LTX-2.5's transformer and video autoencoder, the SDR-to-HDR IC-LoRA and its context
+/// (Lightricks/LTX-2.5-22b-IC-LoRA-SDR-To-HDR as published).
+const HDR: [(&str, &str); 4] = [
+    ("transformer", "ltx-2.5-22b-distilled-transformer-bf16.safetensors"),
+    ("video vae", "ltx-2.5-video-vae-conv-bf16.safetensors"),
+    ("IC-LoRA", "ltx-2.5-22b-ic-lora-sdr-to-hdr-1.0.safetensors"),
+    ("its context", "ltx-2.5-22b-ic-lora-sdr-to-hdr-scene-emb.safetensors"),
+];
+
 /// The upscaler's files (kandinskylab/Kandinsky-ImageSR-2.0 as published).
 const UPSCALER: [(&str, &str); 2] = [
     ("transformer", "Kandinsky-ImageSR-2.0/transformer/diffusion_pytorch_model.safetensors"),
@@ -148,6 +169,8 @@ diffuse music \"a caption\" -o song.wav [--lyrics lyrics.txt|\"the lyrics\"] [--
 diffuse video \"a prompt\" -o clip.avi|clip.mp4 [--size 768x512] [--frames 121] [--fps 24] [--seed 1] [--group 128|32] [--models <folder>]
               [--tile 768x512] [--tile-overlap 384x256] [--tile-frames 49] [--frame-overlap 24]
               [--lora ic-lora.safetensors] [--lora-strength 1] [--guide clip.mp4] [--guide-strength 1] [--stages 2|1]
+diffuse hdr clip.mp4 -o clip_hdr.mp4 [--input-colorspace srgb_gamma|srgb] [--exr-colorspace acescg|acescct|srgb_linear] [--exr-depth 16|32] [--frames 385] [--seed 10]
+            [--group 128|32] [--tile 1024x576] [--tile-overlap 512x288] [--tile-frames 49] [--frame-overlap 24] [--models <folder>]
 diffuse models [--models <folder>]
 diffuse gpu
 
@@ -736,6 +759,259 @@ fn video(words: &Words) -> Result<()> {
     Ok(())
 }
 
+/// A video's size, frames a second and frames (`ffprobe`; the frames counted if the container does not say).
+fn probed(path: &str) -> Result<(u32, u32, f32, Option<u32>)> {
+    ensure!(Path::new(path).is_file(), "{path} is not a file");
+    let output = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height,r_frame_rate,nb_frames",
+            "-of",
+            "default=noprint_wrappers=1",
+            path,
+        ])
+        .output()
+        .context("ffprobe reads the source and is not on the PATH")?;
+    ensure!(output.status.success(), "ffprobe could not read {path}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    let field = |name: &str| text.lines().find_map(|l| l.strip_prefix(&format!("{name}=")).map(str::trim));
+    let width: u32 = field("width").and_then(|v| v.parse().ok()).with_context(|| format!("{path} has no video"))?;
+    let height: u32 = field("height").and_then(|v| v.parse().ok()).with_context(|| format!("{path} has no video"))?;
+    let fps = field("r_frame_rate")
+        .and_then(|v| match v.split_once('/') {
+            Some((n, d)) => Some(n.parse::<f64>().ok()? / d.parse::<f64>().ok()?),
+            None => v.parse().ok(),
+        })
+        .filter(|f| f.is_finite() && *f > 0.0)
+        .with_context(|| format!("{path}: no frame rate"))?;
+    Ok((width, height, fps as f32, field("nb_frames").and_then(|v| v.parse().ok())))
+}
+
+/// `diffuse hdr`: the makers' SDR-to-HDR IC-LoRA pipeline (without its seam keyframes).
+fn hdr(words: &Words) -> Result<()> {
+    use diffuse_models::hdr::{Exr, Source};
+    words.only(&[
+        "-o",
+        "--out",
+        "--input-colorspace",
+        "--exr-colorspace",
+        "--exr-depth",
+        "--frames",
+        "--seed",
+        "--group",
+        "--tile",
+        "--tile-overlap",
+        "--tile-frames",
+        "--frame-overlap",
+        "--models",
+        "--threads",
+    ])?;
+    ensure!(words.plain.len() == 2, "one source video\n{USAGE}");
+    let input = words.plain[1].as_str();
+    let out = words.option(&["-o", "--out"]).context("say where to write the HLG master: -o clip_hdr.mp4")?;
+    ensure!(
+        out.to_ascii_lowercase().ends_with(".mp4") || out.to_ascii_lowercase().ends_with(".mov"),
+        "the HLG master is an .mp4 or a .mov: not {out}"
+    );
+    let space = match words.option(&["--input-colorspace"]).unwrap_or("srgb_gamma") {
+        "srgb_gamma" => Source::SrgbGamma,
+        "srgb" => Source::SrgbLinear,
+        other => bail!("--input-colorspace is srgb_gamma (display-referred SDR) or srgb (linear Rec.709), not {other}"),
+    };
+    let exr = match words.option(&["--exr-colorspace"]).unwrap_or("acescg") {
+        "acescg" => Exr::Acescg,
+        "acescct" => Exr::Acescct,
+        "srgb_linear" => Exr::SrgbLinear,
+        other => bail!("--exr-colorspace is acescg, acescct or srgb_linear, not {other}"),
+    };
+    let depth: u32 = words.number("--exr-depth", 16)?;
+    ensure!(depth == 16 || depth == 32, "--exr-depth is 16 (half floats) or 32, not {depth}");
+    let half = depth == 16;
+    let sides = |name: &str| -> Result<Option<(u32, u32)>> {
+        words
+            .option(&[name])
+            .map(|text| {
+                let sides = text.split_once(['x', 'X']).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+                sides.with_context(|| format!("{name} is written 1024x576, not {text}"))
+            })
+            .transpose()
+    };
+    let (tile_width, tile_height) = sides("--tile")?.unwrap_or((0, 0));
+    let mut tiling = diffuse_models::ltx_pipeline::Tiling::new(tile_width, tile_height, words.number("--tile-frames", 0)?);
+    if let Some((x, y)) = sides("--tile-overlap")? {
+        tiling.overlap[..2].copy_from_slice(&[x, y]);
+    }
+    tiling.overlap[2] = words.number("--frame-overlap", tiling.overlap[2])?;
+    let threads: usize = words.number("--threads", 8)?;
+    let folders = words.models()?;
+    let mut paths = Vec::new();
+    for (what, name) in HDR {
+        paths.push(find_in(&folders, name).with_context(|| format!("the HDR pipeline's {what} ({name}) is not under {}", shown(&folders)))?);
+    }
+
+    // The source at its size, padded as the makers pad it (`align_resolution` with reflection to multiples of 32,
+    // `round_up_frames_to_grid` with the last frame again), cropped back after.
+    let (width, height, fps, count) = probed(input)?;
+    ensure!(width.is_multiple_of(2) && height.is_multiple_of(2), "{input} is {width}x{height}: the HLG master's 4:2:0 takes even sides");
+    let cap: u32 = words.number("--frames", count.unwrap_or(u32::MAX))?;
+    let output = std::process::Command::new("ffmpeg")
+        .args(["-loglevel", "error", "-i", input, "-frames:v", &cap.to_string(), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .context("ffmpeg reads the source and is not on the PATH")?;
+    ensure!(output.status.success(), "ffmpeg could not read {input}");
+    let frame = (width * height * 3) as usize;
+    let real = (output.stdout.len() / frame) as u32;
+    ensure!(real >= 1, "{input} has no frames");
+    let (gen_w, gen_h, gen_f) = (width.next_multiple_of(32), height.next_multiple_of(32), (real - 1).next_multiple_of(8) + 1);
+    ensure!(gen_h - height < height && gen_w - width < width, "{input} is too small to pad to multiples of 32");
+    let mut source = Vec::with_capacity((gen_w * gen_h * 3 * gen_f) as usize);
+    for t in 0..gen_f {
+        let f = &output.stdout[(t.min(real - 1) as usize) * frame..][..frame];
+        // (Reflection past the bottom and right edges, the edge itself not repeated: torch's `reflect`.)
+        let reflect = |i: u32, n: u32| if i < n { i } else { 2 * (n - 1) - i };
+        for y in 0..gen_h {
+            let row = reflect(y, height) as usize;
+            for x in 0..gen_w {
+                let at = (row * width as usize + reflect(x, width) as usize) * 3;
+                source.extend_from_slice(&f[at..at + 3]);
+            }
+        }
+    }
+    drop(output);
+    let request = diffuse_models::ltx_pipeline::HdrRequest {
+        source,
+        space,
+        width: gen_w,
+        height: gen_h,
+        frames: gen_f,
+        fps,
+        seed: words.number("--seed", 10)?,
+        group: words.number("--group", diffuse_models::ltx_transformer::Transformer::GROUP)?,
+        tiling,
+        lora: paths[2].clone(),
+        embedding: paths[3].clone(),
+    };
+    ensure!([32, 64, 128].contains(&request.group), "--group is 32, 64 or 128, not {}", request.group);
+    let files = [WeightFile::open(&paths[0])?, WeightFile::open(&paths[1])?];
+
+    // The EXR frames in a folder beside the master, written to a temporary one renamed when every frame is there;
+    // the master through ffmpeg (libx265, 10-bit, BT.2020 HLG, the makers' settings), written beside and renamed.
+    let out_path = Path::new(out);
+    let stem = out_path.file_stem().and_then(|s| s.to_str()).unwrap_or("hdr");
+    let folder = out_path.with_file_name(format!("{stem}_{}_exr", exr.label()));
+    let staging = out_path.with_file_name(format!(".{stem}_{}_exr.partial", exr.label()));
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging).with_context(|| format!("{} cannot be emptied", staging.display()))?;
+    }
+    std::fs::create_dir_all(&staging).with_context(|| format!("{} cannot be made", staging.display()))?;
+    let partial = out_path.with_file_name(format!("{stem}.partial.{}", out_path.extension().and_then(|e| e.to_str()).unwrap_or("mp4")));
+    // (The makers' x265 settings, its own log quiet: what it prints is not ffmpeg's to silence.)
+    let x265 = "colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc:range=limited:repeat-headers=1:info=0:log-level=error";
+    let mut encoder = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-s",
+            &format!("{width}x{height}"),
+            "-r",
+            &fps.to_string(),
+            "-i",
+            "-",
+        ])
+        .args(["-c:v", "libx265", "-crf", "12", "-preset", "ultrafast", "-x265-params", x265, "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1"])
+        .args([
+            "-color_primaries",
+            "bt2020",
+            "-color_trc",
+            "arib-std-b67",
+            "-colorspace",
+            "bt2020nc",
+            "-color_range",
+            "tv",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(&partial)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .context("ffmpeg writes the HLG master and is not on the PATH")?;
+    let mut pipe = encoder.stdin.take().context("ffmpeg's input")?;
+
+    let gpu = Gpu::open()?;
+    eprintln!(
+        "LTX-2.5 SDR-to-HDR (the LTX-2 Community License), {width}x{height} ({gen_w}x{gen_h} made), {real} frames ({gen_f} made) at {fps}, seed {}, on {} (driver {})",
+        request.seed, gpu.caps.name, gpu.caps.driver
+    );
+    let start = Instant::now();
+    let (w, h) = (width as usize, height as usize);
+    let written = std::thread::scope(|scope| -> Result<u32> {
+        // The frames go to a thread that writes them while the next are decoded.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<f32>)>(4);
+        let staging = &staging;
+        let writer = scope.spawn(move || -> Result<u32> {
+            use std::io::Write as _;
+            let mut n = 0;
+            for (t, codes) in rx {
+                let pixels: Vec<f32> = codes.as_chunks::<3>().0.iter().flat_map(|p| exr.pixel(*p)).collect();
+                diffuse_models::hdr::write_exr(&staging.join(format!("frame_{t:05}.exr")), &pixels, w, h, exr, half)?;
+                let (y, u, v) = diffuse_models::hdr::hlg_planes(&codes, w, h);
+                let mut bytes = Vec::with_capacity((y.len() + u.len() + v.len()) * 2);
+                for plane in [&y, &u, &v] {
+                    bytes.extend(plane.iter().flat_map(|c| c.to_le_bytes()));
+                }
+                pipe.write_all(&bytes).context("ffmpeg stopped taking the master's frames")?;
+                n += 1;
+            }
+            Ok(n)
+        });
+        let made = diffuse_models::ltx_pipeline::make_hdr(&gpu, &files, &request, threads, &mut |line| eprintln!("{line}"), &mut |t, codes| {
+            if t >= real as usize {
+                return Ok(());
+            }
+            // (Cropped back to the source's size.)
+            let mut cropped = Vec::with_capacity(w * h * 3);
+            for row in codes.chunks(gen_w as usize * 3).take(h) {
+                cropped.extend_from_slice(&row[..w * 3]);
+            }
+            tx.send((t, cropped)).map_err(|_| anyhow::anyhow!("the frames' writer stopped"))
+        });
+        drop(tx);
+        let n = writer.join().map_err(|_| anyhow::anyhow!("the frames' writer failed"))??;
+        made?;
+        Ok(n)
+    });
+    let written = match written {
+        Ok(n) => n,
+        Err(e) => {
+            encoder.kill().ok();
+            return Err(e);
+        }
+    };
+    let status = encoder.wait().context("ffmpeg did not finish")?;
+    ensure!(status.success() && written == real, "ffmpeg could not make {out}");
+    std::fs::rename(&partial, out_path).with_context(|| format!("{out} cannot be written"))?;
+    if folder.exists() {
+        let old = out_path.with_file_name(format!(".{stem}_{}_exr.previous", exr.label()));
+        std::fs::rename(&folder, &old).with_context(|| format!("{} cannot be replaced", folder.display()))?;
+        std::fs::rename(&staging, &folder)?;
+        std::fs::remove_dir_all(&old).ok();
+    } else {
+        std::fs::rename(&staging, &folder).with_context(|| format!("{} cannot be written", folder.display()))?;
+    }
+    eprintln!("{out} and {}: {real} frames of {width}x{height}, in {:.1} s", folder.display(), start.elapsed().as_secs_f64());
+    Ok(())
+}
+
 /// A guide video's first `frames` frames as RGB bytes of `width x height`, read by ffmpeg as the makers prepare one
 /// (`resize_and_center_crop`): scaled to cover the size (lanczos, as Refine-Details' card asks), then its middle.
 fn guide_frames(path: &str, width: u32, height: u32, frames: u32) -> Result<Vec<u8>> {
@@ -777,6 +1053,13 @@ fn models(words: &Words) -> Result<()> {
             None => println!("  {what:<13} missing: {name}"),
         }
     }
+    println!("hdr (LTX-2.5 SDR-to-HDR IC-LoRA, the LTX-2 Community License)");
+    for (what, name) in HDR {
+        match find_in(&folders, name) {
+            Some(path) => println!("  {what:<13} {}", path.display()),
+            None => println!("  {what:<13} missing: {name}"),
+        }
+    }
     println!("upscale (Kandinsky ImageSR 2.0): x1, x2 or x4, creativity 0 to 8");
     for (what, name) in UPSCALER {
         match find_in(&folders, name) {
@@ -804,6 +1087,7 @@ fn main() -> Result<()> {
         Some("upscale") => upscale(&words),
         Some("music") => music(&words),
         Some("video") => video(&words),
+        Some("hdr") => hdr(&words),
         Some("--version" | "version") => {
             println!(
                 "diffuse {}\nMusic by ACE Music V1 Flash: \"ACE Music\", https://acemusic.ai\nIdeogram 4.6 dev's weights: the Ideogram Non-Commercial Model Agreement, Copyright (c) Ideogram, Inc.\nLTX-2.5's weights: the LTX-2 Community License, Lightricks Ltd.",

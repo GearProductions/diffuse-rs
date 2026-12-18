@@ -340,6 +340,62 @@ def iclora(
     save_file(saved, out)
 
 
+def hdr(folder: str, lora: str, embedding: str, video: str, out: str, seed: str = "10") -> None:
+    """Their HDR IC-LoRA pipeline (`HDRICLoraPipeline`) without its seam keyframes (`keyframe_strength=None`, their
+    `--no-keyframes`) and with the convolutional autoencoder, the source read as display-referred sRGB
+    (`--input-colorspace srgb_gamma`). Saved: each transformer call's `step.{n}.video` (the generated tokens, then the
+    reference's), `step.{n}.mask`, `step.{n}.positions`, `step.{n}.sigma` and `step.{n}.video_x0`; the context;
+    `frames`, the decoded ACEScct codes (frames x height x width x 3, float32)."""
+    from pathlib import Path
+
+    from ltx_pipelines.hdr_ic_lora import HDRICLoraPipeline
+    from ltx_pipelines.utils import denoisers
+    from ltx_pipelines.utils.media_io import VideoInput
+    from ltx_pipelines.utils.model_paths import ModelPaths
+    from ltx_pipelines.utils.types import OffloadMode
+
+    windows_host_buffers()
+    saved: dict[str, torch.Tensor] = {}
+
+    def keep(name: str, tensor: torch.Tensor) -> None:
+        saved[name] = tensor.detach().to("cpu").contiguous().clone()
+
+    calls = [0]
+    real_denoise = denoisers.SimpleDenoiser.__call__
+
+    def denoise(self, transformer, video_state, audio_state, sigmas, step_index, v_context=None, a_context=None):
+        n = calls[0]
+        keep(f"step.{n}.video", video_state.latent[0])
+        keep(f"step.{n}.mask", video_state.denoise_mask.tensor[0].reshape(-1).float())
+        keep(f"step.{n}.positions", video_state.positions[0].float())
+        keep(f"step.{n}.sigma", sigmas[step_index].reshape(1).float())
+        if n == 0 and v_context is not None:
+            # (The scene embedding has no batch axis.)
+            keep("context.video", v_context[0] if v_context.dim() == 3 else v_context)
+        result = real_denoise(self, transformer, video_state, audio_state, sigmas, step_index, v_context, a_context)
+        keep(f"step.{n}.video_x0", result.video.denoised[0])
+        calls[0] += 1
+        audio = "none" if audio_state is None else str(tuple(audio_state.latent.shape))
+        print(f"step {n}: sigma {float(sigmas[step_index]):.6f}, video tokens {video_state.latent.shape[1]}, audio {audio}", flush=True)
+        return result
+
+    denoisers.SimpleDenoiser.__call__ = denoise
+    m = folder.rstrip("/")
+    paths = ModelPaths.from_split(
+        transformer_path=f"{m}/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors",
+        video_vae_path=f"{m}/vae/ltx-2.5-video-vae-conv-bf16.safetensors",
+    )
+    pipeline = HDRICLoraPipeline(
+        model_paths=paths, hdr_lora=lora, text_embeddings_path=embedding, quantization=None, offload_mode=OffloadMode.CPU
+    )
+    start = time.time()
+    with torch.inference_mode():
+        codes, fps = pipeline(video=VideoInput(path=Path(video), gamma_encoded=True), seed=int(seed), keyframe_strength=None)
+    print(f"the pipeline: {time.time() - start:.1f} s; {calls[0]} transformer calls; {fps} frames a second")
+    keep("frames", codes.float())
+    save_file(saved, out)
+
+
 def exact(folder: str, video_file: str, out: str) -> None:
     """The upsampler on `upsampler.in` and the decoder on the last latent of a `video` dump, both in float32 and in
     bfloat16: how far a bf16 run is from the exact numbers, to judge another bf16 run by."""
@@ -484,4 +540,4 @@ if __name__ == "__main__":
         i = args.index("--tile")
         TILE = [int(v) for v in args[i + 1].split(",")]
         del args[i : i + 2]
-    {"states": states, "video": video, "exact": exact, "audio": audio, "encode": encode, "iclora": iclora}[mode](*args)
+    {"states": states, "video": video, "exact": exact, "audio": audio, "encode": encode, "iclora": iclora, "hdr": hdr}[mode](*args)

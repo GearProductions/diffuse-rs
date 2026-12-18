@@ -3,6 +3,17 @@
 ## Unreleased
 
 ### Features
+- Command: `diffuse hdr <clip> -o <master.mp4>` makes an SDR video's HDR with Lightricks' SDR-to-HDR IC-LoRA for
+  LTX-2.5, as their pipeline does without its seam keyframes: the source in ACEScct as the reference, one stage of
+  the distilled steps with the video alone and the LoRA's scene embedding (no text encoder), the decoder's last
+  numbers in floats; out come a BT.2020 HLG master (10-bit HEVC by ffmpeg) and ACEScg (or ACEScct, linear sRGB)
+  EXR frames. Any size (padded to multiples of 32 and 8k + 1 frames by their rules, cropped back); long clips in
+  fused windows (`--tile-frames`), which hold their exposure over 241 frames. 768 x 512 x 49 in 72 s against
+  their pipeline's 274 s, as far from theirs as another seed.
+
+- Models: LTX-2.5's transformer runs a video alone (no audio stream, no crossings), as the HDR pipeline does; the
+  video decoder can end in floats, 58.6 dB from the makers' float32 decode against their bf16's 55.1.
+
 - Command: `diffuse video --lora <file> --guide <clip> [--stages 1]` makes a clip from another with an IC-LoRA
   of LTX-2.5 (Refine-Details, Restore, Colorization...): the guide encoded by the video autoencoder's encoder, its
   tokens after the clip's in every pass at a timestep of their own, the LoRA merged into the weights just before each

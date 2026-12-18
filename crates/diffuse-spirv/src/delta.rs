@@ -45,6 +45,8 @@ pub struct DeltaPrep {
     /// The convolution reads each token and the 3 after it, for a layer run from the last token to the first.
     pub reverse: bool,
     pub raw: bool,
+    /// The type of the scan's input: f16 halves what the scan reads (the reference holds them in bf16).
+    pub input: Elem,
 }
 
 impl DeltaPrep {
@@ -59,7 +61,7 @@ impl DeltaPrep {
         let x = kb.storage(n.elem, true);
         let taps = kb.storage(Elem::F32, true);
         let decays = kb.storage(Elem::F32, true);
-        let scan = kb.storage(Elem::F32, false);
+        let scan = kb.storage(n.input, false);
         let gates = kb.storage(Elem::F32, false);
         let raw = n.raw.then(|| kb.storage(n.elem, false));
         let (token, head, me) = (kb.workgroup_id(0), kb.workgroup_id(1), kb.local_index());
@@ -183,17 +185,69 @@ impl DeltaPrep {
     }
 }
 
-/// The recurrence. A workgroup (one subgroup) holds `columns` columns of one head's state, each thread `dim / 32`
-/// of a column's numbers (`me`, `me + 32`...), and walks the tokens in order (or from the last). Buffers: the
-/// scan's input and the gates as `DeltaPrep` wrote them; the result (floats, a token's heads one after another,
-/// `dim` numbers each).
+/// The recurrence. A workgroup (one subgroup) holds `columns` columns of one head's state (a power of two up to
+/// 32), each thread `dim / 32` rows of each (`me`, `me + 32`...), and walks the tokens in order (or from the
+/// last), `ahead` at a time: their queries, keys, values and gates are all read before the first of them is used.
+///
+/// A token's two readings of the state (along the key, by the query) are sums over the rows, so over the threads.
+/// The columns' sums are made together (`transposed_sum`): each exchange between threads halves the numbers a
+/// thread holds, until each thread holds one column's sum, the subgroup's `32 / columns` threads of a column
+/// holding it alike. Fewer subgroups a head read each token's query and key (the subgroups of a head all read the
+/// same), and the exchanges of the columns overlap. Buffers: the scan's input and the gates as `DeltaPrep` wrote
+/// them; the result (floats, a token's heads one after another, `dim` numbers each).
 #[derive(Clone, Copy, Debug)]
 pub struct DeltaScan {
     pub tokens: u32,
     pub heads: u32,
     pub dim: u32,
     pub columns: u32,
+    pub ahead: u32,
     pub reverse: bool,
+    /// The type of the scan's input (`DeltaPrep::input`).
+    pub input: Elem,
+}
+
+/// What a step reads of its token.
+struct Token {
+    decay: u32,
+    beta: u32,
+    q: Vec<u32>,
+    k: Vec<u32>,
+    /// The value's number of this thread's column.
+    v: u32,
+    out_at: u32,
+}
+
+/// The sums over the subgroup of `values` (a number a column, as many columns as a power of two up to 32):
+/// thread `l` is given column `l / (32 / columns)`'s.
+fn transposed_sum(kb: &mut Kb, me: u32, values: Vec<u32>) -> u32 {
+    let mut v = values;
+    let mut mask = THREADS / 2;
+    let zero = kb.cu(0);
+    while v.len() > 1 {
+        let half = v.len() / 2;
+        // A thread with the mask's bit keeps the upper half and gives its fellow the lower.
+        let m = kb.cu(mask);
+        let bit = kb.band(me, m);
+        let upper = kb.une(bit, zero);
+        v = (0..half)
+            .map(|j| {
+                let (lo, hi) = (v[j], v[j + half]);
+                let give = kb.fselect(upper, lo, hi);
+                let keep = kb.fselect(upper, hi, lo);
+                let got = kb.subgroup_xor(give, mask);
+                kb.fadd(keep, got)
+            })
+            .collect();
+        mask /= 2;
+    }
+    let mut sum = v[0];
+    while mask >= 1 {
+        let got = kb.subgroup_xor(sum, mask);
+        sum = kb.fadd(sum, got);
+        mask /= 2;
+    }
+    sum
 }
 
 impl DeltaScan {
@@ -204,8 +258,9 @@ impl DeltaScan {
     pub fn kernel(&self) -> Kernel {
         let n = *self;
         assert!(n.dim.is_multiple_of(THREADS) && n.dim.is_multiple_of(n.columns), "a head's columns are shared evenly");
+        assert!(n.columns.is_power_of_two() && n.columns <= THREADS && n.ahead >= 1, "columns a power of two to 32, a token at a time at least");
         let mut kb = Kb::new(THREADS);
-        let scan = kb.storage(Elem::F32, true);
+        let scan = kb.storage(n.input, true);
         let gates = kb.storage(Elem::F32, true);
         let out = kb.storage(Elem::F32, false);
         let f32t = kb.ty(Elem::F32);
@@ -219,24 +274,33 @@ impl DeltaScan {
                 kb.set(*v, zero);
             }
         }
+        // This thread's column (of the workgroup's), and whether it writes it.
+        let lanes = THREADS / n.columns;
+        let (lanes_u, zero_u) = (kb.cu(lanes), kb.cu(0));
+        let mine = kb.udiv(me, lanes_u);
+        let lane_in = kb.cu(lanes - 1);
+        let lane_in = kb.band(me, lane_in);
+        let writes = kb.ueq(lane_in, zero_u);
         let columns = kb.cu(n.columns);
         let first_column = kb.mul(block, columns);
+        let my_column = kb.add(first_column, mine);
         let (heads, dim3, dim, two, one) = (kb.cu(n.heads), kb.cu(3 * n.dim), kb.cu(n.dim), kb.cu(2), kb.cu(1));
-        let lane_is_first = kb.ult(me, one);
-        let (from, to) = (kb.cu(0), kb.cu(n.tokens));
-        kb.for_range(from, to, one, |kb, s| {
-            let token = if n.reverse {
+        // Where each column's sum is: its first thread.
+        let holders: Vec<u32> = (0..n.columns).map(|c| kb.cu(c * lanes)).collect();
+        let token_of = |kb: &mut Kb, s: u32| -> u32 {
+            if n.reverse {
                 let last = kb.cu(n.tokens - 1);
                 kb.sub(last, s)
             } else {
                 s
-            };
+            }
+        };
+        let read = |kb: &mut Kb, token: u32| -> Token {
             let at = kb.mul(token, heads);
             let at = kb.add(at, head);
             let g_at = kb.mul(at, two);
             let beta_at = kb.add(g_at, one);
             let (g, beta) = (kb.load(gates, g_at), kb.load(gates, beta_at));
-            let decay = kb.exp(g);
             let base = kb.mul(at, dim3);
             let (q, k): (Vec<u32>, Vec<u32>) = (0..per)
                 .map(|i| {
@@ -247,47 +311,79 @@ impl DeltaScan {
                     (kb.load(scan, q_at), kb.load(scan, k_at))
                 })
                 .unzip();
-            let v_first = kb.add(base, dim);
-            let v_first = kb.add(v_first, dim);
-            let v_first = kb.add(v_first, first_column);
+            let v_at = kb.add(base, dim);
+            let v_at = kb.add(v_at, dim);
+            let v_at = kb.add(v_at, my_column);
+            let v = kb.load(scan, v_at);
             let out_at = kb.mul(at, dim);
-            let out_at = kb.add(out_at, first_column);
-            let mut results = Vec::new();
-            for (c, _) in state[0].iter().enumerate() {
-                let c_u = kb.cu(c as u32);
-                let v_at = kb.add(v_first, c_u);
-                let v = kb.load(scan, v_at);
-                // The state forgets, then is read along the key.
-                let mut decayed = Vec::with_capacity(per);
-                let mut read = kb.cf(0.0);
+            let out_at = kb.add(out_at, my_column);
+            let decay = kb.exp(g);
+            Token { decay, beta, q, k, v, out_at }
+        };
+        // A step: the state forgets, is read along the key, corrected toward the value along the key, and read by
+        // the query. This thread's column's reading.
+        let step = |kb: &mut Kb, t: &Token| -> u32 {
+            let mut decayed = vec![Vec::with_capacity(cols); per];
+            let mut sums = Vec::with_capacity(cols);
+            for c in 0..cols {
+                let mut sum = kb.cf(0.0);
                 for i in 0..per {
                     let s = kb.get(state[i][c]);
-                    let s = kb.fmul(s, decay);
-                    let sk = kb.fmul(s, k[i]);
-                    read = kb.fadd(read, sk);
-                    decayed.push(s);
+                    let s = kb.fmul(s, t.decay);
+                    let sk = kb.fmul(s, t.k[i]);
+                    sum = kb.fadd(sum, sk);
+                    decayed[i].push(s);
                 }
-                let read = kb.subgroup_add(read);
-                // The correction toward the value, along the key; then the query's reading.
-                let delta = kb.fsub(v, read);
-                let delta = kb.fmul(delta, beta);
+                sums.push(sum);
+            }
+            let sum = transposed_sum(kb, me, sums);
+            let delta = kb.fsub(t.v, sum);
+            let delta = kb.fmul(delta, t.beta);
+            let deltas: Vec<u32> = holders.iter().map(|h| kb.subgroup_from(delta, *h)).collect();
+            let mut readings = Vec::with_capacity(cols);
+            for (c, delta) in deltas.iter().enumerate() {
                 let mut o = kb.cf(0.0);
                 for i in 0..per {
-                    let kd = kb.fmul(k[i], delta);
-                    let s = kb.fadd(decayed[i], kd);
+                    let kd = kb.fmul(t.k[i], *delta);
+                    let s = kb.fadd(decayed[i][c], kd);
                     kb.set(state[i][c], s);
-                    let sq = kb.fmul(s, q[i]);
+                    let sq = kb.fmul(s, t.q[i]);
                     o = kb.fadd(o, sq);
                 }
-                results.push((c_u, kb.subgroup_add(o)));
+                readings.push(o);
             }
-            kb.if_(lane_is_first, |kb| {
-                for (c, o) in results {
-                    let at = kb.add(out_at, c);
+            transposed_sum(kb, me, readings)
+        };
+        let write = |kb: &mut Kb, done: Vec<(u32, u32)>| {
+            kb.if_(writes, |kb| {
+                for (at, o) in done {
                     kb.store(out, at, o);
                 }
             });
+        };
+        let whole = n.tokens / n.ahead * n.ahead;
+        let (from, to, ahead) = (kb.cu(0), kb.cu(whole), kb.cu(n.ahead));
+        kb.for_range(from, to, ahead, |kb, s0| {
+            let tokens: Vec<Token> = (0..n.ahead)
+                .map(|j| {
+                    let j = kb.cu(j);
+                    let s = kb.add(s0, j);
+                    let token = token_of(kb, s);
+                    read(kb, token)
+                })
+                .collect();
+            let done = tokens.iter().map(|t| (t.out_at, step(kb, t))).collect();
+            write(kb, done);
         });
+        let tokens: Vec<Token> = (whole..n.tokens)
+            .map(|s| {
+                let s = kb.cu(s);
+                let token = token_of(&mut kb, s);
+                read(&mut kb, token)
+            })
+            .collect();
+        let done = tokens.iter().map(|t| (t.out_at, step(&mut kb, t))).collect();
+        write(&mut kb, done);
         kb.finish()
     }
 }
@@ -298,13 +394,24 @@ mod tests {
 
     #[test]
     fn the_delta_kernels_assemble() {
-        let prep = DeltaPrep { tokens: 898, heads: 16, dim: 128, stride: 8224, b_at: 8192, a_at: 8208, elem: Elem::Bf16, reverse: false, raw: false };
+        let prep = DeltaPrep {
+            tokens: 898,
+            heads: 16,
+            dim: 128,
+            stride: 8224,
+            b_at: 8192,
+            a_at: 8208,
+            elem: Elem::Bf16,
+            reverse: false,
+            raw: false,
+            input: Elem::F16,
+        };
         assert_eq!((prep.kernel().buffers, prep.groups()), (5, [898, 16, 1]));
         let reversed = DeltaPrep { reverse: true, raw: true, ..prep };
         assert_eq!(reversed.kernel().buffers, 6);
-        let scan = DeltaScan { tokens: 898, heads: 16, dim: 128, columns: 2, reverse: true };
+        let scan = DeltaScan { tokens: 898, heads: 16, dim: 128, columns: 4, ahead: 4, reverse: true, input: Elem::F16 };
         let k = scan.kernel();
         assert!(k.needs.subgroup && k.buffers == 3);
-        assert_eq!(scan.groups(), [64, 16, 1]);
+        assert_eq!(scan.groups(), [32, 16, 1]);
     }
 }

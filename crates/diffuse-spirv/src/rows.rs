@@ -107,6 +107,9 @@ impl RmsNorm {
 
     pub fn kernel(&self) -> Kernel {
         let n = *self;
+        if n.width.is_multiple_of(THREADS) && n.width / THREADS <= HELD {
+            return self.held();
+        }
         let mut kb = Kb::new(THREADS);
         let x = kb.storage(n.elem, true);
         let weights = kb.storage(n.weights, true);
@@ -137,6 +140,49 @@ impl RmsNorm {
             let v = kb.fmul(v, w);
             kb.store(out, at, v);
         });
+        kb.finish()
+    }
+}
+
+/// The most numbers a thread holds at once (a row of 2048 over 32 threads).
+const HELD: u32 = 64;
+
+impl RmsNorm {
+    /// The kernel for a row a thread can hold whole: its numbers read once, all their reads issued before the
+    /// first is used, and kept for the second pass.
+    fn held(&self) -> Kernel {
+        let n = *self;
+        let mut kb = Kb::new(THREADS);
+        let x = kb.storage(n.elem, true);
+        let weights = kb.storage(n.weights, true);
+        let out = kb.storage(n.elem, false);
+        let (token, me) = (kb.workgroup_id(0), kb.local_index());
+        let width = kb.cu(n.width);
+        let base = kb.mul(token, width);
+        let base = kb.add(base, me);
+        let at: Vec<(u32, u32)> = (0..n.width / THREADS)
+            .map(|i| {
+                let i = kb.cu(i * THREADS);
+                (kb.add(base, i), kb.add(me, i))
+            })
+            .collect();
+        let values: Vec<u32> = at.iter().map(|(a, _)| kb.load(x, *a)).collect();
+        let mut sum = kb.cf(0.0);
+        for v in &values {
+            let v2 = kb.fmul(*v, *v);
+            sum = kb.fadd(sum, v2);
+        }
+        let all = kb.subgroup_add(sum);
+        let (count, eps) = (kb.cf(n.width as f32), kb.cf(n.eps));
+        let mean = kb.fdiv(all, count);
+        let mean = kb.fadd(mean, eps);
+        let by = kb.inv_sqrt(mean);
+        for (v, (a, i)) in values.iter().zip(&at) {
+            let w = kb.load(weights, *i);
+            let v = kb.fmul(*v, by);
+            let v = kb.fmul(v, w);
+            kb.store(out, *a, v);
+        }
         kb.finish()
     }
 }

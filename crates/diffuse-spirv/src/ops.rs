@@ -261,6 +261,37 @@ impl Kb {
         self.b.group_non_uniform_f_add(t, None, scope, GroupOperation::Reduce, a, None).unwrap()
     }
 
+    /// `a` of the thread whose place in the subgroup is this one's with the bits of `mask` flipped.
+    pub fn subgroup_xor(&mut self, a: Word, mask: u32) -> Word {
+        self.cap(Capability::GroupNonUniform);
+        self.cap(Capability::GroupNonUniformShuffle);
+        self.needs.subgroup = true;
+        let (t, scope, mask) = (self.f32(), self.cu(3), self.cu(mask));
+        self.b.group_non_uniform_shuffle_xor(t, None, scope, a, mask).unwrap()
+    }
+
+    /// `a` of the thread at place `lane` of the subgroup.
+    pub fn subgroup_from(&mut self, a: Word, lane: Word) -> Word {
+        self.cap(Capability::GroupNonUniform);
+        self.cap(Capability::GroupNonUniformShuffle);
+        self.needs.subgroup = true;
+        let (t, scope) = (self.f32(), self.cu(3));
+        self.b.group_non_uniform_shuffle(t, None, scope, a, lane).unwrap()
+    }
+
+    /// Bitwise and, unsigned.
+    pub fn band(&mut self, a: Word, b: Word) -> Word {
+        self.b.bitwise_and(self.t_u32, None, a, b).unwrap()
+    }
+    /// `a != b`, unsigned.
+    pub fn une(&mut self, a: Word, b: Word) -> Word {
+        self.b.i_not_equal(self.t_bool, None, a, b).unwrap()
+    }
+    /// `a == b`, unsigned.
+    pub fn ueq(&mut self, a: Word, b: Word) -> Word {
+        self.b.i_equal(self.t_bool, None, a, b).unwrap()
+    }
+
     /// A function beside `main`, of result type `ret` and parameter types `params`: `body` is given the parameters
     /// and returns the result. It may use arithmetic and constants, not variables, loops or cooperative matrices
     /// (the driver calls it once per element, in any order).

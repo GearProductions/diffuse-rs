@@ -206,10 +206,12 @@ fn tower(b: &mut Build, t: Tower, prefix: &str, tokens: u32, rows: u32, from: us
             b.p.call(format!("{n}: queries, norm and RoPE"), rope.kernel(), rope.groups(), &binds, 0.0);
             let keys = QkRope { heads: Tower::KV_HEADS, side: Side::Keys, ..rope };
             b.p.call(format!("{n}: keys, norm and RoPE"), keys.kernel(), keys.groups(), &binds, 0.0);
+            // (A head of 256 in two parts of 128; blocks of 64 queries, for workgroups enough at 900 tokens.)
+            let parts = 2;
             let attention = Attention {
                 heads: Tower::HEADS,
                 tokens,
-                dim: Tower::DIM / 2,
+                dim: Tower::DIM / parts,
                 elem: BF,
                 scale: 1.0 / (Tower::DIM as f32).sqrt(),
                 stride: Tower::QKV,
@@ -219,7 +221,7 @@ fn tower(b: &mut Build, t: Tower, prefix: &str, tokens: u32, rows: u32, from: us
                 out_stride: inner,
                 out_offset: 0,
                 threads: 256,
-                rows: 128,
+                rows: 64,
                 keys: 64,
                 narrow: 32,
                 bounded: false,
@@ -228,7 +230,7 @@ fn tower(b: &mut Build, t: Tower, prefix: &str, tokens: u32, rows: u32, from: us
                 kv_group: Tower::HEADS / Tower::KV_HEADS,
                 causal: !t.bidirectional,
                 limit: false,
-                parts: 2,
+                parts,
                 walk: 1,
             };
             let reach = if t.bidirectional { tokens as f64 } else { tokens as f64 / 2.0 };
@@ -280,7 +282,10 @@ fn tower(b: &mut Build, t: Tower, prefix: &str, tokens: u32, rows: u32, from: us
             let g = Gemm::new(tokens, Tower::PROJ, w, BF, TILE);
             b.p.call(format!("{n}: queries, keys, values, gates"), g.kernel(), g.groups(), &[(normed, 0), (weights, 0), (proj, 0)], flops(&g));
             let reverse = t.reversed(n);
-            let prep = DeltaPrep { tokens, heads, dim, stride: Tower::PROJ, b_at: Tower::B_AT, a_at: Tower::A_AT, elem: BF, reverse, raw: refiner };
+            // (f16 for the scan's input: it is read by every subgroup of a head, and the reference holds it in bf16.)
+            let input = Elem::F16;
+            let prep =
+                DeltaPrep { tokens, heads, dim, stride: Tower::PROJ, b_at: Tower::B_AT, a_at: Tower::A_AT, elem: BF, reverse, raw: refiner, input };
             let taps = b.derived(&format!("{lin}.conv1d.weight"), 3 * inner as u64 * 4 * 4, Derived::Taps(format!("{lin}.conv1d.weight")));
             let decays = b.derived(&format!("{lin}.decays"), 2 * heads as u64 * 4, Derived::Decays(lin.clone()));
             let raw = b.p.buffer("raw", size(rows, inner), Kind::Scratch);
@@ -289,7 +294,7 @@ fn tower(b: &mut Build, t: Tower, prefix: &str, tokens: u32, rows: u32, from: us
                 binds.push((raw, 0));
             }
             b.p.call(format!("{n}: convolution, norms, gates"), prep.kernel(), prep.groups(), &binds, 0.0);
-            let scan = DeltaScan { tokens, heads, dim, columns: 2, reverse };
+            let scan = DeltaScan { tokens, heads, dim, columns: 4, ahead: 4, reverse, input };
             // (Each token: two passes over the state, of two operations a number.)
             let scan_flops = 4.0 * tokens as f64 * heads as f64 * dim as f64 * dim as f64;
             b.p.call(format!("{n}: the recurrence"), scan.kernel(), scan.groups(), &[(scan_in, 0), (gates, 0), (scan_out, 0)], scan_flops);

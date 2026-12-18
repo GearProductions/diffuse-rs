@@ -263,6 +263,7 @@ impl Ideogram {
             halves: true,
             side: Side::Both,
             turned: dim,
+            norm: true,
             position: false,
         };
         let scales = [weight(p, &of("attention.norm_q.weight"), rows_of(1, dim)), weight(p, &of("attention.norm_k.weight"), rows_of(1, dim))];

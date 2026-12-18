@@ -156,6 +156,7 @@ impl SingleBlock {
             halves: false,
             side: Side::Both,
             turned: dim,
+            norm: true,
             position: false,
         };
         let attention = Attention {
@@ -362,6 +363,7 @@ impl Klein {
                     halves: false,
                     side: Side::Both,
                     turned: dim,
+                    norm: true,
                     position: false,
                 };
                 let queries = p.buffer(&format!("{at}.norm.query_norm.scale"), dim as u64 * 2, Kind::Weight);

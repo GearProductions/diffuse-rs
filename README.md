@@ -30,6 +30,7 @@ ended with the driver resetting the card's engine.
 | Kandinsky ImageSR 2.0 (upscaling, MIT) | `diffuse upscale`: a PNG 1, 2 or 4 times larger; encoder, transformer and decoder each match the makers' pipeline under PyTorch; 512 x 512 to 2048 x 2048 in 11.1 s against 79 (45 in f32) on a Quadro RTX 6000 |
 | Ideogram 4.6 dev (pictures, the Ideogram Non-Commercial Model Agreement) | `diffuse image --model ideogram`: a prompt to a PNG; the text encoder (Qwen3-VL-8B's text tower), a pass of the transformer and the sampling each checked against the makers' code; a 1024 x 1024 picture in 28 s and 18.2 GB against their code's 264 s and 23.1 GB on a Quadro RTX 6000. Text to image: editing from reference pictures and the magic prompt are not done |
 | LTX-2.5 distilled (video with sound, the LTX-2.x Community License) | `diffuse video`: a prompt to a clip with its sound; Gemma 4's text tower and the connectors, a pass of the transformer (in 8 bits), the sampler (bit for bit), the latent upsampler, the video autoencoder and the sound's decoder, vocoder and bandwidth extension each checked against the makers' code; 49 frames of 768 x 512 in 98 s and 21 GB against their pipeline's 203 s (with its weights streamed from the CPU, 8.8 GB) on a Quadro RTX 6000. Text to video: from a picture, retakes and LoRAs are not done |
+| Qwen-Image-Edit 2511 and 2509 (editing, Apache-2.0) | `diffuse edit`: a picture and an instruction to a PNG; the autoencoder, the text encoder (Qwen2.5-VL-7B with its vision tower), a pass of the transformer (in 8 bits) and the sampling each checked against diffusers and transformers; 40 steps at 1024 x 1024 in 352 s and 14.7 GB on a Quadro RTX 6000, 4 steps at 512 x 512 in 76 s against diffusers' 1041 s. One picture at a time: several reference pictures are not done |
 | ACE Music V1 Flash (songs, [ACE Music](https://acemusic.ai) community licence) | `diffuse music`: a caption and lyrics to a mastered song; the looped language model (at 4 bits as its makers' runtime runs it, or as published), the DiT with its text encoders and the audio decoder each checked against the makers' code; a 40 s song in 21 to 26 s and 3.0 GB against their pipeline's 68 to 74 s and 9.6 GB on a Quadro RTX 6000 |
 
 ## Measured
@@ -173,6 +174,19 @@ makes a picture 2 or 4 times larger, or corrects it at its size (`--scale 1`), i
 its makers' pipeline blends them. `--creativity` (0 to 8) is how much the model may invent; 4 is its makers'
 default. PNG in and out; a picture's colour profile, if it has one, is not applied. The same is a library
 (`diffuse_models::kandinsky_sr_pipeline::Upscaler`).
+
+## A picture edited
+
+```
+diffuse edit photo.png "Make it a watercolor painting, keep the composition" -o edited.png --models <folder>
+```
+
+Qwen-Image-Edit-2511 (its published folder, `Qwen-Image-Edit-2511` with `text_encoder`, `tokenizer`, `transformer`
+and `vae`, under `--models`) edits a picture as an instruction says; `--model 2509` runs Qwen-Image-Edit-2509, of
+which only the `transformer` folder is needed beside 2511's. 40 steps by default (`--steps`), true CFG 4 (`--cfg`)
+away from `--negative` (a space), the result the picture's shape at about 1024 x 1024 or `--size`. The
+transformer's products are held in 8 bits (`--group 128`, or 32), so the 20B model takes 14.7 GB. The same is a
+library (`diffuse_models::qwen_image_pipeline::edit`). Both models are under the Apache License 2.0.
 
 ## A song
 

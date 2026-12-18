@@ -23,6 +23,17 @@ Ideogram 4.6 dev, which `diffuse image --model ideogram` runs:
   crates/diffuse-models/src/ideogram.rs (LATENT_SHIFT, LATENT_SCALE) are copied from that code's
   src/ideogram4/latent_norm.py, under the Apache License 2.0.
 
+Qwen-Image-Edit-2511 and Qwen-Image-Edit-2509 (Qwen, Alibaba Cloud), which `diffuse edit` runs:
+
+  Their weights are under the Apache License 2.0, as their model pages say (Qwen/Qwen-Image-Edit-2511 at revision
+  6f3ccc0b, Qwen/Qwen-Image-Edit-2509 at revision d3968ef9). So is their text encoder, Qwen2.5-VL-7B-Instruct, which
+  comes with the model's files. The engine was written from diffusers (QwenImageEditPlusPipeline, the transformer
+  and the autoencoder) and transformers (Qwen2.5-VL and its image processor), both under the Apache License 2.0; the
+  autoencoder's latent statistics in crates/diffuse-models/src/qwen_vae.rs and the image processor's mean and
+  spread in crates/diffuse-models/src/qwen25vl.rs are the published configurations' numbers. The tokenizer's files
+  are read from the model's folder. The transformer's products are packed to 8 bits in memory as it loads; no
+  packed file is written.
+
 LTX-2.5 (Lightricks), which `diffuse video` runs:
 
   LTX-2.5's weights are under the LTX-2.x Community License Agreement, Copyright Lightricks Ltd.: free for

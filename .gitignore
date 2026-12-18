@@ -7,3 +7,4 @@
 *.pt
 /models
 .claude/
+__pycache__/

@@ -3,6 +3,13 @@
 ## Unreleased
 
 ### Features
+- Command: `diffuse edit <picture> "<instruction>" -o <edited.png> [--model 2511|2509]` edits a picture with
+  Qwen-Image-Edit 2511 or 2509 (Apache-2.0), as `QwenImageEditPlusPipeline` does: the picture encoded by the Wan
+  autoencoder, the prompt read with it by Qwen2.5-VL-7B and its vision tower (the picture's places on three axes, as
+  the model was released), true CFG with each token's prediction rescaled, the transformer's products in 8 bits.
+  40 steps at 1024 x 1024 in 352 s and 14.7 GB on a Quadro RTX 6000; 4 steps at 512 x 512 in 76 s against diffusers'
+  1041 s, as far from it as two roundings of the engine's own sampling are from each other.
+
 - Command: `diffuse hdr <clip> -o <master.mp4>` makes an SDR video's HDR with Lightricks' SDR-to-HDR IC-LoRA for
   LTX-2.5, as their pipeline does without its seam keyframes: the source in ACEScct as the reference, one stage of
   the distilled steps with the video alone and the LoRA's scene embedding (no text encoder), the decoder's last

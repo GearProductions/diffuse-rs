@@ -10,6 +10,61 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 18 December 2026, last (Qwen-Image-Edit 2511 and 2509: an edit of 512 x 512 in 4 steps in 76 s against diffusers' 1041 s; 40 steps at 1024 x 1024 in 352 s and 14.7 GB)
+
+Quadro RTX 6000, driver 581.42; Qwen/Qwen-Image-Edit-2511 at `6f3ccc0b` (every file's SHA-256 checked), the transformer
+of Qwen/Qwen-Image-Edit-2509 at `d3968ef9` (its text encoder and autoencoder are 2511's); Apache-2.0. The reference is
+diffusers 0.39.0 (`QwenImageEditPlusPipeline`) and transformers 5.15.0 under PyTorch 2.10.0+cu128, driven by
+`scripts/reference/qwen_edit_ref.py`, the transformer streamed a block at a time from the CPU
+(`enable_group_offload`): its 41 GB of bf16 do not fit the card. The picture: `ref/ideogram/fox1024.png` (SHA-256
+`7acbec79...`), its top 1024 x 680 for the checks; the prompt "Make the fox a watercolor painting on rough paper,
+keep its pose and the forest behind it."; the negative " ", true CFG 4.
+
+diffusers 0.39 under transformers 5 does not pass `mm_token_type_ids` to the text encoder, which then places the
+picture's tokens on one axis instead of three (the prompt's states 54 % of their rms apart). The model was released
+with the three; the engine places them so, and the reference is patched to pass them.
+
+| An edit, the picture 1024 x 680, the result 512 x 512, 4 steps | diffuse-rs (`qwen_check edit`) | diffusers |
+|---|---:|---:|
+| The picture encoded (1248 x 832) | 5.4 s (with the load) | |
+| The prompt and the negative read (the prompt's states 219 tokens after the template's) | 13.2 s (with the load) | 39 s, with both loads and the picture's encoding |
+| The transformer loaded (8 bits, groups of 128) | 29.2 s, 14.0 GB | streamed |
+| 4 steps, 8 passes (1024 tokens of noise, 4056 of the picture's) | 15.4 s | 1002 s |
+| In all | 76.1 s | 1041 s |
+| The card's memory, most | 14.8 GB | 24.1 GB |
+
+| The same edit, against diffusers' | |
+|---|---|
+| The noise levels (exponential shift, `mu` from the noise's 1024 tokens, stretched to 0.02) | 8.7e-8 of rms |
+| The first step's two passes, on diffusers' inputs (`qwen_check pass` on a `step` file) | 2511: 0.56 % and 0.54 % of rms (worst 0.031), in groups of 32 0.52 %; 1.87 s a pass |
+| The same for 2509 (no `zero_cond_t`) | 1.38 % and 1.23 % (worst 0.094), in groups of 32 1.39 %; against the passes in float32 ours 1.09 % and 1.14 %, diffusers' bf16 1.93 % and 2.04 % |
+| The latents the sampling ends with, on diffusers' prompt states | 9.2 % of rms; the result 21.2 dB from theirs |
+| Two roundings of our own sampling (groups of 128 and 32), for scale | 6.7 % apart; 23.9 dB |
+| The whole edit from the picture and the prompt | the prompt's states 26.9 %, the latents 13.0 %, the result 19.3 dB |
+
+Four steps at CFG 4 carry a pass's rounding far (each step's prediction is 4 times one pass less 3 times the
+other): our own two roundings end as far apart as we end from diffusers, and the three pictures are the same edit,
+told apart only in their details. The prompt's states are as far from diffusers' bf16 as bf16 is from floats: the
+language model's last states 32.4 % from the text encoder run in float32 on the CPU, diffusers' own 33.1 %; the vision
+tower's 13.1 %, theirs 14.2 %.
+
+| At the default settings (`diffuse edit`, 40 steps, the picture 1024 x 1024, the result 1024 x 1024) | 2511 | 2509 |
+|---|---:|---:|
+| The picture encoded; the prompts read; the modulation; the transformer loaded | 4.8; 14.6; 7.1; 33.7 s | 0.5; 6.5; 8.2; 31.5 s |
+| 40 steps, 80 passes (4096 tokens of noise, 4096 of the picture's) | 289.5 s (3.6 s a pass) | 290.0 s |
+| In all; the card's memory, most | 352 s; 14.7 GB | 339 s; 14.7 GB |
+
+diffusers was not run at that size: its 80 passes stream the transformer from the CPU each time.
+
+The parts, checked on their own first (`qwen_check vae`, `text`, `pass`):
+
+| Part | diffuse-rs | Against the reference |
+|---|---:|---|
+| The autoencoder, 512 x 384 | encode 69 ms, decode 35 ms | the latents 0.31 % of rms; the picture decoded 44.2 dB from diffusers' |
+| The picture prepared for the vision tower (Lanczos, bicubic) | | 0.06 % of rms from the processor's (worst 0.015); the 283 token ids the same |
+| The vision tower (32 blocks) and the language model (28 layers, 283 tokens) | 35 ms, 123 ms | blocks 0 to 8 within 1.2 %; see above against floats |
+| A pass, 32 x 32 tokens of noise and of picture, 200 of text | 713 ms (980 the first time), 48.1 TFLOPS | 1.83 % of rms (worst 0.516); diffusers' streamed pass 64.8 s |
+
 ## 18 December 2026, latest (LTX-2.5 SDR to HDR: 768 x 512 x 49 in 72 s against its makers' pipeline's 274 s; 241 frames in fused windows hold their exposure)
 
 Quadro RTX 6000, driver 581.42; Lightricks/LTX-2.5 at `69ecadd4`, the IC-LoRA Lightricks/LTX-2.5-22b-IC-LoRA-SDR-To-

@@ -457,6 +457,9 @@ pub struct QkRope {
     /// A head's first numbers that are turned (`dim` for all of them; Qwen3.5 turns a quarter): the rest are
     /// normed and scaled only, and the rotations' buffer holds `turned / 2` pairs a token.
     pub turned: u32,
+    /// Each head divided by its root mean square and multiplied by its scale before it is turned; false, turned
+    /// alone (a model without query and key norms: the scales' buffers are bound and not read).
+    pub norm: bool,
     /// The tokens' places are not their rows: an extra buffer last (unsigned integers) holds the first token's
     /// place as its second number (a language model writing its tokens one at a time).
     pub position: bool,
@@ -526,10 +529,12 @@ impl QkRope {
                 let i = kb.mul(p, spread);
                 let i1 = kb.add(i, turned_apart);
                 let (at, at1) = (kb.add(base, i), kb.add(base, i1));
-                let (a, b) = (kb.load(x, at), kb.load(x, at1));
-                let (sa, sb) = (kb.load(scale, i), kb.load(scale, i1));
-                let (a, b) = (kb.fmul(a, by), kb.fmul(b, by));
-                let (a, b) = (kb.fmul(a, sa), kb.fmul(b, sb));
+                let (mut a, mut b) = (kb.load(x, at), kb.load(x, at1));
+                if n.norm {
+                    let (sa, sb) = (kb.load(scale, i), kb.load(scale, i1));
+                    let (na, nb) = (kb.fmul(a, by), kb.fmul(b, by));
+                    (a, b) = (kb.fmul(na, sa), kb.fmul(nb, sb));
+                }
                 // (a, b) turned by the pair's angle: (a cos - b sin, a sin + b cos).
                 let t = kb.mul(p, two);
                 let t = kb.add(turn_row, t);
@@ -540,7 +545,7 @@ impl QkRope {
                 kb.store(x, at, ra);
                 kb.store(x, at1, rb);
             });
-            if n.turned < n.dim {
+            if n.turned < n.dim && n.norm {
                 let first = kb.add(turned, me);
                 kb.for_range(first, dim, step, |kb, i| {
                     let at = kb.add(base, i);
@@ -1403,6 +1408,7 @@ mod tests {
             halves: false,
             side: Side::Both,
             turned: 128,
+            norm: true,
             position: false,
         };
         assert_eq!((qk.kernel().buffers, qk.groups()), (4, [4608, 24, 1]));

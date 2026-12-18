@@ -9,7 +9,6 @@ use crate::ltx_transformer::{Lora, Transformer as Layout};
 use crate::ltx_video::{Upsampler as UpsamplerPlan, VideoDecoder, VideoEncoder};
 use crate::tiles::{Grid, Span};
 use anyhow::{Context as _, Result, ensure};
-use diffuse_spirv::gemm::pack_int8;
 use diffuse_spirv::plan::Kind;
 use diffuse_text::SentencePiece;
 use diffuse_vk::Gpu;
@@ -203,14 +202,7 @@ impl LoraWeights {
     }
 }
 
-/// The time the 8-bit weights took: reading their bf16 rows (on a thread of its own, beside the rest), packing
-/// them, sending them to the card.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Packed {
-    pub reading: std::time::Duration,
-    pub packing: std::time::Duration,
-    pub sending: std::time::Duration,
-}
+pub use crate::load::Packed;
 
 impl<'a> Transformer<'a> {
     /// The transformer of `file` (the published bf16 one; in 8 bits as `model` says, packed here), with a prompt's
@@ -220,70 +212,10 @@ impl<'a> Transformer<'a> {
         let held = Held::new(gpu, model.plan())?;
         let filled = load::weights(gpu, &held, file, threads)?;
         let mut weights = filled.bytes;
-        // The 8-bit products: each buffer's tensors packed one after another, rows by rows. A thread reads the
-        // next buffer's bf16 rows while this one is packed and sent to the card.
-        let quantized: Vec<(String, Vec<String>)> = held
-            .plan
-            .buffers
-            .iter()
-            .filter(|b| b.kind == Kind::Input && b.name.ends_with(".codes"))
-            .map(|b| (b.name.trim_end_matches(".codes").to_string(), b.parts.clone()))
-            .collect();
-        let (mut reading, mut packing, mut sending) = (std::time::Duration::ZERO, std::time::Duration::ZERO, std::time::Duration::ZERO);
-        std::thread::scope(|scope| -> Result<()> {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(Vec<u8>, Vec<usize>, std::time::Duration)>>(1);
-            let read = &quantized;
-            scope.spawn(move || {
-                for (_, parts) in read {
-                    let begun = Instant::now();
-                    let result = (|| -> Result<(Vec<u8>, Vec<usize>)> {
-                        let tensors: Vec<_> = parts
-                            .iter()
-                            .map(|p| file.get(p).with_context(|| format!("the transformer has no tensor named {p}")))
-                            .collect::<Result<_>>()?;
-                        let mut rows = vec![0u8; tensors.iter().map(|t| t.len as usize).sum()];
-                        let mut jobs = Vec::new();
-                        let mut rest = &mut rows[..];
-                        for t in &tensors {
-                            let (part, after) = rest.split_at_mut(t.len as usize);
-                            jobs.push((t.offset, part));
-                            rest = after;
-                        }
-                        file.read_many(jobs, &diffuse_weights::ReadOptions { threads, ..Default::default() })?;
-                        let widths = tensors.iter().map(|t| t.shape.last().copied().unwrap_or(0) as usize).collect();
-                        Ok((rows, widths))
-                    })();
-                    let failed = result.is_err();
-                    if tx.send(result.map(|(rows, widths)| (rows, widths, begun.elapsed()))).is_err() || failed {
-                        return;
-                    }
-                }
-            });
-            for (name, parts) in &quantized {
-                let (rows, widths, took) = rx.recv().context("the transformer's reader stopped")??;
-                reading += took;
-                let begun = Instant::now();
-                let (mut codes, mut scales) = (Vec::new(), Vec::new());
-                let mut at = 0;
-                for (part, k) in parts.iter().zip(widths) {
-                    ensure!(k > 0, "{part} has no rows");
-                    let len = file.get(part).map(|t| t.len as usize).unwrap_or(0);
-                    let (c, s) = pack_int8(&rows[at..at + len], k, model.group as usize, threads);
-                    at += len;
-                    codes.extend(c);
-                    scales.extend(s);
-                }
-                let scales: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
-                packing += begun.elapsed();
-                let begun = Instant::now();
-                gpu.fill(&held, &format!("{name}.codes"), &codes)?;
-                gpu.fill(&held, &format!("{name}.scales"), &scales)?;
-                sending += begun.elapsed();
-                weights += (codes.len() + scales.len()) as u64;
-            }
-            Ok(())
-        })?;
-        let packed = Packed { reading, packing, sending };
+        // The 8-bit products: each buffer's tensors packed one after another, rows by rows.
+        let (sent, packed) = load::packed(gpu, &held, std::slice::from_ref(file), model.group, threads)?;
+        weights += sent;
+
         let to_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
         let [video, cross, audio] = model.turns(fps);
         gpu.fill(&held, "turns.video", &to_bytes(&video))?;

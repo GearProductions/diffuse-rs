@@ -332,6 +332,92 @@ impl GroupNorm {
     }
 }
 
+/// A pixel norm with weights (Wan's and Qwen-Image's autoencoders, `RMS_norm`): each pixel's numbers over their
+/// root mean square (`x / sqrt(mean(x^2) + eps)`, rounded), times a weight a channel, then `swish` when asked. The
+/// result is an image with its border of zeros, or, `flat`, the picture's pixels alone, row after row: the tokens
+/// of an attention. A subgroup a pixel.
+/// Buffers: the image; the weights, floats, one a channel; the result.
+#[derive(Clone, Copy, Debug)]
+pub struct PixelRms {
+    pub image: Image,
+    pub channels: u32,
+    pub eps: f32,
+    pub elem: Elem,
+    pub swish: bool,
+    pub flat: bool,
+}
+
+impl PixelRms {
+    pub fn groups(&self) -> [u32; 3] {
+        let image = self.image;
+        if self.flat { [image.width, image.height, 1] } else { [image.row, image.height + 2, 1] }
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        let image = n.image;
+        let mut kb = Kb::new(THREADS);
+        let x = kb.storage(n.elem, true);
+        let weights = kb.storage(Elem::F32, true);
+        let out = kb.storage(n.elem, false);
+        let f32t = kb.ty(Elem::F32);
+        let (px, y, me) = (kb.workgroup_id(0), kb.workgroup_id(1), kb.local_index());
+        let (one, channels, row, lead, step) = (kb.cu(1), kb.cu(n.channels), kb.cu(image.row), kb.cu(image.lead()), kb.cu(THREADS));
+        // The pixel read (a flat result's pixel is the picture's: one row and one pixel inside the border) and
+        // the one written.
+        let (ry, rx) = if n.flat { (kb.add(y, one), kb.add(px, one)) } else { (y, px) };
+        let read = kb.mul(ry, row);
+        let read = kb.add(read, lead);
+        let read = kb.add(read, rx);
+        let read = kb.mul(read, channels);
+        let write = if n.flat {
+            let width = kb.cu(image.width);
+            let at = kb.mul(y, width);
+            let at = kb.add(at, px);
+            kb.mul(at, channels)
+        } else {
+            read
+        };
+        let real = (!n.flat).then(|| inside(&mut kb, image, y, px));
+        let zero = kb.cf(0.0);
+        let sum = kb.var(f32t);
+        kb.set(sum, zero);
+        kb.for_range(me, channels, step, |kb, i| {
+            let at = kb.add(read, i);
+            let v = kb.load(x, at);
+            let sq = kb.fmul(v, v);
+            let s = kb.get(sum);
+            let s = kb.fadd(s, sq);
+            kb.set(sum, s);
+        });
+        let mine = kb.get(sum);
+        let all = kb.subgroup_add(mine);
+        let count = kb.cf(n.channels as f32);
+        let mean = kb.fdiv(all, count);
+        let eps = kb.cf(n.eps);
+        let v = kb.fadd(mean, eps);
+        let inv = kb.inv_sqrt(v);
+        kb.for_range(me, channels, step, |kb, i| {
+            let at = kb.add(read, i);
+            let v = kb.load(x, at);
+            let v = kb.fmul(v, inv);
+            let v = kb.round_bf16(v);
+            let g = kb.load(weights, i);
+            let mut v = kb.fmul(v, g);
+            if n.swish {
+                v = kb.round_bf16(v);
+                v = kb.silu(v);
+            }
+            if let Some(real) = real {
+                v = kb.fselect(real, v, zero);
+            }
+            let to = kb.add(write, i);
+            kb.store(out, to, v);
+        });
+        kb.finish()
+    }
+}
+
 /// An image twice as high and wide, each pixel repeated (the nearest pixel), with its border.
 /// Buffers: the image; the doubled image (`image.doubled()`).
 #[derive(Clone, Copy, Debug)]

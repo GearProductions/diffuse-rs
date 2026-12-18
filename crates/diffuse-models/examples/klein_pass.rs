@@ -1,6 +1,6 @@
 //! One whole pass of FLUX.2 Klein 4B's transformer, from the model's own weight file, against the reference
 //! implementation: `cargo run --release -p diffuse-models --example klein_pass -- <weights.safetensors>
-//! <reference.safetensors> [--reps 3] [--threads 8] [--direct]`.
+//! <reference.safetensors> [--reps 3] [--threads 8] [--direct] [--kinds]` (`--kinds`: every call timed alone, by kind).
 //!
 //! The reference file is written by the published model's code under PyTorch (`scripts/reference/klein_pass.py`):
 //! seeded latents and prompt states, the tokens' places, a timestep, the predicted velocity in bf16 as the
@@ -43,6 +43,7 @@ fn main() -> Result<()> {
     let reps = number("--reps", 3);
     // `--direct` reads the weights past the system's file cache (for a file read for the first time).
     let weights = if args.iter().any(|a| a == "--direct") { WeightFile::open_unbuffered(paths[0])? } else { WeightFile::open(paths[0])? };
+    let kinds = args.iter().any(|a| a == "--kinds");
     let threads = number("--threads", 8) as usize;
     let reference = WeightFile::open(paths[1])?;
 
@@ -129,6 +130,37 @@ fn main() -> Result<()> {
                 least = least.min(run(calls.clone())?);
             }
             println!("  {name:<28}{least:>8.2} ms in {count} runs");
+        }
+        if kinds {
+            // Every call alone (the least of three), summed by kind: where a pass's time goes. A call alone pays its
+            // own dispatch and barrier, so the sum is a little more than the pass.
+            let mut sums: std::collections::BTreeMap<String, (f64, f64, usize)> = Default::default();
+            for i in all.clone() {
+                let call = &loaded.plan.calls[i];
+                let mut least = f64::INFINITY;
+                for _ in 0..3 {
+                    least = least.min(run(i..i + 1)?);
+                }
+                // The kind: what the label says after the block's name, without the pass's number.
+                let what = call.label.rsplit(": ").next().unwrap_or(&call.label).split(", pass").next().unwrap_or("").to_string();
+                let kind = if call.label.ends_with(": attention") || what.starts_with("attention,") || what == "attention" {
+                    "attention".to_string()
+                } else if call.flops > 0.0 {
+                    format!("product: {what}")
+                } else {
+                    format!("other: {what}")
+                };
+                let entry = sums.entry(kind).or_default();
+                *entry = (entry.0 + least, entry.1 + call.flops, entry.2 + 1);
+            }
+            let total: f64 = sums.values().map(|v| v.0).sum();
+            println!("every call alone, by kind ({total:.2} ms in all):");
+            let mut rows: Vec<_> = sums.into_iter().collect();
+            rows.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+            for (kind, (ms, flops, count)) in rows {
+                let rate = if flops > 0.0 { format!("{:.0} TFLOPS", flops / (ms * 1e-3) / 1e12) } else { String::new() };
+                println!("  {kind:<52}{ms:>8.2} ms {:>5.1} % in {count:>3} calls {rate}", 100.0 * ms / total);
+            }
         }
         Ok(())
     })();

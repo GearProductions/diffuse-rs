@@ -10,6 +10,69 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 18 December 2026, early morning (ACE Music V1 Flash whole: a 40 s song in 21 to 26 s and 3.0 GB against its makers' pipeline's 68 to 74 s and 9.6 GB)
+
+Quadro RTX 6000, driver 581.42; ACE-Music/ACE-Music-V1-Flash at `24af681c` (published 11 December 2026, the ACE
+Music v1 Flash Community License; "ACE Music", https://acemusic.ai), `lm/`, `dit/` and `decoder/`; the makers'
+code at `929bfb75` under PyTorch 2.10.0+cu128 and Triton 3.6.0. Their language model by their own runtime for
+NVIDIA without vLLM, `nanovllm` (Triton kernels, the step captured as a CUDA graph), which packs the layers'
+products to 4 bits as it loads unless told otherwise (`Int4Linear`: groups of 64 along a row, a scale the largest
+magnitude over 7, codes rounded to even). `diffuse music` packs them the same way (`gemv::pack_int4`, from the
+file's bf16 as the weights load, on 8 threads), and `--lm-bits 16` keeps them as published.
+
+**The language model** (`ace_lm` against `scripts/reference/ace_lm_ref.py` and `ace_lm_nanovllm.py`): the music
+stage's prompt (288 tokens) and 256 of the makers' music tokens fed one at a time, the logits over the music
+stage's rows judged against the makers' model in f32 at 17 places (rms 4.56); a step settled; then 256 tokens
+drawn with the makers' sampling, the scores read back and the draw made on the CPU each token.
+
+| | logits against f32 | the likeliest token as f32's | a step, settled | a token drawn | ready |
+|---|---:|---:|---:|---:|---:|
+| Transformers (PyTorch), bf16 | 0.03316 | | | 71.8 ms | |
+| the makers' `nanovllm`, bf16 | 0.03235 | 15 of 16 | | 9.13 ms (no draw) | 7.5 s |
+| diffuse-rs, bf16 (`--lm-bits 16`) | 0.02852 | 17 of 17 | 7.78 ms | 8.40 ms (0.37 the draw) | 1.6 s |
+| the makers' `nanovllm`, 4 bits (their default) | 0.61245 | 11 of 16 | | 4.37 ms (no draw) | 7.8 to 9.8 s |
+| diffuse-rs, 4 bits (the default) | 0.61392, 0.05811 from theirs | 14 of 17 | 4.96 ms | 5.50 ms (0.37 the draw) | 2.0 s |
+
+At 4 bits the model is twenty times further from f32 than at 16, theirs and ours alike: packing it is the makers'
+choice, kept as the default because their songs are made so; `--lm-bits 16` is the published model. In isolation
+their 4-bit runtime is still ahead of ours by about 15 % (4.37 ms against 5.0 without the draw); in their
+pipeline, where the DiT shares the card, a music token takes them 10.5 ms. The plan's stage scores the 248 077
+tokens before the music ones: a step 6.29 ms settled, 7.66 ms a token drawn (0.50 of it the draw).
+
+What moved a step: the step recorded once and run again with the token in and the scores out in the same
+submission (`Gpu::repeat_plan`: 10.6 to 9.34 ms a token); top-k before the softmax (the draw 0.56 to 0.34 ms); a
+norm folded into the bf16 product after it (8.48 to 8.01 ms a step; at 4 bits the fold made the product twice as
+slow, 0.0546 ms against 0.0262 for the MLP's pair, and the norm stays a call of its own); the recurrence's state
+kept a column after another so that a subgroup's reads are side by side (its 24 calls 0.532 to 0.208 ms of a
+step); the convolution's memory moved after every channel is read. The 4-bit products read 470 to 540 GB/s of the
+card's 672 (the MLP's pair 539, the DeltaNet's projection 515, the down projection 472); a 4-bit weight unpacked
+to bf16 for a prompt's products, 12288 x 2048 in 0.122 ms, every number the same as the CPU's. What a kind of call
+costs among the others, the step without it (`--without`): the 64 norms 0.72 ms, the 24 convolutions 0.49, the
+24 attention visits' three calls 0.53.
+
+**A whole song** (`diffuse music` against `python -m acemusic.generate --backend pytorch --lm-backend nanovllm`,
+run by `makers_song.py` on the machine): the same caption and lyrics, 40 s asked. The card's memory is what
+`nvidia-smi` saw at most during the run, less what the desktop held before (913 MiB). Their pipeline runs the
+language model and the audio models in two processes at once and renders each window as its tokens arrive.
+
+| | diffuse-rs | the makers' pipeline |
+|---|---:|---:|
+| The run, start to written file | 21.0 to 25.8 s (seeds 8, 9, 10) | 67.9 to 74.4 s |
+| The card's memory at most | 3.0 GB | 9.6 GB |
+| Models ready | language model 2.1 to 2.4 s, encoders 1.2, DiT 1.4, decoder 1.3 (one after another) | language model 9.8 s, DiT 10.2 to 10.4, decoder 0.6 (two processes) |
+| The plan | 210 tokens drawn in 1.9 s | 161 and 14 tokens in 3.1 and 2.8 s |
+| 1000 music tokens (40.0 s) | 5.9 s (171 a second) | 10.5 s (95 a second, the DiT running too) |
+| The DiT's two windows (768 and 488 frames) | 3.55 s (1.40 of it ready) and 1.65 | 18.5 and 13.0 s |
+| Decoding | 3.0 s | 3.6 to 3.9 and 0.6 s |
+
+Seed 7 stopped itself at 873 tokens (34.9 s): 19.4 s and 2.9 GB. At bf16, the evening before these changes, the
+same request (998 tokens) took 23.0 s.
+
+The song of seed 10 against the makers' DiT, decoder and master (`scripts/reference/ace_song_check.py`, given our
+plan, codes and condition): the first window off their f32 by 0.00343 (their bf16 0.00343), the second by 0.00242
+(0.00312), the samples by 0.000321, 55.4 dB below the music (their f16 0.000487); the master (BS.1770 loudness to
+-16 LUFS, a gain of -4.218 dB, their soft clip, 24 bits) the same to the bit.
+
 ## 18 December 2026, late night (ACE Music V1 Flash's DiT: a pass in 58 ms against 476, a window of 32 passes in 1.9 s against 15.7)
 
 Quadro RTX 6000, driver 581.42; ACE-Music/ACE-Music-V1-Flash at `24af681c` (published 11 December 2026, the ACE

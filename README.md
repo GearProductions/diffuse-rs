@@ -28,7 +28,7 @@ ended with the driver resetting the card's engine.
 | FLUX 3 Image Klein | the transformer and its sampling (base and distilled) on the published weights: a pass matches the published code under PyTorch, 714 ms against 6341 at 1024 x 1024 on a Quadro RTX 6000; the text encoder (Qwen3-VL-4B) is next |
 | Z-Image (base, Apache-2.0) | `diffuse image --model z-image`: a prompt to a PNG; the text encoder's states, a guided pass and FLUX.1's decoder each match diffusers' under PyTorch; a 512 x 512 picture of 50 guided steps in 28 s against diffusers' 192 on a Quadro RTX 6000 |
 | Kandinsky ImageSR 2.0 (upscaling, MIT) | `diffuse upscale`: a PNG 1, 2 or 4 times larger; encoder, transformer and decoder each match the makers' pipeline under PyTorch; 512 x 512 to 2048 x 2048 in 11.1 s against 79 (45 in f32) on a Quadro RTX 6000 |
-| ACE Music V1 Flash (songs, [ACE Music](https://acemusic.ai) community licence) | the audio decoder (latents to 48 kHz stereo, a 5.1 s chunk in 104 ms against the makers' 108 compiled, twice as close to f32) and the DiT with its text encoders (a pass in 58 ms against 476, a window of 32 passes in 1.9 s against 15.7); the looped language model and the `diffuse music` command are next |
+| ACE Music V1 Flash (songs, [ACE Music](https://acemusic.ai) community licence) | `diffuse music`: a caption and lyrics to a mastered song; the looped language model (at 4 bits as its makers' runtime runs it, or as published), the DiT with its text encoders and the audio decoder each checked against the makers' code; a 40 s song in 21 to 26 s and 3.0 GB against their pipeline's 68 to 74 s and 9.6 GB on a Quadro RTX 6000 |
 
 ## Measured
 
@@ -163,6 +163,23 @@ makes a picture 2 or 4 times larger, or corrects it at its size (`--scale 1`), i
 its makers' pipeline blends them. `--creativity` (0 to 8) is how much the model may invent; 4 is its makers'
 default. PNG in and out; a picture's colour profile, if it has one, is not applied. The same is a library
 (`diffuse_models::kandinsky_sr_pipeline::Upscaler`).
+
+## A song
+
+```
+diffuse music "An upbeat synth-pop song with bright female vocals" -o song.wav --lyrics lyrics.txt --seconds 60 --models <folder>
+```
+
+ACE Music V1 Flash, by ACE Music (https://acemusic.ai), under the ACE Music v1 Flash Community License Agreement,
+from its published folder (`ACE-Music-V1-Flash`, with `lm`, `dit` and `decoder`) under `--models`. Its language
+model writes a plan (tempo, key, metre, length, a fuller caption) and the song's music tokens; the DiT renders them
+window by window and the decoder makes 48 kHz stereo, which is mastered to -16 LUFS and written as a 24-bit WAV.
+`--lyrics` is a file or the lyrics themselves (`\n` between lines; none for an instrumental); `--seconds`,
+`--bpm`, `--key`, `--time-signature` and `--language` fix what the plan would otherwise choose; `--seed` makes
+the same song again (without it, one is drawn and printed). `--lm-bits 16` runs the language model as published
+instead of packed to 4 bits as its makers' runtime runs it by default. The licence lets the model be used in a
+product, with its name shown, but not a service whose main purpose is making music for others without ACE's own
+agreement, and not to train other models on its output; `NOTICE` says what a distribution carries.
 
 ## Build and run
 

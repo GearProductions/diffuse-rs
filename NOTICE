@@ -1,0 +1,13 @@
+diffuse-rs ships no model weights: each model is read from its makers' published files, which the user downloads
+under the model's own licence. A distribution that carries a model's files with the engine carries that model's
+notices too. They are below, by model.
+
+ACE Music V1 Flash ("ACE Music", https://acemusic.ai), which `diffuse music` runs:
+
+  ACE Music v1 Flash is licensed under the ACE Music v1 Flash Community License Agreement, Copyright © 2026
+  TimeDomain, Inc. All Rights Reserved.
+
+  A copy of the agreement is in licenses/ACE-Music-v1-Flash-Community-License.txt, as published with the model
+  (ACE-Music/ACE-Music-V1-Flash at revision 24af681c). Its language model is derived from Qwen3.5-2B-Base by the
+  Qwen team, under the Apache License 2.0 (the agreement's Exhibit B). The engine packs that language model's
+  layers to 4 bits in memory as it loads them, as the makers' own runtime does; no packed file is written.

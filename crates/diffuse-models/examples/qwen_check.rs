@@ -8,6 +8,9 @@
 //! `cargo run --release -p diffuse-models --example qwen_check -- text <model folder> <text.safetensors> "<prompt>"`
 //!     the prompt's tokens, the picture as the vision tower reads it, the tower's merged patches and the language
 //!     model's last states, each against the reference's, then all of it from the picture and the prompt alone
+//! `cargo run --release -p diffuse-models --example qwen_check -- edit <model folder> <edit.safetensors> "<prompt>" [group]`
+//!     the whole edit from the reference's picture and noise, against `QwenImageEditPlusPipeline`'s: the prompts'
+//!     states, the noise levels, the latents the sampling ends with and the result
 //!
 //! The transformer's weights are 41 GB in bf16: the 8-bit pass holds 14 GB of them on the card.
 
@@ -201,8 +204,86 @@ fn text(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn edit(args: &[String]) -> Result<()> {
+    use diffuse_models::qwen_image_pipeline::{EditRequest, edit, sigmas};
+    let folder = std::path::Path::new(&args[1]);
+    let reference = WeightFile::open(&args[2])?;
+    let rgb = reference.bytes("rgb")?.to_vec();
+    let shape = &reference.get("rgb").context("no rgb")?.shape;
+    let (height, width) = (shape[0] as u32, shape[1] as u32);
+    let result_shape = &reference.get("result").context("no result")?.shape;
+    let (oh, ow) = (result_shape[0] as u32, result_shape[1] as u32);
+    let want_sigmas = floats(&reference, "sigmas")?;
+    let steps = want_sigmas.len() as u32 - 1;
+    let ours = sigmas(steps, (oh / 16) * (ow / 16));
+    let (d, worst) = apart(&ours, &want_sigmas);
+    println!("{steps} noise levels and 0: {d:.2e} of rms from the scheduler's (worst {worst:.2e}): {ours:?}");
+    let gpu = Gpu::open()?;
+    println!("{} (driver {}); {width} x {height} to {ow} x {oh}", gpu.caps.name, gpu.caps.driver);
+    let request = EditRequest {
+        picture: &rgb,
+        height,
+        width,
+        prompt: &args[3],
+        negative: " ",
+        steps,
+        cfg: 4.0,
+        seed: 0,
+        size: Some((ow, oh)),
+        group: args.get(4).map_or(Ok(QwenImage::GROUP), |g| g.parse())?,
+        noise: Some(floats(&reference, "noise")?),
+        contexts: None,
+    };
+    // First the sampling alone, on the pipeline's prompt states; then all of it.
+    let theirs_context = |name: &str| -> Result<Vec<u8>> {
+        Ok(floats(&reference, name)?.iter().flat_map(|v| diffuse_models::flux2::to_bf16(*v).to_le_bytes()).collect())
+    };
+    let alone = EditRequest { contexts: Some((theirs_context("context")?, Some(theirs_context("negative")?))), ..request };
+    let sampled = edit(&gpu, folder, &folder.join("transformer"), &alone, 8)?;
+    let (d, worst) = apart(&sampled.latents, &floats(&reference, "latents")?);
+    println!("on the pipeline's prompt states, the latents the sampling ends with: {d:.4} of rms from the pipeline's (worst {worst:.3})");
+    let mine: Vec<f32> = sampled.rgb.iter().map(|v| *v as f32 / 127.5 - 1.0).collect();
+    let theirs: Vec<f32> = reference.bytes("result")?.iter().map(|v| *v as f32 / 127.5 - 1.0).collect();
+    println!("  and the result: {:.1} dB from the pipeline's", psnr(&mine, &theirs));
+    std::fs::write(std::path::Path::new(&args[2]).with_extension("sampled.rgb"), &sampled.rgb)?;
+    // The same sampling with the other grouping of the 8-bit weights: how far two roundings of it end apart.
+    let other = if alone.group == 32 { QwenImage::GROUP } else { 32 };
+    let again = edit(&gpu, folder, &folder.join("transformer"), &EditRequest { group: other, ..alone.clone() }, 8)?;
+    let (d, worst) = apart(&again.latents, &sampled.latents);
+    let mine_again: Vec<f32> = again.rgb.iter().map(|v| *v as f32 / 127.5 - 1.0).collect();
+    println!(
+        "  in groups of {other} against {}: the latents {d:.4} of rms apart (worst {worst:.3}), the results {:.1} dB",
+        alone.group,
+        psnr(&mine_again, &mine)
+    );
+    let request = EditRequest { contexts: None, ..alone };
+    let begun = Instant::now();
+    let edited = edit(&gpu, folder, &folder.join("transformer"), &request, 8)?;
+    for (stage, took) in &edited.stages {
+        println!("  {stage}: {:.1} s", took.as_secs_f64());
+    }
+    println!("in all {:.1} s", begun.elapsed().as_secs_f64());
+    let (d, _) = apart(&bf16s(&edited.contexts.0), &floats(&reference, "context")?);
+    println!("the prompt's states: {d:.4} of rms from the pipeline's");
+    if let Some(negative) = &edited.contexts.1 {
+        let (d, _) = apart(&bf16s(negative), &floats(&reference, "negative")?);
+        println!("the negative prompt's: {d:.4}");
+    }
+    let (d, worst) = apart(&edited.latents, &floats(&reference, "latents")?);
+    println!("the latents the sampling ends with: {d:.4} of rms from the pipeline's (worst {worst:.3})");
+    let theirs: Vec<f32> = reference.bytes("result")?.iter().map(|v| *v as f32 / 127.5 - 1.0).collect();
+    let mine: Vec<f32> = edited.rgb.iter().map(|v| *v as f32 / 127.5 - 1.0).collect();
+    println!("the result: {:.1} dB from the pipeline's", psnr(&mine, &theirs));
+    let out = std::path::Path::new(&args[2]).with_extension("ours.rgb");
+    std::fs::write(&out, &edited.rgb)?;
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "edit") && args.len() >= 4 {
+        return edit(&args);
+    }
     if args.first().is_some_and(|a| a == "text") && args.len() >= 4 {
         return text(&args);
     }
@@ -215,15 +296,18 @@ fn main() -> Result<()> {
     let folder = std::path::Path::new(&args[1]);
     let files = diffuse_models::load::opened(folder)?;
     let config = std::fs::read_to_string(folder.join("config.json")).unwrap_or_default();
-    let zero = config.contains("\"zero_cond_t\": true");
+    let zero = config.split_whitespace().collect::<String>().contains("\"zero_cond_t\":true");
     let reference = WeightFile::open(&args[2])?;
     let shape = floats(&reference, "shape")?;
     let (rows, cols, text) = (shape[0] as u32, shape[1] as u32, shape[2] as u32);
+    // (A step's file: the picture's own grid, and a negative prompt.)
+    let picture = if shape.len() >= 5 { (shape[3] as u32, shape[4] as u32) } else { (rows, cols) };
+    let text = if shape.len() >= 6 { text.max(shape[5] as u32) } else { text };
     let sigma = floats(&reference, "sigma")?[0];
     let gpu = Gpu::open()?;
     println!(
-        "{} (driver {}); {rows} x {cols} tokens and a picture's as many, {text} of text, sigma {sigma}, zero_cond_t {zero}",
-        gpu.caps.name, gpu.caps.driver
+        "{} (driver {}); {rows} x {cols} tokens and a picture's {} x {}, {text} of text, sigma {sigma}, zero_cond_t {zero}",
+        gpu.caps.name, gpu.caps.driver, picture.0, picture.1
     );
 
     let begun = Instant::now();
@@ -232,22 +316,24 @@ fn main() -> Result<()> {
     let row = Modulation::ROW as usize;
     let table = bf16s(&table);
     let six = 6 * WIDTH as usize;
-    let img = floats(&reference, "mod.0.img")?;
-    let txt = floats(&reference, "mod.0.txt")?;
-    let out = floats(&reference, "mod.out")?;
-    let (d, w) = apart(&table[..six], &img[..six]);
-    println!("block 0's image vectors at the step: {:.5} of rms (worst {w:.4})", d);
-    if zero {
-        let (d, w) = apart(&table[row..row + six], &img[six..2 * six]);
-        println!("block 0's image vectors at timestep 0: {:.5} of rms (worst {w:.4})", d);
+    if reference.get("mod.0.img").is_some() {
+        let img = floats(&reference, "mod.0.img")?;
+        let txt = floats(&reference, "mod.0.txt")?;
+        let out = floats(&reference, "mod.out")?;
+        let (d, w) = apart(&table[..six], &img[..six]);
+        println!("block 0's image vectors at the step: {:.5} of rms (worst {w:.4})", d);
+        if zero {
+            let (d, w) = apart(&table[row..row + six], &img[six..2 * six]);
+            println!("block 0's image vectors at timestep 0: {:.5} of rms (worst {w:.4})", d);
+        }
+        let (d, w) = apart(&table[six..2 * six], &txt[..six]);
+        println!("block 0's text vectors: {:.5} of rms (worst {w:.4})", d);
+        let at = 60 * 2 * six;
+        let (d, w) = apart(&table[at..at + 2 * WIDTH as usize], &out[..2 * WIDTH as usize]);
+        println!("the output's: {:.5} of rms (worst {w:.4})", d);
     }
-    let (d, w) = apart(&table[six..2 * six], &txt[..six]);
-    println!("block 0's text vectors: {:.5} of rms (worst {w:.4})", d);
-    let at = 60 * 2 * six;
-    let (d, w) = apart(&table[at..at + 2 * WIDTH as usize], &out[..2 * WIDTH as usize]);
-    println!("the output's: {:.5} of rms (worst {w:.4})", d);
 
-    let model = QwenImage { noise: (rows, cols), picture: (rows, cols), text: text.max(128), group, zero_picture: zero };
+    let model = QwenImage { noise: (rows, cols), picture, text: text.max(128), group, zero_picture: zero };
     let table: Vec<u8> = table.iter().flat_map(|v| to_bf16(*v).to_le_bytes()).collect();
     let mods = QwenImage::mods(&table, 0, 1);
     let transformer = Transformer::load(&gpu, &files, model, 8)?;
@@ -271,5 +357,21 @@ fn main() -> Result<()> {
         model.flops() / took.as_secs_f64() / 1e12,
         d
     );
+    if reference.get("velocity.neg").is_some() {
+        let (velocity, _) = transformer.pass(&latents, reference.bytes("context.neg")?, &mods)?;
+        let (d, w) = apart(&bf16s(&velocity), &floats(&reference, "velocity.neg")?);
+        println!("the negative prompt's velocity: {d:.4} of rms from the reference's (worst {w:.3})");
+        // Against the same passes in float32, if they were made: ours and the reference's own bf16 ones.
+        let exact = std::path::Path::new(&args[2]).with_extension("f32.safetensors");
+        if exact.exists() {
+            let exact = WeightFile::open(&exact)?;
+            for (name, ours) in [("velocity", bf16s(&transformer.pass(&latents, context, &mods)?.0)), ("velocity.neg", bf16s(&velocity))] {
+                let truth = floats(&exact, name)?;
+                let (d, w) = apart(&ours, &truth);
+                let (r, rw) = apart(&floats(&reference, name)?, &truth);
+                println!("{name} against float32: ours {d:.4} of rms (worst {w:.3}), the reference's bf16 {r:.4} (worst {rw:.3})");
+            }
+        }
+    }
     Ok(())
 }

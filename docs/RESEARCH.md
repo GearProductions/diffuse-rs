@@ -26,8 +26,8 @@ supported in its place, although older than a year.
 | LTX-2.5 (Lightricks, video with sound) | July to August 2026 | LTX-2.x Community: free under US$10M revenue | 22B, 42 GB | accepted by the user |
 | Stable Audio 3 Medium | May 2026 | Stability Community | 2.3B | accepted by the user |
 | Qwen-Image 2.1, and Turbo | 20 September, 9 October 2026 | Qwen Research: no commercial use without a separate licence | 7B, 14.2 GB | no: skipped |
-| Qwen-Image-Edit-2511 | 17 December 2025 (the repository's date) | Apache-2.0 (the model page) | | older than the rule allows: the user's choice |
-| Qwen-Image-Edit-2509 | 22 September 2025 (the repository's date) | Apache-2.0 (the model page) | | older than the rule allows: the user's choice |
+| Qwen-Image-Edit-2511 | 17 December 2025 (the repository's date) | Apache-2.0 (the model page) | 20B transformer, 41 GB; 7B text encoder | older than the rule allows: the user's choice; run at revision 6f3ccc0b |
+| Qwen-Image-Edit-2509 | 22 September 2025 (the repository's date) | Apache-2.0 (the model page) | the same | older than the rule allows: the user's choice; its transformer at revision d3968ef9, the rest 2511's (the same bytes) |
 
 There is no open FLUX 3 [dev]. "Qwen Image Edit" is now part of the Qwen-Image 2.1 checkpoint; the two
 edit models above are the separate ones that came before it.
@@ -54,6 +54,19 @@ edit models above are the separate ones that came before it.
   a second timestep (a flow map).
 - **Qwen-Image 2.1**: one stream, 32 layers of 4096; text causal, image both ways; text through Qwen3-VL 8B; a
   VAE of 64 channels at 1/16 with causal 3D convolutions.
+- **Qwen-Image-Edit (2511, 2509)** (read from diffusers 0.39's `QwenImageEditPlusPipeline` and its transformer, and
+  transformers 5.15's Qwen2.5-VL): two streams, 60 blocks of 3072, 24 heads of 128, attention over text and image
+  together, RoPE on 3 axes (16, 56, 56 of the 128; the image centred, the text after it on the diagonal), an MLP
+  of 12288 with tanh-GELU, shift, scale and gate per stream from the timestep. The picture's latents are tokens
+  after the noise's, on a frame axis of their own; 2511 modulates them at timestep 0 (`zero_cond_t`), 2509 at the
+  step's. Text through Qwen2.5-VL-7B (28 layers of 3584, 28 heads with 4 for keys and values, MRoPE on 3 axes of
+  16, 24, 24), the picture read by its vision tower (32 blocks of 1280, windows of 4 x 4 merged patches except
+  blocks 7, 15, 23 and 31, then 2 x 2 patches merged to 3584), the last layer's states after a fixed template's
+  64 tokens. VAE: Wan 2.1's, 16 channels at 1/8, causal 3D convolutions on one frame, RMS norms, latents
+  rescaled by stored statistics. Sampling: true CFG (4) with each token's prediction rescaled to the conditional
+  one's length, Euler on a schedule shifted by the size (exponential, `mu` from 0.5 to 0.9) and stretched to end at
+  0.02. diffusers 0.39 under transformers 5 does not tell the text encoder which tokens are the picture's, so they
+  are placed on one axis; the engine places them on three, as the model was released.
 - **LTX-2.5**: 48 blocks of two streams of unequal width (video 4096, sound 2048), each with self-attention, a
   cross-attention to the text and one to the other stream; text through Gemma 4 12B; a video VAE of 128
   channels at 1/32 in space and 1/8 in time; distilled, 8 steps then 4 after an upsampling of the latents.

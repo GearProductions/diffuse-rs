@@ -165,6 +165,8 @@ const UPSCALER: [(&str, &str); 2] = [
 
 const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram] [--size 1024x1024] [--steps 4] [--guidance 4] [--seed 1] [--count 1]
 diffuse upscale picture.png -o larger.png [--scale 4] [--creativity 4] [--models <folder>]
+diffuse edit picture.png \"an instruction\" -o edited.png [--model 2511|2509] [--negative \" \"] [--steps 40] [--cfg 4] [--size 1024x1024] [--seed 1]
+             [--group 128|32] [--models <folder>]
 diffuse music \"a caption\" -o song.wav [--lyrics lyrics.txt|\"the lyrics\"] [--seconds 60] [--bpm 120] [--key \"C major\"] [--time-signature 4] [--language en] [--seed 1] [--lm-bits 4|16] [--models <folder>]
 diffuse video \"a prompt\" -o clip.avi|clip.mp4 [--size 768x512] [--frames 121] [--fps 24] [--seed 1] [--group 128|32] [--models <folder>]
               [--tile 768x512] [--tile-overlap 384x256] [--tile-frames 49] [--frame-overlap 24]
@@ -514,6 +516,65 @@ fn upscale(words: &Words) -> Result<()> {
     let decoded = klein::Decoded { width: up.width, height: up.height, rgb: up.rgb, numbers: Vec::new(), took: up.took };
     written(decoded, file, Path::new(out))?;
     eprintln!("{:.1} s in all", start.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// Qwen-Image-Edit's folders as Qwen publishes them; 2509's needs its transformer alone (its text encoder and
+/// autoencoder are 2511's, byte for byte).
+const QWEN_EDIT: [&str; 2] = ["Qwen-Image-Edit-2511", "Qwen-Image-Edit-2509"];
+
+/// The edit model's folder (for its text encoder, tokenizer and autoencoder) and its transformer's folder.
+fn qwen_edit_folders(folders: &[PathBuf], which: &str) -> Result<(PathBuf, PathBuf)> {
+    let base = find_in(folders, &format!("{}/text_encoder", QWEN_EDIT[0]))
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .with_context(|| format!("{} is not under {}", QWEN_EDIT[0], shown(folders)))?;
+    let name = QWEN_EDIT.iter().find(|n| n.ends_with(which)).with_context(|| format!("--model is 2511 or 2509, not {which}"))?;
+    let transformer =
+        find_in(folders, &format!("{name}/transformer")).with_context(|| format!("{name}'s transformer is not under {}", shown(folders)))?;
+    Ok((base, transformer))
+}
+
+fn edit(words: &Words) -> Result<()> {
+    words.only(&["-o", "--out", "--model", "--negative", "--steps", "--cfg", "--size", "--seed", "--group", "--models", "--threads"])?;
+    ensure!(words.plain.len() == 3, "a picture and an instruction\n{USAGE}");
+    let out = words.option(&["-o", "--out"]).context("say where to write the picture: -o edited.png")?;
+    let (steps, cfg, seed, group, threads): (u32, f32, u64, u32, usize) = (
+        words.number("--steps", 40)?,
+        words.number("--cfg", 4.0)?,
+        words.number("--seed", 1)?,
+        words.number("--group", 128)?,
+        words.number("--threads", 8)?,
+    );
+    ensure!((1..=120).contains(&steps), "--steps is 1 to 120");
+    let size = words.option(&["--size"]).map(size).transpose()?;
+    let folders = words.models()?;
+    let which = words.option(&["--model"]).unwrap_or("2511");
+    let (folder, transformer) = qwen_edit_folders(&folders, which)?;
+    let (rgb, width, height) = picture(Path::new(&words.plain[1]))?;
+    let file = std::fs::File::create(out).with_context(|| format!("{out} cannot be written"))?;
+    let (start, gpu) = (Instant::now(), Gpu::open()?);
+    eprintln!("Qwen-Image-Edit-{which}, {steps} steps, true CFG {cfg}, on {} (driver {})", gpu.caps.name, gpu.caps.driver);
+    let request = diffuse_models::qwen_image_pipeline::EditRequest {
+        picture: &rgb,
+        height,
+        width,
+        prompt: &words.plain[2],
+        negative: words.option(&["--negative"]).unwrap_or(" "),
+        steps,
+        cfg,
+        seed,
+        size,
+        group,
+        noise: None,
+        contexts: None,
+    };
+    let edited = diffuse_models::qwen_image_pipeline::edit(&gpu, &folder, &transformer, &request, threads)?;
+    for (stage, took) in &edited.stages {
+        eprintln!("  {stage}: {:.1} s", took.as_secs_f64());
+    }
+    let decoded = klein::Decoded { width: edited.width, height: edited.height, rgb: edited.rgb, numbers: Vec::new(), took: start.elapsed() };
+    written(decoded, file, Path::new(out))?;
+    eprintln!("{width} x {height} to {} x {}: {:.1} s in all", edited.width, edited.height, start.elapsed().as_secs_f64());
     Ok(())
 }
 
@@ -1053,6 +1114,13 @@ fn models(words: &Words) -> Result<()> {
             None => println!("  {what:<13} missing: {name}"),
         }
     }
+    println!("edit (Qwen-Image-Edit 2511 and 2509, Apache-2.0)");
+    for name in QWEN_EDIT {
+        match find_in(&folders, &format!("{name}/transformer")) {
+            Some(path) => println!("  {name:<21} {}", path.display()),
+            None => println!("  {name:<21} missing: {name}/transformer"),
+        }
+    }
     println!("upscale (Kandinsky ImageSR 2.0): x1, x2 or x4, creativity 0 to 8");
     for (what, name) in UPSCALER {
         match find_in(&folders, name) {
@@ -1078,6 +1146,7 @@ fn main() -> Result<()> {
     match words.plain.first().map(String::as_str) {
         Some("image") => image(&words),
         Some("upscale") => upscale(&words),
+        Some("edit") => edit(&words),
         Some("music") => music(&words),
         Some("video") => video(&words),
         Some("hdr") => hdr(&words),

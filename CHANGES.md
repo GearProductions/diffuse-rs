@@ -5,14 +5,17 @@
 ### Features
 
 - Command: `diffuse upscale picture.png -o larger.png [--scale 4] [--creativity 4]` makes a picture 1, 2 or 4
-  times larger with Kandinsky ImageSR 2.0 (its published folder): 512 x 512 to 2048 x 2048 in 13.8 s on a
+  times larger with Kandinsky ImageSR 2.0 (its published folder): 512 x 512 to 2048 x 2048 in 11.1 s on a
   Quadro RTX 6000 against its makers' pipeline's 79 s (45 s in f32), as close to the f32 picture as theirs, in
   10 GB of the card's memory against 15 to 19.
 - Models: Kandinsky ImageSR 2.0's transformer (`kandinsky_sr::KandinskySr`), its one-step correction and its
-  tiles blended as the reference blends them; a 1024 x 1024 tile in 1.5 s against 8.7.
+  tiles blended as the reference blends them; a 1024 x 1024 tile in 1.2 s against 8.7.
 - Speed: a bounded attention takes scores up to 78 (they were 70) by shifting its weights (`Attention::shift`):
   Kandinsky ImageSR's transformer 750 to 696 ms a tile. Results are read back through memory the CPU caches: a
   1024 x 1024 picture's 135 ms sooner.
+- Speed: a 3 x 3 convolution walks its window as one rolled loop on cards that keep uneven walks rolled (the
+  Quadro RTX 6000): 74 to 81 TFLOPS over 128 to 512 channels, from 21 to 47. FLUX.2's and FLUX.1's decoders at
+  1024 x 1024 462 to 269 ms, FLUX.1's encoder 268 to 165.
 - Models: FLUX.1's encoder (`flux2_vae::Encoder`): 1024 x 1024 in 267 ms against diffusers' 753.
 - Kernels: GELU in the products (`Gemm::gelu`), an image halved (`Halved`), a gated sum with a bias after it
   (`GateAdd`).

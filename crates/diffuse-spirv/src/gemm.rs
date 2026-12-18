@@ -330,7 +330,58 @@ impl Gemm {
         // The walk over the inner numbers: left to the driver to unroll, or kept rolled where that is faster
         // (`rolled`).
         let control = if rolled() && !(g.k / t.depth).is_multiple_of(8) { LoopControl::DONT_UNROLL } else { LoopControl::NONE };
-        for (a_tap, w_tap) in taps {
+        // A 3 x 3 convolution on a card that keeps uneven walks rolled: its nine walks as one rolled loop, the
+        // window's pixel worked out from the count. On a Quadro RTX 6000 (driver 581.42) nine walks of 2 to 8 blocks
+        // ran at 21 to 47 TFLOPS (128 to 512 channels), one walk of 18 to 72 blocks at 74 to 81, rolled; unrolled
+        // it was no faster than the nine (`docs/BENCH.md`). Other cards keep the nine walks measured on them.
+        let one_walk = match g.conv {
+            Some(Conv { image, taps: 9 }) if rolled() => Some(image),
+            _ => None,
+        };
+        if let Some(image) = one_walk {
+            let all = kb.cu(9 * g.k);
+            kb.for_range_with(from, all, step, LoopControl::DONT_UNROLL, |kb, q| {
+                // The window's pixel and the channel: tap = q / k, ch = q - tap k; its distance (tap / 3) row + tap % 3.
+                let tap = kb.udiv(q, ck);
+                let before = kb.mul(tap, ck);
+                let ch = kb.sub(q, before);
+                let three = kb.cu(3);
+                let ty = kb.udiv(tap, three);
+                let ty3 = kb.mul(ty, three);
+                let tx = kb.sub(tap, ty3);
+                let row = kb.cu(image.row);
+                let a_tap = kb.mul(ty, row);
+                let a_tap = kb.add(a_tap, tx);
+                let a_tap = kb.mul(a_tap, ck);
+                let a_at = kb.add(a_base, a_tap);
+                let a_at = kb.add(a_at, ch);
+                let nk = kb.cu(g.n * g.k);
+                let w_tap = kb.mul(tap, nk);
+                let w_at = kb.add(w_base, w_tap);
+                let w_at = kb.add(w_at, ch);
+                let mut rows = Vec::new();
+                for i in 0..t.tm {
+                    let off = kb.cu(t.rows * i * g.k);
+                    let at = kb.add(a_at, off);
+                    rows.push(kb.coop_load(ta, a, at, ck, Layout::RowMajor));
+                }
+                let mut cols = Vec::new();
+                for j in 0..t.tn {
+                    let off = kb.cu(t.cols * j * g.k);
+                    let at = kb.add(w_at, off);
+                    cols.push(kb.coop_load(tb, w, at, ck, Layout::ColumnMajor));
+                }
+                for i in 0..t.tm {
+                    for j in 0..t.tn {
+                        let at = (i * t.tn + j) as usize;
+                        let s = kb.get(sums[at]);
+                        let s = kb.coop_mul_add(tc, rows[i as usize], cols[j as usize], s);
+                        kb.set(sums[at], s);
+                    }
+                }
+            });
+        }
+        for (a_tap, w_tap) in taps.into_iter().filter(|_| one_walk.is_none()) {
             let walk = |kb: &mut Kb, q: u32| {
                 let mut rows = Vec::new();
                 for i in 0..t.tm {

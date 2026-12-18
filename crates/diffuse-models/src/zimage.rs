@@ -352,6 +352,7 @@ impl ZImage {
                 keys: SingleBlock::KEYS,
                 narrow: 32,
                 bounded: self.bounded,
+                shift: 0.0,
                 reload: false,
                 kv_group: 1,
                 causal: false,

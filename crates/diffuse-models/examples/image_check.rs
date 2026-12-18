@@ -368,6 +368,7 @@ fn main() -> Result<()> {
             keys: 64,
             narrow: 32,
             bounded: false,
+            shift: 0.0,
             reload: true,
             kv_group: 1,
             causal: false,

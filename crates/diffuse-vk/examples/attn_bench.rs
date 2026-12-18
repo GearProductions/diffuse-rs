@@ -91,6 +91,8 @@ fn main() -> Result<()> {
         keys,
         narrow,
         bounded,
+        // `--shift s`: bounded weights are `exp(score - s)`.
+        shift: text("--shift").and_then(|v| v.parse().ok()).unwrap_or(0.0),
         reload,
         kv_group: 1,
         causal: false,

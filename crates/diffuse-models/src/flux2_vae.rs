@@ -140,6 +140,7 @@ impl Build {
             keys: SingleBlock::KEYS,
             narrow: 32,
             bounded: false,
+            shift: 0.0,
             reload: true,
             kv_group: 1,
             causal: false,

@@ -56,6 +56,7 @@ fn main() -> Result<()> {
         up.loading.compiling.as_secs_f64(),
         up.loading.weights.as_secs_f64()
     );
+    println!("the attentions' scores are under {:.1}", up.bound);
 
     // The enlargement, on the CPU.
     let lq = KandinskySr::TILE / factor;
@@ -117,5 +118,46 @@ fn main() -> Result<()> {
         up.flops / parts.transformer.as_secs_f64() / 1e12,
         ms(parts.decoder)
     );
+
+    // Each part's whole time (filling, running, reading) against its time on the card.
+    let wall = |f: &dyn Fn() -> Result<std::time::Duration>| -> Result<(f64, f64)> {
+        let begun = std::time::Instant::now();
+        let card = f()?;
+        Ok((begun.elapsed().as_secs_f64() * 1e3, card.as_secs_f64() * 1e3))
+    };
+    let (latents, corrected) = (get("latents")?, get("corrected")?);
+    for (name, (all, card)) in [
+        ("encoder", wall(&|| Ok(up.encode(&pixels)?.1))?),
+        ("transformer", wall(&|| Ok(up.predict(&latents)?.1))?),
+        ("decoder", wall(&|| Ok(up.decode(&corrected)?.1))?),
+    ] {
+        println!("the {name}: {all:.1} ms in all, {card:.1} ms of it on the card");
+    }
+
+    // `--parts`: every run alone (the least of three), summed over the runs of the same kernel at the same size.
+    if args.iter().any(|a| a == "--parts") {
+        for (part, loaded) in ["encoder", "transformer", "decoder"].iter().zip(up.plans()) {
+            let mut sums: Vec<(String, f64, f64, u32)> = Vec::new();
+            for i in 0..loaded.plan.calls.len() {
+                let call = &loaded.plan.calls[i];
+                let mut least = f64::MAX;
+                for _ in 0..3 {
+                    least = least.min(gpu.run_plan(loaded, i..i + 1, 3)?.as_secs_f64() * 1e3 / 3.0);
+                }
+                let name: String = call.label.chars().filter(|c| !c.is_ascii_digit()).collect();
+                let name = name.rsplit(": ").next().unwrap_or(&name).to_string();
+                let key = format!("{name} {:?}", call.groups);
+                match sums.iter_mut().find(|s| s.0 == key) {
+                    Some(sum) => (sum.1, sum.2, sum.3) = (sum.1 + least, sum.2 + call.flops, sum.3 + 1),
+                    None => sums.push((key, least, call.flops, 1)),
+                }
+            }
+            sums.sort_by(|a, b| b.1.total_cmp(&a.1));
+            println!("the {part}'s runs alone, {:.1} ms in all:", sums.iter().map(|s| s.1).sum::<f64>());
+            for (key, ms, flops, runs) in sums.iter().filter(|s| s.1 >= 2.0) {
+                println!("  {ms:>8.2} ms {:>4.0} TFLOPS {runs:>3} runs  {key}", flops / (ms * 1e-3) / 1e12);
+            }
+        }
+    }
     Ok(())
 }

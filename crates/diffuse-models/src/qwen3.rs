@@ -89,6 +89,7 @@ impl Qwen3 {
             keys: 64,
             narrow: 32,
             bounded: self.bounded,
+            shift: 0.0,
             reload: false,
             kv_group: Self::SHARED,
             causal: true,

@@ -26,7 +26,9 @@ use diffuse_spirv::rows::{GateAdd, Norm, QkRope, Side};
 pub struct KandinskySr {
     /// The timestep's place in `TIMESTEPS`.
     pub step: usize,
-    pub bounded: bool,
+    /// The attentions' scores bounded by the learnt scales: the softmax's shift (`SingleBlock::shift`), or none
+    /// for a softmax that keeps its largest score.
+    pub shift: Option<f32>,
 }
 
 /// The upscaling factors and, for each, the timesteps of creativity 0 to 8 (`pipeline.py`'s
@@ -167,7 +169,8 @@ impl KandinskySr {
                 rows: 128,
                 keys: SingleBlock::KEYS,
                 narrow: 32,
-                bounded: self.bounded,
+                bounded: self.shift.is_some(),
+                shift: self.shift.unwrap_or(0.0),
                 reload: false,
                 kv_group: 1,
                 causal: false,
@@ -368,7 +371,7 @@ mod tests {
 
     #[test]
     fn the_transformer_is_laid_out_whole() {
-        let model = KandinskySr { step: KandinskySr::step_of(0.244).unwrap(), bounded: false };
+        let model = KandinskySr { step: KandinskySr::step_of(0.244).unwrap(), shift: None };
         assert_eq!(model.step, 19);
         let plan = model.plan();
         // The weights: every tensor of the published file but the last modulation and the baked vectors of time

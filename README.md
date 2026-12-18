@@ -27,7 +27,7 @@ ended with the driver resetting the card's engine.
 | A first model end to end (FLUX.2 Klein 4B) | `diffuse image`: a prompt to a PNG, sides any multiples of 16 |
 | FLUX 3 Image Klein | the transformer and its sampling (base and distilled) on the published weights: a pass matches the published code under PyTorch, 714 ms against 6341 at 1024 x 1024 on a Quadro RTX 6000; the text encoder (Qwen3-VL-4B) is next |
 | Z-Image (base, Apache-2.0) | `diffuse image --model z-image`: a prompt to a PNG; the text encoder's states, a guided pass and FLUX.1's decoder each match diffusers' under PyTorch; a 512 x 512 picture of 50 guided steps in 28 s against diffusers' 192 on a Quadro RTX 6000 |
-| Kandinsky ImageSR 2.0 (upscaling, MIT) | `diffuse upscale`: a PNG 1, 2 or 4 times larger; encoder, transformer and decoder each match the makers' pipeline under PyTorch; 512 x 512 to 2048 x 2048 in 15.5 s against 79 (45 in f32) on a Quadro RTX 6000 |
+| Kandinsky ImageSR 2.0 (upscaling, MIT) | `diffuse upscale`: a PNG 1, 2 or 4 times larger; encoder, transformer and decoder each match the makers' pipeline under PyTorch; 512 x 512 to 2048 x 2048 in 13.8 s against 79 (45 in f32) on a Quadro RTX 6000 |
 
 ## Measured
 

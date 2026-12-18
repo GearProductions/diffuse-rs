@@ -85,6 +85,19 @@ impl SingleBlock {
     /// The scores a bounded softmax may be given: `exp` of them, summed over the keys, must fit a float.
     pub const BOUNDED_UNDER: f32 = 70.0;
 
+    /// The shift a bounded softmax takes for scores bounded at `bound` (`Attention::shift`), if it can: none under
+    /// 70; past it, `bound - 70`, which keeps the largest weight at `exp(70)` and the smallest, `exp(70 - 2 bound)`,
+    /// a float's normal number (above `exp(-87.3)`) up to a bound of 78.
+    pub fn shift(bound: f32) -> Option<f32> {
+        if bound < Self::BOUNDED_UNDER {
+            Some(0.0)
+        } else if bound < 78.0 {
+            Some(bound - Self::BOUNDED_UNDER)
+        } else {
+            None
+        }
+    }
+
     /// Keys an attention takes at a time, and the blocks of them its walk is a whole number of (`Attention::walk`).
     /// It reads whole blocks: the buffer of queries, keys and values goes on to the end of the last block walked
     /// (`key_slack` rows more, read and never used).
@@ -148,6 +161,7 @@ impl SingleBlock {
             keys: Self::KEYS,
             narrow: 32,
             bounded: self.bounded,
+            shift: 0.0,
             reload: false,
             kv_group: 1,
             causal: false,
@@ -299,6 +313,7 @@ impl Klein {
             keys: SingleBlock::KEYS,
             narrow: 32,
             bounded: self.bounded,
+            shift: 0.0,
             reload: false,
             kv_group: 1,
             causal: false,

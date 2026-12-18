@@ -26,6 +26,9 @@ pub struct Upscaler<'a> {
     pub written: u64,
     /// The operations of a tile's transformer, for a rate.
     pub flops: f64,
+    /// The bound the learnt scales put on every attention's scores (under 78, the softmax keeps no largest score:
+    /// `SingleBlock::shift`).
+    pub bound: f32,
 }
 
 /// What a tile's three parts took on the card.
@@ -84,7 +87,7 @@ impl<'a> Upscaler<'a> {
             let (q, k) = (bf16s(tensor(&of("query"))?), bf16s(tensor(&of("key"))?));
             bound = bound.max(SingleBlock::klein(128, false).score_bound(&q, &k));
         }
-        let model = KandinskySr { step, bounded: bound < SingleBlock::BOUNDED_UNDER };
+        let model = KandinskySr { step, shift: SingleBlock::shift(bound) };
         let (encoder, decoder) = (Encoder { height: KandinskySr::TILE, width: KandinskySr::TILE }, Decoder::flux1(64, 64));
         let plans = [encoder.plan(), model.plan(), decoder.plan()];
         let flops = plans[1].flops();
@@ -109,7 +112,12 @@ impl<'a> Upscaler<'a> {
         gpu.fill(&transformer, "turns", &KandinskySr::turns().iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
         let compiling = encoder.compiling + transformer.compiling + decoder.compiling;
         let loading = Loading { ready: start.elapsed(), compiling, weights: took };
-        Ok(Upscaler { encoder, transformer, decoder, t, loading, weights, written, flops })
+        Ok(Upscaler { encoder, transformer, decoder, t, loading, weights, written, flops, bound })
+    }
+
+    /// The three plans on the card (encoder, transformer, decoder): to time their runs one by one.
+    pub fn plans(&self) -> [&diffuse_vk::Loaded; 3] {
+        [&self.encoder, &self.transformer, &self.decoder]
     }
 
     /// The encoder's mean of a tile (three planes of 1024 x 1024, 0 to 1): 16 channels of 128 x 128.

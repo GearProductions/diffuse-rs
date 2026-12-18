@@ -48,6 +48,49 @@ impl Kb {
         let part = self.fdiv(two, e1);
         self.fsub(one, part)
     }
+    pub fn fabs(&mut self, a: Word) -> Word {
+        // GLSL.std.450 FAbs.
+        let t = self.f32();
+        self.b.ext_inst(t, None, self.glsl, 4, [Operand::IdRef(a)]).unwrap()
+    }
+    pub fn fsign(&mut self, a: Word) -> Word {
+        // GLSL.std.450 FSign: -1, 0 or 1.
+        let t = self.f32();
+        self.b.ext_inst(t, None, self.glsl, 6, [Operand::IdRef(a)]).unwrap()
+    }
+    /// The error function, which SPIR-V does not have: Abramowitz and Stegun's 7.1.26, within 1.5e-7 of it
+    /// everywhere (a bf16 result is 4e-3 apart at 1).
+    pub fn erf(&mut self, a: Word) -> Word {
+        let x = self.fabs(a);
+        let (one, p) = (self.cf(1.0), self.cf(0.327_591_1));
+        let px = self.fmul(p, x);
+        let d = self.fadd(one, px);
+        let t = self.fdiv(one, d);
+        let mut poly = self.cf(1.061_405_4);
+        for c in [-1.453_152_1, 1.421_413_8, -0.284_496_74, 0.254_829_6] {
+            let c = self.cf(c);
+            let v = self.fmul(poly, t);
+            poly = self.fadd(v, c);
+        }
+        let poly = self.fmul(poly, t);
+        let (zero, xx) = (self.cf(0.0), self.fmul(x, x));
+        let minus = self.fsub(zero, xx);
+        let e = self.exp(minus);
+        let tail = self.fmul(poly, e);
+        let y = self.fsub(one, tail);
+        let sign = self.fsign(a);
+        self.fmul(sign, y)
+    }
+    /// GELU as PyTorch's default computes it, with the error function: `x / 2 * (1 + erf(x / sqrt 2))`.
+    pub fn gelu(&mut self, a: Word) -> Word {
+        let r = self.cf(std::f32::consts::FRAC_1_SQRT_2);
+        let scaled = self.fmul(a, r);
+        let e = self.erf(scaled);
+        let (one, half) = (self.cf(1.0), self.cf(0.5));
+        let e1 = self.fadd(one, e);
+        let h = self.fmul(a, half);
+        self.fmul(h, e1)
+    }
     pub fn uge(&mut self, a: Word, b: Word) -> Word {
         self.b.u_greater_than_equal(self.t_bool, None, a, b).unwrap()
     }

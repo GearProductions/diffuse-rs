@@ -517,6 +517,53 @@ impl Add {
     }
 }
 
+/// What closes an attention whose layer has a bias (Kandinsky 5's): `x + gate * a`, rounded, then `+ bias`,
+/// rounded again, as the reference rounds each sum. The gates are `width` numbers of their own type at `gate_at`
+/// of their buffer, the bias `width` floats. Buffers: `x`, `a`, the gates, the bias, the result.
+#[derive(Clone, Copy, Debug)]
+pub struct GateAdd {
+    pub tokens: u32,
+    pub width: u32,
+    pub elem: Elem,
+    pub gates: Elem,
+    pub gate_at: u32,
+}
+
+impl GateAdd {
+    pub fn groups(&self) -> [u32; 3] {
+        [self.width.div_ceil(THREADS * RUN), self.tokens, 1]
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        let mut kb = Kb::new(THREADS);
+        let x = kb.storage(n.elem, true);
+        let a = kb.storage(n.elem, true);
+        let gates = kb.storage(n.gates, true);
+        let bias = kb.storage(Elem::F32, true);
+        let out = kb.storage(n.elem, false);
+        let (chunk, token, me) = (kb.workgroup_id(0), kb.workgroup_id(1), kb.local_index());
+        let (per_group, run, width, one) = (kb.cu(THREADS * RUN), kb.cu(RUN), kb.cu(n.width), kb.cu(1));
+        let first = kb.mul(chunk, per_group);
+        let mine = kb.mul(me, run);
+        let first = kb.add(first, mine);
+        let end = kb.add(first, run);
+        let end = kb.umin(end, width);
+        let (row, gate_at) = (kb.mul(token, width), kb.cu(n.gate_at));
+        kb.for_range(first, end, one, |kb, i| {
+            let at = kb.add(row, i);
+            let g = kb.add(gate_at, i);
+            let (v, y, g, b) = (kb.load(x, at), kb.load(a, at), kb.load(gates, g), kb.load(bias, i));
+            let by = kb.fmul(g, y);
+            let v = kb.fadd(v, by);
+            let v = kb.nearest(n.elem, v);
+            let v = kb.fadd(v, b);
+            kb.store(out, at, v);
+        });
+        kb.finish()
+    }
+}
+
 /// Rows copied as they are: `tokens` rows of `width` numbers. Buffers: the rows, where they go.
 #[derive(Clone, Copy, Debug)]
 pub struct Copy {
@@ -589,6 +636,8 @@ mod tests {
         let gated = NormGateAdd { tokens: 4128, width: 3840, elem: Elem::Bf16, weights: Elem::Bf16, gate_at: Some(3840), eps: 1e-5 };
         let plain = NormGateAdd { gate_at: None, ..gated };
         assert_eq!((gated.kernel().buffers, plain.kernel().buffers), (5, 4));
+        let closing = GateAdd { tokens: 4096, width: 2560, elem: Elem::Bf16, gates: Elem::Bf16, gate_at: 5120 };
+        assert_eq!((closing.kernel().buffers, closing.groups()), (5, [10, 4096, 1]));
         let copy = Copy { tokens: 128, width: 3840, elem: Elem::Bf16 };
         assert_eq!((copy.kernel().buffers, copy.groups()), (2, [15, 128, 1]));
     }

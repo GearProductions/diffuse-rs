@@ -5,6 +5,10 @@
 //! FLUX.1's (which Z-Image decodes with) is the same but for its latents: 16 channels, a fixed scale and shift
 //! (from the model's config) where FLUX.2 undoes its statistics, and no 1 x 1 convolution before the decoder.
 //!
+//! FLUX.1's encoder (Kandinsky ImageSR's way in) is the decoder run backwards: four levels of two blocks, three
+//! halvings, the middle's attention, and a convolution to the latents' mean and spread, of which only the mean
+//! is computed (the pipelines take the distribution's mode).
+//!
 //! Every image on the way is laid out with its border of zeros (`diffuse_spirv::image`), so that a convolution is
 //! a product on the matrix units. The weights are named as the files name them (the `diffusers` names:
 //! `decoder.up_blocks.0` is the first level run, the smallest); they are f32 there and bf16 on the card, a
@@ -15,7 +19,7 @@ use anyhow::{Context, Result, bail};
 use diffuse_spirv::Elem;
 use diffuse_spirv::attention::Attention;
 use diffuse_spirv::gemm::{Conv, Gemm, Plus, Tiling};
-use diffuse_spirv::image::{Doubled, GroupNorm, GroupStats, GroupSums, Image, Spread, Unpatched};
+use diffuse_spirv::image::{Doubled, GroupNorm, GroupStats, GroupSums, Halved, Image, Spread, Unpatched};
 use diffuse_spirv::plan::{Kind, Plan};
 use diffuse_vk::{Gpu, Loaded};
 use diffuse_weights::{Dtype, WeightFile};
@@ -98,6 +102,61 @@ impl Build {
         binds.push((bias, 0));
         let flops = 2.0 * (image.height * image.width) as f64 * (taps * outs) as f64 * ins as f64;
         self.p.call(format!("{name}: convolution"), g.kernel(), g.groups(), &binds, flops);
+    }
+
+    /// The attention in the middle of an autoencoder, on the image in `x` (512 channels): a group norm, one head
+    /// over the pixels, a layer, the result added to `x` in place.
+    fn middle(&mut self, name: &str, image: Image, x: usize) {
+        let (w, pixels) = (Decoder::MIDDLE, image.height * image.width);
+        let rows = |n: u32| pixels as u64 * n as u64 * 2;
+        let normed = self.p.buffer("flat.normed", rows(w), Kind::Scratch);
+        // (The attention reads whole blocks of keys: past the last pixel, to the end of the last block walked.)
+        let slack = SingleBlock::key_slack(pixels) as u64 * 3 * w as u64 * 2;
+        let qkv = self.p.buffer("flat.qkv", rows(3 * w) + slack, Kind::Scratch);
+        self.p.zeros_from(qkv, rows(3 * w));
+        let attended = self.p.buffer("flat.attended", rows(w), Kind::Scratch);
+        self.norm(&format!("{name}.group_norm"), image, w, x, normed, false, true);
+        let tile = Tiling::workgroup(128, 128, 128, 64);
+        let parts = |what: &str| ["to_q", "to_k", "to_v"].map(|layer| format!("{name}.{layer}.{what}"));
+        let g = Gemm { bias: true, ..Gemm::new(pixels, 3 * w, w, BF, tile) };
+        let weights = self.p.weights(&format!("{name}.to_qkv.weight"), &parts("weight"), (3 * w * w) as u64 * 2);
+        let bias = self.p.weights(&format!("{name}.to_qkv.bias"), &parts("bias"), 3 * w as u64 * 2);
+        let flops = |outs: u32| 2.0 * pixels as f64 * outs as f64 * w as f64;
+        self.p.call("middle: queries, keys, values", g.kernel(), g.groups(), &[(normed, 0), (weights, 0), (qkv, 0), (bias, 0)], flops(3 * w));
+        let attention = Attention {
+            heads: 1,
+            tokens: pixels,
+            dim: 128,
+            elem: BF,
+            scale: (w as f32).powf(-0.5),
+            stride: 3 * w,
+            q_at: 0,
+            k_at: w,
+            v_at: 2 * w,
+            out_stride: w,
+            out_offset: 0,
+            threads: 256,
+            rows: 128,
+            keys: SingleBlock::KEYS,
+            narrow: 32,
+            bounded: false,
+            reload: true,
+            kv_group: 1,
+            causal: false,
+            limit: false,
+            parts: w / 128,
+            walk: SingleBlock::WALK,
+        };
+        let binds = [(qkv, 0), (qkv, 0), (qkv, 0), (attended, 0)];
+        // (The scores are computed once a part of the head.)
+        let scores = 2.0 * (w / 128) as f64 * pixels as f64 * pixels as f64 * w as f64;
+        self.p.call("middle: attention", attention.kernel(), attention.groups(), &binds, scores + 2.0 * pixels as f64 * pixels as f64 * w as f64);
+        let g = Gemm { bias: true, ..Gemm::new(pixels, w, w, BF, tile) };
+        let weights = self.p.buffer(&format!("{name}.to_out.0.weight"), (w * w) as u64 * 2, Kind::Weight);
+        let bias = self.p.buffer(&format!("{name}.to_out.0.bias"), w as u64 * 2, Kind::Weight);
+        self.p.call("middle: attention's layer", g.kernel(), g.groups(), &[(attended, 0), (weights, 0), (normed, 0), (bias, 0)], flops(w));
+        let spread = Spread { image, channels: w, elem: BF };
+        self.p.call("middle: sum", spread.kernel(), spread.groups(), &[(normed, 0), (x, 0)], 0.0);
     }
 
     /// A residual block on the image in `x`: norm, swish, convolution, twice, added to `x` (through a 1 x 1
@@ -218,58 +277,7 @@ impl Decoder {
         // The middle: a block, an attention of one head over the pixels, a block.
         let w = Self::MIDDLE;
         x = b.block("decoder.mid_block.resnets.0", image, w, w, x);
-        {
-            let (name, pixels) = ("decoder.mid_block.attentions.0", image.height * image.width);
-            let rows = |n: u32| pixels as u64 * n as u64 * 2;
-            let normed = b.p.buffer("flat.normed", rows(w), Kind::Scratch);
-            // (The attention reads whole blocks of keys: past the last pixel, to the end of the last block walked.)
-            let slack = SingleBlock::key_slack(pixels) as u64 * 3 * w as u64 * 2;
-            let qkv = b.p.buffer("flat.qkv", rows(3 * w) + slack, Kind::Scratch);
-            b.p.zeros_from(qkv, rows(3 * w));
-            let attended = b.p.buffer("flat.attended", rows(w), Kind::Scratch);
-            b.norm(&format!("{name}.group_norm"), image, w, x, normed, false, true);
-            let tile = Tiling::workgroup(128, 128, 128, 64);
-            let parts = |what: &str| ["to_q", "to_k", "to_v"].map(|layer| format!("{name}.{layer}.{what}"));
-            let g = Gemm { bias: true, ..Gemm::new(pixels, 3 * w, w, BF, tile) };
-            let weights = b.p.weights(&format!("{name}.to_qkv.weight"), &parts("weight"), (3 * w * w) as u64 * 2);
-            let bias = b.p.weights(&format!("{name}.to_qkv.bias"), &parts("bias"), 3 * w as u64 * 2);
-            let flops = |outs: u32| 2.0 * pixels as f64 * outs as f64 * w as f64;
-            b.p.call("middle: queries, keys, values", g.kernel(), g.groups(), &[(normed, 0), (weights, 0), (qkv, 0), (bias, 0)], flops(3 * w));
-            let attention = Attention {
-                heads: 1,
-                tokens: pixels,
-                dim: 128,
-                elem: BF,
-                scale: (w as f32).powf(-0.5),
-                stride: 3 * w,
-                q_at: 0,
-                k_at: w,
-                v_at: 2 * w,
-                out_stride: w,
-                out_offset: 0,
-                threads: 256,
-                rows: 128,
-                keys: SingleBlock::KEYS,
-                narrow: 32,
-                bounded: false,
-                reload: true,
-                kv_group: 1,
-                causal: false,
-                limit: false,
-                parts: w / 128,
-                walk: SingleBlock::WALK,
-            };
-            let binds = [(qkv, 0), (qkv, 0), (qkv, 0), (attended, 0)];
-            // (The scores are computed once a part of the head.)
-            let scores = 2.0 * (w / 128) as f64 * pixels as f64 * pixels as f64 * w as f64;
-            b.p.call("middle: attention", attention.kernel(), attention.groups(), &binds, scores + 2.0 * pixels as f64 * pixels as f64 * w as f64);
-            let g = Gemm { bias: true, ..Gemm::new(pixels, w, w, BF, tile) };
-            let weights = b.p.buffer(&format!("{name}.to_out.0.weight"), (w * w) as u64 * 2, Kind::Weight);
-            let bias = b.p.buffer(&format!("{name}.to_out.0.bias"), w as u64 * 2, Kind::Weight);
-            b.p.call("middle: attention's layer", g.kernel(), g.groups(), &[(attended, 0), (weights, 0), (normed, 0), (bias, 0)], flops(w));
-            let spread = Spread { image, channels: w, elem: BF };
-            b.p.call("middle: sum", spread.kernel(), spread.groups(), &[(normed, 0), (x, 0)], 0.0);
-        }
+        b.middle("decoder.mid_block.attentions.0", image, x);
         x = b.block("decoder.mid_block.resnets.1", image, w, w, x);
 
         // The levels: three blocks, then the image doubled and a convolution over it, but for the last.
@@ -328,25 +336,139 @@ impl Decoder {
     }
 }
 
+/// FLUX.1's encoder for a picture of `height` x `width` pixels (multiples of 8): latents of 16 channels at an
+/// eighth of its sides.
+#[derive(Clone, Copy, Debug)]
+pub struct Encoder {
+    pub height: u32,
+    pub width: u32,
+}
+
+impl Encoder {
+    /// Channels of the four levels; two blocks a level, the first three followed by a halving.
+    pub const LEVELS: [u32; 4] = [128, 256, 512, 512];
+    pub const BLOCKS: u32 = 2;
+    /// Numbers a pixel of the picture given: red, green, blue, then zeros up to a tile's depth of the matrix units.
+    pub const HELD: u32 = 16;
+    /// The first convolution's weights, held with `HELD` inputs where the file has 3.
+    pub const FIRST: &str = "encoder.conv_in.weight";
+    /// Channels of the latents: the mean's, the first half of what the last convolution makes.
+    pub const MEAN: u32 = 16;
+
+    pub fn picture(&self) -> Image {
+        Image::new(self.height, self.width)
+    }
+    pub fn latents(&self) -> Image {
+        Image::new(self.height / 8, self.width / 8)
+    }
+
+    /// The plan. Given before a run: `picture`, `picture()` with `HELD` numbers a pixel in bf16, the first three
+    /// red, green and blue from -1 to 1 (`given`). The result is `latents`: `latents()` with the mean's 16
+    /// channels a pixel, bf16 (`mean` reads it).
+    pub fn plan(&self) -> Plan {
+        assert!(self.height.is_multiple_of(8) && self.width.is_multiple_of(8), "the encoder halves the picture three times");
+        let mut p = Plan::new();
+        let mut image = self.picture();
+        let given = p.buffer("picture", image.bytes(Self::HELD, BF), Kind::Input);
+        let slots = ["image.a", "image.b", "image.c"].map(|name| p.buffer(name, 0, Kind::Scratch));
+        let partial = p.buffer("norm.sums", 0, Kind::Scratch);
+        let stats = p.buffer("norm.scales+shifts", Decoder::MIDDLE as u64 * 8, Kind::Scratch);
+        let mut b = Build { p, slots, partial, stats };
+
+        let mut ins = Self::LEVELS[0];
+        let mut x = b.slot(&[], image, ins);
+        b.conv("encoder.conv_in", image, 9, Self::HELD, ins, given, x, None);
+        // The levels: two blocks, then a convolution of stride 2 (at stride 1, every second pixel kept).
+        for (level, outs) in Self::LEVELS.into_iter().enumerate() {
+            for block in 0..Self::BLOCKS {
+                x = b.block(&format!("encoder.down_blocks.{level}.resnets.{block}"), image, ins, outs, x);
+                ins = outs;
+            }
+            if level + 1 < Self::LEVELS.len() {
+                let full = b.slot(&[x], image, ins);
+                b.conv(&format!("encoder.down_blocks.{level}.downsamplers.0.conv"), image, 9, ins, ins, x, full, None);
+                let halved = Halved { image, channels: ins, elem: BF };
+                image = image.halved();
+                x = b.slot(&[full], image, ins);
+                b.p.call(format!("level {level}: halved"), halved.kernel(), halved.groups(), &[(full, 0), (x, 0)], 0.0);
+            }
+        }
+
+        // The middle: a block, an attention of one head over the pixels, a block; the last norm and convolution.
+        let w = Decoder::MIDDLE;
+        x = b.block("encoder.mid_block.resnets.0", image, w, w, x);
+        b.middle("encoder.mid_block.attentions.0", image, x);
+        x = b.block("encoder.mid_block.resnets.1", image, w, w, x);
+        let normed = b.slot(&[x], image, w);
+        b.norm("encoder.conv_norm_out", image, w, x, normed, true, false);
+        let latents = b.p.buffer("latents", image.bytes(Self::MEAN, BF), Kind::Output);
+        b.conv("encoder.conv_out", image, 9, w, Self::MEAN, normed, latents, None);
+        b.p
+    }
+
+    /// The plan's `picture` from three numbers a pixel (red, green, blue, -1 to 1, row after row), rounded to bf16
+    /// as the reference hands them to its bf16 encoder.
+    pub fn given(&self, rgb: &[f32]) -> Vec<u8> {
+        let image = self.picture();
+        assert_eq!(rgb.len(), (image.height * image.width * 3) as usize, "three numbers a pixel");
+        let mut bytes = vec![0u8; image.bytes(Self::HELD, BF) as usize];
+        for y in 0..image.height {
+            for x in 0..image.width {
+                let (from, at) = (((y * image.width + x) * 3) as usize, (image.at(y, x) * Self::HELD * 2) as usize);
+                for c in 0..3 {
+                    bytes[at + 2 * c..at + 2 * c + 2].copy_from_slice(&to_bf16(rgb[from + c]).to_le_bytes());
+                }
+            }
+        }
+        bytes
+    }
+
+    /// The latents' mean from the plan's `latents`: 16 channels of `latents()`, channel by channel.
+    pub fn mean(&self, latents: &[u8]) -> Vec<f32> {
+        let image = self.latents();
+        let (h, w, c) = (image.height as usize, image.width as usize, Self::MEAN as usize);
+        let mut all = vec![0f32; c * h * w];
+        for y in 0..h {
+            for x in 0..w {
+                let at = image.at(y as u32, x as u32) as usize * c * 2;
+                for ch in 0..c {
+                    all[(ch * h + y) * w + x] = crate::flux2::from_bf16(u16::from_le_bytes([latents[at + 2 * ch], latents[at + 2 * ch + 1]]));
+                }
+            }
+        }
+        all
+    }
+}
+
 /// A convolution's or a layer's weights as the card holds them, from the file's f32: `[outs][ins][h][w]` becomes,
-/// for each pixel of the window (row by row), `held` rows of `ins` in bf16, the rows past the file's `outs` zeros.
-/// A plain layer (`[outs][ins]`) or a bias (`[outs]`) is a window of one pixel.
+/// for each pixel of the window (row by row), `held` rows of `ins` in bf16, the rows past the file's `outs` zeros
+/// (or the file's rows past `held` left out: the encoder computes its mean alone). A plain layer (`[outs][ins]`)
+/// or a bias (`[outs]`) is a window of one pixel.
 pub fn window_first(numbers: &[f32], shape: &[u64], held: usize) -> Vec<u8> {
+    let ins = shape.get(1).copied().unwrap_or(1) as usize;
+    window_first_wide(numbers, shape, held, ins)
+}
+
+/// The same with each row `wide` numbers, the inputs past the file's zeros (the encoder's first convolution reads
+/// pixels of 16 numbers, three of them colours).
+pub fn window_first_wide(numbers: &[f32], shape: &[u64], held: usize, wide: usize) -> Vec<u8> {
     let outs = shape.first().copied().unwrap_or(1) as usize;
     let ins = shape.get(1).copied().unwrap_or(1) as usize;
     let window = shape.iter().skip(2).product::<u64>() as usize;
-    assert!(numbers.len() == outs * ins * window && held >= outs, "the weights are not the shape they say");
-    let mut bytes = vec![0u8; window * held * ins * 2];
+    assert!(numbers.len() == outs * ins * window && wide >= ins, "the weights are not the shape they say");
+    let mut bytes = vec![0u8; window * held * wide * 2];
     for (i, v) in numbers.iter().enumerate() {
         // (The file's order: output, input, then the window's pixel.)
         let (out, input, tap) = (i / (ins * window), (i / window) % ins, i % window);
-        let at = ((tap * held + out) * ins + input) * 2;
-        bytes[at..at + 2].copy_from_slice(&to_bf16(*v).to_le_bytes());
+        if out < held {
+            let at = ((tap * held + out) * wide + input) * 2;
+            bytes[at..at + 2].copy_from_slice(&to_bf16(*v).to_le_bytes());
+        }
     }
     bytes
 }
 
-/// Fills a decoder's weights from the autoencoder's file. The file holds f32 (FLUX.2's) or bf16 (Z-Image's copy of
+/// Fills a decoder's or an encoder's weights from the autoencoder's file. The file holds f32 (FLUX.2's) or bf16 (Z-Image's copy of
 /// FLUX.1's): a norm's weights and biases go to the card as f32, everything else as bf16 (`window_first`), and
 /// the latents' scales and shifts are made of FLUX.2's running statistics or FLUX.1's constants. A tensor that is
 /// missing or not the size the plan expects is said by name.
@@ -371,6 +493,9 @@ pub fn weights(gpu: &Gpu, loaded: &Loaded, file: &WeightFile) -> Result<Duration
             let numbers = (space.bytes / 8) as usize;
             let scales = std::iter::repeat_n(1.0 / Decoder::FLUX1_SCALE, numbers);
             scales.chain(std::iter::repeat_n(Decoder::FLUX1_SHIFT, numbers)).flat_map(|v| v.to_le_bytes()).collect()
+        } else if space.name == Encoder::FIRST {
+            let (numbers, shape) = floats(Encoder::FIRST)?;
+            window_first_wide(&numbers, &shape, Encoder::LEVELS[0] as usize, Encoder::HELD as usize)
         } else {
             let parts = space.tensors().into_iter().map(floats).collect::<Result<Vec<_>>>()?;
             let numbers: u64 = parts.iter().map(|(n, _)| n.len() as u64).sum();
@@ -444,6 +569,26 @@ mod tests {
     }
 
     #[test]
+    fn flux1_s_encoder_is_laid_out_whole() {
+        let encoder = Encoder { height: 1024, width: 1024 };
+        let plan = encoder.plan();
+        assert_eq!(encoder.latents(), Image::new(128, 128));
+        // Two convolutions; ten blocks of eight runs, one more in the two whose channels change; three halvings
+        // of two; the attention's seven; the last norm's three.
+        assert_eq!(plan.calls.len(), 2 + 10 * 8 + 2 + 3 * 2 + 7 + 3);
+        let latents = plan.buffers[plan.find("latents").unwrap()].bytes;
+        assert_eq!(latents, Image::new(128, 128).bytes(16, BF));
+        assert_eq!(plan.buffers[plan.find(Encoder::FIRST).unwrap()].bytes, 9 * 128 * 16 * 2);
+        assert_eq!(plan.buffers[plan.find("encoder.conv_out.weight").unwrap()].bytes, 9 * 16 * 512 * 2);
+        // The encoder's weights: 34.2 million numbers in bf16, less the spread's half of the last convolution.
+        assert!((60 << 20..75 << 20).contains(&plan.bytes(Kind::Weight)), "{} MB of weights", plan.bytes(Kind::Weight) >> 20);
+        // A pixel given: its colours, then zeros.
+        let given = Encoder { height: 8, width: 8 }.given(&[0.5; 8 * 8 * 3]);
+        let at = Image::new(8, 8).at(0, 0) as usize * 32;
+        assert_eq!((from_bf16(u16::from_le_bytes([given[at + 4], given[at + 5]])), given[at + 6]), (0.5, 0));
+    }
+
+    #[test]
     fn a_convolution_s_weights_are_held_window_first() {
         // Two outputs, three inputs, a window of 2 x 2: number (out, in, tap) is 100 * out + 10 * in + tap.
         let numbers: Vec<f32> = (0..2 * 3 * 4).map(|i| (100 * (i / 12) + 10 * ((i / 4) % 3) + i % 4) as f32).collect();
@@ -455,5 +600,9 @@ mod tests {
         assert_eq!((held.len(), at(0, 0, 0), at(3, 1, 2), at(2, 0, 1), at(1, 2, 0), at(3, 3, 2)), (4 * 4 * 3 * 2, 0.0, 123.0, 12.0, 0.0, 0.0));
         // A bias: one number an output, zeros after.
         assert_eq!(window_first(&[1.0, 2.0, 3.0], &[3], 16).len(), 32);
+        // The first output alone, its rows four numbers wide.
+        let wide = window_first_wide(&numbers, &[2, 3, 2, 2], 1, 4);
+        let at = |tap: usize, input: usize| from_bf16(u16::from_le_bytes([wide[(tap * 4 + input) * 2], wide[(tap * 4 + input) * 2 + 1]]));
+        assert_eq!((wide.len(), at(3, 2), at(1, 3)), (4 * 4 * 2, 23.0, 0.0));
     }
 }

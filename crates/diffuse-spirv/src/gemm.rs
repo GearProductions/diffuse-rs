@@ -98,6 +98,9 @@ pub struct Gemm {
     pub bias: bool,
     /// The product as a convolution: `A`, `C` and the start are images, a pixel a row.
     pub conv: Option<Conv>,
+    /// GELU (with the error function) of the sums, in floats, before they are rounded: an MLP's activation without
+    /// its input ever written. With a plain product only.
+    pub gelu: bool,
 }
 
 /// A convolution over an image as a product. Each of the picture's and its border's pixels is a row (`m` is
@@ -146,6 +149,7 @@ impl Gemm {
             plus: None,
             bias: false,
             conv: None,
+            gelu: false,
         };
         plain.cached()
     }
@@ -186,6 +190,7 @@ impl Gemm {
         let finished = g.bias || g.conv.is_some();
         let plain = g.pair == 0 && g.acc == Elem::F32 && !matches!(g.plus, Some(Plus::Gated(_)));
         assert!(!finished || plain, "a bias or an image's border goes with a plain sum");
+        assert!(!g.gelu || (plain && !finished && g.plus.is_none()), "GELU goes with a plain product");
         if let Some(conv) = g.conv {
             let whole = g.m == conv.image.pixels() && g.w_at == 0 && g.panel == 0;
             assert!(whole && (conv.taps == 1 || conv.taps == 9), "a convolution is over an image's pixels, 1 x 1 or 3 x 3");
@@ -216,6 +221,7 @@ impl Gemm {
         let to = if g.acc == Elem::F32 { g.out } else { Elem::F32 };
         let (round_at_end, round_at_start) = (finished, !finished && start.is_some());
         let round_at_pair = !finished && start.is_none() && g.pair != 0;
+        let round_at_gelu = g.gelu;
         // silu(a) * b = a / (1 + exp(-a)) * b, for one place of a tile: (row, column, a, b).
         let (f32t, u32t) = (kb.ty(Elem::F32), kb.ty(Elem::U32));
         let pair = (g.pair != 0).then(|| {
@@ -227,6 +233,13 @@ impl Gemm {
                 let s = kb.fdiv(p[2], d);
                 let v = kb.fmul(s, p[3]);
                 if round_at_pair { kb.nearest(to, v) } else { v }
+            })
+        });
+        // GELU of a sum, for one place of a tile: (row, column, sum).
+        let gelu = g.gelu.then(|| {
+            kb.func(f32t, &[u32t, u32t, f32t], move |kb, p| {
+                let v = kb.gelu(p[2]);
+                if round_at_gelu { kb.nearest(to, v) } else { v }
             })
         });
         // start + gate * sum, for one place of a tile: (row, column, sum, start, the tile's first gate).
@@ -371,6 +384,9 @@ impl Gemm {
                     let second = kb.get(seconds[at]);
                     s = kb.coop_map(tc, s, pair, &[second]);
                 }
+                if let Some(gelu) = gelu {
+                    s = kb.coop_map(tc, s, gelu, &[]);
+                }
                 if let Some(start) = start {
                     let off = kb.cu(t.rows * i * g.n + t.cols * j);
                     let from = kb.add(start_base, off);
@@ -394,7 +410,7 @@ impl Gemm {
                     s = kb.coop_map(tc, s, finish, &extras);
                 }
                 if g.out != g.acc {
-                    if !(round_at_end || round_at_start || round_at_pair) {
+                    if !(round_at_end || round_at_start || round_at_pair || round_at_gelu) {
                         s = kb.coop_nearest(tc, s, to);
                     }
                     s = kb.coop_convert(tout, s);
@@ -457,6 +473,7 @@ mod tests {
         assert_eq!(pairs.cached().groups(), [8, 36, 18]);
         assert_eq!((pairs.kernel().buffers, Gemm { plus: Some(Plus::Gated(64)), ..g }.kernel().buffers), (3, 5));
         assert_eq!(Gemm { plus: Some(Plus::Start), ..g }.kernel().buffers, 4);
+        assert_eq!(Gemm { gelu: true, ..g }.kernel().buffers, 3);
         // Weights small enough to stay cached, or rows as long to read as the weights: as they come.
         assert_eq!(product(4096, 3072, 3072, tiling).cached().groups(), [24, 32, 1]);
         assert_eq!(product(4608, 3072, 12288, tiling).cached().groups(), [24, 36, 1]);

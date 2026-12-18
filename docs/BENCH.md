@@ -10,6 +10,40 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 18 December 2026 (Kandinsky ImageSR 2.0: a picture four times larger in 15.5 s against PyTorch's 45 and 79)
+
+Quadro RTX 6000, driver 581.42; kandinskylab/Kandinsky-ImageSR-2.0 at `124c46de` (published 24 November 2026; the
+transformer MIT, the bundled FLUX.1 autoencoder Apache-2.0); its makers' pipeline package `kandinsky_image_sr`
+1.1.1 under diffusers 0.39.0 and PyTorch 2.10.0+cu128 (`scripts/reference/ksr_ref.py`).
+
+A tile of 1024 x 1024 at x4, creativity 4 (t = 0.244), the first tile of the 512 x 512 Z-Image fox
+(`ksr_tile` on a `ksr_ref.py tile` file). Each part starts from the bf16 pipeline's own input to it and is
+judged against the same part in f32 (an f32 attention: the package's rounds queries and keys to bf16 always):
+
+| Part | diffuse-rs, settled | PyTorch, bf16, settled | Error, diffuse-rs / PyTorch |
+|---|---:|---:|---|
+| Bicubic 256 to 1024 (CPU) | | | identical to PyTorch's |
+| FLUX.1's encoder, 1024 x 1024 to 128 x 128 | 267 ms | 753 ms | 0.582 / 0.587 (rms 4.32) |
+| The transformer, 4096 tokens, 50 blocks (40.8 TFLOP) | 761 ms (54 TFLOPS) | 6083 ms | 0.0791 / 0.0822 (rms 1.77) |
+| FLUX.1's decoder, 128 x 128 to 1024 x 1024 | 462 ms | 1754 ms | 0.00060 / 0.00059 (rms 0.693) |
+| The tile through all three | 1700 ms (210 of them on the CPU) | 8741 ms | 0.00556 / 0.00574 (rms 0.692) |
+
+The encoder's mean is 14 % off f32 on both sides: FLUX.1's encoder in bf16 is that far from itself.
+
+The whole picture, 512 x 512 to 2048 x 2048 (9 tiles), creativity 4 (`diffuse upscale`; `ksr_ref.py image`
+and `image32`), each side's time a second run:
+
+| | diffuse-rs, bf16 | PyTorch, bf16 (the pipeline as published) | PyTorch, f32 |
+|---|---:|---:|---:|
+| The upscaling | 15.5 s (encoder 2.4, transformer 6.9, decoder 4.2 on the card) | 79.2 s | 45.4 s |
+| In all, from the command | 19.6 s (2.8 s ready) | | |
+| Card memory | 7.7 GB of weights + 2.5 GB written | 14.9 GB at most in tensors | 18.8 GB |
+| Against the f32 picture | 5.19 levels rms (33.8 dB) | 5.23 levels rms (33.8 dB) | |
+
+On this Turing card PyTorch's f32 is faster than its bf16: its bf16 attention has no fast kernel before
+Ampere. The two bf16 pictures are 3.34 levels rms apart (37.7 dB), closer to each other than either is to f32;
+by eye they are the same picture.
+
 ## 17 December 2026 (Z-Image from a prompt to a picture: 28 s against diffusers' 192)
 
 Quadro RTX 6000, driver 581.42; Z-Image at `04cc4abb` as in the section below; Qwen3-4B as ComfyUI ships it

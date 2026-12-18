@@ -27,6 +27,7 @@ ended with the driver resetting the card's engine.
 | A first model end to end (FLUX.2 Klein 4B) | `diffuse image`: a prompt to a PNG, sides any multiples of 16 |
 | FLUX 3 Image Klein | the transformer and its sampling (base and distilled) on the published weights: a pass matches the published code under PyTorch, 714 ms against 6341 at 1024 x 1024 on a Quadro RTX 6000; the text encoder (Qwen3-VL-4B) is next |
 | Z-Image (base, Apache-2.0) | `diffuse image --model z-image`: a prompt to a PNG; the text encoder's states, a guided pass and FLUX.1's decoder each match diffusers' under PyTorch; a 512 x 512 picture of 50 guided steps in 28 s against diffusers' 192 on a Quadro RTX 6000 |
+| Kandinsky ImageSR 2.0 (upscaling, MIT) | `diffuse upscale`: a PNG 1, 2 or 4 times larger; encoder, transformer and decoder each match the makers' pipeline under PyTorch; 512 x 512 to 2048 x 2048 in 15.5 s against 79 (45 in f32) on a Quadro RTX 6000 |
 
 ## Measured
 
@@ -149,6 +150,18 @@ first whose files are there is run, or the one `--model` names. `--size 1024x768
 (the base model's), `--seed` and `--count` (several seeds' pictures for one load of the models) are the
 options. The same steps are a library (`diffuse_models::klein`: `TextEncoder`, `Transformer`, `Decoder`, each
 loaded once, run as often as wanted and freed when dropped).
+
+## A picture made larger
+
+```
+diffuse upscale photo.png -o larger.png --scale 4 --creativity 4 --models <folder>
+```
+
+Kandinsky ImageSR 2.0 (its published folder, `Kandinsky-ImageSR-2.0/transformer` and `vae`, under `--models`)
+makes a picture 2 or 4 times larger, or corrects it at its size (`--scale 1`), in tiles of 1024 pixels blended as
+its makers' pipeline blends them. `--creativity` (0 to 8) is how much the model may invent; 4 is its makers'
+default. PNG in and out; a picture's colour profile, if it has one, is not applied. The same is a library
+(`diffuse_models::kandinsky_sr_pipeline::Upscaler`).
 
 ## Build and run
 

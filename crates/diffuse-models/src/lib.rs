@@ -4,6 +4,8 @@
 pub mod flux2;
 pub mod flux2_vae;
 pub mod flux3;
+pub mod kandinsky_sr;
+pub mod kandinsky_sr_pipeline;
 pub mod klein;
 pub mod load;
 pub mod qwen3;

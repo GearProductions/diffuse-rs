@@ -3,6 +3,13 @@
 ## Unreleased
 
 ### Features
+- Command: `diffuse video --tile WxH [--tile-overlap XxY] [--tile-frames N] [--frame-overlap F]` samples a clip in
+  tiles across and in time, as LTX-2's tiled pipeline does: each step the transformer runs a tile at a time over
+  one latent, the tiles' denoised latents blended with the makers' ramps, one noise field for all; a tile's place
+  in time starts at zero. The decoder works in tiles too (at most 768 x 768 pixels, 121 frames). 1536 x 1024, 121
+  frames in 288 s and 21.9 GB on a Quadro RTX 6000; 768 x 512, 241 frames in 171 s. On the makers' own tiling of
+  49 frames (8 tiles), 120 s against their tiled pipeline's 429 s.
+
 - Command: `diffuse video` makes a clip and its sound with LTX-2.5 distilled from a prompt: Gemma 4 reads it, the
   transformer (8 bits in memory, 20 GB) samples video and sound together at half the size in 8 steps, the latent
   upsampler doubles the video's, 3 more steps at the size, then both autoencoders and the vocoder with its
@@ -162,6 +169,11 @@
   second's: a block writes 243 MB instead of 432 at 4608 tokens (PyTorch: 594), in 6.5 to 6.6 ms.
 
 ### Fixes
+- Kernels: a product of more than 65 535 blocks of rows (an LTX-2.5 decoder of 768 x 768 pixels and 121 frames)
+  folds the extra blocks into the dispatch's third axis. The driver used to run such a call partly, without an
+  error, and every frame from the tenth on came out as noise. A plan with a call larger than the device dispatches
+  is now refused.
+
 
 - A product adding its sums to a stream in place could add them two to five times to the last block of the
   stream's columns: its panels of blocks did not divide the blocks across, and the last panel's spare workgroups

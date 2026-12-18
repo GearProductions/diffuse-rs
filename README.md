@@ -208,6 +208,21 @@ not give the makers' clip for that seed. The weights are under the LTX-2.x Commu
 of yearly revenue, with its use restrictions; `NOTICE` says what a distribution carries. The makers' pipeline can
 mark its outputs (VideoSeal, AudioSeal) when given their marking pack; it does not by default, nor does this.
 
+A clip larger or longer than one pass holds is sampled in tiles, as the makers' tiled pipeline does
+(`TiledDiffusionModel`): each step the transformer runs tile by tile over one latent, the tiles' denoised latents
+blended with their ramps, one noise field for all.
+
+```
+diffuse video "..." -o big.mp4 --size 1536x1024 --frames 121 --tile 768x512 --models <folder>
+diffuse video "..." -o long.mp4 --size 768x512 --frames 241 --tile-frames 97 --models <folder>
+```
+
+`--tile WxH` tiles the second stage across (`--tile-overlap XxY`, half a tile by default); `--tile-frames N`
+tiles both stages in time (`--frame-overlap F`, 24 frames by default). The first stage is tiled in time only, so the
+whole frame is planned at once. Tile sides are multiples of 32 pixels; tile lengths are one more than a multiple of
+8 frames. The decoder works in tiles of at most 768 x 768 pixels and 121 frames. A 1536 x 1024 clip of 121 frames
+takes 288 s and 21.9 GB on a Quadro RTX 6000.
+
 ## Build and run
 
 ```

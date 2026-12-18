@@ -17,11 +17,14 @@
 //!                                          its folder, ACE-Music-V1-Flash, as published; its language model's
 //!                                          weights at 4 bits as its makers' runtime runs it, or at 16 as published
 //!   diffuse video "a prompt" -o clip.avi [--size 768x512] [--frames 121] [--fps 24] [--seed 1] [--group 128]
+//!                 [--tile 768x512] [--tile-overlap 384x256] [--tile-frames 49] [--frame-overlap 24]
 //!                 [--models <folder>] [--threads 8]
 //!                                          a clip and its sound with LTX-2.5 (distilled, two stages): its
 //!                                          published files (`Lightricks/LTX-2.5`), under the LTX-2 Community
 //!                                          License. An AVI is written here (uncompressed); an MP4, MOV, MKV or
-//!                                          WebM by ffmpeg, when it is on the PATH
+//!                                          WebM by ffmpeg, when it is on the PATH. `--tile` samples the
+//!                                          second stage in windows of so many pixels, `--tile-frames` both
+//!                                          stages in windows of so many frames, fused at every step
 //!   diffuse models [--models <folder>]     which of each model's files are in the folder
 //!   diffuse gpu                            the card the engine would run on
 //!
@@ -137,6 +140,7 @@ const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder
 diffuse upscale picture.png -o larger.png [--scale 4] [--creativity 4] [--models <folder>]
 diffuse music \"a caption\" -o song.wav [--lyrics lyrics.txt|\"the lyrics\"] [--seconds 60] [--bpm 120] [--key \"C major\"] [--time-signature 4] [--language en] [--seed 1] [--lm-bits 4|16] [--models <folder>]
 diffuse video \"a prompt\" -o clip.avi|clip.mp4 [--size 768x512] [--frames 121] [--fps 24] [--seed 1] [--group 128|32] [--models <folder>]
+              [--tile 768x512] [--tile-overlap 384x256] [--tile-frames 49] [--frame-overlap 24]
 diffuse models [--models <folder>]
 diffuse gpu
 
@@ -590,7 +594,21 @@ fn kept(folder: &Path, song: &diffuse_models::ace_music::Song, seed: u64) -> Res
 }
 
 fn video(words: &Words) -> Result<()> {
-    words.only(&["-o", "--out", "--size", "--frames", "--fps", "--seed", "--group", "--models", "--threads"])?;
+    words.only(&[
+        "-o",
+        "--out",
+        "--size",
+        "--frames",
+        "--fps",
+        "--seed",
+        "--group",
+        "--tile",
+        "--tile-overlap",
+        "--tile-frames",
+        "--frame-overlap",
+        "--models",
+        "--threads",
+    ])?;
     ensure!(words.plain.len() == 2, "one prompt, in quotes\n{USAGE}");
     let out = words.option(&["-o", "--out"]).context("say where to write the clip: -o clip.avi")?;
     let extension = Path::new(out).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
@@ -604,13 +622,25 @@ fn video(words: &Words) -> Result<()> {
             std::process::Command::new("ffmpeg").arg("-version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
         ensure!(found.is_ok_and(|s| s.success()), "ffmpeg makes a .{extension} and is not on the PATH: write -o clip.avi, or install ffmpeg");
     }
-    let (width, height) = match words.option(&["--size"]) {
-        Some(text) => {
-            let sides = text.split_once(['x', 'X']).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
-            sides.with_context(|| format!("a size is written 768x512, not {text}"))?
-        }
-        None => (768, 512),
+    let sides = |name: &str| -> Result<Option<(u32, u32)>> {
+        words
+            .option(&[name])
+            .map(|text| {
+                let sides = text.split_once(['x', 'X']).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+                sides.with_context(|| format!("{name} is written 768x512, not {text}"))
+            })
+            .transpose()
     };
+    let (width, height) = sides("--size")?.unwrap_or((768, 512));
+    // The sampling in windows: `--tile` of the video's pixels (the second stage's), `--tile-frames` of its frames
+    // (both stages'), each sharing half by default.
+    let (tile_width, tile_height) = sides("--tile")?.unwrap_or((0, 0));
+    let tile_frames: u32 = words.number("--tile-frames", 0)?;
+    let mut tiling = diffuse_models::ltx_pipeline::Tiling::new(tile_width, tile_height, tile_frames);
+    if let Some((x, y)) = sides("--tile-overlap")? {
+        tiling.overlap[..2].copy_from_slice(&[x, y]);
+    }
+    tiling.overlap[2] = words.number("--frame-overlap", tiling.overlap[2])?;
     let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64 % (1 << 32)).unwrap_or(1);
     let request = diffuse_models::ltx_pipeline::Request {
         prompt: words.plain[1].clone(),
@@ -620,6 +650,7 @@ fn video(words: &Words) -> Result<()> {
         fps: words.number("--fps", 24.0)?,
         seed: words.number("--seed", clock)?,
         group: words.number("--group", diffuse_models::ltx_transformer::Transformer::GROUP)?,
+        tiling,
     };
     ensure!([32, 64, 128].contains(&request.group), "--group is 32, 64 or 128, not {}", request.group);
     let threads: usize = words.number("--threads", 8)?;

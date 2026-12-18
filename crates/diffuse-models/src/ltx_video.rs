@@ -190,10 +190,15 @@ impl VideoDecoder {
     /// The frames from the plan's `patches`: `frames x height x width x 3` bytes, red, green, blue, as the
     /// reference makes them (`(x + 1) / 2` in bf16, held to 0..1, times 255 truncated).
     pub fn frames(&self, patches: &[u8]) -> Vec<u8> {
+        self.values(patches).into_iter().map(byte).collect()
+    }
+
+    /// The decoded values (-1 to 1) of `patches`, as frames of pixels of three colours.
+    pub fn values(&self, patches: &[u8]) -> Vec<f32> {
         let r = self.result();
         let (f, h, w) = (r.frames as usize, r.image.height as usize, r.image.width as usize);
         let (height, width) = (4 * h, 4 * w);
-        let mut out = vec![0u8; f * height * width * 3];
+        let mut out = vec![0f32; f * height * width * 3];
         let value = |at: usize| crate::flux2::from_bf16(u16::from_le_bytes([patches[2 * at], patches[2 * at + 1]]));
         for t in 0..f {
             for y in 0..h {
@@ -203,10 +208,7 @@ impl VideoDecoder {
                         for q in 0..4 {
                             for rr in 0..4 {
                                 // (Channel c * 16 + r * 4 + q is the pixel q down and r across.)
-                                let v = value(base + c * 16 + rr * 4 + q);
-                                let v = crate::flux2::from_bf16(crate::flux2::to_bf16(v + 1.0)) * 0.5;
-                                let v = (v.clamp(0.0, 1.0) * 255.0) as u8;
-                                out[((t * height + 4 * y + q) * width + 4 * x + rr) * 3 + c] = v;
+                                out[((t * height + 4 * y + q) * width + 4 * x + rr) * 3 + c] = value(base + c * 16 + rr * 4 + q);
                             }
                         }
                     }
@@ -215,6 +217,12 @@ impl VideoDecoder {
         }
         out
     }
+}
+
+/// A decoded value (-1 to 1) as a byte, as the makers make it in bf16: `(v + 1) / 2`, clamped, times 255, truncated.
+pub fn byte(v: f32) -> u8 {
+    let v = crate::flux2::from_bf16(crate::flux2::to_bf16(v + 1.0)) * 0.5;
+    (v.clamp(0.0, 1.0) * 255.0) as u8
 }
 
 /// The latent upsampler for a latent of `frames x rows x cols`: the same frames, twice the rows and columns.
@@ -306,6 +314,21 @@ pub fn weights(gpu: &Gpu, loaded: &Loaded, file: &WeightFile, stats: &WeightFile
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_tile_s_calls_dispatch_within_the_device_s_reach() {
+        // 768 x 768 pixels, 121 frames: its last convolution has 71 156 blocks of rows.
+        for plan in [VideoDecoder { frames: 16, rows: 24, cols: 24 }.plan(), VideoDecoder { frames: 31, rows: 34, cols: 60 }.plan()] {
+            for c in &plan.calls {
+                assert!(
+                    c.groups[1] <= diffuse_spirv::gemm::MOST_GROUPS && c.groups[2] <= diffuse_spirv::gemm::MOST_GROUPS,
+                    "{} {:?}",
+                    c.label,
+                    c.groups
+                );
+            }
+        }
+    }
 
     #[test]
     fn the_decoder_makes_eight_frames_a_latent_frame_and_32_pixels_a_latent_pixel() {

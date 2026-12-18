@@ -153,6 +153,10 @@ impl Kb {
         let t = self.ty(Elem::U32);
         self.b.u_div(t, None, a, b).unwrap()
     }
+    pub fn umod(&mut self, a: Word, b: Word) -> Word {
+        let t = self.ty(Elem::U32);
+        self.b.u_mod(t, None, a, b).unwrap()
+    }
     /// One number of a buffer of unsigned integers, as it is.
     pub fn load_u32(&mut self, buf: crate::Buf, index: Word) -> Word {
         assert!(buf.elem == Elem::U32, "the buffer holds unsigned integers");

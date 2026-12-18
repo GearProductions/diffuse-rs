@@ -10,6 +10,10 @@
 //!     one pass of the transformer on the latents the reference gave it at that step (`ltx_ref.py video`), its
 //!     prediction against the reference's; in 8 bits with a scale for each `group` numbers (0: bf16, which needs
 //!     a card of 48 GB)
+//! `... -- decoder-size <video vae> <video.safetensors> <frames> <rows> <cols>`,
+//! `... -- upsampler-size <upscaler> <video vae> <video.safetensors> <frames> <rows> <cols>`
+//!     the video decoder or the upsampler at a size (in latent cells) against itself on fewer rows, frame by frame:
+//!     a size that goes wrong only when large shows here
 //!
 //! The text encoder holds 22 GB of the card's memory and loads it for seconds: not for a machine whose GPU drives a
 //! display.
@@ -17,9 +21,10 @@
 use anyhow::{Context as _, Result, bail, ensure};
 use diffuse_models::flux2::from_bf16;
 use diffuse_models::gemma4::Gemma4;
-use diffuse_models::ltx_pipeline::{Context, Decoder, Prompt, SoundDecoder, TextEncoder, Transformer, Upsampler, tokenizer};
+use diffuse_models::ltx_pipeline::{Context, Decoder, Prompt, SoundDecoder, TextEncoder, Transformer, Upsampler, denoised, tokenizer};
 use diffuse_models::ltx_transformer::Transformer as Layout;
 use diffuse_models::ltx_video::VideoDecoder;
+use diffuse_models::tiles::Grid;
 use diffuse_vk::Gpu;
 use diffuse_weights::WeightFile;
 use std::time::Instant;
@@ -174,7 +179,34 @@ fn main() -> Result<()> {
             let audio_tokens = (key("step.0.audio".into())?.len() / 256) as u32;
             let group: u32 =
                 args.iter().position(|a| a == "--group").and_then(|i| args.get(i + 1)).map(|v| v.parse()).transpose()?.unwrap_or(Layout::GROUP);
-            let first = Layout { frames: 7, rows: 8, cols: 12, audio: audio_tokens, steps: 8, group, exact: &[] };
+            // `--tile f,r,c,sf,sr,sc`: the second stage sampled in tiles of f latent frames, r rows and c columns
+            // sharing sf, sr and sc (the reference's run tiled the same: `ltx_ref.py video ... --tile`); the first
+            // in tiles of its frames alone. `--decode-tile` the same for the decoder, against its whole decode.
+            let tiling = |flag: &str| -> Result<Option<Vec<u32>>> {
+                let Some(i) = args.iter().position(|a| a == flag) else { return Ok(None) };
+                let v: Vec<u32> = args[i + 1].split(',').map(|x| x.parse()).collect::<Result<_, _>>()?;
+                ensure!(v.len() == 6, "{flag} f,r,c,sf,sr,sc");
+                Ok(Some(v))
+            };
+            let tiles_of = |flag: &str, shape: [u32; 3]| -> Result<Grid> {
+                match tiling(flag)? {
+                    None => Ok(Grid::whole(shape)),
+                    Some(v) => Grid::new(shape, [v[0], v[1], v[2]], [v[3], v[4], v[5]]),
+                }
+            };
+            let tiles2 = tiles_of("--tile", [7, 16, 24])?;
+            let tiles1 = match tiling("--tile")? {
+                None => Grid::whole([7, 8, 12]),
+                Some(v) => Grid::new([7, 8, 12], [v[0], 8, 12], [v[3], 0, 0])?,
+            };
+            for (n, t) in [(1, &tiles1), (2, &tiles2)] {
+                println!("stage {n}: {} tiles of {:?}", t.tiles().len(), t.tile());
+            }
+            let layout = |t: &Grid, steps: u32| {
+                let [frames, rows, cols] = t.tile();
+                Layout { frames, rows, cols, audio: audio_tokens, steps, group, exact: &[] }
+            };
+            let first = layout(&tiles1, 8);
             let context = Context { video: key("context.video".into())?.to_vec(), audio: key("context.audio".into())?.to_vec() };
             let mut transformer = Transformer::load(&gpu, &files[0], first, &context, 24.0, threads)?;
             println!("the transformer ready in {:.2} s", transformer.loading.ready.as_secs_f64());
@@ -189,14 +221,25 @@ fn main() -> Result<()> {
                 }
             }
             // Each step alone, from the reference's own latents: its denoised latents against the reference's.
-            let teacher = |transformer: &Transformer, steps: std::ops::Range<usize>| -> Result<()> {
+            let teacher = |transformer: &Transformer, tiles: &Grid, steps: std::ops::Range<usize>| -> Result<()> {
                 let sigmas: Vec<f32> = steps.clone().map(sigma).collect::<Result<_>>()?;
                 transformer.prepare(&sigmas)?;
                 for (j, i) in steps.enumerate() {
                     let (x, a) = (key(format!("step.{i}.video"))?, key(format!("step.{i}.audio"))?);
-                    let (v, va, _) = transformer.pass(j, x, a)?;
-                    compare(&format!("step {i} alone, video"), &Layout::denoised(x, &v, sigmas[j]), key(format!("step.{i}.video_x0"))?);
-                    compare(&format!("step {i} alone, audio"), &Layout::denoised(a, &va, sigmas[j]), key(format!("step.{i}.audio_x0"))?);
+                    let (dv, da, _) = denoised(transformer, tiles, j, sigmas[j], x, a)?;
+                    compare(&format!("step {i} alone, video"), &dv, key(format!("step.{i}.video_x0"))?);
+                    if tiles.tiles().len() > 1 {
+                        // Frame by frame: where tiles meet, and the tiles after the first in time.
+                        let (o, w) = (bf16s(&dv), bf16s(key(format!("step.{i}.video_x0"))?));
+                        let per = o.len() / 7;
+                        let by: Vec<String> = (0..7)
+                            .map(|f| {
+                                format!("{:.3}", apart(&o[f * per..(f + 1) * per], &w[f * per..(f + 1) * per]).0 / rms(&w[f * per..(f + 1) * per]))
+                            })
+                            .collect();
+                        println!("    by frame: {}", by.join(" "));
+                    }
+                    compare(&format!("step {i} alone, audio"), &da, key(format!("step.{i}.audio_x0"))?);
                 }
                 Ok(())
             };
@@ -221,9 +264,9 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             if args.iter().any(|a| a == "--steps") {
-                teacher(&transformer, 0..8)?;
-                transformer.restage(Layout { rows: 16, cols: 24, steps: 3, ..first })?;
-                teacher(&transformer, 8..11)?;
+                teacher(&transformer, &tiles1, 0..8)?;
+                transformer.restage(layout(&tiles2, 3))?;
+                teacher(&transformer, &tiles2, 8..11)?;
                 return Ok(());
             }
             // `--dump dir`: each part's result as a file, to compare two runs byte for byte.
@@ -247,11 +290,15 @@ fn main() -> Result<()> {
             let mut noise = Replay(&reference, 0);
             let mut log = |line: String| println!("  {line}");
             use diffuse_models::ltx_pipeline::{Noise as _, STAGE1, STAGE2, renoised, stage};
+            let tiled = tiles1.tiles().len() > 1 || tiles2.tiles().len() > 1;
+            if tiled {
+                ensure!(dump_dir.is_none(), "--dump with whole passes only");
+            }
             // The first stage starts from pure noise (level 1).
             let (v0, a0) = (noise.draw(672 * 128), noise.draw(audio_tokens as usize * 128));
             let (v0, a0) = (renoised(&vec![0; v0.len()], &v0, 1.0), renoised(&vec![0; a0.len()], &a0, 1.0));
             compare("stage 1's start, video", &v0, key("step.0.video".into())?);
-            let (video, audio) = stage(&transformer, &STAGE1, v0, a0, &mut noise, &mut log)?;
+            let (video, audio) = stage(&transformer, &tiles1, &STAGE1, v0, a0, &mut noise, &mut log)?;
             dump("stage1_video", &video)?;
             dump("stage1_audio", &audio)?;
             compare("stage 1's video", &video, key("step.7.video_x0".into())?);
@@ -262,12 +309,12 @@ fn main() -> Result<()> {
                 up.upsample(&video)?.0
             };
             dump("upsampled", &upsampled)?;
-            transformer.restage(Layout { rows: 16, cols: 24, steps: 3, ..first })?;
+            transformer.restage(layout(&tiles2, 3))?;
             let (v8, a8) = (noise.draw(upsampled.len() / 2), noise.draw(audio.len() / 2));
             let (v8, a8) = (renoised(&upsampled, &v8, STAGE2[0]), renoised(&audio, &a8, STAGE2[0]));
             compare("stage 2's start, video", &v8, key("step.8.video".into())?);
             compare("stage 2's start, audio", &a8, key("step.8.audio".into())?);
-            let (video, audio) = stage(&transformer, &STAGE2, v8, a8, &mut noise, &mut log)?;
+            let (video, audio) = stage(&transformer, &tiles2, &STAGE2, v8, a8, &mut noise, &mut log)?;
             dump("stage2_video", &video)?;
             dump("stage2_audio", &audio)?;
             compare("the video's latent", &video, key("step.10.video_x0".into())?);
@@ -277,9 +324,32 @@ fn main() -> Result<()> {
             let (frames, took) = Decoder::load(&gpu, &files[2], VideoDecoder { frames: 7, rows: 16, cols: 24 })?.decode(&video)?;
             dump("frames", &frames)?;
             let want = bf16s(key("frames".into())?);
-            let ours: Vec<f32> = frames.iter().map(|v| *v as f32 / 255.0).collect();
-            let d = apart(&ours, &want).0;
-            println!("decoded in {:.0} ms: PSNR {:.1} dB against the reference's frames", took.as_secs_f64() * 1e3, 10.0 * (1.0 / (d * d)).log10());
+            let psnr = |frames: &[u8], want: &[f32]| {
+                let ours: Vec<f32> = frames.iter().map(|v| *v as f32 / 255.0).collect();
+                let d = apart(&ours, want).0;
+                10.0 * (1.0 / (d * d)).log10()
+            };
+            println!("decoded in {:.0} ms: PSNR {:.1} dB against the reference's frames", took.as_secs_f64() * 1e3, psnr(&frames, &want));
+            let decode_tiles = tiles_of("--decode-tile", [7, 16, 24])?;
+            if decode_tiles.tiles().len() > 1 {
+                let [f, r, c] = decode_tiles.tile();
+                let (tiled, took) =
+                    Decoder::load(&gpu, &files[2], VideoDecoder { frames: f, rows: r, cols: c })?.decode_tiled(&video, &decode_tiles)?;
+                let whole: Vec<f32> = frames.iter().map(|v| *v as f32 / 255.0).collect();
+                println!(
+                    "decoded in {} tiles in {:.0} ms: PSNR {:.1} dB against the whole decode, {:.1} dB against the reference's frames",
+                    decode_tiles.tiles().len(),
+                    took.as_secs_f64() * 1e3,
+                    psnr(&tiled, &whole),
+                    psnr(&tiled, &want)
+                );
+                let size = 512 * 768 * 3;
+                for frame in [0usize, 24, 40] {
+                    let mut ppm = b"P6\n768 512\n255\n".to_vec();
+                    ppm.extend_from_slice(&tiled[frame * size..(frame + 1) * size]);
+                    std::fs::write(format!("ref/run_tiled_decode_{frame}.ppm"), ppm)?;
+                }
+            }
             let sound = SoundDecoder::load(&gpu, &files[3], diffuse_models::ltx_audio::AudioDecoder::new(audio_tokens), threads)?.decode(&audio)?;
             let want: Vec<f32> = key("waveform".into())?.as_chunks::<4>().0.iter().map(|x| f32::from_le_bytes(*x)).collect();
             let ours: Vec<f32> = sound.samples.concat();
@@ -297,8 +367,87 @@ fn main() -> Result<()> {
             for frame in [0usize, 24] {
                 let mut ppm = b"P6\n768 512\n255\n".to_vec();
                 ppm.extend_from_slice(&frames[frame * size..(frame + 1) * size]);
-                std::fs::write(format!("ref/run_{frame}.ppm"), ppm)?;
+                std::fs::write(format!("ref/run{}_{frame}.ppm", if tiled { "_tiled" } else { "" }), ppm)?;
             }
+        }
+        "decoder-size" => {
+            // The decoder at a size against itself at a smaller one: decoder-size <video vae> <reference> f r c.
+            // A latent of f x r x c made of the reference's last latent repeated, decoded whole, and its first
+            // rows - 8 latent rows decoded alone; the frames' top rows (away from that crop's edge) should agree.
+            let (file, reference) = (WeightFile::open(&args[1])?, WeightFile::open(&args[2])?);
+            let [f, r, c]: [u32; 3] = [args[3].parse()?, args[4].parse()?, args[5].parse()?];
+            let source = reference.bytes("step.10.video_x0")?;
+            let token = |ff: u32, rr: u32, cc: u32| ((ff % 7) * 16 * 24 + (rr % 16) * 24 + cc % 24) as usize * 256;
+            let make = |rows: u32| -> Vec<u8> {
+                let mut v = Vec::new();
+                for ff in 0..f {
+                    for rr in 0..rows {
+                        for cc in 0..c {
+                            let t = token(ff, rr, cc);
+                            v.extend_from_slice(&source[t..t + 256]);
+                        }
+                    }
+                }
+                v
+            };
+            let gpu = Gpu::open()?;
+            let whole_model = VideoDecoder { frames: f, rows: r, cols: c };
+            let crop_model = VideoDecoder { frames: f, rows: r - 8, cols: c };
+            let (whole, _) = Decoder::load(&gpu, &file, whole_model)?.decode(&make(r))?;
+            let (crop, _) = Decoder::load(&gpu, &file, crop_model)?.decode(&make(r - 8))?;
+            let (count, _, width) = whole_model.pixels();
+            let (hw, hc) = (whole_model.pixels().1 as usize, crop_model.pixels().1 as usize);
+            let keep = hc - 64;
+            let mut worst = Vec::new();
+            for t in 0..count as usize {
+                let mut d = 0f64;
+                for y in 0..keep {
+                    for x in 0..width as usize * 3 {
+                        let (a, b) = (whole[(t * hw + y) * width as usize * 3 + x], crop[(t * hc + y) * width as usize * 3 + x]);
+                        d += (a as f64 - b as f64).powi(2);
+                    }
+                }
+                let rms = (d / (keep * width as usize * 3) as f64).sqrt();
+                worst.push(format!("{t}:{rms:.1}"));
+            }
+            println!("{f} x {r} x {c} against {f} x {} x {c}, rms by frame: {}", r - 8, worst.join(" "));
+        }
+        "upsampler-size" => {
+            // The upsampler at a size against itself on the top half: upsampler-size <upscaler> <video vae>
+            // <reference> f r c. A latent of the reference's last latent repeated, upsampled whole and its top r/2
+            // rows alone; the outputs' top rows (away from that crop's edge) should agree, frame by frame.
+            let (file, vae, reference) = (WeightFile::open(&args[1])?, WeightFile::open(&args[2])?, WeightFile::open(&args[3])?);
+            let [f, r, c]: [u32; 3] = [args[4].parse()?, args[5].parse()?, args[6].parse()?];
+            let source = reference.bytes("step.10.video_x0")?;
+            let make = |rows: u32| -> Vec<u8> {
+                let mut v = Vec::new();
+                for ff in 0..f {
+                    for rr in 0..rows {
+                        for cc in 0..c {
+                            let t = ((ff % 7) * 16 * 24 + (rr % 16) * 24 + cc % 24) as usize * 256;
+                            v.extend_from_slice(&source[t..t + 256]);
+                        }
+                    }
+                }
+                v
+            };
+            let gpu = Gpu::open()?;
+            let half = r / 2;
+            let up = |rows: u32| -> Result<Vec<f32>> {
+                let model = diffuse_models::ltx_video::Upsampler { frames: f, rows, cols: c };
+                let (out, _) = Upsampler::load(&gpu, &file, &vae, model)?.upsample(&make(rows))?;
+                Ok(out.chunks(2).map(|b| from_bf16(u16::from_le_bytes([b[0], b[1]]))).collect())
+            };
+            let (whole, crop) = (up(r)?, up(half)?);
+            let (row, keep) = (2 * c as usize * 128, (2 * half as usize).saturating_sub(8));
+            let mut by_frame = Vec::new();
+            for t in 0..f as usize {
+                let (a, b) = (&whole[t * 2 * r as usize * row..][..keep * row], &crop[t * 2 * half as usize * row..][..keep * row]);
+                let d = a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).sum::<f64>() / a.len() as f64;
+                let size = a.iter().map(|x| (*x as f64).powi(2)).sum::<f64>() / a.len() as f64;
+                by_frame.push(format!("{t}:{:.3}", (d / size).sqrt()));
+            }
+            println!("{f} x {r} x {c} against {f} x {half} x {c}, rms apart of rms by frame: {}", by_frame.join(" "));
         }
         "pass" => {
             let (file, reference) = (WeightFile::open(&args[1])?, WeightFile::open(&args[2])?);

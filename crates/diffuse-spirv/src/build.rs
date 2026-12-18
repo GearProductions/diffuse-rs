@@ -384,6 +384,17 @@ impl Kb {
         self.b.begin_block(Some(out)).unwrap();
     }
 
+    /// `if cond { return }`: the thread ends here. Only where the whole workgroup decides alike, as its barriers
+    /// wait for every thread of it.
+    pub fn return_if(&mut self, cond: Word) {
+        let (yes, out) = (self.b.id(), self.b.id());
+        self.b.selection_merge(out, SelectionControl::NONE).unwrap();
+        self.b.branch_conditional(cond, yes, out, []).unwrap();
+        self.b.begin_block(Some(yes)).unwrap();
+        self.b.ret().unwrap();
+        self.b.begin_block(Some(out)).unwrap();
+    }
+
     /// A pointer to element `index` of a buffer.
     pub fn at(&mut self, buf: Buf, index: Word) -> Word {
         let t = if buf.quads { self.b.type_vector(self.t_u32, 4) } else { self.ty(buf.elem) };

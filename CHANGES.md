@@ -4,7 +4,8 @@
 
 ### Features
 - Benchmarks: `scripts/reference/comfy_bench.py` times a ComfyUI workflow (a checkout of its own, localhost, no custom
-  nodes), cold and warm; FLUX.2 Klein against ComfyUI 0.45.3 in the README and `docs/BENCH.md`.
+  nodes), cold and warm, and `comfy_profile.py` one pass by kind of kernel; `klein_pass --kinds` does the same for
+  the engine. FLUX.2 Klein against ComfyUI 0.45.3: the engine samples 24 % faster on a Quadro RTX 6000.
 
 - Licence: diffuse-rs is under the Apache License 2.0 (`LICENSE`); `NOTICE` names every model's licence and what
   the repository carries from others (the Qwen3 tokenizer's files).

@@ -10,26 +10,39 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
-## 18 December 2026, ComfyUI (FLUX.2 Klein 4B distilled: ComfyUI samples 10 % faster than the engine on the Quadro RTX 6000; the engine makes a picture 15 % faster in 45 % of the memory)
+## 18 December 2026, ComfyUI (FLUX.2 Klein 4B distilled: the engine samples 24 % faster than ComfyUI on the Quadro RTX 6000, in 45 % of the memory; ComfyUI's products are 18 % faster than the engine's)
 
 ComfyUI is the reference to beat: its own model code under PyTorch, the weights in the type it picks for the card.
-Quadro RTX 6000, driver 581.42; ComfyUI v0.45.3 (`71096d1a`) checked out apart and run by
-`scripts/reference/comfy_bench.py` (localhost, no custom nodes) under PyTorch 2.10.0+cu128, its defaults: PyTorch's
-attention, "dynamic VRAM", every model in fp16 on this card (it has no bf16 on its tensor cores). The same files on
-both sides (`flux-2-klein-4b.safetensors`, `qwen_3_4b.safetensors`, `flux2-vae.safetensors`), the workflow
-`scripts/reference/comfy/klein_distilled.json` (Flux2Scheduler, euler, BasicGuider: the published 4 steps), 1024 x
-1024, the prompt of the Ideogram section. The engine: `diffuse image --model klein --count 1` and `--count 4`.
+Quadro RTX 6000, driver 581.42; ComfyUI v0.45.3 (`71096d1a`) checked out apart, run by
+`scripts/reference/comfy_bench.py` (a workflow, localhost, no custom nodes) and `comfy_profile.py` (one pass under
+PyTorch's profiler), PyTorch 2.10.0+cu128, its defaults: PyTorch's attention, "dynamic VRAM", every model in fp16 on
+this card (it has no bf16 on its tensor cores). The same files on both sides (`flux-2-klein-4b.safetensors`,
+`qwen_3_4b.safetensors`, `flux2-vae.safetensors`), the workflow `scripts/reference/comfy/klein_distilled.json`
+(Flux2Scheduler, euler, BasicGuider: the published 4 steps), 1024 x 1024, the prompt of the Ideogram section, padded
+to 512 tokens on both sides. The engine: `diffuse image --model klein --count 1` and `--count 4`, `klein_pass --kinds`.
 
 | FLUX.2 Klein 4B distilled, 1024 x 1024 | diffuse-rs | ComfyUI |
 |---|---:|---:|
-| The 4 steps | 2.15 to 2.18 s | 1.94 to 1.95 s (its progress bar's 2.05 to 2.06 steps a second) |
+| The 4 steps | 2.15 to 2.18 s | 2.68 s (a step 0.671 s: the workflow at 12 steps, 8.95 to 9.06 s, less at 4) |
 | A picture, the models loaded (sampling, decoding, the PNG) | 3.1 s (4 pictures in 15.9 s, 1 in 6.6) | 3.63 to 3.65 s (a new seed) |
 | The first picture, every model read from the disk | 6.6 s from the command's start | 6.69 s, once started (16.7 s) |
 | The card's memory, most | 8.3 GB | 18.6 GB |
 
-ComfyUI's fp16 sampling beats the engine's by 10 % here; PyTorch on the published code in fp16 took 2.65 to 2.78 s
-(17 December), so ComfyUI's own code is what to beat, not the makers'. The engine is ahead on the rest of a
-picture (decoding and writing it in 0.9 s against 1.7) and holds less than half the memory.
+ComfyUI's progress bar says 2.06 steps a second at the end of 4: its rate is smoothed, not the steps' mean, and the
+4 steps take 2.68 s. (A first reading of it gave ComfyUI 1.94 s and the lead; the 12-step run corrects it.)
+
+One pass (4096 image tokens, 512 of text), each kernel's time by kind: the engine's calls each run alone
+(`--kinds`), ComfyUI's kernels as PyTorch's profiler counts them:
+
+| A pass | diffuse-rs | ComfyUI |
+|---|---:|---:|
+| Products | 369 ms (70 to 86 TFLOPS) | 303 ms (cuBLAS `turing_fp16_s1688gemm`, 256 x 128 tiles, float sums) |
+| Attention | 140 ms (47 TFLOPS) | 205 ms (PyTorch's memory-efficient kernel, `fmha_cutlassF` for sm75) |
+| The rest (norms, modulation, RoPE, sums) | 21 ms | 135 ms (separate elementwise kernels) |
+| The pass | 530 ms | 645 ms |
+
+The engine wins on attention and on fusing the rest into its products; cuBLAS's products are 18 % faster than its
+own. Those products are 70 % of the engine's pass: the next speed is there.
 
 ## 18 December 2026, last (Qwen-Image-Edit 2511 and 2509: an edit of 512 x 512 in 4 steps in 76 s against diffusers' 1041 s; 40 steps at 1024 x 1024 in 352 s and 14.7 GB)
 

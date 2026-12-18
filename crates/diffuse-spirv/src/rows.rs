@@ -808,6 +808,9 @@ pub struct Modulate {
     pub elem: Elem,
     pub norm: NormBy,
     pub eps: f32,
+    /// Tokens from the first number on read their scale and shift the second number of numbers further (LTX's
+    /// reference tokens, whose timestep is not the generated tokens').
+    pub split: Option<(u32, u32)>,
 }
 
 impl Modulate {
@@ -873,6 +876,15 @@ impl Modulate {
                 let centred = kb.fsub(v, mean);
                 let normed = kb.fmul(centred, by);
                 kb.round_bf16(normed)
+            };
+            let i = match n.split {
+                Some((from, apart)) => {
+                    let (from, apart, none) = (kb.cu(from), kb.cu(apart), kb.cu(0));
+                    let later = kb.uge(token, from);
+                    let by = kb.uselect(later, apart, none);
+                    kb.add(i, by)
+                }
+                None => i,
             };
             let (sc, sh) = (kb.load(scale, i), kb.load(shift, i));
             let times = kb.fadd(one, sc);

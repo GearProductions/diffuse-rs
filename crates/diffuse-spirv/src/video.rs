@@ -557,6 +557,188 @@ impl DepthToSpace {
     }
 }
 
+/// A video autoencoder's encoder's downsampling (LTX-2's `SpaceToDepthDownsample`, after its convolution): `time`
+/// frames and `space x space` pixels become one, their channels its channels (output channel
+/// `((c * time + i) * space + j) * space + k` is channel `c` of sub-frame `i`, sub-row `j`, sub-column `k`:
+/// `"b c (d p1) (h p2) (w p3) -> b (c p1 p2 p3) d h w"`). The result is the convolution's result spread so, plus
+/// the input spread so with each `group` channels in a row averaged (`group = channels * time * space^2 /
+/// outputs`); the mean and the sum each rounded to bf16 as the reference rounds them.
+///
+/// With `time` 2 the input is read with its first frame twice (the reference's `cat([x[:, :, :1], x])`): its
+/// frame `n` is the input's slot `n` (slot 0 holds a copy of the first frame), and the convolution's result has
+/// one frame more than the input. The result's frames are written with their borders, its ends copies of its first
+/// and last frame. Buffers: the input (`video`, `channels` a pixel), the convolution's result (`conv_channels()` a
+/// pixel, its frame `n` in slot `n + 1`), the result (`result()`, `outputs` a pixel).
+#[derive(Clone, Copy, Debug)]
+pub struct SpaceToDepth {
+    pub video: Video,
+    pub channels: u32,
+    pub outputs: u32,
+    pub time: u32,
+    pub space: u32,
+    pub elem: Elem,
+}
+
+impl SpaceToDepth {
+    /// The convolution's outputs: a part of the result's channels.
+    pub fn conv_channels(&self) -> u32 {
+        self.outputs / (self.time * self.space * self.space)
+    }
+
+    /// The frames the convolution makes: the input's, one more when time is halved.
+    pub fn conv_video(&self) -> Video {
+        Video { frames: self.video.frames + self.time - 1, ..self.video }
+    }
+
+    pub fn result(&self) -> Video {
+        let v = self.video;
+        Video::new(v.frames.div_ceil(self.time), v.image.height / self.space, v.image.width / self.space)
+    }
+
+    pub fn groups(&self) -> [u32; 3] {
+        let out = self.result();
+        walk_groups(out.image, self.outputs, out.slots())
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        let (out_video, image_in) = (n.result(), n.video.image);
+        let image = out_video.image;
+        let spread = n.time * n.space * n.space;
+        assert!(n.outputs.is_multiple_of(spread) && (n.channels * spread).is_multiple_of(n.outputs), "the result's channels divide evenly");
+        assert!(n.time == 1 || (n.time == 2 && n.video.frames % 2 == 1), "time is halved from an odd count of frames");
+        let group = n.channels * spread / n.outputs;
+        let mut kb = Kb::new(THREADS);
+        let x = kb.storage(n.elem, true);
+        let conv = kb.storage(n.elem, true);
+        let out = kb.storage(n.elem, false);
+        let w = walk(&mut kb, image, n.outputs);
+        let real = w.real;
+        kb.if_(real, |kb| {
+            let (y, px) = place(kb, image, w.pixel);
+            let picture = inside(kb, image, y, px);
+            let (t, _) = shown(kb, out_video, w.slot);
+            let one = kb.cu(1);
+            let (py, pxx) = (kb.sub(y, one), kb.sub(px, one));
+            let (time, space) = (kb.cu(n.time), kb.cu(n.space));
+            // A channel's sub-frame, sub-row, sub-column and own channel: ((c * time + i) * space + j) * space + k.
+            let split = |kb: &mut Kb, ch: Word| {
+                let k = kb.umod(ch, space);
+                let rest = kb.udiv(ch, space);
+                let j = kb.umod(rest, space);
+                let rest = kb.udiv(rest, space);
+                let i = kb.umod(rest, time);
+                let c = kb.udiv(rest, time);
+                (c, i, j, k)
+            };
+            // Where channel `c` of the source pixel of sub-place (i, j, k) is, in a video of `image_in` whose frame
+            // `t * time + i` is in slot that plus `slot_shift`.
+            let source = |kb: &mut Kb, (c, i, j, k): (Word, Word, Word, Word), slot_shift: u32, channels: u32| {
+                let frame = kb.mul(t, time);
+                let frame = kb.add(frame, i);
+                let shift = kb.cu(slot_shift);
+                let slot = kb.add(frame, shift);
+                let sy = kb.mul(py, space);
+                let sy = kb.add(sy, j);
+                let sx = kb.mul(pxx, space);
+                let sx = kb.add(sx, k);
+                let (row_in, per_slot_in, lead_in) = (kb.cu(image_in.row), kb.cu(image_in.pixels()), kb.cu(image_in.lead()));
+                let at = kb.mul(slot, per_slot_in);
+                let at = kb.add(at, lead_in);
+                let sy1 = kb.add(sy, one);
+                let rows = kb.mul(sy1, row_in);
+                let at = kb.add(at, rows);
+                let sx1 = kb.add(sx, one);
+                let at = kb.add(at, sx1);
+                let cc = kb.cu(channels);
+                let at = kb.mul(at, cc);
+                let at = kb.add(at, c);
+                // (Outside the picture: read the buffer's first number, keep zero.)
+                let zero_u = kb.cu(0);
+                kb.uselect(picture, at, zero_u)
+            };
+            let parts = split(kb, w.channel);
+            let at = source(kb, parts, 1, n.conv_channels());
+            let conv_v = kb.load(conv, at);
+            // The input's frame n is slot n with time halved (slot 0 the first frame's copy), slot n + 1 otherwise.
+            let f32t = kb.ty(Elem::F32);
+            let sum = kb.var(f32t);
+            let zero = kb.cf(0.0);
+            kb.set(sum, zero);
+            for g in 0..group {
+                let gc = kb.cu(group);
+                let ch = kb.mul(w.channel, gc);
+                let gi = kb.cu(g);
+                let ch = kb.add(ch, gi);
+                let parts = split(kb, ch);
+                let at = source(kb, parts, 2 - n.time, n.channels);
+                let v = kb.load(x, at);
+                let s = kb.get(sum);
+                let s = kb.fadd(s, v);
+                kb.set(sum, s);
+            }
+            let s = kb.get(sum);
+            let count = kb.cf(group as f32);
+            let mean = kb.fdiv(s, count);
+            let mean = kb.round_bf16(mean);
+            let v = kb.fadd(conv_v, mean);
+            let v = kb.fselect(picture, v, zero);
+            let (cc, per_slot, lead) = (kb.cu(n.outputs), kb.cu(image.pixels()), kb.cu(image.lead()));
+            let to = kb.mul(w.slot, per_slot);
+            let to = kb.add(to, lead);
+            let to = kb.add(to, w.pixel);
+            let to = kb.mul(to, cc);
+            let to = kb.add(to, w.channel);
+            kb.store(out, to, v);
+        });
+        kb.finish()
+    }
+}
+
+/// Copies of a video's first frame into the `before` slots before it (from slot `1 - before` to slot 0): a causal
+/// convolution's padding in time, which reads two frames before the first, or three where the frames are read with
+/// the first twice (`SpaceToDepth` with `time` 2). Bound `before - 1` slots before the video's own start (its
+/// buffer holds as many slots more before it). Buffers: the video.
+#[derive(Clone, Copy, Debug)]
+pub struct Lead {
+    pub video: Video,
+    pub channels: u32,
+    pub before: u32,
+    pub elem: Elem,
+}
+
+impl Lead {
+    pub fn groups(&self) -> [u32; 3] {
+        walk_groups(self.video.image, self.channels, self.before)
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        let image = n.video.image;
+        let mut kb = Kb::new(THREADS);
+        let x = kb.storage(n.elem, true);
+        let w = walk(&mut kb, image, n.channels);
+        let real = w.real;
+        kb.if_(real, |kb| {
+            // (Bound so that the first frame is slot `before`.)
+            let (cc, per_slot, lead) = (kb.cu(n.channels), kb.cu(image.pixels()), kb.cu(image.lead()));
+            let at = |kb: &mut Kb, s: Word| {
+                let at = kb.mul(s, per_slot);
+                let at = kb.add(at, lead);
+                let at = kb.add(at, w.pixel);
+                let at = kb.mul(at, cc);
+                kb.add(at, w.channel)
+            };
+            let first = kb.cu(n.before);
+            let from = at(kb, first);
+            let to = at(kb, w.slot);
+            let v = kb.load(x, from);
+            kb.store(x, to, v);
+        });
+        kb.finish()
+    }
+}
+
 /// Latent tokens of a spectrogram into its time rows (`video`: a frame a time row, a picture one row of `bins`
 /// high), each number times its spread plus its mean (`x * std + mean`, each step rounded as a reference in bf16
 /// rounds it), the ends zeros. A token is `latent` channels of `bins` numbers (`c * bins + bin`); a pixel has

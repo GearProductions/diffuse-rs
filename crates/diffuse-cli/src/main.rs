@@ -18,13 +18,19 @@
 //!                                          weights at 4 bits as its makers' runtime runs it, or at 16 as published
 //!   diffuse video "a prompt" -o clip.avi [--size 768x512] [--frames 121] [--fps 24] [--seed 1] [--group 128]
 //!                 [--tile 768x512] [--tile-overlap 384x256] [--tile-frames 49] [--frame-overlap 24]
-//!                 [--models <folder>] [--threads 8]
+//!                 [--lora ic-lora.safetensors] [--lora-strength 1] [--guide clip.mp4] [--guide-strength 1]
+//!                 [--stages 2|1] [--models <folder>] [--threads 8]
 //!                                          a clip and its sound with LTX-2.5 (distilled, two stages): its
 //!                                          published files (`Lightricks/LTX-2.5`), under the LTX-2 Community
 //!                                          License. An AVI is written here (uncompressed); an MP4, MOV, MKV or
 //!                                          WebM by ffmpeg, when it is on the PATH. `--tile` samples the
 //!                                          second stage in windows of so many pixels, `--tile-frames` both
-//!                                          stages in windows of so many frames, fused at every step
+//!                                          stages in windows of so many frames, fused at every step.
+//!                                          `--lora` adds a LoRA of the transformer; with `--guide`, an IC-LoRA
+//!                                          makes the clip from that video (read by ffmpeg, scaled to cover the
+//!                                          size and cropped), seen by the first stage and, when the windows
+//!                                          split the picture, by the second; `--stages 1` samples once at the
+//!                                          size, from noise (Refine-Details' recipe)
 //!   diffuse models [--models <folder>]     which of each model's files are in the folder
 //!   diffuse gpu                            the card the engine would run on
 //!
@@ -141,6 +147,7 @@ diffuse upscale picture.png -o larger.png [--scale 4] [--creativity 4] [--models
 diffuse music \"a caption\" -o song.wav [--lyrics lyrics.txt|\"the lyrics\"] [--seconds 60] [--bpm 120] [--key \"C major\"] [--time-signature 4] [--language en] [--seed 1] [--lm-bits 4|16] [--models <folder>]
 diffuse video \"a prompt\" -o clip.avi|clip.mp4 [--size 768x512] [--frames 121] [--fps 24] [--seed 1] [--group 128|32] [--models <folder>]
               [--tile 768x512] [--tile-overlap 384x256] [--tile-frames 49] [--frame-overlap 24]
+              [--lora ic-lora.safetensors] [--lora-strength 1] [--guide clip.mp4] [--guide-strength 1] [--stages 2|1]
 diffuse models [--models <folder>]
 diffuse gpu
 
@@ -606,6 +613,11 @@ fn video(words: &Words) -> Result<()> {
         "--tile-overlap",
         "--tile-frames",
         "--frame-overlap",
+        "--lora",
+        "--lora-strength",
+        "--guide",
+        "--guide-strength",
+        "--stages",
         "--models",
         "--threads",
     ])?;
@@ -642,15 +654,38 @@ fn video(words: &Words) -> Result<()> {
     }
     tiling.overlap[2] = words.number("--frame-overlap", tiling.overlap[2])?;
     let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64 % (1 << 32)).unwrap_or(1);
+    let stages: u32 = words.number("--stages", 2)?;
+    ensure!(stages == 1 || stages == 2, "--stages is 1 or 2, not {stages}");
+    let lora = match words.option(&["--lora"]) {
+        Some(path) => {
+            ensure!(Path::new(path).is_file(), "the LoRA {path} is not a file");
+            Some((PathBuf::from(path), words.number("--lora-strength", 1.0f32)?))
+        }
+        None => None,
+    };
+    let frames: u32 = words.number("--frames", 121)?;
+    let guide = match words.option(&["--guide"]) {
+        Some(path) => {
+            ensure!(lora.is_some(), "a guide video goes with the IC-LoRA trained on it: --lora");
+            let full = guide_frames(path, width, height, frames)?;
+            // (The first stage of two runs at half the size, and sees the guide there.)
+            let half = if stages == 2 { Some(guide_frames(path, width / 2, height / 2, frames)?) } else { None };
+            Some(diffuse_models::ltx_pipeline::Guide { frames: full, half, strength: words.number("--guide-strength", 1.0f32)? })
+        }
+        None => None,
+    };
     let request = diffuse_models::ltx_pipeline::Request {
         prompt: words.plain[1].clone(),
         width,
         height,
-        frames: words.number("--frames", 121)?,
+        frames,
         fps: words.number("--fps", 24.0)?,
         seed: words.number("--seed", clock)?,
         group: words.number("--group", diffuse_models::ltx_transformer::Transformer::GROUP)?,
         tiling,
+        lora,
+        guide,
+        one_stage: stages == 1,
     };
     ensure!([32, 64, 128].contains(&request.group), "--group is 32, 64 or 128, not {}", request.group);
     let threads: usize = words.number("--threads", 8)?;
@@ -667,6 +702,11 @@ fn video(words: &Words) -> Result<()> {
         "LTX-2.5 distilled (the LTX-2 Community License), {}x{}, {} frames at {} a second, seed {}, on {} (driver {})",
         request.width, request.height, request.frames, request.fps, request.seed, gpu.caps.name, gpu.caps.driver
     );
+    if let Some((path, strength)) = &request.lora {
+        let guided =
+            request.guide.as_ref().map_or(String::new(), |g| format!(", guided by {} at {}", words.option(&["--guide"]).unwrap_or(""), g.strength));
+        eprintln!("with the LoRA {} at {strength}{guided}", path.display());
+    }
     let start = Instant::now();
     let clip = diffuse_models::ltx_pipeline::make(&gpu, &files, &request, threads, &mut |line| eprintln!("{line}"))?;
     let bytes = avi::avi(&clip.frames, clip.width, clip.height, clip.count, clip.fps, &clip.sound, 48_000);
@@ -694,6 +734,22 @@ fn video(words: &Words) -> Result<()> {
     }
     eprintln!("{out}: {} frames of {}x{} and 48 kHz stereo sound, in {:.1} s", clip.count, clip.width, clip.height, start.elapsed().as_secs_f64());
     Ok(())
+}
+
+/// A guide video's first `frames` frames as RGB bytes of `width x height`, read by ffmpeg as the makers prepare one
+/// (`resize_and_center_crop`): scaled to cover the size (lanczos, as Refine-Details' card asks), then its middle.
+fn guide_frames(path: &str, width: u32, height: u32, frames: u32) -> Result<Vec<u8>> {
+    ensure!(Path::new(path).is_file(), "the guide {path} is not a file");
+    let scale = format!("scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,crop={width}:{height}");
+    let output = std::process::Command::new("ffmpeg")
+        .args(["-loglevel", "error", "-i", path, "-frames:v", &frames.to_string(), "-vf", &scale, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .context("ffmpeg reads the guide video and is not on the PATH")?;
+    ensure!(output.status.success(), "ffmpeg could not read {path}");
+    let got = output.stdout.len() / (width * height * 3) as usize;
+    ensure!(got >= frames as usize, "{path} has {got} frames, the clip {frames}");
+    Ok(output.stdout)
 }
 
 fn models(words: &Words) -> Result<()> {

@@ -18,6 +18,14 @@
 //! the bf16 file when it loads) and widened to bf16 just before each product (`Widen8`): 22 GB of weights in 11.
 //! Measured on this model's layers, the 8-bit products are 0.6 to 1.3 % (rms) from the bf16 ones
 //! (`scripts/reference/ltx_quant_error.py`).
+//!
+//! An IC-LoRA (video to video) adds two things. Its layers' weights are the model's plus `B A` (rank-`r` factors,
+//! the strength folded into `B`), added into the widened weights just before each product as the makers fuse them
+//! (`ltx-core`'s `loader/lora.py`). And the reference video's clean latent comes after the generated tokens as
+//! tokens of its own (`VideoConditionByReferenceLatent`): at the generated tokens' places, without the first
+//! frame's vector, attended to by every token and through the whole block, but at a timestep of their own (the
+//! step's times `1 - strength`, 0 at full strength) in the rows of the modulation that the makers take per token
+//! (the block's own 9, the crossing's scales and shifts, the output's), and with their velocity unused.
 
 use diffuse_spirv::Elem;
 use diffuse_spirv::attention::Attention;
@@ -56,6 +64,19 @@ pub struct Transformer {
     pub group: u32,
     /// Products kept in bf16 when the rest are in 8 bits: those whose buffer name contains one of these.
     pub exact: &'static [&'static str],
+    /// Whether the video's tokens are followed by as many tokens of a reference video (an IC-LoRA's).
+    pub reference: bool,
+    /// A LoRA's layers (`transformer_blocks.0.attn1.to_q`), merged into their weights before each product, and its
+    /// rank.
+    pub lora: Lora,
+}
+
+/// A LoRA's layers and rank, as the plan holds it: each layer's `B` (its outputs x rank, the strength folded in)
+/// and `A` transposed (its inputs x rank), both bf16, given before a run as `{layer}.lora_b` and `{layer}.lora_a`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Lora {
+    pub layers: &'static [&'static str],
+    pub rank: u32,
 }
 
 /// Which buffers' bindings each step moves, and by how many bytes a step.
@@ -74,9 +95,19 @@ impl Transformer {
         self.frames * self.rows * self.cols
     }
 
+    /// The video's tokens and the reference's after them.
+    pub fn sequence(&self) -> u32 {
+        self.video_tokens() * if self.reference { 2 } else { 1 }
+    }
+
     /// Rows the plan runs on: the tokens to a multiple of 128 (the rows after them are seen by no token).
     pub fn video_rows(&self) -> u32 {
-        self.video_tokens().next_multiple_of(128)
+        self.sequence().next_multiple_of(128)
+    }
+
+    /// Rows of the timestep's vectors: a step's, then with a reference as many again of the reference's.
+    pub fn levels(&self) -> u32 {
+        self.steps * if self.reference { 2 } else { 1 }
     }
 
     pub fn audio_rows(&self) -> u32 {
@@ -136,8 +167,10 @@ impl Transformer {
             turns.extend(std::iter::repeat_n([1.0f32, 0.0], ((rows * width / 2) as usize).saturating_sub(turns.len() / 2)).flatten());
             turns
         };
-        let all: Vec<f32> = places.iter().flatten().copied().collect();
-        let time: Vec<f32> = places.iter().map(|p| p[0]).collect();
+        // (A reference's tokens at its own places, which are the video's: its latent is the video's size.)
+        let copies = if self.reference { 2 } else { 1 };
+        let all: Vec<f32> = (0..copies).flat_map(|_| places.iter().flatten().copied()).collect();
+        let time: Vec<f32> = (0..copies).flat_map(|_| places.iter().map(|p| p[0])).collect();
         [
             pad(split_turns(&all, 3, VIDEO as usize, Self::THETA), self.video_rows(), VIDEO),
             pad(split_turns(&time, 1, AUDIO as usize, Self::THETA), self.video_rows(), AUDIO),
@@ -146,7 +179,8 @@ impl Transformer {
     }
 
     /// The plan's `time.input`: for each noise level, the sines of its timestep (1000 times it), 256 numbers, cos
-    /// first, rounded to bf16 as the model takes them; rows to 128.
+    /// first, rounded to bf16 as the model takes them; rows to 128. With a reference, the stage's levels then the
+    /// reference's timestep at each (`levels()` rows).
     pub fn time_input(sigmas: &[f32]) -> Vec<u8> {
         assert!(sigmas.len() <= 128, "at most 128 noise levels a stage");
         let mut out = Vec::with_capacity(128 * 256 * 2);
@@ -185,10 +219,10 @@ impl Transformer {
         out
     }
 
-    /// The plan's `counts`: the video's tokens, then 16 bytes in, the audio's.
+    /// The plan's `counts`: the video's tokens (a reference's included), then 16 bytes in, the audio's.
     pub fn counts(&self) -> Vec<u8> {
         let mut out = vec![0u8; 32];
-        out[..4].copy_from_slice(&self.video_tokens().to_le_bytes());
+        out[..4].copy_from_slice(&self.sequence().to_le_bytes());
         out[16..20].copy_from_slice(&self.audio.to_le_bytes());
         out
     }
@@ -209,9 +243,9 @@ impl Transformer {
         8 * 3 + 2 * 2 + 4
     }
 
-    /// The multiply-adds of a pass, doubled.
+    /// The multiply-adds of a pass, doubled (a LoRA's merges left out).
     pub fn flops(&self) -> f64 {
-        let (tv, ta, c) = (self.video_tokens() as f64, self.audio as f64, CONTEXT as f64);
+        let (tv, ta, c) = (self.sequence() as f64, self.audio as f64, CONTEXT as f64);
         let (v, a) = (VIDEO as f64, AUDIO as f64);
         let video = tv * (4.0 * v * v + 2.0 * v * v + 2.0 * 4.0 * v * v + v * a + a * v + v * a + 2.0 * a * v) + c * 2.0 * v * v;
         let audio = ta * (4.0 * a * a + 2.0 * a * a + 2.0 * 4.0 * a * a + a * a + a * a + 2.0 * a * a + a * v) + c * 2.0 * a * a;
@@ -221,13 +255,13 @@ impl Transformer {
 
     /// The plan. Given once: `context.video` (1024 x 4096 bf16), `context.audio` (1024 x 2048), `turns.video`,
     /// `turns.video_cross`, `turns.audio` (`Transformer::turns`), `start.video` (`Transformer::video_start`),
-    /// `counts` (`Transformer::counts`); once a stage, `time.input`
-    /// (`Transformer::time_input`); before each pass, `latent.video` (rows x 128 bf16) and `latent.audio`. Each pass
-    /// leaves `velocity.video` and `velocity.audio` (rows x 128 bf16). The first `preparing()` calls make the
-    /// timestep's vectors; a pass runs the rest with `shifts()` times its step.
+    /// `counts` (`Transformer::counts`), a LoRA's factors; once a stage, `time.input`
+    /// (`Transformer::time_input`); before each pass, `latent.video` (rows x 128 bf16: the video's, then a
+    /// reference's) and `latent.audio`. Each pass leaves `velocity.video` and `velocity.audio` (rows x 128 bf16). The
+    /// first `preparing()` calls make the timestep's vectors; a pass runs the rest with `shifts()` times its step.
     pub fn plan(&self) -> Plan {
         let (tv, ta) = (self.video_rows(), self.audio_rows());
-        assert!(self.steps >= 1 && self.steps <= 128, "1 to 128 steps a stage");
+        assert!(self.levels() >= 1 && self.levels() <= 128, "1 to 128 levels a stage, a reference's included");
         let bf = Elem::Bf16;
         let tile = Tiling::workgroup(128, 128, 128, 64);
         let size = |rows: u32, numbers: u32| rows as u64 * numbers as u64 * 2;
@@ -246,21 +280,46 @@ impl Transformer {
         let time_input = p.buffer("time.input", size(128, 256), Kind::Input);
         let velocity = [p.buffer("velocity.video", size(tv, CHANNELS), Kind::Output), p.buffer("velocity.audio", size(ta, CHANNELS), Kind::Output)];
 
-        // The widest product's weights, widened from 8 bits.
-        let wide = (self.group != 0).then(|| p.buffer("wide", 16384 * 4096 * 2, Kind::Scratch));
+        // The widest product's weights, widened from 8 bits or with a LoRA's added.
+        let lora = self.lora;
+        let wide = (self.group != 0 || lora.rank != 0).then(|| p.buffer("wide", 16384 * 4096 * 2, Kind::Scratch));
         // A product's weights: the file's tensors one after another, in 8 bits (codes and scales given before a
-        // run, widened into `wide` by a call just before the product) or as they are.
+        // run, widened into `wide` by a call just before the product) or as they are; then each part a LoRA has
+        // plus its `B A`, into `wide`.
         let (group, exact) = (self.group, self.exact);
         let product = |p: &mut Plan, label: &str, buffer: &str, parts: &[String], n: u32, k: u32| -> usize {
-            if group == 0 || exact.iter().any(|e| buffer.contains(e)) {
-                return p.weights(buffer, parts, size(n, k));
+            let held = if group == 0 || exact.iter().any(|e| buffer.contains(e)) {
+                p.weights(buffer, parts, size(n, k))
+            } else {
+                let codes = p.buffer(&format!("{buffer}.codes"), n as u64 * k as u64, Kind::Input);
+                p.buffers[codes].parts = parts.to_vec();
+                let scales = p.buffer(&format!("{buffer}.scales"), (n * k / group) as u64 * 4, Kind::Input);
+                let widen = Widen8 { n, k, group };
+                let wide = wide.expect("the 8-bit plan has its widening buffer");
+                p.call(format!("{label}: widened"), widen.kernel(), widen.groups(), &[(codes, 0), (scales, 0), (wide, 0)], 0.0);
+                wide
+            };
+            let layers: Vec<&str> = parts
+                .iter()
+                .map(|x| x.strip_prefix(PREFIX).and_then(|l| l.strip_prefix('.')).and_then(|l| l.strip_suffix(".weight")).unwrap_or(x))
+                .collect();
+            let merged: Vec<bool> = layers.iter().map(|l| lora.layers.contains(l)).collect();
+            if !merged.contains(&true) {
+                return held;
             }
-            let codes = p.buffer(&format!("{buffer}.codes"), n as u64 * k as u64, Kind::Input);
-            p.buffers[codes].parts = parts.to_vec();
-            let scales = p.buffer(&format!("{buffer}.scales"), (n * k / group) as u64 * 4, Kind::Input);
-            let widen = Widen8 { n, k, group };
-            let wide = wide.expect("the 8-bit plan has its widening buffer");
-            p.call(format!("{label}: widened"), widen.kernel(), widen.groups(), &[(codes, 0), (scales, 0), (wide, 0)], 0.0);
+            let wide = wide.expect("a LoRA's plan has its widening buffer");
+            // (From weights held as they are, into `wide`: then every part of the product must be merged, or the
+            // others would not be there.)
+            assert!(held == wide || !merged.contains(&false), "{buffer}: a LoRA has some of a product's parts, and its weights are not widened");
+            let (each, r) = (n / parts.len() as u32, lora.rank);
+            for (j, layer) in layers.iter().enumerate().filter(|(j, _)| merged[*j]) {
+                let b = p.buffer(&format!("{layer}.lora_b"), size(each, r), Kind::Input);
+                let a = p.buffer(&format!("{layer}.lora_a"), size(k, r), Kind::Input);
+                // (In place in `wide`: its rows and columns are multiples of a block's.)
+                let g = Gemm { plus: Some(Plus::Start), ..Gemm::new(each, k, r, bf, tile) };
+                let at = j as u64 * size(each, k);
+                p.call(format!("{label}: {layer}, the LoRA's"), g.kernel(), g.groups(), &[(b, 0), (a, 0), (wide, at), (held, at)], flops(&g));
+            }
             wide
         };
 
@@ -322,8 +381,8 @@ impl Transformer {
                 })
                 .collect();
             let tables = p.weights(&format!("tables.{label}"), &parts, (Self::BLOCKS * BLOCK_ROWS * w) as u64 * 4);
-            ada[stream] = p.buffer(&format!("ada.{label}"), size(self.steps, Self::BLOCKS * BLOCK_ROWS * w), Kind::Scratch);
-            let rows = AdaRows { tables: Self::BLOCKS, steps: self.steps, width: BLOCK_ROWS * w, stride: MODULATION * w, at: 0, elem: bf };
+            ada[stream] = p.buffer(&format!("ada.{label}"), size(self.levels(), Self::BLOCKS * BLOCK_ROWS * w), Kind::Scratch);
+            let rows = AdaRows { tables: Self::BLOCKS, steps: self.levels(), width: BLOCK_ROWS * w, stride: MODULATION * w, at: 0, elem: bf };
             p.call(
                 format!("{label}: the blocks' modulation"),
                 rows.kernel(),
@@ -332,8 +391,8 @@ impl Transformer {
                 0.0,
             );
             let table = p.buffer(&name(if stream == 0 { "scale_shift_table" } else { "audio_scale_shift_table" }), (2 * w) as u64 * 4, Kind::Weight);
-            ada_out[stream] = p.buffer(&format!("ada.{label}_out"), size(self.steps, 2 * w), Kind::Scratch);
-            let rows = AdaRows { tables: 1, steps: self.steps, width: 2 * w, stride: MODULATION * w, at: 16 * w, elem: bf };
+            ada_out[stream] = p.buffer(&format!("ada.{label}_out"), size(self.levels(), 2 * w), Kind::Scratch);
+            let rows = AdaRows { tables: 1, steps: self.levels(), width: 2 * w, stride: MODULATION * w, at: 16 * w, elem: bf };
             p.call(
                 format!("{label}: the output's modulation"),
                 rows.kernel(),
@@ -413,7 +472,12 @@ impl Transformer {
             kv_tokens,
             kv_stride,
         };
-        let modulate = |norm: NormBy, tokens: u32, width: u32| Modulate { tokens, width, elem: bf, norm, eps: 1e-6 };
+        let modulate = |norm: NormBy, tokens: u32, width: u32| Modulate { tokens, width, elem: bf, norm, eps: 1e-6, split: None };
+        // The video's reference tokens read their rows of the modulation a stage's steps further (the blocks', and
+        // the output's).
+        let reference = self.reference;
+        let split = |s: usize, per_level: u32| (s == 0 && reference).then(|| (self.video_tokens(), self.steps * per_level));
+        let block_split = |s: usize| split(s, Self::BLOCKS * BLOCK_ROWS * width[s]);
         // A gated layer's sum into its stream: the product of `input` by `weights` with its bias, times the gate
         // at `gate_row` of the block's modulation, added in place.
         for b in 0..Self::BLOCKS {
@@ -429,7 +493,7 @@ impl Transformer {
                 let (w, t, d, l) = (width[s], rows_of[s], dim[s], label[s]);
                 let attn = if s == 0 { "attn1" } else { "audio_attn1" };
                 let turns = if s == 0 { turns_video } else { turns_audio };
-                let m = modulate(NormBy::Rms, t, w);
+                let m = Modulate { split: block_split(s), ..modulate(NormBy::Rms, t, w) };
                 let binds = [(stream[s], 0), (ada[s], ada_at(s, b, 1)), (ada[s], ada_at(s, b, 0)), (normed[s], 0)];
                 p.call(format!("{b} {l}: norm"), m.kernel(), m.groups(), &binds, 0.0);
                 let parts = ["to_q", "to_k", "to_v"].map(|x| block(&format!("{attn}.{x}.weight")));
@@ -477,7 +541,7 @@ impl Transformer {
                     w,
                 );
                 let bias = weight(&mut p, &format!("{attn}.to_out.0.bias"), size(1, w));
-                let g = Gemm { bias: true, plus: Some(Plus::Gated(0)), ..Gemm::new(t, w, w, bf, tile) };
+                let g = Gemm { bias: true, plus: Some(Plus::Gated(0)), split: block_split(s), ..Gemm::new(t, w, w, bf, tile) };
                 let binds = [(attended[s], 0), (weights, 0), (stream[s], 0), (stream[s], 0), (ada[s], ada_at(s, b, 2)), (bias, 0)];
                 p.call(format!("{b} {l}: attention's layer, gated"), g.kernel(), g.groups(), &binds, flops(&g));
 
@@ -534,7 +598,7 @@ impl Transformer {
                     w,
                 );
                 let bias = weight(&mut p, &format!("{attn}.to_out.0.bias"), size(1, w));
-                let g = Gemm { bias: true, plus: Some(Plus::Gated(0)), ..Gemm::new(t, w, w, bf, tile) };
+                let g = Gemm { bias: true, plus: Some(Plus::Gated(0)), split: block_split(s), ..Gemm::new(t, w, w, bf, tile) };
                 let binds = [(qkv[s], 0), (weights, 0), (stream[s], 0), (stream[s], 0), (ada[s], ada_at(s, b, 8)), (bias, 0)];
                 p.call(format!("{b} {l}: text, layer, gated"), g.kernel(), g.groups(), &binds, flops(&g));
             }
@@ -542,7 +606,7 @@ impl Transformer {
             // Audio to video and video to audio, both from the streams as they are now. Each stream's inputs:
             // rows 11, 12 (scale, shift) as the audio-to-video side, rows 13, 14 as the video-to-audio side.
             for s in 0..2 {
-                let m = modulate(NormBy::Rms, rows_of[s], width[s]);
+                let m = Modulate { split: block_split(s), ..modulate(NormBy::Rms, rows_of[s], width[s]) };
                 let binds = [(stream[s], 0), (ada[s], ada_at(s, b, 11)), (ada[s], ada_at(s, b, 12)), (normed[s], 0)];
                 p.call(format!("{b} {}: audio to video, norm", label[s]), m.kernel(), m.groups(), &binds, 0.0);
                 let binds = [(stream[s], 0), (ada[s], ada_at(s, b, 13)), (ada[s], ada_at(s, b, 14)), (normed2[s], 0)];
@@ -632,7 +696,7 @@ impl Transformer {
             for s in 0..2 {
                 let (w, t, l) = (width[s], rows_of[s], label[s]);
                 let ff = if s == 0 { "ff" } else { "audio_ff" };
-                let m = modulate(NormBy::Rms, t, w);
+                let m = Modulate { split: block_split(s), ..modulate(NormBy::Rms, t, w) };
                 let binds = [(attended[s], 0), (ada[s], ada_at(s, b, 4)), (ada[s], ada_at(s, b, 3)), (normed[s], 0)];
                 p.call(format!("{b} {l}: feed-forward, norm"), m.kernel(), m.groups(), &binds, 0.0);
                 let weights = product(
@@ -652,7 +716,7 @@ impl Transformer {
                 p.call(format!("{b} {l}: feed-forward"), g.kernel(), g.groups(), &binds, flops(&g));
                 let weights =
                     product(&mut p, &format!("{b} {l} ff"), &block(&format!("{ff}.net.2.weight")), &[block(&format!("{ff}.net.2.weight"))], w, 4 * w);
-                let mut g = Gemm { plus: Some(Plus::Gated(0)), ..Gemm::new(t, w, 4 * w, bf, tile) };
+                let mut g = Gemm { plus: Some(Plus::Gated(0)), split: block_split(s), ..Gemm::new(t, w, 4 * w, bf, tile) };
                 let mut binds = vec![(hidden[s], 0), (weights, 0), (stream[s], 0), (attended[s], 0), (ada[s], ada_at(s, b, 5))];
                 if s == 1 {
                     g.bias = true;
@@ -665,7 +729,7 @@ impl Transformer {
         // Out: a layer norm modulated by the output's rows (shift, then scale) and the last layer.
         let proj = ["proj_out", "audio_proj_out"];
         for s in 0..2 {
-            let m = modulate(NormBy::Layer, rows_of[s], width[s]);
+            let m = Modulate { split: split(s, 2 * width[s]), ..modulate(NormBy::Layer, rows_of[s], width[s]) };
             let binds = [(stream[s], 0), (ada_out[s], row_bytes(s)), (ada_out[s], 0), (normed[s], 0)];
             p.call(format!("{}: the last norm", label[s]), m.kernel(), m.groups(), &binds, 0.0);
             let (w, b) = (
@@ -699,7 +763,17 @@ mod tests {
 
     #[test]
     fn a_tile_s_places_start_at_zero_and_only_the_first_frame_is_marked() {
-        let t = Transformer { frames: 2, rows: 1, cols: 2, audio: 1, steps: 1, group: Transformer::GROUP, exact: &[] };
+        let t = Transformer {
+            frames: 2,
+            rows: 1,
+            cols: 2,
+            audio: 1,
+            steps: 1,
+            group: Transformer::GROUP,
+            exact: &[],
+            reference: false,
+            lora: Lora::default(),
+        };
         // From frame 0, a tile is the video of its size; from frame 3, its frames span 0..8 and 8..16 of the video's.
         assert_eq!(t.video_places_at(0, 24.0), t.video_places(24.0));
         let later = t.video_places_at(3, 24.0);
@@ -712,7 +786,17 @@ mod tests {
 
     #[test]
     fn places_follow_the_causal_fix_and_the_middles_of_spans() {
-        let t = Transformer { frames: 3, rows: 2, cols: 2, audio: 3, steps: 1, group: Transformer::GROUP, exact: &[] };
+        let t = Transformer {
+            frames: 3,
+            rows: 2,
+            cols: 2,
+            audio: 3,
+            steps: 1,
+            group: Transformer::GROUP,
+            exact: &[],
+            reference: false,
+            lora: Lora::default(),
+        };
         let video = t.video_places(24.0);
         // Frame 0 spans [0, 1/24), frame 1 [1/24, 9/24).
         assert_eq!(video[0], [1.0 / 24.0 / 2.0 / 20.0, 16.0 / 2048.0, 16.0 / 2048.0]);
@@ -725,8 +809,43 @@ mod tests {
     }
 
     #[test]
+    fn a_reference_follows_the_video_at_its_places_and_a_lora_merges_into_its_layers() {
+        let lora =
+            Lora { layers: &["transformer_blocks.0.attn1.to_q", "transformer_blocks.0.attn1.to_v", "transformer_blocks.3.ff.net.2"], rank: 128 };
+        let t = Transformer { frames: 2, rows: 3, cols: 5, audio: 7, steps: 8, group: Transformer::GROUP, exact: &[], reference: true, lora };
+        assert_eq!((t.video_tokens(), t.sequence(), t.video_rows(), t.levels()), (30, 60, 128, 16));
+        assert_eq!(u32::from_le_bytes(t.counts()[..4].try_into().unwrap()), 60);
+        // The guide's tokens turn as the video's, then the padding by nothing.
+        let [video, cross, _] = t.turns(24.0);
+        let (a, b) = (&video[..30 * 4096], &video[30 * 4096..60 * 4096]);
+        assert_eq!(a, b);
+        assert_eq!(cross[..30 * 2048], cross[30 * 2048..60 * 2048]);
+        assert!(video[60 * 4096..].chunks(2).all(|p| p == [1.0, 0.0]));
+        // The first frame's vector only on the video's own first frame.
+        let key = vec![1u8; 4096 * 2];
+        let start = t.video_start(&key);
+        assert!(start[..15 * 8192].iter().all(|&x| x == 1) && start[15 * 8192..].iter().all(|&x| x == 0));
+        // One merge a layer the LoRA has, each with its two factors; a fused product's part at its own rows.
+        let plan = t.plan();
+        let merges: Vec<_> = plan.calls.iter().filter(|c| c.label.ends_with("the LoRA's")).collect();
+        assert_eq!(merges.len(), 3);
+        assert_eq!(plan.buffers.iter().filter(|b| b.name.ends_with(".lora_a") || b.name.ends_with(".lora_b")).count(), 6);
+        let v = merges.iter().find(|c| c.label.contains("attn1.to_v")).unwrap();
+        assert_eq!(v.binds[2].1, 2 * 4096 * 4096 * 2);
+        // The modulation of every level, the guide's after the steps'.
+        let ada = plan.buffers.iter().find(|b| b.name == "ada.video").unwrap();
+        assert_eq!(ada.bytes, 16 * 48 * 16 * 4096 * 2);
+        // In bf16, a product the LoRA has a part of cannot be merged into `wide` from its file's weights.
+        let bare = std::panic::catch_unwind(|| Transformer { group: 0, ..t }.plan());
+        assert!(bare.is_err());
+        let whole = Lora { layers: &["transformer_blocks.3.ff.net.2"], rank: 128 };
+        let plan = Transformer { group: 0, lora: whole, ..t }.plan();
+        assert_eq!(plan.calls.iter().filter(|c| c.label.ends_with("the LoRA's")).count(), 1);
+    }
+
+    #[test]
     fn the_plan_reads_every_block_weight_and_prepares_first() {
-        let t = Transformer { frames: 2, rows: 8, cols: 8, audio: 51, steps: 8, group: 0, exact: &[] };
+        let t = Transformer { frames: 2, rows: 8, cols: 8, audio: 51, steps: 8, group: 0, exact: &[], reference: false, lora: Lora::default() };
         let plan = t.plan();
         assert_eq!(plan.calls[t.preparing() - 1].label, "audio: the output's modulation");
         // The products' weights in bf16 (the 8-bit plan holds them as inputs instead).

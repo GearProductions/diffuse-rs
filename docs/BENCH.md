@@ -10,6 +10,43 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 18 December 2026, late (LTX-2.5 with an IC-LoRA: Refine-Details at 768 x 512 x 49 in 130 s against its makers' pipeline's 347 s)
+
+Quadro RTX 6000, driver 581.42; Lightricks/LTX-2.5 at `69ecadd4`, the IC-LoRA Lightricks/LTX-2.5-22b-IC-LoRA-Refine-
+Details at `92ff7368` (`ltx-2.5-22b-ic-lora-refine-details-1.0.safetensors`, SHA-256 `771a84f7...`, rank 128 on the
+video's attentions and feed-forward of all 48 blocks; the LTX-2.x Community License); their code at `c3a7efb1`
+(`ICLoraPipeline`, their CPU offload) driven by `scripts/reference/ltx_ref.py iclora`. The guide: 49 frames of a 768
+x 512 clip this engine made (`ref/guide49.mp4`); the prompt Refine-Details' card gives (`ref/refine_prompt.txt`).
+
+| 768 x 512, 49 frames, Refine-Details at 1.0, the guide at 1.0 | diffuse-rs (`diffuse video --stages 1`) | the makers' (one stage, `resolution_divisor=1`) |
+|---|---:|---:|
+| The guide encoded | 6.9 s (with the encoder's load) | |
+| A step (2688 tokens of the clip, 2688 of the guide, 51 of sound) | 4.0 s | 30.3 s (streamed from the CPU) |
+| In all | 129.7 s | 347.0 s |
+| The card's memory, most | 21.7 GB | 13.1 GB (the weights in the CPU's memory) |
+| PSNR to the guide, detail (mean square Laplacian; the guide's 749.5) | 24.98 dB, 891.6 | 24.72 dB, 922.8 |
+| Their default two stages (the guide on the first, at half the size) | 118.1 s; 15.19 dB, 881.7 | 271.0 s; 15.23 dB, 910.4 |
+
+The noise is not theirs, so the clips are compared with the guide rather than with each other: both follow it alike,
+and both add detail. The two-stage recipe drifts from the guide on both sides, the second stage running without it,
+which is why Refine-Details is run as one stage.
+
+The parts, against the makers' code on the same inputs (`ltx_check`):
+
+| Part | diffuse-rs | Against the makers' code |
+|---|---:|---|
+| The video encoder, 49 frames of 768 x 512 | 0.83 s | 0.80 % (rms) from their float32 encode; their bf16 0.82 % |
+| The tiled encode, 15 tiles of 256 pixels sharing 128 | 2.1 s | 0.55 % from theirs over the same tiles; both 6.69 % from the whole encode |
+| A pass with the LoRA and the guide (their latents at steps 0 and 5) | 4.0 s | 2.1 % of rms (the 8 bits); 80 % without the LoRA and the guide |
+| A plain pass, 672 and 2688 tokens (the evening's checks again) | 0.69 s, 1.86 s | 5.2 %, 2.3 %: unchanged |
+
+The guide's tokens sit at the clip's places in their dump too (the same start and end on every axis), and their
+denoise mask is 1 on the clip's tokens and 0 on the guide's, as the engine lays them out.
+
+Tiled: 1536 x 1024, 49 frames, Refine-Details in windows of 1024 x 576 (4 windows: two across and two down, which
+share 128 pixels, as the makers' pinned split allows no cell in three windows) in 320.2 s, a step of 4 windows 26 s,
+the card at 22.0 GB; from the guide scaled up (lanczos; detail 82.7), detail 341.6 at 23.8 dB from it.
+
 ## 18 December 2026, night (LTX-2.5 sampled in tiles: 49 frames in 8 tiles in 120 s against its makers' tiled pipeline's 429 s; 1536 x 1024 x 121 in 288 s)
 
 The machine, weights, code and prompt of the section below. Their tiled pipeline is `TiledDiffusionModel`

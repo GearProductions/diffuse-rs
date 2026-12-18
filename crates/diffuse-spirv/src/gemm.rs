@@ -100,6 +100,9 @@ pub struct Gemm {
     /// The end of a block: the sums added to a start read from a fourth buffer (`m` x `n`, of `C`'s type), as
     /// they are or gated. Rounded once.
     pub plus: Option<Plus>,
+    /// With a gated end: rows from the first number on read their gates the second number of gates further (LTX's
+    /// reference tokens, whose timestep is not the generated tokens').
+    pub split: Option<(u32, u32)>,
     /// A bias: one more buffer, the last, holds a number an output (of `C`'s type), added to the sums.
     pub bias: bool,
     /// The product as a convolution: `A`, `C` and the start are images, a pixel a row.
@@ -341,6 +344,7 @@ impl Gemm {
             out_at: 0,
             pair: 0,
             plus: None,
+            split: None,
             bias: false,
             conv: None,
             gelu: false,
@@ -507,11 +511,22 @@ impl Gemm {
         });
         // start + gate * sum, for one place of a tile: (row, column, sum, start, the tile's first gate[, the tile's
         // first bias]).
+        assert!(g.split.is_none() || gates.is_some(), "a split is of the gates");
+        let split = g.split;
         let gated = gates.map(|(gates, _)| {
             let mut params = vec![u32t, u32t, f32t, f32t, u32t];
             params.extend(gated_bias.then_some(u32t));
+            // (With a split, last the tile's first row.)
+            params.extend(split.map(|_| u32t));
             kb.func(f32t, &params, move |kb, p| {
-                let at = kb.add(p[1], p[4]);
+                let mut at = kb.add(p[1], p[4]);
+                if let Some((from, apart)) = split {
+                    let row = kb.add(p[0], p[p.len() - 1]);
+                    let (from, apart, zero) = (kb.cu(from), kb.cu(apart), kb.cu(0));
+                    let later = kb.uge(row, from);
+                    let by = kb.uselect(later, apart, zero);
+                    at = kb.add(at, by);
+                }
                 let gate = kb.load(gates, at);
                 let v = match bias {
                     Some(bias) if gated_bias => {
@@ -798,6 +813,10 @@ impl Gemm {
                         if gated_bias {
                             let col = kb.cu(t.cols * j);
                             extra.push(kb.add(n0, col));
+                        }
+                        if split.is_some() {
+                            let row = kb.cu(t.rows * i);
+                            extra.push(kb.add(m0, row));
                         }
                         s = kb.coop_map(tc, s, gated, &extra);
                     } else if let Some(added) = added {

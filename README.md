@@ -223,6 +223,26 @@ whole frame is planned at once. Tile sides are multiples of 32 pixels; tile leng
 8 frames. The decoder works in tiles of at most 768 x 768 pixels and 121 frames. A 1536 x 1024 clip of 121 frames
 takes 288 s and 21.9 GB on a Quadro RTX 6000.
 
+### From a video: IC-LoRAs
+
+```
+diffuse video "sharp photographic detail, crisp natural texture, fine surface detail, clean edges, natural film grain, high resolution footage" \
+    -o refined.mp4 --guide source.mp4 --lora ltx-2.5-22b-ic-lora-refine-details-1.0.safetensors \
+    --stages 1 --size 1536x1024 --frames 97 --tile 1024x576 --models <folder>
+```
+
+An IC-LoRA makes a clip from another one, the guide: Lightricks publishes them for LTX-2.5 (`Lightricks/LTX-2.5-22b-
+IC-LoRA-*`: Refine-Details, Restore, Deblur, Colorization, Day-To-Night...), under the same Community License. The
+guide is read by ffmpeg, scaled to cover the size (lanczos) and cropped to it, and encoded by the video autoencoder's
+encoder; its tokens follow the clip's in every pass, clean and at the clip's places, with a timestep of their own
+(`--guide-strength`, 1 by default: they never change). `--lora` adds any LoRA of the transformer (`--lora-strength`,
+1 by default), merged into the weights just before each product, so the model's own stay as they are. By default
+the makers' two stages run: the first at half the size with the LoRA and the guide, the second without, or with
+both when `--tile` splits the picture (a window would otherwise make its own picture). `--stages 1` samples once at
+the size from noise, as Refine-Details is run. A guide whose LoRA asks for a smaller or slower reference
+(`reference_downscale_factor`) is not supported yet. 1536 x 1024, 49 frames refined in 1024 x 576 windows in 320 s
+on a Quadro RTX 6000.
+
 ## Build and run
 
 ```

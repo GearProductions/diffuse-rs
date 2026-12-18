@@ -15,15 +15,24 @@
 //!     the video decoder or the upsampler at a size (in latent cells) against itself on fewer rows, frame by frame:
 //!     a size that goes wrong only when large shows here
 //!
+//! `... -- iclora <transformer> <lora .safetensors> <iclora.safetensors> <step> [--bare]`
+//!     one pass with an IC-LoRA and its guide's tokens (`ltx_ref.py iclora`: one stage at 768 x 512, 49 frames) on
+//!     the latents the reference gave it at that step, its prediction of the video's tokens against the reference's;
+//!     with `--bare`, the model without the LoRA and the guide, to show how far they move it
+//! `... -- encode <video vae> <frames .rgb> <frames> <height> <width> <encode.safetensors>`
+//!     the video encoder on raw frames (`ltx_ref.py encode`'s) against the reference's encodes in float32 and bf16
+//!
 //! The text encoder holds 22 GB of the card's memory and loads it for seconds: not for a machine whose GPU drives a
 //! display.
 
 use anyhow::{Context as _, Result, bail, ensure};
 use diffuse_models::flux2::from_bf16;
 use diffuse_models::gemma4::Gemma4;
-use diffuse_models::ltx_pipeline::{Context, Decoder, Prompt, SoundDecoder, TextEncoder, Transformer, Upsampler, denoised, tokenizer};
-use diffuse_models::ltx_transformer::Transformer as Layout;
-use diffuse_models::ltx_video::VideoDecoder;
+use diffuse_models::ltx_pipeline::{
+    Context, Decoder, Encoder, LoraWeights, Prompt, SoundDecoder, TextEncoder, Transformer, Upsampler, denoised, tokenizer,
+};
+use diffuse_models::ltx_transformer::{Lora, Transformer as Layout};
+use diffuse_models::ltx_video::{VideoDecoder, VideoEncoder};
 use diffuse_models::tiles::Grid;
 use diffuse_vk::Gpu;
 use diffuse_weights::WeightFile;
@@ -204,7 +213,7 @@ fn main() -> Result<()> {
             }
             let layout = |t: &Grid, steps: u32| {
                 let [frames, rows, cols] = t.tile();
-                Layout { frames, rows, cols, audio: audio_tokens, steps, group, exact: &[] }
+                Layout { frames, rows, cols, audio: audio_tokens, steps, group, exact: &[], reference: false, lora: Lora::default() }
             };
             let first = layout(&tiles1, 8);
             let context = Context { video: key("context.video".into())?.to_vec(), audio: key("context.audio".into())?.to_vec() };
@@ -226,7 +235,7 @@ fn main() -> Result<()> {
                 transformer.prepare(&sigmas)?;
                 for (j, i) in steps.enumerate() {
                     let (x, a) = (key(format!("step.{i}.video"))?, key(format!("step.{i}.audio"))?);
-                    let (dv, da, _) = denoised(transformer, tiles, j, sigmas[j], x, a)?;
+                    let (dv, da, _) = denoised(transformer, tiles, j, sigmas[j], x, a, None)?;
                     compare(&format!("step {i} alone, video"), &dv, key(format!("step.{i}.video_x0"))?);
                     if tiles.tiles().len() > 1 {
                         // Frame by frame: where tiles meet, and the tiles after the first in time.
@@ -298,7 +307,7 @@ fn main() -> Result<()> {
             let (v0, a0) = (noise.draw(672 * 128), noise.draw(audio_tokens as usize * 128));
             let (v0, a0) = (renoised(&vec![0; v0.len()], &v0, 1.0), renoised(&vec![0; a0.len()], &a0, 1.0));
             compare("stage 1's start, video", &v0, key("step.0.video".into())?);
-            let (video, audio) = stage(&transformer, &tiles1, &STAGE1, v0, a0, &mut noise, &mut log)?;
+            let (video, audio) = stage(&transformer, &tiles1, &STAGE1, v0, a0, None, &mut noise, &mut log)?;
             dump("stage1_video", &video)?;
             dump("stage1_audio", &audio)?;
             compare("stage 1's video", &video, key("step.7.video_x0".into())?);
@@ -314,7 +323,7 @@ fn main() -> Result<()> {
             let (v8, a8) = (renoised(&upsampled, &v8, STAGE2[0]), renoised(&audio, &a8, STAGE2[0]));
             compare("stage 2's start, video", &v8, key("step.8.video".into())?);
             compare("stage 2's start, audio", &a8, key("step.8.audio".into())?);
-            let (video, audio) = stage(&transformer, &tiles2, &STAGE2, v8, a8, &mut noise, &mut log)?;
+            let (video, audio) = stage(&transformer, &tiles2, &STAGE2, v8, a8, None, &mut noise, &mut log)?;
             dump("stage2_video", &video)?;
             dump("stage2_audio", &audio)?;
             compare("the video's latent", &video, key("step.10.video_x0".into())?);
@@ -369,6 +378,54 @@ fn main() -> Result<()> {
                 ppm.extend_from_slice(&frames[frame * size..(frame + 1) * size]);
                 std::fs::write(format!("ref/run{}_{frame}.ppm", if tiled { "_tiled" } else { "" }), ppm)?;
             }
+        }
+        "encode" => {
+            let (file, rgb, reference) = (WeightFile::open(&args[1])?, std::fs::read(&args[2])?, WeightFile::open(&args[6])?);
+            let [f, h, w]: [u32; 3] = [args[3].parse()?, args[4].parse()?, args[5].parse()?];
+            ensure!((f - 1) % 8 == 0 && h % 32 == 0 && w % 32 == 0, "frames 8k + 1, sides multiples of 32");
+            let model = VideoEncoder { frames: (f - 1) / 8 + 1, rows: h / 32, cols: w / 32 };
+            let gpu = Gpu::open()?;
+            let encoder = Encoder::load(&gpu, &file, model)?;
+            println!("loaded in {:.1} s", encoder.loading.ready.as_secs_f64());
+            let (latent, took) = encoder.encode(&rgb)?;
+            println!("encoded in {:.3} s", took.as_secs_f64());
+            let ours = bf16s(&latent);
+            let floats =
+                |name: &str| -> Result<Vec<f32>> { Ok(reference.bytes(name)?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()) };
+            let (exact, theirs) = (floats("latent.f32")?, floats("latent.bf16")?);
+            ensure!(ours.len() == exact.len(), "{} numbers against the reference's {}", ours.len(), exact.len());
+            let size = rms(&exact);
+            for (name, of) in [("ours", &ours), ("theirs in bf16", &theirs)] {
+                let (d, worst) = apart(of, &exact);
+                println!("{name} against their float32: rms apart {:.4} of rms {size:.3} ({:.2} %), worst {worst:.3}", d, 100.0 * d / size);
+            }
+            let (d, worst) = apart(&ours, &theirs);
+            println!("ours against their bf16: rms apart {d:.4} ({:.2} %), worst {worst:.3}", 100.0 * d / size);
+            // By latent frame: where in time a difference starts.
+            let per = (model.rows * model.cols * 128) as usize;
+            let by: Vec<String> = (0..model.frames as usize)
+                .map(|t| format!("{t}:{:.2}%", 100.0 * apart(&ours[t * per..][..per], &exact[t * per..][..per]).0 / size))
+                .collect();
+            println!("ours by frame: {}", by.join(" "));
+            // Their tiled encode at 256 pixels sharing 128, ours over the same tiles (8 x 8 latent cells sharing 4:
+            // a size their fixed stride and our pinned tiles lay out alike).
+            let shape = [model.frames, model.rows, model.cols];
+            let tiles = Grid::new(shape, [model.frames, 8, 8], [0, 4, 4])?;
+            let one = VideoEncoder { frames: model.frames, rows: 8, cols: 8 };
+            drop(encoder);
+            let (tiled, took) = Encoder::load(&gpu, &file, one)?.encode_tiled(&rgb, &tiles)?;
+            let (ours, theirs) = (bf16s(&tiled), floats("tiled.bf16")?);
+            let (d, worst) = apart(&ours, &theirs);
+            let (dw, _) = apart(&theirs, &exact);
+            let (ow, _) = apart(&ours, &exact);
+            println!(
+                "tiled ({} tiles, {:.3} s): ours against theirs {:.2} %, worst {worst:.3}; against their whole float32: ours {:.2} %, theirs {:.2} %",
+                tiles.tiles().len(),
+                took.as_secs_f64(),
+                100.0 * d / size,
+                100.0 * ow / size,
+                100.0 * dw / size
+            );
         }
         "decoder-size" => {
             // The decoder at a size against itself at a smaller one: decoder-size <video vae> <reference> f r c.
@@ -449,6 +506,80 @@ fn main() -> Result<()> {
             }
             println!("{f} x {r} x {c} against {f} x {half} x {c}, rms apart of rms by frame: {}", by_frame.join(" "));
         }
+        "iclora" => {
+            let (file, reference) = (WeightFile::open(&args[1])?, WeightFile::open(&args[3])?);
+            let lora = LoraWeights::open(std::path::Path::new(&args[2]), 1.0)?;
+            let step: usize = args[4].parse()?;
+            let bare = args.iter().any(|a| a == "--bare");
+            let (all, audio) = (reference.bytes(&format!("step.{step}.video"))?, reference.bytes(&format!("step.{step}.audio"))?);
+            let sigma = f32::from_le_bytes(reference.bytes(&format!("step.{step}.sigma"))?.try_into()?);
+            let mask: Vec<f32> = reference.bytes(&format!("step.{step}.mask"))?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            let model = Layout {
+                frames: 7,
+                rows: 16,
+                cols: 24,
+                audio: (audio.len() / 256) as u32,
+                steps: 1,
+                group: Layout::GROUP,
+                exact: &[],
+                reference: !bare,
+                lora: if bare { Lora::default() } else { lora.lora },
+            };
+            let n = model.video_tokens() as usize;
+            ensure!(all.len() == 2 * n * 256, "the reference is not one stage of 768 x 512 x 49 with its guide");
+            // The reference's own layout: the generated tokens denoised (mask 1), the guide's not (mask 0); the guide's
+            // places the video's.
+            ensure!(mask[..n].iter().all(|&m| m == 1.0) && mask[n..].iter().all(|&m| m == 0.0), "the masks are not one then zero");
+            let places: Vec<f32> =
+                reference.bytes(&format!("step.{step}.positions"))?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            // (Their places are axes x tokens x (start, end).)
+            let per = 4 * n;
+            let same = (0..places.len() / per).all(|a| places[a * per..][..2 * n] == places[a * per + 2 * n..][..2 * n]);
+            println!("the guide's places are the video's: {same}");
+            let gpu = Gpu::open()?;
+            println!(
+                "{} (driver {}); {} video tokens and the guide's {}, {} audio, sigma {sigma}",
+                gpu.caps.name, gpu.caps.driver, n, n, model.audio
+            );
+            let context = Context { video: reference.bytes("context.video")?.to_vec(), audio: reference.bytes("context.audio")?.to_vec() };
+            let transformer = Transformer::load(&gpu, &file, model, &context, 24.0, threads)?;
+            if !bare {
+                let begun = Instant::now();
+                transformer.lora(&lora)?;
+                println!(
+                    "the LoRA ({} layers of rank {}) on the card in {:.2} s",
+                    lora.lora.layers.len(),
+                    lora.lora.rank,
+                    begun.elapsed().as_secs_f64()
+                );
+            }
+            transformer.prepare(&[sigma])?;
+            let video = if bare { &all[..n * 256] } else { all };
+            let (v, a, first) = transformer.pass(0, video, audio)?;
+            let took = (0..2).map(|_| transformer.pass(0, video, audio).map(|r| r.2)).collect::<Result<Vec<_>>>()?.into_iter().min().unwrap_or(first);
+            println!("a pass: {:.0} ms the first time, {:.0} ms after", first.as_secs_f64() * 1e3, took.as_secs_f64() * 1e3);
+            for (label, latent, velocity, key, count) in
+                [("video", &all[..n * 256], &v, "video_x0", n * 128), ("audio", audio, &a, "audio_x0", audio.len() / 2)]
+            {
+                let ours = bf16s(&Layout::denoised(latent, velocity, sigma));
+                let want = bf16s(reference.bytes(&format!("step.{step}.{key}"))?);
+                let want = &want[..count];
+                let (d, worst) = apart(&ours, want);
+                println!(
+                    "{label} prediction (rms {:.4}): {d:.5} apart ({:.4} of rms, worst {worst:.3}); the input is {:.4} from it",
+                    rms(want),
+                    d / rms(want),
+                    apart(&bf16s(latent), want).0
+                );
+                if label == "video" {
+                    let per = (model.rows * model.cols * 128) as usize;
+                    let frames: Vec<String> = (0..7)
+                        .map(|f| format!("{:.3}", apart(&ours[f * per..][..per], &want[f * per..][..per]).0 / rms(&want[f * per..][..per])))
+                        .collect();
+                    println!("    by frame: {}", frames.join(" "));
+                }
+            }
+        }
         "pass" => {
             let (file, reference) = (WeightFile::open(&args[1])?, WeightFile::open(&args[2])?);
             let step: usize = args[3].parse()?;
@@ -466,7 +597,8 @@ fn main() -> Result<()> {
                 }
                 None => &[],
             };
-            let model = Layout { frames: 7, rows, cols, audio: (audio.len() / 256) as u32, steps: 1, group, exact };
+            let model =
+                Layout { frames: 7, rows, cols, audio: (audio.len() / 256) as u32, steps: 1, group, exact, reference: false, lora: Lora::default() };
             ensure!(model.video_tokens() as usize * 256 == video.len(), "the reference is not of the size this check knows");
             let gpu = Gpu::open()?;
             println!("{} (driver {}); {} video tokens, {} audio, sigma {sigma}", gpu.caps.name, gpu.caps.driver, model.video_tokens(), model.audio);

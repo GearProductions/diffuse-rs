@@ -1,5 +1,10 @@
 //! What the matrix units multiply on this card, by number type and by how many tiles a subgroup holds:
-//! `cargo run --release -p diffuse-vk --example gemm_bench -- [--m 4096] [--n 3072] [--k 3072] [--reps 20] [--only f16]`.
+//! `cargo run --release -p diffuse-vk --example gemm_bench -- [--m 4096] [--n 3072] [--k 3072] [--reps 20] [--only f16] [--w8]`.
+//!
+//! `--w8`: the weights packed to 8 bits (`gemm::pack_int8`) for the half products; checked against the same 8-bit
+//! weights on the CPU, and the last column says how far that is from the product by the bf16 weights. `--widen`:
+//! the codes widened to bf16 first (`Widen8`), timed with the bf16 product that follows. `--group g` (with
+//! `--widen`): a scale for each `g` numbers of a row, applied as the codes are widened.
 //!
 //! A product of the size of a transformer layer's (tokens x width, times width x outputs), checked on a sample of
 //! its results against the same sums made on the CPU in doubles. It loads the GPU fully for a few seconds: not for a
@@ -7,7 +12,7 @@
 
 use anyhow::Result;
 use diffuse_spirv::Elem;
-use diffuse_spirv::gemm::{Gemm, Tiling};
+use diffuse_spirv::gemm::{Gemm, Tiling, Widen8, pack_int8};
 use diffuse_vk::{Gpu, Number, Step};
 
 /// A small generator of its own (xorshift), so that runs compare.
@@ -59,7 +64,7 @@ fn fill(elem: Elem, count: usize, rng: &mut Rng) -> (Vec<u8>, Vec<f64>) {
                 bytes.extend_from_slice(&v.to_le_bytes());
                 values.push(v as f64);
             }
-            Elem::U32 | Elem::I32 => unreachable!(),
+            Elem::U32 | Elem::I32 | Elem::I8 => unreachable!(),
         }
     }
     (bytes, values)
@@ -71,7 +76,7 @@ fn read(elem: Elem, bytes: &[u8], at: usize) -> f64 {
         Elem::Bf16 => half::bf16::from_bits(u16::from_le_bytes([bytes[2 * at], bytes[2 * at + 1]])).to_f64(),
         Elem::F32 => f32::from_le_bytes(bytes[4 * at..4 * at + 4].try_into().unwrap()) as f64,
         Elem::F8E4M3 => e4m3(bytes[at]),
-        Elem::U32 | Elem::I32 => unreachable!(),
+        Elem::U32 | Elem::I32 | Elem::I8 => unreachable!(),
     }
 }
 
@@ -124,7 +129,14 @@ fn main() -> Result<()> {
         .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
         .unwrap_or_default();
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let w8 = args.iter().any(|a| a == "--w8");
+    let widen = w8 && args.iter().any(|a| a == "--widen");
+    let group: u32 = args.iter().position(|a| a == "--group").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(0);
+    assert!(group == 0 || widen, "--group needs --widen");
     for (ea, ew, eacc, kt) in kinds {
+        if w8 && !(ea == ew && ea.bytes() == 2 && eacc == Elem::F32) {
+            continue;
+        }
         let label = format!("{ea:?} * {ew:?} + {eacc:?}");
         if let Some(o) = &only
             && !label.to_lowercase().contains(&o.to_lowercase())
@@ -133,6 +145,37 @@ fn main() -> Result<()> {
         }
         let (a_bytes, a_vals) = fill(ea, (m * k) as usize, &mut rng);
         let (w_bytes, w_vals) = fill(ew, (n * k) as usize, &mut rng);
+        // 8-bit weights: bf16 numbers packed, the check's weights what the codes and scales give back.
+        let (ew, w_bytes, w_vals, scales, plain_vals) = if w8 {
+            let bf: Vec<u8> = w_vals.iter().flat_map(|&v| half::bf16::from_f64(v).to_bits().to_le_bytes()).collect();
+            let per = if group == 0 { k } else { group } as usize;
+            let (codes, scales) = pack_int8(&bf, k as usize, per, 8);
+            // A group's weights are widened as bf16 (the code times its scale, rounded); a row's scale is applied to
+            // the sums.
+            let vals: Vec<f64> = codes
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| {
+                    let v = c as i8 as f32 * scales[i / per];
+                    if group == 0 { v as f64 } else { half::bf16::from_f32(v).to_f64() }
+                })
+                .collect();
+            (Elem::I8, codes, vals, Some(scales), Some(w_vals))
+        } else {
+            (ew, w_bytes, w_vals, None, None)
+        };
+        let label = if w8 { format!("{ea:?} * I8 + {eacc:?}") } else { label };
+        let s_buf = match &scales {
+            Some(sc) => {
+                let b = gpu.buffer(sc.len() as u64 * 4)?;
+                gpu.upload(&b, 0, bytemuck::cast_slice(sc))?;
+                Some(b)
+            }
+            None => None,
+        };
+        let wide = if widen { Some(gpu.buffer((n * k * 2) as u64)?) } else { None };
+        let widener = Widen8 { n, k, group };
+        let widen_pipe = if widen { Some(gpu.pipeline(&widener.kernel())?) } else { None };
         // The results are written in the type of the sums when it is a float or a half, in halves otherwise.
         // `--out bf16` writes them as a model's next layer reads them.
         let eout = if matches!(eacc, Elem::F32 | Elem::F16) { eacc } else { Elem::F16 };
@@ -185,7 +228,8 @@ fn main() -> Result<()> {
             })
             .collect();
         for (name, tiling, panel) in tilings {
-            let g = Gemm { a: ea, w: ew, acc: eacc, out: eout, panel, ..Gemm::new(m, n, k, ea, tiling) };
+            let ew = if widen { ea } else { ew };
+            let g = Gemm { a: ea, w: ew, acc: eacc, out: eout, panel, scales: w8 && group == 0, ..Gemm::new(m, n, k, ea, tiling) };
             let g = if cached { g.cached() } else { g };
             let pipeline = match gpu.pipeline(&g.kernel()) {
                 Ok(p) => p,
@@ -194,7 +238,20 @@ fn main() -> Result<()> {
                     continue;
                 }
             };
-            let steps = [Step { pipeline: &pipeline, buffers: &[&a, &w, &c], groups: g.groups(), offsets: &[] }];
+            let weights = wide.as_ref().unwrap_or(&w);
+            let bufs: Vec<&diffuse_vk::Buffer> = match &s_buf {
+                Some(sb) if group == 0 => vec![&a, weights, &c, sb],
+                _ => vec![&a, weights, &c],
+            };
+            let product = Step { pipeline: &pipeline, buffers: &bufs, groups: g.groups(), offsets: &[] };
+            let widened: Vec<&diffuse_vk::Buffer> = match &s_buf {
+                Some(sb) if group != 0 => vec![&w, sb, weights],
+                _ => vec![&w, weights],
+            };
+            let steps: Vec<Step> = match &widen_pipe {
+                Some(wp) => vec![Step { pipeline: wp, buffers: &widened, groups: widener.groups(), offsets: &[] }, product],
+                None => vec![product],
+            };
             gpu.run(&steps, 1)?;
             let took = gpu.run(&steps, reps)?;
             let fresh = took.as_secs_f64() * 1e3 / reps as f64;
@@ -217,7 +274,7 @@ fn main() -> Result<()> {
 
             // A sample of the results against the CPU's: the four corners, then places at random.
             let got = gpu.download(&c, 0, c.size)?;
-            let (mut sq, mut worst, mut ref_sq) = (0.0f64, 0.0f64, 0.0f64);
+            let (mut sq, mut worst, mut ref_sq, mut plain_sq) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
             let samples = 400;
             for s in 0..samples {
                 let (row, col) = match s {
@@ -230,6 +287,10 @@ fn main() -> Result<()> {
                 let (ar, wr) = ((row * k) as usize, (col * k) as usize);
                 let want: f64 = (0..k as usize).map(|q| a_vals[ar + q] * w_vals[wr + q]).sum();
                 let have = read(eout, &got, (row * n + col) as usize);
+                if let Some(plain) = &plain_vals {
+                    let exact: f64 = (0..k as usize).map(|q| a_vals[ar + q] * plain[wr + q]).sum();
+                    plain_sq += (have - exact) * (have - exact);
+                }
                 let d = (have - want).abs();
                 sq += d * d;
                 ref_sq += want * want;
@@ -240,12 +301,22 @@ fn main() -> Result<()> {
             std::io::stdout().flush().ok();
             let verdict = if rms.is_finite() && rms < 0.05 * ref_rms { "" } else { "   WRONG" };
             let settled = if sides.is_empty() { String::new() } else { format!(" (fresh {fresh:.3} ms)") };
-            println!("{label:<28} {name:<34} {ms:>8.3} {tflops:>7.1}   {rms:.4}, {worst:.4}; {ref_rms:.2}{verdict}{settled}");
+            let against = if w8 { format!("; from the bf16 weights' {:.4}", (plain_sq / samples as f64).sqrt()) } else { String::new() };
+            println!("{label:<28} {name:<34} {ms:>8.3} {tflops:>7.1}   {rms:.4}, {worst:.4}; {ref_rms:.2}{verdict}{settled}{against}");
             gpu.free_pipeline(pipeline);
         }
         gpu.free(a);
         gpu.free(w);
         gpu.free(c);
+        if let Some(sb) = s_buf {
+            gpu.free(sb);
+        }
+        if let Some(b) = wide {
+            gpu.free(b);
+        }
+        if let Some(p) = widen_pipe {
+            gpu.free_pipeline(p);
+        }
     }
     Ok(())
 }

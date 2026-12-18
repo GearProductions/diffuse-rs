@@ -179,6 +179,8 @@ impl KandinskySr {
                 limit: false,
                 parts: 1,
                 walk: SingleBlock::WALK,
+                kv_tokens: 0,
+                kv_stride: 0,
             };
             let scores = 4.0 * tokens as f64 * tokens as f64 * w as f64;
             p.call(format!("{name}: attention"), attention.kernel(), attention.groups(), &[(qkv, 0), (qkv, 0), (qkv, 0), (attended, 0)], scores);

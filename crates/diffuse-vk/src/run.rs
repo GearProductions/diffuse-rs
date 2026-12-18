@@ -82,7 +82,24 @@ impl Gpu {
                 &vk::CommandBufferAllocateInfo::default().command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1),
             )?[0];
             self.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            // What the submissions before this one wrote (a copy into a buffer, a kernel's results), made visible to
+            // what this one reads and writes. Waiting for a submission's fence lets the CPU go on; it does not make
+            // the card's later reads see its writes. Without it a kernel could read a buffer as it was before the
+            // copy that refilled it (found on LTX-2.5: a product added in place to its stream gave another result
+            // nearly every run, its start read as the run before had left it).
+            self.after_before(cmd);
             record(cmd);
+            // And its writes made visible to the CPU, which reads a copy's staging memory once the fence is done.
+            let to_host = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ)];
+            self.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &to_host,
+                &[],
+                &[],
+            );
             self.device.end_command_buffer(cmd)?;
             let fence = self.device.create_fence(&vk::FenceCreateInfo::default(), None)?;
             let cmds = [cmd];
@@ -94,6 +111,25 @@ impl Gpu {
             self.device.free_command_buffers(self.pool, &cmds);
             waited.context("the GPU did not finish the run (a kernel the driver rejected resets the device)")?;
             Ok(took)
+        }
+    }
+
+    /// Records, first in a command buffer, a barrier after every submission before it: what they wrote is visible
+    /// to what this one reads and writes.
+    unsafe fn after_before(&self, cmd: vk::CommandBuffer) {
+        let everything = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &everything,
+                &[],
+                &[],
+            );
         }
     }
 
@@ -425,6 +461,7 @@ impl Gpu {
             )?[0];
             repeated.cmd = cmd;
             self.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
+            self.after_before(cmd);
             let copy = |size| [vk::BufferCopy::default().size(size)];
             self.device.cmd_copy_buffer(cmd, into_buffer, input.buffer, &copy(input.size));
             let barrier = |src, dst| [vk::MemoryBarrier::default().src_access_mask(src).dst_access_mask(dst)];

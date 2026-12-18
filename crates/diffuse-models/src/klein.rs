@@ -36,6 +36,14 @@ impl<'a> Held<'a> {
     pub(crate) fn new(gpu: &'a Gpu, plan: Plan) -> Result<Self> {
         Ok(Held { gpu, loaded: Some(gpu.load(plan)?) })
     }
+
+    /// Another plan of the same model in place of this one, keeping the buffers `keep` says to (of the same name,
+    /// size and kind in both) with what they hold (`Gpu::replan`).
+    pub(crate) fn replan(&mut self, plan: Plan, keep: impl Fn(&diffuse_spirv::plan::Space) -> bool) -> Result<()> {
+        let old = self.loaded.take().expect("a plan is held until it is dropped");
+        self.loaded = Some(self.gpu.replan(old, plan, keep)?);
+        Ok(())
+    }
 }
 
 impl std::ops::Deref for Held<'_> {

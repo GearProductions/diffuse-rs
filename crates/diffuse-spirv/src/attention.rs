@@ -73,6 +73,11 @@ pub struct Attention {
     /// twice the time of 72, and 65 blocks four times that of 64 (`docs/BENCH.md`). Not for a causal attention,
     /// whose walk stops at the query.
     pub walk: u32,
+    /// Keys and values of their own number (0: `tokens`, the queries'): an attention of one set of tokens to
+    /// another (a video's to its prompt's). Not with `causal`.
+    pub kv_tokens: u32,
+    /// The rows of the keys and values are this long (0: `stride`).
+    pub kv_stride: u32,
 }
 
 impl Attention {
@@ -83,7 +88,13 @@ impl Attention {
 
     /// Rows past the last token that the walk reads of the keys' and values' buffers.
     pub fn slack(&self) -> u32 {
-        self.tokens.next_multiple_of(self.walk * self.keys) - self.tokens
+        let keys = self.keys_count();
+        keys.next_multiple_of(self.walk * self.keys) - keys
+    }
+
+    /// The number of keys (and values).
+    pub fn keys_count(&self) -> u32 {
+        if self.kv_tokens == 0 { self.tokens } else { self.kv_tokens }
     }
 
     /// The kernel. Buffers: queries, keys, values, result.
@@ -92,6 +103,7 @@ impl Attention {
         assert!(a.walk >= 1 && (a.walk == 1 || !a.causal), "a causal attention's walk stops at the query");
         assert!(a.tokens >= a.rows, "a block of queries must fit the tokens");
         assert!(a.parts >= 1 && (a.parts == 1 || a.reload), "a wide head's queries are read part by part");
+        assert!(a.kv_tokens == 0 || !a.causal, "a causal attention's keys are its queries'");
         let mut kb = Kb::new(a.threads);
         let q = kb.storage(a.elem, true);
         let k = kb.storage(a.elem, true);
@@ -174,7 +186,7 @@ impl Attention {
         let (rows, last) = (kb.cu(a.rows), kb.cu(a.tokens - a.rows));
         let q0 = kb.mul(wx, rows);
         let q0 = kb.umin(q0, last);
-        let (n, dim) = (kb.cu(a.tokens), kb.cu(a.dim));
+        let (n, dim) = (kb.cu(a.keys_count()), kb.cu(a.dim));
         // The keys that count: all, or as many as the fifth buffer says (never more than there are).
         let n = match limits {
             Some(limits) => {
@@ -190,7 +202,7 @@ impl Attention {
             kb.umin(n, end)
         } else if a.walk > 1 {
             // (A count the driver knows, and a whole number of the blocks it unrolls by.)
-            kb.cu(a.tokens.next_multiple_of(a.walk * a.keys))
+            kb.cu(a.keys_count().next_multiple_of(a.walk * a.keys))
         } else {
             n
         };
@@ -204,6 +216,7 @@ impl Attention {
             (head, head, None)
         };
         let (in_stride, head_off) = (kb.cu(a.stride), kb.mul(head, dim));
+        let kv_stride = if a.kv_stride == 0 { in_stride } else { kb.cu(a.kv_stride) };
         // Where the head's keys and values are: its own, or those of its group (a group's heads `parts` wide).
         let kv_off = if a.kv_group > 1 {
             let group = kb.cu(a.kv_group);
@@ -233,19 +246,19 @@ impl Attention {
 
         let (from, step) = (kb.cu(0), kb.cu(a.keys));
         kb.for_range(from, walked, step, |kb, k0| {
-            let row = kb.mul(k0, in_stride);
+            let row = kb.mul(k0, kv_stride);
             let row = kb.add(row, kv_off);
             let (k_at, v_at) = (kb.add(row, k_first), kb.add(row, v_first));
             let queries = held.unwrap_or_else(|| kb.coop_load(t_q, q, q_at, in_stride, Layout::RowMajor));
             // (Number d of key c is at `c * stride + d`: the tile's columns are the keys.)
-            let keys = kb.coop_load(t_k, k, k_at, in_stride, Layout::ColumnMajor);
+            let keys = kb.coop_load(t_k, k, k_at, kv_stride, Layout::ColumnMajor);
             let mut scores = kb.coop_mul_add(t_s, queries, keys, no_scores);
             // (A wide head's other parts add to the scores.)
             for p in 1..a.parts {
                 let further = kb.cu(p * a.dim);
                 let (q_at, k_at) = (kb.add(q_at, further), kb.add(k_at, further));
                 let queries = kb.coop_load(t_q, q, q_at, in_stride, Layout::RowMajor);
-                let keys = kb.coop_load(t_k, k, k_at, in_stride, Layout::ColumnMajor);
+                let keys = kb.coop_load(t_k, k, k_at, kv_stride, Layout::ColumnMajor);
                 scores = kb.coop_mul_add(t_s, queries, keys, scores);
             }
             // (The values and the result are the workgroup's part.)
@@ -284,7 +297,7 @@ impl Attention {
                 weights
             };
             let weights = kb.coop_to_operand(t_p, weights);
-            let values = kb.coop_load(t_v, v, v_at, in_stride, Layout::RowMajor);
+            let values = kb.coop_load(t_v, v, v_at, kv_stride, Layout::RowMajor);
             let s = kb.coop_mul_add(t_o, weights, values, s);
             kb.set(sums, s);
         });
@@ -342,6 +355,8 @@ mod tests {
             limit: false,
             parts: 1,
             walk: 1,
+            kv_tokens: 0,
+            kv_stride: 0,
         };
         // A walk in eights of blocks reads to the end of the last eight.
         let eights = Attention { tokens: 4336, keys: 64, threads: 256, rows: 128, walk: 8, ..a };

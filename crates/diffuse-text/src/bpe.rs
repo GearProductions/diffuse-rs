@@ -41,7 +41,7 @@ pub struct Tokenizer {
 
 /// What encoding reuses from one call to the next.
 #[derive(Debug, Default)]
-struct Work {
+pub(crate) struct Work {
     /// Pieces already merged, and their ids.
     pieces: HashMap<Box<str>, Box<[u32]>>,
     /// The piece being merged, as a chain: the token at each place, and the places after and before it.
@@ -257,7 +257,7 @@ impl Tokenizer {
             return;
         }
         let start = ids.len();
-        self.merge(piece.as_bytes(), work, ids);
+        merge(&self.merges, piece.as_bytes().iter().map(|&byte| self.byte_ids[usize::from(byte)]), work, ids);
         if remembered {
             if work.pieces.len() >= REMEMBERED_PIECES {
                 work.pieces.clear();
@@ -265,59 +265,63 @@ impl Tokenizer {
             work.pieces.insert(piece.into(), ids[start..].into());
         }
     }
+}
 
-    /// Appends the ids `piece` merges into. The pair of lowest rank merges first, the leftmost first among
-    /// equals, until no pair of neighbours is a merge: a queue of candidate pairs over a chain of tokens, so a
-    /// long piece (a paragraph of Chinese has no spaces) costs its length times a logarithm, not its square.
-    fn merge(&self, piece: &[u8], work: &mut Work, ids: &mut Vec<u32>) {
-        let Work { tokens, next, prev, queue, .. } = work;
-        let len = piece.len() as u32;
-        tokens.clear();
-        tokens.extend(piece.iter().map(|&byte| self.byte_ids[usize::from(byte)]));
-        next.clear();
-        next.extend((1..len).chain([NONE]));
-        prev.clear();
-        prev.extend([NONE].into_iter().chain(0..len - 1));
-        queue.clear();
-        queue.extend((0..len - 1).filter_map(|at| {
-            let pair = (tokens[at as usize], tokens[at as usize + 1]);
-            self.merges.get(&pair).map(|&(rank, _)| Reverse((rank, at)))
-        }));
+/// Appends the ids a piece's first tokens (`start`, one or more) merge into, by `merges` (two tokens side by side to
+/// their rank and the token they become). The pair of lowest rank merges first, the leftmost first among equals,
+/// until no pair of neighbours is a merge: a queue of candidate pairs over a chain of tokens, so a long piece (a
+/// paragraph of Chinese has no spaces) costs its length times a logarithm, not its square.
+pub(crate) fn merge(merges: &HashMap<(u32, u32), (u32, u32)>, start: impl Iterator<Item = u32>, work: &mut Work, ids: &mut Vec<u32>) {
+    let Work { tokens, next, prev, queue, .. } = work;
+    tokens.clear();
+    tokens.extend(start);
+    let len = tokens.len() as u32;
+    if len == 0 {
+        return;
+    }
+    next.clear();
+    next.extend((1..len).chain([NONE]));
+    prev.clear();
+    prev.extend([NONE].into_iter().chain(0..len - 1));
+    queue.clear();
+    queue.extend((0..len - 1).filter_map(|at| {
+        let pair = (tokens[at as usize], tokens[at as usize + 1]);
+        merges.get(&pair).map(|&(rank, _)| Reverse((rank, at)))
+    }));
 
-        while let Some(Reverse((rank, at))) = queue.pop() {
-            let (left, right) = (at as usize, next[at as usize]);
-            // The entry is stale when either token has since merged into something else.
-            if tokens[left] == NONE || right == NONE {
-                continue;
-            }
-            let Some(&(now, merged)) = self.merges.get(&(tokens[left], tokens[right as usize])) else { continue };
-            if now != rank {
-                continue;
-            }
-            // The right token joins the left one and leaves the chain.
-            tokens[left] = merged;
-            tokens[right as usize] = NONE;
-            let after = next[right as usize];
-            next[left] = after;
-            if after != NONE {
-                prev[after as usize] = at;
-                if let Some(&(rank, _)) = self.merges.get(&(merged, tokens[after as usize])) {
-                    queue.push(Reverse((rank, at)));
-                }
-            }
-            let before = prev[left];
-            if before != NONE
-                && let Some(&(rank, _)) = self.merges.get(&(tokens[before as usize], merged))
-            {
-                queue.push(Reverse((rank, before)));
+    while let Some(Reverse((rank, at))) = queue.pop() {
+        let (left, right) = (at as usize, next[at as usize]);
+        // The entry is stale when either token has since merged into something else.
+        if tokens[left] == NONE || right == NONE {
+            continue;
+        }
+        let Some(&(now, merged)) = merges.get(&(tokens[left], tokens[right as usize])) else { continue };
+        if now != rank {
+            continue;
+        }
+        // The right token joins the left one and leaves the chain.
+        tokens[left] = merged;
+        tokens[right as usize] = NONE;
+        let after = next[right as usize];
+        next[left] = after;
+        if after != NONE {
+            prev[after as usize] = at;
+            if let Some(&(rank, _)) = merges.get(&(merged, tokens[after as usize])) {
+                queue.push(Reverse((rank, at)));
             }
         }
-
-        let mut at = 0;
-        while at != NONE {
-            ids.push(tokens[at as usize]);
-            at = next[at as usize];
+        let before = prev[left];
+        if before != NONE
+            && let Some(&(rank, _)) = merges.get(&(tokens[before as usize], merged))
+        {
+            queue.push(Reverse((rank, before)));
         }
+    }
+
+    let mut at = 0;
+    while at != NONE {
+        ids.push(tokens[at as usize]);
+        at = next[at as usize];
     }
 }
 

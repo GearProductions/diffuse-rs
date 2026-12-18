@@ -20,6 +20,8 @@ pub enum Elem {
     Bf16,
     /// 8-bit float, 4 bits of exponent and 3 of mantissa: the "fp8" of scaled 8-bit weight files.
     F8E4M3,
+    /// A signed byte: an 8-bit weight's code, widened to a float in the matrix units (`Gemm`'s 8-bit weights).
+    I8,
     U32,
     I32,
 }
@@ -30,11 +32,11 @@ impl Elem {
         match self {
             Elem::F32 | Elem::U32 | Elem::I32 => 4,
             Elem::F16 | Elem::Bf16 => 2,
-            Elem::F8E4M3 => 1,
+            Elem::F8E4M3 | Elem::I8 => 1,
         }
     }
     pub fn is_float(self) -> bool {
-        !matches!(self, Elem::U32 | Elem::I32)
+        !matches!(self, Elem::U32 | Elem::I32 | Elem::I8)
     }
 }
 
@@ -178,6 +180,10 @@ impl Kb {
         let t = match e {
             Elem::U32 => self.t_u32,
             Elem::I32 => self.b.type_int(32, 1),
+            Elem::I8 => {
+                self.cap(Capability::Int8);
+                self.b.type_int(8, 1)
+            }
             Elem::F32 => self.b.type_float(32, None),
             Elem::F16 => {
                 self.cap(Capability::Float16);
@@ -431,6 +437,12 @@ impl Kb {
     /// A cooperative matrix converted number by number to another float type (same size and use).
     pub fn coop_convert(&mut self, to_ty: Word, m: Word) -> Word {
         self.b.f_convert(to_ty, None, m).unwrap()
+    }
+
+    /// A cooperative matrix of signed integers as one of floats of the same shape and use (each number exactly,
+    /// while it fits the float's mantissa: a byte's always does).
+    pub fn coop_from_ints(&mut self, to_ty: Word, m: Word) -> Word {
+        self.b.convert_s_to_f(to_ty, None, m).unwrap()
     }
 
     /// Ends the kernel.

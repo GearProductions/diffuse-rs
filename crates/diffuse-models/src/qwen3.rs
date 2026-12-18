@@ -150,6 +150,8 @@ impl Qwen3 {
             limit: true,
             parts: 1,
             walk: 1,
+            kv_tokens: 0,
+            kv_stride: 0,
         };
         // A causal attention walks, on average, half the keys.
         let attention_flops = 2.0 * t as f64 * t as f64 * q as f64;

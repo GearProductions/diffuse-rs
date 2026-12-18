@@ -16,6 +16,12 @@
 //!                                          a song with ACE Music V1 Flash ("ACE Music", https://acemusic.ai):
 //!                                          its folder, ACE-Music-V1-Flash, as published; its language model's
 //!                                          weights at 4 bits as its makers' runtime runs it, or at 16 as published
+//!   diffuse video "a prompt" -o clip.avi [--size 768x512] [--frames 121] [--fps 24] [--seed 1] [--group 128]
+//!                 [--models <folder>] [--threads 8]
+//!                                          a clip and its sound with LTX-2.5 (distilled, two stages): its
+//!                                          published files (`Lightricks/LTX-2.5`), under the LTX-2 Community
+//!                                          License. An AVI is written here (uncompressed); an MP4, MOV, MKV or
+//!                                          WebM by ffmpeg, when it is on the PATH
 //!   diffuse models [--models <folder>]     which of each model's files are in the folder
 //!   diffuse gpu                            the card the engine would run on
 //!
@@ -37,6 +43,8 @@ use diffuse_models::zimage_pipeline;
 use diffuse_vk::Gpu;
 use diffuse_weights::WeightFile;
 use std::path::{Path, PathBuf};
+
+mod avi;
 use std::time::Instant;
 
 /// A model the command runs: its name here and its makers', its files (what each is, and its name as its
@@ -110,6 +118,15 @@ const MODELS: [Model; 4] = [
     },
 ];
 
+/// LTX-2.5's files (Lightricks/LTX-2.5 as published), in the order `ltx_pipeline::make` takes them.
+const LTX: [(&str, &str); 5] = [
+    ("text encoder", "gemma4-12b-with-proj-ltx-2.5-bf16.safetensors"),
+    ("transformer", "ltx-2.5-22b-distilled-transformer-bf16.safetensors"),
+    ("upsampler", "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"),
+    ("video vae", "ltx-2.5-video-vae-conv-bf16.safetensors"),
+    ("audio vae", "ltx-2.5-audio-vae-bf16.safetensors"),
+];
+
 /// The upscaler's files (kandinskylab/Kandinsky-ImageSR-2.0 as published).
 const UPSCALER: [(&str, &str); 2] = [
     ("transformer", "Kandinsky-ImageSR-2.0/transformer/diffusion_pytorch_model.safetensors"),
@@ -119,11 +136,13 @@ const UPSCALER: [(&str, &str); 2] = [
 const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram] [--size 1024x1024] [--steps 4] [--guidance 4] [--seed 1] [--count 1]
 diffuse upscale picture.png -o larger.png [--scale 4] [--creativity 4] [--models <folder>]
 diffuse music \"a caption\" -o song.wav [--lyrics lyrics.txt|\"the lyrics\"] [--seconds 60] [--bpm 120] [--key \"C major\"] [--time-signature 4] [--language en] [--seed 1] [--lm-bits 4|16] [--models <folder>]
+diffuse video \"a prompt\" -o clip.avi|clip.mp4 [--size 768x512] [--frames 121] [--fps 24] [--seed 1] [--group 128|32] [--models <folder>]
 diffuse models [--models <folder>]
 diffuse gpu
 
 Music by ACE Music V1 Flash: \"ACE Music\", https://acemusic.ai (the ACE Music v1 Flash Community License Agreement).
-Ideogram 4.6 dev's weights are under the Ideogram Non-Commercial Model Agreement, Copyright (c) Ideogram, Inc.";
+Ideogram 4.6 dev's weights are under the Ideogram Non-Commercial Model Agreement, Copyright (c) Ideogram, Inc.
+LTX-2.5's weights are under the LTX-2 Community License (Lightricks): free under US$10M of yearly revenue.";
 
 impl Model {
     /// Its files under `folders`, in the order of `files`, or what is missing of them.
@@ -570,6 +589,82 @@ fn kept(folder: &Path, song: &diffuse_models::ace_music::Song, seed: u64) -> Res
     Ok(())
 }
 
+fn video(words: &Words) -> Result<()> {
+    words.only(&["-o", "--out", "--size", "--frames", "--fps", "--seed", "--group", "--models", "--threads"])?;
+    ensure!(words.plain.len() == 2, "one prompt, in quotes\n{USAGE}");
+    let out = words.option(&["-o", "--out"]).context("say where to write the clip: -o clip.avi")?;
+    let extension = Path::new(out).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
+    ensure!(
+        ["avi", "mp4", "mov", "mkv", "webm"].contains(&extension.as_str()),
+        "a clip is written as .avi (here) or .mp4, .mov, .mkv, .webm (by ffmpeg): not {out}"
+    );
+    let encoded = extension != "avi";
+    if encoded {
+        let found =
+            std::process::Command::new("ffmpeg").arg("-version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+        ensure!(found.is_ok_and(|s| s.success()), "ffmpeg makes a .{extension} and is not on the PATH: write -o clip.avi, or install ffmpeg");
+    }
+    let (width, height) = match words.option(&["--size"]) {
+        Some(text) => {
+            let sides = text.split_once(['x', 'X']).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+            sides.with_context(|| format!("a size is written 768x512, not {text}"))?
+        }
+        None => (768, 512),
+    };
+    let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64 % (1 << 32)).unwrap_or(1);
+    let request = diffuse_models::ltx_pipeline::Request {
+        prompt: words.plain[1].clone(),
+        width,
+        height,
+        frames: words.number("--frames", 121)?,
+        fps: words.number("--fps", 24.0)?,
+        seed: words.number("--seed", clock)?,
+        group: words.number("--group", diffuse_models::ltx_transformer::Transformer::GROUP)?,
+    };
+    ensure!([32, 64, 128].contains(&request.group), "--group is 32, 64 or 128, not {}", request.group);
+    let threads: usize = words.number("--threads", 8)?;
+    let folders = words.models()?;
+    let mut files = Vec::new();
+    for (what, name) in LTX {
+        let path = find_in(&folders, name).with_context(|| format!("LTX-2.5's {what} ({name}) is not under {}", shown(&folders)))?;
+        files.push(WeightFile::open(&path).with_context(|| format!("{} cannot be read", path.display()))?);
+    }
+    let files: [WeightFile; 5] = files.try_into().map_err(|_| anyhow::anyhow!("five files"))?;
+    std::fs::File::create(out).with_context(|| format!("{out} cannot be written"))?;
+    let gpu = Gpu::open()?;
+    eprintln!(
+        "LTX-2.5 distilled (the LTX-2 Community License), {}x{}, {} frames at {} a second, seed {}, on {} (driver {})",
+        request.width, request.height, request.frames, request.fps, request.seed, gpu.caps.name, gpu.caps.driver
+    );
+    let start = Instant::now();
+    let clip = diffuse_models::ltx_pipeline::make(&gpu, &files, &request, threads, &mut |line| eprintln!("{line}"))?;
+    let bytes = avi::avi(&clip.frames, clip.width, clip.height, clip.count, clip.fps, &clip.sound, 48_000);
+    // Written beside the clip, then renamed (or encoded) over it.
+    let partial = PathBuf::from(format!("{out}.partial.avi"));
+    std::fs::write(&partial, bytes).with_context(|| format!("{} cannot be written", partial.display()))?;
+    if encoded {
+        let encoding = PathBuf::from(format!("{out}.partial.{extension}"));
+        let codecs: &[&str] = match extension.as_str() {
+            "webm" => &["-c:v", "libvpx-vp9", "-crf", "24", "-b:v", "0", "-c:a", "libopus", "-b:a", "192k"],
+            _ => &["-c:v", "libx264", "-crf", "16", "-preset", "slow", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k"],
+        };
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-i"])
+            .arg(&partial)
+            .args(codecs)
+            .arg(&encoding)
+            .status()
+            .context("ffmpeg did not start")?;
+        ensure!(status.success(), "ffmpeg could not make {out}: the uncompressed clip is kept, {}", partial.display());
+        std::fs::rename(&encoding, out).with_context(|| format!("{out} cannot be written"))?;
+        std::fs::remove_file(&partial).ok();
+    } else {
+        std::fs::rename(&partial, out).with_context(|| format!("{out} cannot be written"))?;
+    }
+    eprintln!("{out}: {} frames of {}x{} and 48 kHz stereo sound, in {:.1} s", clip.count, clip.width, clip.height, start.elapsed().as_secs_f64());
+    Ok(())
+}
+
 fn models(words: &Words) -> Result<()> {
     words.only(&["--models"])?;
     let folders = words.models()?;
@@ -587,6 +682,13 @@ fn models(words: &Words) -> Result<()> {
     match ace_music_folder(&folders) {
         Some(path) => println!("music (ACE Music V1 Flash, \"ACE Music\", https://acemusic.ai): {}", path.display()),
         None => println!("music (ACE Music V1 Flash, \"ACE Music\", https://acemusic.ai): missing: {ACE_MUSIC}"),
+    }
+    println!("video (LTX-2.5 distilled, the LTX-2 Community License)");
+    for (what, name) in LTX {
+        match find_in(&folders, name) {
+            Some(path) => println!("  {what:<13} {}", path.display()),
+            None => println!("  {what:<13} missing: {name}"),
+        }
     }
     println!("upscale (Kandinsky ImageSR 2.0): x1, x2 or x4, creativity 0 to 8");
     for (what, name) in UPSCALER {
@@ -614,9 +716,10 @@ fn main() -> Result<()> {
         Some("image") => image(&words),
         Some("upscale") => upscale(&words),
         Some("music") => music(&words),
+        Some("video") => video(&words),
         Some("--version" | "version") => {
             println!(
-                "diffuse {}\nMusic by ACE Music V1 Flash: \"ACE Music\", https://acemusic.ai\nIdeogram 4.6 dev's weights: the Ideogram Non-Commercial Model Agreement, Copyright (c) Ideogram, Inc.",
+                "diffuse {}\nMusic by ACE Music V1 Flash: \"ACE Music\", https://acemusic.ai\nIdeogram 4.6 dev's weights: the Ideogram Non-Commercial Model Agreement, Copyright (c) Ideogram, Inc.\nLTX-2.5's weights: the LTX-2 Community License, Lightricks Ltd.",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(())

@@ -12,8 +12,10 @@ pub mod delta;
 pub mod gemm;
 pub mod gemv;
 pub mod image;
+pub mod line;
 pub mod plan;
 pub mod rows;
+pub mod video;
 
 pub use build::{Buf, CoopUse, Elem, Kb, Layout, Scope, Var};
 

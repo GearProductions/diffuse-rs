@@ -413,6 +413,8 @@ fn layer(b: &mut Build, pass: Pass, visit: u32, physical: u32, from: usize, to: 
                 limit: false,
                 parts,
                 walk: 1,
+                kv_tokens: 0,
+                kv_stride: 0,
             };
             let attention_flops = 2.0 * rows as f64 * rows as f64 * inner as f64;
             b.p.call(

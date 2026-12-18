@@ -236,6 +236,8 @@ fn tower(b: &mut Build, t: Tower, prefix: &str, tokens: u32, rows: u32, from: us
                 limit: false,
                 parts,
                 walk: 1,
+                kv_tokens: 0,
+                kv_stride: 0,
             };
             let reach = if t.bidirectional { tokens as f64 } else { tokens as f64 / 2.0 };
             let attention_flops = 4.0 * tokens as f64 * reach * inner as f64;

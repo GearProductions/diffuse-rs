@@ -9,10 +9,16 @@
 //! - by subgroup (32 threads, tiles of 16 x 16): what every GPU with matrix units offers;
 //! - by workgroup (up to 256 threads, tiles of chosen sides): NVIDIA's second extension, where the driver cuts the
 //!   tile into the units' own and stages the loads through the workgroup's shared memory.
+//!
+//! `W` may be 8-bit (`Elem::I8`, `pack_int8`): a signed byte a number and a float scale a row (`scales`). Its tiles
+//! are read as bytes and widened to `A`'s type in the matrix units (exactly), and each output's sums multiplied by
+//! its row's scale before anything else is done with them: half the memory of bf16 weights. On a Quadro RTX 6000
+//! the widening costs the product 40 % of its speed (6144 x 4096 x 4096: 41 TFLOPS against 72), so a product of
+//! many rows widens the codes to bf16 first (`Widen8`) and runs as bf16 with the same `scales`.
 
 use crate::image::Image;
 use crate::{CoopUse, Elem, Kb, Kernel, Layout, Scope};
-use rspirv::spirv::LoopControl;
+use rspirv::spirv::{LoopControl, Word};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Whether this process's card runs a product's walk over the inner numbers faster as a rolled loop when the walk is
@@ -99,8 +105,128 @@ pub struct Gemm {
     /// The product as a convolution: `A`, `C` and the start are images, a pixel a row.
     pub conv: Option<Conv>,
     /// GELU (with the error function) of the sums, in floats, before they are rounded: an MLP's activation without
-    /// its input ever written. With a plain product only.
+    /// its input ever written. With a plain product only, or one with a bias (then of the sum and the bias, rounded
+    /// to bf16 first as the layer's result is).
     pub gelu: bool,
+    /// One more buffer, after the bias: a float a row of `W` that its sums are multiplied by, before anything else
+    /// (an 8-bit weight's scales; with `w: Elem::I8` always).
+    pub scales: bool,
+    /// GELU by its tanh approximation: of the sums with `gelu`, and of a pair's first in place of silu (Gemma's
+    /// MLP, `gelu_tanh(gate) * up`).
+    pub tanh: bool,
+    /// SiLU of the sum and the bias, rounded to bf16 first as the layer's result is (a timestep's MLP). With a
+    /// bias only.
+    pub silu: bool,
+}
+
+/// An 8-bit weight's codes (`pack_int8`) widened to bf16: the weight a bf16 product of many rows multiplies by.
+/// With one scale a row (`group` 0), each code is the integer it is (exactly) and the product applies the `scales`
+/// to its sums; with a scale for each `group` numbers of a row (a multiple of 16), each code is multiplied by its
+/// group's scale here and rounded to the nearest bf16, and the product needs no scales. Buffers: the codes, the
+/// scales when `group` is not 0 (floats, a row's one after another), the bf16 numbers; `n` rows of `k` (a multiple
+/// of 16), from their start. Each thread widens 16 codes.
+#[derive(Clone, Copy, Debug)]
+pub struct Widen8 {
+    pub n: u32,
+    pub k: u32,
+    pub group: u32,
+}
+
+impl Widen8 {
+    const THREADS: u32 = 256;
+
+    pub fn groups(&self) -> [u32; 3] {
+        [(self.n * self.k / 16).div_ceil(Self::THREADS), 1, 1]
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let u = *self;
+        assert!(u.k.is_multiple_of(16), "rows of a multiple of 16 codes");
+        assert!(u.group == 0 || (u.group.is_multiple_of(16) && u.k.is_multiple_of(u.group)), "groups of a multiple of 16 that divide a row");
+        let mut kb = Kb::new(Self::THREADS);
+        let codes = kb.storage_quads(true);
+        let scales = (u.group != 0).then(|| kb.storage(Elem::F32, true));
+        let out = kb.storage_quads(false);
+        let (group, me) = (kb.workgroup_id(0), kb.local_index());
+        let threads = kb.cu(Self::THREADS);
+        let at = kb.mul(group, threads);
+        let quad = kb.add(at, me);
+        let all = kb.cu(u.n * u.k / 16);
+        let inside = kb.ult(quad, all);
+        kb.if_(inside, |kb| {
+            let words = kb.load_quad(codes, quad);
+            // A code as the float it is: (byte + 128) mod 256 is its value plus 128, a float's mantissa below 2^23.
+            let (half, low, mantissa, offset, sixteen) = (kb.cu(128), kb.cu(0xFF), kb.cu(0x4B00_0000), kb.cf(8_388_736.0), kb.cu(16));
+            // A thread's 16 codes are in one group: the group of its first.
+            let scale = scales.map(|scales| {
+                let per = kb.cu(u.group / 16);
+                let at = kb.udiv(quad, per);
+                kb.load(scales, at)
+            });
+            let mut values = Vec::with_capacity(16);
+            for word in words {
+                for j in 0..4u32 {
+                    let by = kb.cu(8 * j);
+                    let code = kb.ushr(word, by);
+                    let code = kb.add(code, half);
+                    let code = kb.band(code, low);
+                    let code = kb.bor(code, mantissa);
+                    let code = kb.as_float(code);
+                    let mut v = kb.fsub(code, offset);
+                    if let Some(scale) = scale {
+                        let scaled = kb.fmul(v, scale);
+                        v = kb.round_bf16(scaled);
+                    }
+                    // (A small integer's float, and a float rounded to bf16, has its bf16 in its top half.)
+                    let v = kb.bits(v);
+                    values.push(kb.ushr(v, sixteen));
+                }
+            }
+            // Two bf16 numbers a word (the first in its low half): 16 codes are two quads, at twice the codes' quad.
+            let two = kb.cu(2);
+            let first = kb.mul(quad, two);
+            for part in 0..2 {
+                let words: [u32; 4] = std::array::from_fn(|i| {
+                    let high = kb.ushl(values[part * 8 + 2 * i + 1], sixteen);
+                    kb.bor(values[part * 8 + 2 * i], high)
+                });
+                let by = kb.cu(part as u32);
+                let at = kb.add(first, by);
+                kb.store_quad(out, at, words);
+            }
+        });
+        kb.finish()
+    }
+}
+
+/// An 8-bit weight for `Gemm` (`w: Elem::I8`) or `Widen8`: each `group` numbers of a row (`k`, the whole row, for
+/// `Gemm`'s scale a row) over their largest magnitude times 127, rounded to the nearest code (ties away from zero),
+/// and the group's scale (that magnitude over 127; a group of zeros 1), a row's scales one after another. `rows`
+/// are bf16 rows of `k` numbers, as a weight file holds them; spread over `threads`.
+pub fn pack_int8(rows: &[u8], k: usize, group: usize, threads: usize) -> (Vec<u8>, Vec<f32>) {
+    assert!(k.is_multiple_of(group), "groups divide a row");
+    let n = rows.len() / (2 * k);
+    let mut codes = vec![0u8; n * k];
+    let mut scales = vec![0f32; n * k / group];
+    let per = n.div_ceil(threads.max(1)).max(1);
+    std::thread::scope(|s| {
+        for ((codes, scales), first) in codes.chunks_mut(per * k).zip(scales.chunks_mut(per * k / group)).zip((0..).step_by(per)) {
+            s.spawn(move || {
+                for (r, (codes, scales)) in codes.chunks_mut(k).zip(scales.chunks_mut(k / group)).enumerate() {
+                    let row = &rows[(first + r) * 2 * k..][..2 * k];
+                    let value = |i: usize| f32::from_bits((u16::from_le_bytes([row[2 * i], row[2 * i + 1]]) as u32) << 16);
+                    for ((codes, scale), start) in codes.chunks_mut(group).zip(scales.iter_mut()).zip((0..).step_by(group)) {
+                        let largest = (start..start + group).fold(0f32, |m, i| m.max(value(i).abs()));
+                        *scale = if largest > 0.0 { largest / 127.0 } else { 1.0 };
+                        for (i, c) in codes.iter_mut().enumerate() {
+                            *c = (value(start + i) / *scale).round().clamp(-127.0, 127.0) as i8 as u8;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (codes, scales)
 }
 
 /// A convolution over an image as a product. Each of the picture's and its border's pixels is a row (`m` is
@@ -108,11 +234,53 @@ pub struct Gemm {
 /// other, each read at its fixed distance from the row's pixel, which the border of zeros makes right at the
 /// edges. `W` holds, for each pixel of the window (row by row), `n` rows of `k`: PyTorch's `[n][k][3][3]` with
 /// its two last sides brought first. The border of `C` is written as zeros.
+///
+/// A video is `frames` such images one after the other (a frame's border its own), and a convolution over it may
+/// also read `depth` frames: frame `f`'s results read frames `f..f + depth` of `A`, so a 3 x 3 x 3 convolution's
+/// `A` holds a frame more before and after (its padding in time, which the caller writes) and `W` is PyTorch's
+/// `[n][k][3][3][3]` with its three last sides brought first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Conv {
     pub image: Image,
     /// The window's pixels, as a rectangle of the 3 x 3 around the row's pixel.
     pub window: Window,
+    /// Images one after the other, each a frame of the results.
+    pub frames: u32,
+    /// Frames of `A` each frame of results reads.
+    pub depth: u32,
+    /// Not 0: a convolution along a line of rows (a sound's samples, a row their channels) rather than over an
+    /// image: tap `t` of the window's `height` reads `t * step` rows after the result's own row, counted from
+    /// `A`'s binding (so `A` is bound the window's reach before the first result). `C`'s rows are all results:
+    /// there is no border, and `m` is any number of rows.
+    pub step: u32,
+    /// A line's `depth` planes are this many rows apart, each read with the same weights: a number given as the
+    /// sum of two halves (`Conv::split_line`).
+    pub plane: u32,
+}
+
+impl Conv {
+    /// A convolution over one image.
+    pub fn new(image: Image, window: Window) -> Conv {
+        Conv { image, window, frames: 1, depth: 1, step: 0, plane: 0 }
+    }
+    /// A convolution over a video's frames, reading `depth` frames of `A` for each.
+    pub fn video(image: Image, window: Window, frames: u32, depth: u32) -> Conv {
+        Conv { image, window, frames, depth, step: 0, plane: 0 }
+    }
+    /// A convolution along a line of rows: `taps` taps `step` rows apart (a 1-D convolution of that dilation).
+    pub fn line(taps: u32, step: u32) -> Conv {
+        assert!(taps >= 1 && step >= 1, "a line's convolution has taps, some rows apart");
+        Conv { image: Image::new(1, 1), window: Window { y: 0, x: 0, height: taps, width: 1 }, frames: 1, depth: 1, step, plane: 0 }
+    }
+    /// The same over a line whose numbers are each two halves, the high ones' rows then, `plane` rows on, the low
+    /// ones' (`x = high + low`): both read with the same weights, the sums near those of floats at twice the work.
+    pub fn split_line(taps: u32, step: u32, plane: u32) -> Conv {
+        Conv { depth: 2, plane, ..Conv::line(taps, step) }
+    }
+    /// The window's pixels over all the frames it reads.
+    pub fn taps(&self) -> u32 {
+        self.window.taps() * self.depth
+    }
 }
 
 /// Which pixels around a pixel a convolution reads: a rectangle of the 3 x 3 centred on it, its first row and
@@ -139,7 +307,8 @@ impl Window {
 /// What a product's sums are added to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Plus {
-    /// `C = start + sums`.
+    /// `C = start + sums`. `C` may be the start's own rows (in place) only when `m` and `n` are multiples of a
+    /// block's: the last block along a side is moved back to overlap its neighbour's, and would add its sums twice.
     Start,
     /// `C = start + gates * sums`, output `n`'s gate from this number plus `n` of a fifth buffer (the timestep's
     /// modulation).
@@ -171,6 +340,9 @@ impl Gemm {
             bias: false,
             conv: None,
             gelu: false,
+            scales: false,
+            tanh: false,
+            silu: false,
         };
         plain.cached()
     }
@@ -182,10 +354,15 @@ impl Gemm {
     pub fn cached(self) -> Gemm {
         let t = self.tiling;
         let (across, down) = (self.n.div_ceil(t.cols * t.tn) as u64, self.m.div_ceil(t.rows * t.tm) as u64);
-        let pair = if self.pair == 0 { 1 } else { 2 } * self.conv.map_or(1, |c| c.window.taps() as u64);
+        let pair = if self.pair == 0 { 1 } else { 2 } * self.conv.map_or(1, |c| c.taps() as u64);
         let w_bytes = pair * self.n as u64 * self.k as u64 * self.w.bytes() as u64;
         let a_bytes = self.m as u64 * self.k as u64 * self.a.bytes() as u64;
-        let panel = (CACHED_WEIGHTS / (w_bytes / across)).max(1);
+        // The most blocks whose weights fit the cache, brought down to a number that divides the blocks across:
+        // a last panel with spare places would move them back onto its last block, which a product adding to its
+        // own start (a stream, in place) would then add to more than once (found on LTX-2.5: when those
+        // workgroups did not run at once, the last 128 columns of its stream took the same sum two to five times).
+        let most = (CACHED_WEIGHTS / (w_bytes / across)).max(1);
+        let panel = (1..=most.min(across)).rev().find(|p| across.is_multiple_of(*p)).unwrap_or(1);
         let worth = w_bytes > 3 * CACHED_WEIGHTS && 4 * across.div_ceil(panel) * a_bytes <= down * w_bytes;
         Gemm { panel: if worth { panel as u32 } else { 0 }, ..self }
     }
@@ -200,7 +377,7 @@ impl Gemm {
     }
 
     /// The kernel. Buffers: `A` (m x k), `W` (its outputs x k), `C` (m rows), then the start and the gates when
-    /// `plus`, then the bias.
+    /// `plus`, then the bias, then an 8-bit weight's scales (floats, one a row of `W`).
     pub fn kernel(&self) -> Kernel {
         let (g, t) = (*self, self.tiling);
         assert!(g.k % t.depth == 0, "the inner size is walked a tile's depth at a time");
@@ -208,21 +385,45 @@ impl Gemm {
         assert!((g.pair == 0 && g.plus.is_none()) || g.acc == Elem::F32, "pairs and gates are computed in floats");
         let stride = if g.out_stride == 0 { g.n } else { g.out_stride };
         assert!(g.out_at + g.n <= stride, "the results must fit their rows");
-        let finished = g.bias || g.conv.is_some();
+        // A gated sum's layer may have a bias of its own: then the layer's result, its gated part and the sum are
+        // each rounded as the reference rounds them (LTX's `x + to_out(o) * gate`).
+        let gated_bias = g.bias && matches!(g.plus, Some(Plus::Gated(_)));
+        let finished = (g.bias && !gated_bias) || g.conv.is_some();
         let plain = g.pair == 0 && g.acc == Elem::F32 && !matches!(g.plus, Some(Plus::Gated(_)));
+        assert!(!g.silu || (finished && g.conv.is_none() && g.plus.is_none() && !g.gelu), "SiLU goes with a bias");
+        assert!(!gated_bias || (g.pair == 0 && g.acc == Elem::F32 && g.conv.is_none()), "a gated sum with a bias is of a plain product");
         assert!(!finished || plain, "a bias or an image's border goes with a plain sum");
-        assert!(!g.gelu || (plain && !finished && g.plus.is_none()), "GELU goes with a plain product");
-        if let Some(conv) = g.conv {
-            let whole = g.m == conv.image.pixels() && g.w_at == 0 && g.panel == 0;
+        assert!(!g.gelu || (plain && g.conv.is_none() && g.plus.is_none()), "GELU goes with a plain product, or one with a bias");
+        let bytes = g.w == Elem::I8;
+        assert!(!bytes || (g.a.is_float() && g.a.bytes() == 2 && g.scales), "8-bit weights widen to halves and have scales");
+        assert!(!g.scales || g.acc == Elem::F32, "scaled sums are floats");
+        assert!(!g.tanh || g.gelu || g.pair != 0, "the tanh approximation is of a GELU or of a pair");
+        if let Some(conv) = g.conv.filter(|c| c.step == 0) {
+            let whole = g.m == conv.image.pixels() * conv.frames && g.w_at == 0 && g.panel == 0;
             let w = conv.window;
             assert!(whole && w.taps() >= 1 && w.y + w.height <= 3 && w.x + w.width <= 3, "a convolution is over an image's pixels, inside 3 x 3");
+            assert!(conv.frames >= 1 && conv.depth >= 1, "a convolution has frames and reads frames");
         }
         // An image's first pixel is `lead` pixels into its buffer; the window's pixels are read at these distances
         // (in pixels of `A`, in numbers of `W`).
         // (The window's top left pixel is `lead` pixels before the row's: a row up and a pixel left.)
-        let lead = g.conv.map_or(0, |c| c.image.lead());
+        let lead = g.conv.filter(|c| c.step == 0).map_or(0, |c| c.image.lead());
+        if let Some(conv) = g.conv.filter(|c| c.step != 0) {
+            assert!(g.w_at == 0 && g.panel == 0, "a line's convolution reads all its weights");
+            assert!(conv.frames == 1 && conv.window.width == 1, "a line's window is a column");
+            assert!(conv.depth == 1 || conv.plane > 0, "a line's planes are some rows apart");
+        }
         let taps: Vec<(u32, u32)> = match g.conv {
-            Some(Conv { image, window: w }) => (0..w.taps()).map(|t| ((w.y + t / w.width) * image.row + w.x + t % w.width, t * g.n * g.k)).collect(),
+            Some(Conv { window: w, step, depth, plane, .. }) if step != 0 => {
+                (0..depth).flat_map(|kt| (0..w.height).map(move |t| (kt * plane + t * step, t * g.n * g.k))).collect()
+            }
+            // (Frame `kt` of the window is `kt` images further on.)
+            Some(Conv { image, window: w, depth, .. }) => (0..depth)
+                .flat_map(|kt| {
+                    (0..w.taps())
+                        .map(move |t| (kt * image.pixels() + (w.y + t / w.width) * image.row + w.x + t % w.width, (kt * w.taps() + t) * g.n * g.k))
+                })
+                .collect(),
             None => vec![(0, 0)],
         };
         let mut kb = Kb::new(t.threads);
@@ -235,8 +436,21 @@ impl Gemm {
             _ => None,
         };
         let bias = g.bias.then(|| kb.storage(g.out, true));
+        let scales = g.scales.then(|| kb.storage(Elem::F32, true));
         let ta = kb.coop_ty(g.a, t.rows, t.depth, CoopUse::A, t.scope);
-        let tb = kb.coop_ty(g.w, t.depth, t.cols, CoopUse::B, t.scope);
+        let tb = kb.coop_ty(if bytes { g.a } else { g.w }, t.depth, t.cols, CoopUse::B, t.scope);
+        let tb8 = bytes.then(|| kb.coop_ty(Elem::I8, t.depth, t.cols, CoopUse::B, t.scope));
+        // A tile of `W`: an 8-bit weight's bytes widened to `A`'s type.
+        let load_w = move |kb: &mut Kb, at: Word| {
+            let stride = kb.cu(g.k);
+            match tb8 {
+                Some(tb8) => {
+                    let codes = kb.coop_load(tb8, w, at, stride, Layout::ColumnMajor);
+                    kb.coop_from_ints(tb, codes)
+                }
+                None => kb.coop_load(tb, w, at, stride, Layout::ColumnMajor),
+            }
+        };
         let tc = kb.coop_ty(g.acc, t.rows, t.cols, CoopUse::Acc, t.scope);
         let tout = kb.coop_ty(g.out, t.rows, t.cols, CoopUse::Acc, t.scope);
         // The sums are rounded to `C`'s type (`Kb::nearest`) by the last function they go through: the end's, else
@@ -244,11 +458,16 @@ impl Gemm {
         let to = if g.acc == Elem::F32 { g.out } else { Elem::F32 };
         let (round_at_end, round_at_start) = (finished, !finished && start.is_some());
         let round_at_pair = !finished && start.is_none() && g.pair != 0;
-        let round_at_gelu = g.gelu;
+        let round_at_gelu = g.gelu && !finished;
         // silu(a) * b = a / (1 + exp(-a)) * b, for one place of a tile: (row, column, a, b).
         let (f32t, u32t) = (kb.ty(Elem::F32), kb.ty(Elem::U32));
         let pair = (g.pair != 0).then(|| {
             kb.func(f32t, &[u32t, u32t, f32t, f32t], move |kb, p| {
+                if g.tanh {
+                    let a = kb.gelu_tanh(p[2]);
+                    let v = kb.fmul(a, p[3]);
+                    return if round_at_pair { kb.nearest(to, v) } else { v };
+                }
                 let (zero, one) = (kb.cf(0.0), kb.cf(1.0));
                 let minus = kb.fsub(zero, p[2]);
                 let e = kb.exp(minus);
@@ -258,20 +477,45 @@ impl Gemm {
                 if round_at_pair { kb.nearest(to, v) } else { v }
             })
         });
+        // An 8-bit weight's sum times its row's scale, for one place of a tile: (row, column, sum, the tile's first
+        // row of `W`).
+        let scaled = scales.map(|scales| {
+            kb.func(f32t, &[u32t, u32t, f32t, u32t], move |kb, p| {
+                let at = kb.add(p[1], p[3]);
+                let scale = kb.load(scales, at);
+                kb.fmul(p[2], scale)
+            })
+        });
         // GELU of a sum, for one place of a tile: (row, column, sum).
-        let gelu = g.gelu.then(|| {
+        let gelu = (g.gelu && !finished).then(|| {
             kb.func(f32t, &[u32t, u32t, f32t], move |kb, p| {
-                let v = kb.gelu(p[2]);
+                let v = if g.tanh { kb.gelu_tanh(p[2]) } else { kb.gelu(p[2]) };
                 if round_at_gelu { kb.nearest(to, v) } else { v }
             })
         });
-        // start + gate * sum, for one place of a tile: (row, column, sum, start, the tile's first gate).
+        // start + gate * sum, for one place of a tile: (row, column, sum, start, the tile's first gate[, the tile's
+        // first bias]).
         let gated = gates.map(|(gates, _)| {
-            kb.func(f32t, &[u32t, u32t, f32t, f32t, u32t], move |kb, p| {
+            let mut params = vec![u32t, u32t, f32t, f32t, u32t];
+            params.extend(gated_bias.then_some(u32t));
+            kb.func(f32t, &params, move |kb, p| {
                 let at = kb.add(p[1], p[4]);
                 let gate = kb.load(gates, at);
-                let by = kb.fmul(gate, p[2]);
-                let v = kb.fadd(p[3], by);
+                let v = match bias {
+                    Some(bias) if gated_bias => {
+                        let b_at = kb.add(p[1], p[5]);
+                        let b = kb.load(bias, b_at);
+                        let layer = kb.fadd(p[2], b);
+                        let layer = kb.round_bf16(layer);
+                        let by = kb.fmul(layer, gate);
+                        let by = kb.round_bf16(by);
+                        kb.fadd(p[3], by)
+                    }
+                    _ => {
+                        let by = kb.fmul(gate, p[2]);
+                        kb.fadd(p[3], by)
+                    }
+                };
                 if round_at_start { kb.nearest(to, v) } else { v }
             })
         });
@@ -285,7 +529,7 @@ impl Gemm {
         // sum (+ start) + bias, and 0 on an image's border, for one place of a tile: (row, column, sum, the start
         // if there is one, the tile's first row, the tile's first output).
         let finish = finished.then(|| {
-            let (starts, image) = (start.is_some(), g.conv.map(|c| c.image));
+            let (starts, image, frames) = (start.is_some(), g.conv.filter(|c| c.step == 0).map(|c| c.image), g.conv.map_or(1, |c| c.frames));
             let mut params = vec![u32t, u32t, f32t];
             params.extend(starts.then_some(f32t));
             params.extend([u32t, u32t]);
@@ -299,10 +543,28 @@ impl Gemm {
                     let b = kb.load(bias, at);
                     v = kb.fadd(v, b);
                 }
+                // A layer with a bias, then GELU: the layer's result is rounded as a reference writes it, first.
+                if g.gelu {
+                    let r = kb.round_bf16(v);
+                    v = if g.tanh { kb.gelu_tanh(r) } else { kb.gelu(r) };
+                }
+                if g.silu {
+                    let r = kb.round_bf16(v);
+                    v = kb.silu(r);
+                }
                 if let Some(image) = image {
                     // (Unsigned: 0 - 1 is the largest number, so one test is both sides.)
                     let (row, one, h, w, zero) = (kb.cu(image.row), kb.cu(1), kb.cu(image.height), kb.cu(image.width), kb.cf(0.0));
                     let pixel = kb.add(p[0], p[rest]);
+                    // (A video's pixel in its frame.)
+                    let pixel = if frames > 1 {
+                        let all = kb.cu(image.pixels());
+                        let frame = kb.udiv(pixel, all);
+                        let before = kb.mul(frame, all);
+                        kb.sub(pixel, before)
+                    } else {
+                        pixel
+                    };
                     let y = kb.udiv(pixel, row);
                     let before = kb.mul(y, row);
                     let x = kb.sub(pixel, before);
@@ -358,32 +620,50 @@ impl Gemm {
         // blocks ran at 21 to 47 TFLOPS (128 to 512 channels), one walk of 18 to 72 blocks at 74 to 81, rolled;
         // unrolled it was no faster than the nine (`docs/BENCH.md`). Other cards keep the walks measured on them.
         let one_walk = match g.conv {
-            Some(Conv { image, window }) if rolled() && window.taps() > 1 => Some((image, window)),
+            Some(conv @ Conv { image, window, .. }) if rolled() && conv.taps() > 1 => Some((image, window, conv.depth, conv.step, conv.plane)),
             _ => None,
         };
-        if let Some((image, window)) = one_walk {
-            let all = kb.cu(window.taps() * g.k);
+        if let Some((image, window, depth, line_step, plane)) = one_walk {
+            let all = kb.cu(window.taps() * depth * g.k);
             kb.for_range_with(from, all, step, LoopControl::DONT_UNROLL, |kb, q| {
                 // The window's pixel and the channel: tap = q / k, ch = q - tap k; its distance from the window's
                 // top left (y + tap / width) row + x + tap % width.
                 let tap = kb.udiv(q, ck);
                 let before = kb.mul(tap, ck);
                 let ch = kb.sub(q, before);
+                // (The frame of the window, and the pixel in it.)
+                let per_frame = kb.cu(window.taps());
+                let kt = kb.udiv(tap, per_frame);
+                let kt_taps = kb.mul(kt, per_frame);
+                let in_frame = kb.sub(tap, kt_taps);
                 let width = kb.cu(window.width);
-                let ty = kb.udiv(tap, width);
+                let ty = kb.udiv(in_frame, width);
                 let tyw = kb.mul(ty, width);
-                let tx = kb.sub(tap, tyw);
+                let tx = kb.sub(in_frame, tyw);
                 let (y0, x0) = (kb.cu(window.y), kb.cu(window.x));
                 let ty = kb.add(ty, y0);
                 let tx = kb.add(tx, x0);
-                let row = kb.cu(image.row);
-                let a_tap = kb.mul(ty, row);
-                let a_tap = kb.add(a_tap, tx);
+                let a_tap = if line_step != 0 {
+                    // (Along a line: the tap's rows, `step` apart, in its plane.)
+                    let line_step = kb.cu(line_step);
+                    let rows = kb.mul(in_frame, line_step);
+                    let plane = kb.cu(plane);
+                    let planes = kb.mul(kt, plane);
+                    kb.add(rows, planes)
+                } else {
+                    let row = kb.cu(image.row);
+                    let a_tap = kb.mul(ty, row);
+                    let a_tap = kb.add(a_tap, tx);
+                    let image_pixels = kb.cu(image.pixels());
+                    let frames_on = kb.mul(kt, image_pixels);
+                    kb.add(a_tap, frames_on)
+                };
                 let a_tap = kb.mul(a_tap, ck);
                 let a_at = kb.add(a_base, a_tap);
                 let a_at = kb.add(a_at, ch);
                 let nk = kb.cu(g.n * g.k);
-                let w_tap = kb.mul(tap, nk);
+                // (A line's planes share their weights.)
+                let w_tap = kb.mul(if line_step != 0 { in_frame } else { tap }, nk);
                 let w_at = kb.add(w_base, w_tap);
                 let w_at = kb.add(w_at, ch);
                 let mut rows = Vec::new();
@@ -396,7 +676,7 @@ impl Gemm {
                 for j in 0..t.tn {
                     let off = kb.cu(t.cols * j * g.k);
                     let at = kb.add(w_at, off);
-                    cols.push(kb.coop_load(tb, w, at, ck, Layout::ColumnMajor));
+                    cols.push(load_w(kb, at));
                 }
                 for i in 0..t.tm {
                     for j in 0..t.tn {
@@ -423,11 +703,11 @@ impl Gemm {
                     let off = kb.cu(t.cols * j * g.k + w_tap);
                     let at = kb.add(w_base, off);
                     let at = kb.add(at, q);
-                    cols.push(kb.coop_load(tb, w, at, ck, Layout::ColumnMajor));
+                    cols.push(load_w(kb, at));
                     if g.pair != 0 {
                         let further = kb.cu(g.pair * g.k);
                         let at = kb.add(at, further);
-                        cols2.push(kb.coop_load(tb, w, at, ck, Layout::ColumnMajor));
+                        cols2.push(load_w(kb, at));
                     }
                 }
                 for i in 0..t.tm {
@@ -458,8 +738,18 @@ impl Gemm {
             for j in 0..t.tn {
                 let at = (i * t.tn + j) as usize;
                 let (mut s, mut extras) = (kb.get(sums[at]), Vec::new());
+                if let Some(scaled) = scaled {
+                    let first = kb.cu(t.cols * j + g.w_at);
+                    let first = kb.add(n0, first);
+                    s = kb.coop_map(tc, s, scaled, &[first]);
+                }
                 if let Some(pair) = pair {
-                    let second = kb.get(seconds[at]);
+                    let mut second = kb.get(seconds[at]);
+                    if let Some(scaled) = scaled {
+                        let first = kb.cu(t.cols * j + g.w_at + g.pair);
+                        let first = kb.add(n0, first);
+                        second = kb.coop_map(tc, second, scaled, &[first]);
+                    }
                     s = kb.coop_map(tc, s, pair, &[second]);
                 }
                 if let Some(gelu) = gelu {
@@ -475,7 +765,12 @@ impl Gemm {
                     if let (Some((_, gates_at)), Some(gated)) = (gates, gated) {
                         let first = kb.cu(t.cols * j + gates_at);
                         let first = kb.add(n0, first);
-                        s = kb.coop_map(tc, s, gated, &[x, first]);
+                        let mut extra = vec![x, first];
+                        if gated_bias {
+                            let col = kb.cu(t.cols * j);
+                            extra.push(kb.add(n0, col));
+                        }
+                        s = kb.coop_map(tc, s, gated, &extra);
                     } else if let Some(added) = added {
                         s = kb.coop_map(tc, s, added, &[x]);
                     } else {

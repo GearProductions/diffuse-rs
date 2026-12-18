@@ -1,0 +1,327 @@
+"""LTX-2.5's reference: what its makers' code (Lightricks/LTX-2, `ltx-core` and `ltx-pipelines`) makes, dumped for
+the engine's checks to compare with.
+
+    python ltx_ref.py states <text encoder .safetensors> <transformer .safetensors> <prompt file> <out .safetensors>
+
+`states`: the prompt read as the distilled pipeline reads it (`PromptEncoder`, Gemma streamed from the CPU as its
+`OffloadMode.CPU` does, on the GPU), and saved: `ids` (the prompt's tokens, `<bos>` first), `states` (each of
+them's 49 states, tokens x 49 x 3840, bf16), `video_features` and `audio_features` (the feature extractor's, before
+the connectors: the prompt's tokens), `video` and `audio` (the connectors' results: 1024 rows, the prompt's first).
+
+The code is read from `LTX_CODE` (a checkout's `packages` folder) and `LTX_PYLIB` (packages installed apart, first
+on the path: `transformers` 5.14.1, which `ltx-core` needs).
+"""
+
+import os
+import sys
+import time
+
+for path in [os.path.join(os.environ["LTX_CODE"], p, "src") for p in ("ltx-pipelines", "ltx-core")] + [os.environ["LTX_PYLIB"]]:
+    sys.path.insert(0, path)
+
+import torch  # noqa: E402
+from safetensors.torch import save_file  # noqa: E402
+
+
+def windows_host_buffers() -> None:
+    """The streaming loader page-locks its host buffers through an anonymous mapping that only Linux offers
+    (`mmap.MAP_PRIVATE`). Elsewhere they are plain host memory: slower to copy, the same numbers."""
+    import mmap
+
+    if hasattr(mmap, "MAP_PRIVATE"):
+        return
+    import importlib
+
+    def host_bytes(nbytes: int, *, pin: bool = False) -> torch.Tensor:
+        return torch.empty(nbytes, dtype=torch.uint8)
+
+    for name in ("ltx_core.loader.buffers", "ltx_core.loader.streaming_builder", "ltx_core.loader.registry", "ltx_core.loader.state_loader"):
+        module = importlib.import_module(name)
+        if hasattr(module, "host_bytes"):
+            module.host_bytes = host_bytes
+
+
+def states(text_encoder: str, transformer: str, prompt_file: str, out: str) -> None:
+    from ltx_pipelines.utils.blocks.prompt_encoder import PromptEncoder
+    from ltx_pipelines.utils.model_paths import ModelPaths
+    from ltx_pipelines.utils.types import OffloadMode
+
+    windows_host_buffers()
+    prompt = open(prompt_file, encoding="utf-8").read()
+    paths = ModelPaths.from_split(transformer_path=transformer, text_encoder_path=text_encoder)
+    encoder = PromptEncoder(paths, torch.bfloat16, torch.device("cuda"), offload_mode=OffloadMode.CPU)
+    start = time.time()
+    with torch.inference_mode():
+        with encoder._text_encoder_ctx() as gemma:
+            ids = [t for t, _ in gemma.tokenizer.tokenize_with_weights(prompt)["gemma"]]
+            [(hidden, mask)] = gemma.encode([prompt])
+        print(f"Gemma: {time.time() - start:.1f} s")
+        valid = mask[0].bool().cpu()
+        prompt_ids = torch.tensor(ids, dtype=torch.int32)[valid]
+        # Each of the prompt's tokens' 49 states, one after another.
+        per_token = torch.stack([h[0].cpu()[valid] for h in hidden], dim=1).contiguous()
+        processor = encoder._build_embeddings_processor()
+        video_features, audio_features = processor.feature_extractor(hidden, mask, "left")
+        result = processor.process_hidden_states(hidden, mask)
+    print(f"all: {time.time() - start:.1f} s; {int(valid.sum())} tokens of the prompt")
+    save_file(
+        {
+            "ids": prompt_ids.contiguous(),
+            "states": per_token,
+            "video_features": video_features[0].cpu()[valid].contiguous(),
+            "audio_features": audio_features[0].cpu()[valid].contiguous(),
+            "video": result.video_encoding[0].cpu().contiguous(),
+            "audio": result.audio_encoding[0].cpu().contiguous(),
+        },
+        out,
+    )
+
+
+class StopAfterBlocks(Exception):
+    """Raised after the blocks LTX_BLOCKS asked for, to end the run there."""
+
+
+def video(folder: str, prompt_file: str, out: str, height: str, width: str, frames: str, seed: str = "10") -> None:
+    from ltx_pipelines.distilled import DistilledPipeline
+    from ltx_pipelines.utils import denoisers
+    from ltx_pipelines.utils.blocks import prompt_encoder, video_upsampler
+    from ltx_pipelines.utils.model_paths import ModelPaths
+    from ltx_pipelines.utils.types import OffloadMode
+
+    windows_host_buffers()
+    saved: dict[str, torch.Tensor] = {}
+
+    def keep(name: str, tensor: torch.Tensor) -> None:
+        saved[name] = tensor.detach().to("cpu").contiguous().clone()
+
+    # Every noise draw, in order.
+    draws = [0]
+    real_randn = torch.randn
+
+    def randn(*args, **kwargs):
+        x = real_randn(*args, **kwargs)
+        keep(f"noise.{draws[0]}", x)
+        draws[0] += 1
+        return x
+
+    torch.randn = randn
+    # The context, each transformer call's latents and prediction, the upsampler's way in and out.
+    real_prompt = prompt_encoder.PromptEncoder.__call__
+
+    def prompt_call(self, prompts, **kwargs):
+        result = real_prompt(self, prompts, **kwargs)
+        keep("context.video", result[0].video_encoding[0])
+        keep("context.audio", result[0].audio_encoding[0])
+        return result
+
+    prompt_encoder.PromptEncoder.__call__ = prompt_call
+    calls = [0]
+    real_denoise = denoisers.SimpleDenoiser.__call__
+
+    def denoise(self, transformer, video_state, audio_state, sigmas, step_index, v_context=None, a_context=None):
+        n = calls[0]
+        keep(f"step.{n}.video", video_state.latent[0])
+        keep(f"step.{n}.audio", audio_state.latent[0])
+        keep(f"step.{n}.sigma", sigmas[step_index].reshape(1).float())
+        result = real_denoise(self, transformer, video_state, audio_state, sigmas, step_index, v_context, a_context)
+        keep(f"step.{n}.video_x0", result.video.denoised[0])
+        keep(f"step.{n}.audio_x0", result.audio.denoised[0])
+        calls[0] += 1
+        print(f"step {n}: sigma {float(sigmas[step_index]):.6f}", flush=True)
+        return result
+
+    denoisers.SimpleDenoiser.__call__ = denoise
+    real_upsample = video_upsampler.VideoUpsampler.__call__
+
+    def upsample(self, latent):
+        keep("upsampler.in", latent[0])
+        result = real_upsample(self, latent)
+        keep("upsampler.out", result[0])
+        return result
+
+    video_upsampler.VideoUpsampler.__call__ = upsample
+
+    # With LTX_BLOCKS (block numbers, commas): both streams after each of those blocks of the first transformer
+    # call, and its input, then stop there.
+    blocks = [int(b) for b in os.environ.get("LTX_BLOCKS", "").split(",") if b]
+    if blocks:
+        from ltx_core.model.transformer import transformer as av
+
+        real_block = av.BasicAVTransformerBlock.forward
+        seen = [0]
+
+        def block(self, video, audio):
+            b = seen[0]
+            if b == 0:
+                keep("block.in.video", video.x[0])
+                keep("block.in.audio", audio.x[0])
+                # The step's modulation vectors, the first token's (they are the same for every token here).
+                for name, args, w in (("video", video, 4096), ("audio", audio, 2048)):
+                    keep(f"mod.{name}.adaln", args.timestep_embedding.modulation.reshape(-1)[: 9 * w])
+                    keep(f"mod.{name}.embedding", args.timestep_embedding.embedding.reshape(-1)[:w])
+                    keep(f"mod.{name}.prompt", args.prompt_timestep.reshape(-1)[: 2 * w])
+                    keep(f"mod.{name}.cross", args.cross_scale_shift_timestep.reshape(-1)[: 4 * w])
+                    keep(f"mod.{name}.gate", args.cross_gate_timestep.reshape(-1)[:w])
+            # With LTX_DEEP (a block number): what goes into and comes out of each of that block's video layers.
+            hooks = []
+            if b == int(os.environ.get("LTX_DEEP", "-1")):
+                layers = {"attn1": self.attn1, "attn2": self.attn2, "a2v": self.audio_to_video_attn}
+                for name, layer in layers.items():
+                    hooks.append(layer.register_forward_pre_hook(lambda m, args, n=name: keep(f"deep.{n}.in", args[0][0])))
+                    hooks.append(layer.to_out[0].register_forward_pre_hook(lambda m, args, n=name: keep(f"deep.{n}.heads", args[0][0])))
+                    hooks.append(layer.register_forward_hook(lambda m, args, out, n=name: keep(f"deep.{n}.out", out[0])))
+                hooks.append(self.ff.register_forward_pre_hook(lambda m, args: keep("deep.ff.in", args[0][0])))
+                hooks.append(self.ff.net[2].register_forward_pre_hook(lambda m, args: keep("deep.ff.hidden", args[0][0])))
+                hooks.append(self.ff.register_forward_hook(lambda m, args, out: keep("deep.ff.out", out[0])))
+            v, a = real_block(self, video, audio)
+            for hook in hooks:
+                hook.remove()
+            if b in blocks:
+                keep(f"block.{b}.video", v.x[0])
+                keep(f"block.{b}.audio", a.x[0])
+            seen[0] += 1
+            if seen[0] == 48:
+                raise StopAfterBlocks()
+            return v, a
+
+        av.BasicAVTransformerBlock.forward = block
+
+    m = folder.rstrip("/")
+    paths = ModelPaths.from_split(
+        transformer_path=f"{m}/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors",
+        text_encoder_path=f"{m}/text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors",
+        video_vae_path=f"{m}/vae/ltx-2.5-video-vae-conv-bf16.safetensors",
+        audio_vae_path=f"{m}/vae/ltx-2.5-audio-vae-bf16.safetensors",
+    )
+    pipeline = DistilledPipeline(
+        model_paths=paths,
+        spatial_upsampler_path=f"{m}/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
+        loras=(),
+        offload_mode=OffloadMode.CPU,
+    )
+    prompt = open(prompt_file, encoding="utf-8").read()
+    start = time.time()
+    with torch.inference_mode():
+        if blocks:
+            try:
+                pipeline(prompt=prompt, seed=int(seed), height=int(height), width=int(width), frame_rate=24.0, images=[], num_frames=int(frames))
+            except StopAfterBlocks:
+                save_file(saved, out)
+                print(f"blocks {blocks} of the first call: {time.time() - start:.1f} s")
+                return
+        result = pipeline(prompt=prompt, seed=int(seed), height=int(height), width=int(width), frame_rate=24.0, images=[], num_frames=int(frames))
+        video_frames = torch.cat([chunk.to("cpu") for chunk in result.video])
+    print(f"the pipeline: {time.time() - start:.1f} s; {calls[0]} transformer calls, {draws[0]} noise draws")
+    keep("frames", video_frames)
+    keep("waveform", result.audio.waveform)
+    saved["sampling_rate"] = torch.tensor([result.audio.sampling_rate], dtype=torch.int32)
+    save_file(saved, out)
+
+
+def exact(folder: str, video_file: str, out: str) -> None:
+    """The upsampler on `upsampler.in` and the decoder on the last latent of a `video` dump, both in float32 and in
+    bfloat16: how far a bf16 run is from the exact numbers, to judge another bf16 run by."""
+    from safetensors.torch import load_file
+    from ltx_pipelines.utils.blocks.video_decoder import VideoDecoder
+    from ltx_pipelines.utils.blocks.video_upsampler import VideoUpsampler
+
+    windows_host_buffers()
+    m = folder.rstrip("/")
+    vae = f"{m}/vae/ltx-2.5-video-vae-conv-bf16.safetensors"
+    upsampler = f"{m}/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"
+    dumped = load_file(video_file)
+    device = torch.device("cuda")
+    saved = {}
+    # The last latent as the decoder takes it: tokens (frames x rows x cols, 128) to [1, 128, frames, rows, cols].
+    rows, cols = dumped["upsampler.out"].shape[2:]
+    frames = dumped["upsampler.out"].shape[1]
+    latent = dumped["step.10.video_x0"].reshape(frames, rows, cols, 128).permute(3, 0, 1, 2)[None]
+    with torch.inference_mode():
+        for name, dtype in (("f32", torch.float32), ("bf16", torch.bfloat16)):
+            up = VideoUpsampler(vae, upsampler, dtype, device)
+            saved[f"upsampler.{name}"] = up(dumped["upsampler.in"][None].to(device, dtype))[0].float().cpu().contiguous()
+            decoder = VideoDecoder(vae, dtype, device)
+            chunks = decoder(latent.to(device, dtype), None)
+            saved[f"frames.{name}"] = torch.cat([c.float().cpu() for c in chunks]).contiguous()
+            print(f"{name}: done", flush=True)
+    save_file(saved, out)
+
+
+def audio(folder: str, video_file: str, out: str) -> None:
+    """The audio decoder and the vocoder on the last audio latent of a `video` dump, each stage saved: `mel` (the
+    decoder's spectrogram), `wave16` (the vocoder's 16 kHz), `bwe_mel`, `residual`, `waveform`; and the waveform
+    again with the vocoder made float32 throughout (`waveform.float`)."""
+    from safetensors.torch import load_file
+    from ltx_pipelines.utils.blocks.audio_decoder import AudioDecoder
+
+    windows_host_buffers()
+    vae = f"{folder.rstrip('/')}/vae/ltx-2.5-audio-vae-bf16.safetensors"
+    dumped = load_file(video_file)
+    tokens = dumped["step.10.audio_x0"]
+    latent = tokens.reshape(tokens.shape[0], 8, 16).permute(1, 0, 2)[None].to("cuda", torch.bfloat16)
+    saved = {}
+    block = AudioDecoder(vae, torch.bfloat16, torch.device("cuda"))
+    with torch.inference_mode():
+        decoder = block._decoder_builder.build(device=torch.device("cuda"), dtype=torch.bfloat16).eval()
+        vocoder = block._vocoder_builder.build(device=torch.device("cuda"), dtype=torch.bfloat16).eval()
+        def keep_wave(module, inputs, output):
+            saved["wave16"] = output[0].float().cpu().contiguous()
+
+        def keep_bwe(module, inputs, output):
+            saved["bwe_mel"] = inputs[0][0].float().cpu().contiguous()
+            saved["residual"] = output[0].float().cpu().contiguous()
+
+        hooks = [vocoder.vocoder.register_forward_hook(keep_wave), vocoder.bwe_generator.register_forward_hook(keep_bwe)]
+
+        # The decoder's layers' results, channels first, by their names in the file.
+        def probe(name):
+            def keep(module, inputs, output):
+                saved[f"probe.audio_vae.decoder.{name}"] = output[0].float().cpu().contiguous()
+
+            return keep
+
+        def probe_vocoder(name):
+            def keep(module, inputs, output):
+                saved[f"probe.vocoder.vocoder.{name}"] = output[0].float().cpu().contiguous()
+                if name == "resblocks.0.acts1.0":
+                    saved["probe.vocoder.vocoder.resblocks.0.in"] = inputs[0][0].float().cpu().contiguous()
+
+            return keep
+
+        for name, module in vocoder.vocoder.named_modules():
+            if name in ("conv_pre", "ups.0", "resblocks.0.acts1.0", "resblocks.0.convs1.0", "resblocks.0", "resblocks.1", "ups.1", "resblocks.17", "act_post", "conv_post"):
+                hooks.append(module.register_forward_hook(probe_vocoder(name)))
+
+        def probe_extension(name):
+            def keep(module, inputs, output):
+                saved[f"probe.vocoder.bwe_generator.{name}"] = output[0].float().cpu().contiguous()
+
+            return keep
+
+        for name, module in vocoder.bwe_generator.named_modules():
+            if name in ("conv_pre", "ups.0", "resblocks.0", "resblocks.1", "resblocks.2", "ups.1", "ups.4", "conv_post"):
+                hooks.append(module.register_forward_hook(probe_extension(name)))
+
+        for name, module in decoder.named_modules():
+            if name in ("conv_in", "mid.block_1", "mid.block_2", "up.2.block.0", "up.2.upsample", "up.1.block.0", "up.1.upsample", "up.0.block.2", "conv_out"):
+                hooks.append(module.register_forward_hook(probe(name)))
+        mel = decoder(latent)
+        saved["mel"] = mel[0].float().cpu().contiguous()
+        saved["waveform"] = vocoder(mel).squeeze(0).float().cpu().contiguous()
+        for h in hooks:
+            h.remove()
+        saved["waveform.float"] = vocoder.float()(mel).squeeze(0).float().cpu().contiguous()
+        # Their own decoder in float32: how far bf16's noise alone moves the sound.
+        mel32 = decoder.float()(latent.float())
+        saved["waveform.decoder_f32"] = vocoder(mel32).squeeze(0).float().cpu().contiguous()
+        a, b = saved["waveform"], saved["waveform.decoder_f32"]
+        print(f"their bf16 decoder against their float32 one: SNR {10 * torch.log10((b ** 2).sum() / ((a - b) ** 2).sum()):.1f} dB")
+    for k, v in saved.items():
+        print(k, tuple(v.shape))
+    print("against the dumped run:", float((saved["waveform"] - dumped["waveform"]).abs().max()))
+    save_file(saved, out)
+
+
+if __name__ == "__main__":
+    mode, *args = sys.argv[1:]
+    {"states": states, "video": video, "exact": exact, "audio": audio}[mode](*args)

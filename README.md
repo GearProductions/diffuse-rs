@@ -3,13 +3,39 @@
 Diffusion models run from Rust alone: no Python, no PyTorch, no CUDA toolkit, nothing to install beside the
 display driver. The engine writes its own GPU kernels (as SPIR-V, from Rust) and runs them on the tensor cores
 through Vulkan. The aim is the fastest inference there is for current image, video and music models on a
-workstation GPU, as a library and a command the Gear apps can ship.
+workstation GPU, in less of the card's memory, as a library and a command.
 
-It is at its beginning: a first model (FLUX.2 Klein 4B, as published and as distilled to 4 steps) runs whole
-on the model's weights, from a prompt to a picture: text encoder, sampling and decoder, each faster than
-PyTorch. Three things are open and said below: the driver sets 6 GB or 12 GB of the card aside for the process
-beyond what the engine asks for, long runs stall now and then with nothing else on the card, and four runs
-ended with the driver resetting the card's engine.
+It runs pictures from a prompt (FLUX.2 Klein 4B, Z-Image, Ideogram 4.6 dev), picture edits (Qwen-Image-Edit 2511
+and 2509), upscaling (Kandinsky ImageSR 2.0), video with sound, IC-LoRAs and SDR to HDR (LTX-2.5) and songs (ACE
+Music V1 Flash). Each model's parts are checked number for number against its makers' PyTorch code. It is young:
+the open problems are said below and in `docs/BENCH.md`.
+
+## Speed
+
+Every time here was taken on the same machine, the same day, as the time it is set beside, and every result was
+checked against the reference's; `docs/BENCH.md` has how. **Not yet measured: ComfyUI**, usually the fastest way
+these models run under PyTorch (its own model code, half-precision or 8-bit weights as its users load them). Until
+it is, the engine is not claimed faster than PyTorch in general: the table says what it was measured against.
+
+| Model, work | diffuse-rs | Measured against | Card |
+|---|---:|---|---|
+| FLUX.2 Klein 4B, 50 guided steps at 1024 x 1024 | 16.8 to 19.0 s, 14.0 GB | 22.5 to 23.1 s, 18.5 GB: the published code, PyTorch 2.10, bf16 | RTX PRO 6000 Blackwell Max-Q |
+| FLUX.2 Klein 4B distilled, 4 steps at 1024 x 1024 | 0.69 s | 1.22 to 1.31 s: the same | RTX PRO 6000 Blackwell Max-Q |
+| the same | 2.15 to 2.20 s, 7.7 GB | 2.65 to 2.78 s, 15.8 GB: the same in fp16; 20.7 s in bf16 | Quadro RTX 6000 |
+| FLUX 3 Image Klein, one pass at 1024 x 1024 | 714 ms | 6341 ms: the published code, bf16 | Quadro RTX 6000 |
+| Z-Image, 50 guided steps at 512 x 512, from the prompt | 28 s | 192 s: diffusers, bf16 | Quadro RTX 6000 |
+| Ideogram 4.6 dev, 12 steps at 1024 x 1024, from the prompt | 28 s, 18.2 GB | 264 s, 23.1 GB: the makers' code, bf16 | Quadro RTX 6000 |
+| Kandinsky ImageSR 2.0, 512 x 512 to 2048 x 2048 | 11.1 s | 79 s (45 in f32): the makers' pipeline, bf16 | Quadro RTX 6000 |
+| Qwen-Image-Edit 2511, 4 steps at 512 x 512 (8-bit weights) | 76 s, 14.8 GB | 1041 s, 24.1 GB: diffusers, bf16, the transformer streamed from the CPU | Quadro RTX 6000 |
+| LTX-2.5 distilled, 49 frames of 768 x 512 with sound (8-bit weights) | 98 s, 21 GB | 203 s, 8.8 GB: the makers' pipeline, bf16, weights streamed from the CPU | Quadro RTX 6000 |
+| LTX-2.5 SDR to HDR, 49 frames of 768 x 512 (8-bit weights) | 72 s | 274 s: the same | Quadro RTX 6000 |
+| ACE Music V1 Flash, a 40 s song (language model in 4 bits on both sides) | 21 to 26 s, 3.0 GB | 68 to 74 s, 9.6 GB: the makers' pipeline (Triton kernels, CUDA graphs) | Quadro RTX 6000 |
+
+Read the large ratios with care. The Quadro RTX 6000 (Turing, 2018) has no bf16 on its tensor cores, so a bf16
+pipeline runs slowly there; run in fp16 (FLUX.2 Klein's fp16 row), PyTorch is far closer. Where a model's bf16
+weights do not fit the card (Qwen-Image-Edit, LTX-2.5), the reference streams them from the CPU while the engine
+holds them in 8 bits, which changes the results slightly (each such row says so, and `docs/BENCH.md` how much).
+The Blackwell rows are against PyTorch in its native type there.
 
 ## Status
 
@@ -33,7 +59,7 @@ ended with the driver resetting the card's engine.
 | Qwen-Image-Edit 2511 and 2509 (editing, Apache-2.0) | `diffuse edit`: a picture and an instruction to a PNG; the autoencoder, the text encoder (Qwen2.5-VL-7B with its vision tower), a pass of the transformer (in 8 bits) and the sampling each checked against diffusers and transformers; 40 steps at 1024 x 1024 in 352 s and 14.7 GB on a Quadro RTX 6000, 4 steps at 512 x 512 in 76 s against diffusers' 1041 s. One picture at a time: several reference pictures are not done |
 | ACE Music V1 Flash (songs, [ACE Music](https://acemusic.ai) community licence) | `diffuse music`: a caption and lyrics to a mastered song; the looped language model (at 4 bits as its makers' runtime runs it, or as published), the DiT with its text encoders and the audio decoder each checked against the makers' code; a 40 s song in 21 to 26 s and 3.0 GB against their pipeline's 68 to 74 s and 9.6 GB on a Quadro RTX 6000 |
 
-## Measured
+## Measured in detail: FLUX.2 Klein 4B
 
 RTX PRO 6000 Blackwell Max-Q, 16 and 17 December 2026. Every result checked against sums made on the CPU in
 doubles, or against the reference implementation.
@@ -305,3 +331,9 @@ no place for benchmarks.
 - `docs/BENCH.md`: what was measured, when, on what.
 - `docs/RESEARCH.md`: the models, their licences and dates, and the papers and specifications behind the choices.
 - `CLAUDE.md`: notes for agents working here.
+
+## Licence
+
+diffuse-rs is under the Apache License 2.0 (`LICENSE`). The models are not part of it: each is downloaded from its
+makers under its own licence (several allow commercial use only under a revenue limit, Ideogram 4.6 dev not at
+all), which binds whoever runs it. `NOTICE` lists them and what a distribution must carry.

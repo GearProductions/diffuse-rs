@@ -41,8 +41,47 @@ a kernel is refused by name before the driver sees it. Sizes a driver accepts bu
 (`BENCH.md`): the bounds are measured and kept in one place.
 
 The CUDA driver interface was the alternative (`RESEARCH.md`). It reaches the 4-bit products Vulkan does not,
-on NVIDIA only, with kernels in PTX. It stays possible as a second backend behind the same kernels'
-descriptions; nothing is built for it.
+on NVIDIA only, with kernels in PTX. It is planned as a second backend behind the same kernels' descriptions
+(below, "Backends").
+
+## Backends
+
+The engine is to run on every GPU a workstation or a laptop has, each at the speed its hardware allows: NVIDIA
+first and fastest, then AMD, Intel and Apple, without the others costing NVIDIA anything.
+
+What exists: a model builds a `Plan` (its buffers, then its calls in order) without a device; each call's kernel
+is a description (`Gemm`, `Attention`, `RmsNorm` and 54 others, in `diffuse-spirv`) that is turned into SPIR-V
+as the plan is built; `diffuse-vk` loads the plan and runs it. The SPIR-V, and the tilings a model picks for it,
+are Vulkan's on NVIDIA: the descriptions are the only part every backend would share.
+
+### Next
+
+- **Operations as data.** A plan holds each call's description, not its SPIR-V. A backend lowers every kernel of
+  a plan once, when the plan loads, to its own code; the run loop is the same list of dispatches it is now, so
+  nothing is paid per step. The descriptions say the mathematics (sizes, number types, what is fused into a
+  product's start and end); the backend chooses how (tiles, staging, workgroups).
+- **Choices of the card in the backend.** Tilings, the packing of weights (8 bits widened to bf16, fp8, NVFP4,
+  int8) and the precision tiers a card has. A model asks for "8-bit weights, groups of 128"; each backend packs
+  and multiplies them its fastest way, and an approximate tier stays named wherever it is offered.
+- **One device interface** (`load`, `fill`, `read`, `run`, `free`, what the card offers) that every backend
+  implements; the models use it and nothing below it. The engine opens the best backend the machine has.
+- **A backend may cover part of the operations.** On NVIDIA, CUDA can take the products and the attention (96 %
+  of a FLUX.2 Klein pass) while Vulkan runs the rest on the same buffers (exported memory and semaphores), so the
+  fast path grows a kernel at a time and keeps a kernel only where it measures faster.
+- **The same checks on every backend.** Each kernel's CPU reference test and each model's check against its
+  makers' code run per backend, and a speed says which backend made it.
+
+The backends, in order:
+
+| Backend | Cards | What it adds |
+|---|---|---|
+| Vulkan, NVIDIA's extensions (`VK_NV_cooperative_matrix2`) | NVIDIA, Turing on | what runs today |
+| CUDA through the display driver (`nvcuda`, kernels in PTX built in Rust, no toolkit) | NVIDIA | products staged by the kernel as cuBLAS stages them; fp8 on Ada and Blackwell, NVFP4 on Blackwell, int8 on Turing and Ampere |
+| Vulkan, the standard extension (`VK_KHR_cooperative_matrix`) | AMD RDNA 3 and 4, Intel Arc | the kernels blocking their own tiles; subgroups of 32 or 64 |
+| Metal | Apple | its matrix units (`simdgroup_matrix`) |
+
+The first step changes no number: the descriptions become the plan's data and `diffuse-vk` lowers them, and every
+model's plan must give the same SPIR-V, word for word, before and after (a test of plans, on the CPU).
 
 ## Number types
 

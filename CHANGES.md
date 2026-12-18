@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Features
+- Design: backends behind one description of the operations (NVIDIA through Vulkan and CUDA first, then AMD and
+  Intel through standard Vulkan, Apple through Metal), in `docs/ARCHITECTURE.md`.
+
 - Benchmarks: `scripts/reference/comfy_bench.py` times a ComfyUI workflow (a checkout of its own, localhost, no custom
   nodes), cold and warm, and `comfy_profile.py` one pass by kind of kernel; `klein_pass --kinds` does the same for
   the engine. FLUX.2 Klein against ComfyUI 0.45.3: the engine samples 24 % faster on a Quadro RTX 6000.

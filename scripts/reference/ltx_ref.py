@@ -255,6 +255,91 @@ def video(folder: str, prompt_file: str, out: str, height: str, width: str, fram
     save_file(saved, out)
 
 
+def iclora(
+    folder: str, lora: str, guide: str, prompt_file: str, out: str, height: str, width: str, frames: str, seed: str = "10", stages: str = "1"
+) -> None:
+    """Their IC-LoRA pipeline (`ICLoraPipeline`) as one stage at the size (8 distilled levels from noise, the LoRA
+    at strength 1 on it, the guide video at strength 1): the recipe of Refine-Details; with `stages` 2, their
+    default two (`DEFAULT_IC_LORA_STAGES`: the first at half the size with the LoRA and the guide, the second
+    without). Saved: each transformer call's
+    `step.{n}.video` (the generated tokens, then the guide's), `step.{n}.mask` (each token's denoise mask),
+    `step.{n}.positions`, `step.{n}.audio`, `step.{n}.sigma`, its `step.{n}.video_x0` and `step.{n}.audio_x0`; the
+    context; the frames."""
+    from ltx_core.loader import LTXV_LORA_COMFY_RENAMING_MAP, LoraPathStrengthAndSDOps
+    from ltx_pipelines.ic_lora import ICLoraPipeline, ICLoraStageConfig
+    from ltx_pipelines.utils import denoisers
+    from ltx_pipelines.utils.blocks import prompt_encoder
+    from ltx_pipelines.utils.constants import DISTILLED_SIGMA_VALUES
+    from ltx_pipelines.utils.model_paths import ModelPaths
+    from ltx_pipelines.utils.types import OffloadMode
+
+    windows_host_buffers()
+    saved: dict[str, torch.Tensor] = {}
+
+    def keep(name: str, tensor: torch.Tensor) -> None:
+        saved[name] = tensor.detach().to("cpu").contiguous().clone()
+
+    real_prompt = prompt_encoder.PromptEncoder.__call__
+
+    def prompt_call(self, prompts, **kwargs):
+        result = real_prompt(self, prompts, **kwargs)
+        keep("context.video", result[0].video_encoding[0])
+        keep("context.audio", result[0].audio_encoding[0])
+        return result
+
+    prompt_encoder.PromptEncoder.__call__ = prompt_call
+    calls = [0]
+    real_denoise = denoisers.SimpleDenoiser.__call__
+
+    def denoise(self, transformer, video_state, audio_state, sigmas, step_index, v_context=None, a_context=None):
+        n = calls[0]
+        keep(f"step.{n}.video", video_state.latent[0])
+        keep(f"step.{n}.mask", video_state.denoise_mask.tensor[0].reshape(-1).float())
+        keep(f"step.{n}.positions", video_state.positions[0].float())
+        keep(f"step.{n}.audio", audio_state.latent[0])
+        keep(f"step.{n}.sigma", sigmas[step_index].reshape(1).float())
+        result = real_denoise(self, transformer, video_state, audio_state, sigmas, step_index, v_context, a_context)
+        keep(f"step.{n}.video_x0", result.video.denoised[0])
+        keep(f"step.{n}.audio_x0", result.audio.denoised[0])
+        calls[0] += 1
+        print(f"step {n}: sigma {float(sigmas[step_index]):.6f}, video tokens {video_state.latent.shape[1]}", flush=True)
+        return result
+
+    denoisers.SimpleDenoiser.__call__ = denoise
+    m = folder.rstrip("/")
+    paths = ModelPaths.from_split(
+        transformer_path=f"{m}/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors",
+        text_encoder_path=f"{m}/text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors",
+        video_vae_path=f"{m}/vae/ltx-2.5-video-vae-conv-bf16.safetensors",
+        audio_vae_path=f"{m}/vae/ltx-2.5-audio-vae-bf16.safetensors",
+    )
+    pipeline = ICLoraPipeline(
+        model_paths=paths,
+        spatial_upsampler_path=f"{m}/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
+        loras=[LoraPathStrengthAndSDOps(lora, 1.0, LTXV_LORA_COMFY_RENAMING_MAP)],
+        offload_mode=OffloadMode.CPU,
+        stages=(ICLoraStageConfig(resolution_divisor=1, apply_ic_lora=True, sigmas=tuple(DISTILLED_SIGMA_VALUES)),) if stages == "1" else None,
+    )
+    prompt = open(prompt_file, encoding="utf-8").read()
+    start = time.time()
+    with torch.inference_mode():
+        result = pipeline(
+            prompt=prompt,
+            seed=int(seed),
+            height=int(height),
+            width=int(width),
+            num_frames=int(frames),
+            frame_rate=24.0,
+            images=[],
+            video_conditioning=[(guide, 1.0)],
+            tiling_config=None,
+        )
+        video_frames = torch.cat([chunk.to("cpu") for chunk in result.video])
+    print(f"the pipeline: {time.time() - start:.1f} s; {calls[0]} transformer calls")
+    keep("frames", video_frames)
+    save_file(saved, out)
+
+
 def exact(folder: str, video_file: str, out: str) -> None:
     """The upsampler on `upsampler.in` and the decoder on the last latent of a `video` dump, both in float32 and in
     bfloat16: how far a bf16 run is from the exact numbers, to judge another bf16 run by."""
@@ -281,6 +366,40 @@ def exact(folder: str, video_file: str, out: str) -> None:
             chunks = decoder(latent.to(device, dtype), None)
             saved[f"frames.{name}"] = torch.cat([c.float().cpu() for c in chunks]).contiguous()
             print(f"{name}: done", flush=True)
+    save_file(saved, out)
+
+
+def encode(folder: str, frames_file: str, frames: str, height: str, width: str, out: str) -> None:
+    """The video encoder (`ImageConditioner`'s, from the convolutional autoencoder's file) on raw frames
+    (`frames x height x width x 3` bytes, as ffmpeg's `-f rawvideo -pix_fmt rgb24` writes them), normalised as
+    their pipelines normalise a reference video (`x / 127.5 - 1`, then bf16 or float32): `latent.bf16` and
+    `latent.f32`, tokens (frames x rows x cols, 128), and `tiled.bf16`, their tiled encode at 256 pixels sharing 128
+    (`TileSizeConfig`) for a check of the tiles' blend."""
+    import numpy as np
+    from ltx_core.tiling import DimensionSizeConfig, TileSizeConfig
+    from ltx_pipelines.utils.blocks.image_conditioner import ImageConditioner
+
+    windows_host_buffers()
+    f, h, w = int(frames), int(height), int(width)
+    vae = f"{folder.rstrip('/')}/vae/ltx-2.5-video-vae-conv-bf16.safetensors"
+    pixels = torch.from_numpy(np.fromfile(frames_file, dtype=np.uint8).reshape(f, h, w, 3).copy())
+    video = pixels.permute(3, 0, 1, 2)[None].to(torch.float32)
+    device = torch.device("cuda")
+    saved = {}
+    tokens = lambda latent: latent[0].permute(1, 2, 3, 0).reshape(-1, latent.shape[1]).float().cpu().contiguous()
+    with torch.inference_mode():
+        for name, dtype in (("f32", torch.float32), ("bf16", torch.bfloat16)):
+            x = (video / 127.5 - 1.0).to(device=device, dtype=dtype)
+            begun = time.perf_counter()
+            latent = ImageConditioner(vae, dtype, device)(lambda enc: enc(x))
+            torch.cuda.synchronize()
+            print(f"{name}: {tuple(latent.shape)} in {time.perf_counter() - begun:.1f} s (with the load)", flush=True)
+            saved[f"latent.{name}"] = tokens(latent)
+            if name == "bf16":
+                config = TileSizeConfig(height=DimensionSizeConfig(256, 128), width=DimensionSizeConfig(256, 128))
+                tiled = ImageConditioner(vae, dtype, device)(lambda enc: enc.tiled_encode(x, config))
+                saved["tiled.bf16"] = tokens(tiled)
+                saved["shape"] = torch.tensor(list(latent.shape[2:]))
     save_file(saved, out)
 
 
@@ -365,4 +484,4 @@ if __name__ == "__main__":
         i = args.index("--tile")
         TILE = [int(v) for v in args[i + 1].split(",")]
         del args[i : i + 2]
-    {"states": states, "video": video, "exact": exact, "audio": audio}[mode](*args)
+    {"states": states, "video": video, "exact": exact, "audio": audio, "encode": encode, "iclora": iclora}[mode](*args)

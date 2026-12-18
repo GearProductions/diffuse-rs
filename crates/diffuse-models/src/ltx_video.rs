@@ -16,6 +16,14 @@
 //! 128 channels; the latents un-normalised before and normalised after with the autoencoder's statistics. Its
 //! convolutions read zeros past the ends.
 //!
+//! The encoder (the same file's, `ltx-core`'s `VideoEncoder`): frames of `x / 127.5 - 1` patched into 4 x 4 pixels
+//! of 48 channels, a convolution to 128, then residual blocks (pixel norm, SiLU, convolution, twice) with four
+//! downsamplings between them (a convolution to a part of the channels spread from frames and pixels, plus the
+//! input spread the same way with groups of channels averaged): twice fewer pixels, twice fewer frames, twice fewer
+//! both, twice fewer both; pixel norm, SiLU and a convolution to the 128 means (its 129th channel, the log variance,
+//! is not computed), normalised by the statistics. Its convolutions are causal: in time they read the two frames
+//! before (copies of the first before it), none after.
+//!
 //! Every video on the way is laid out by `diffuse_spirv::video` (frames in their borders, a slot before and after
 //! for the padding in time), so a convolution is a product on the matrix units.
 
@@ -26,7 +34,7 @@ use diffuse_spirv::Elem;
 use diffuse_spirv::gemm::{Conv, Gemm, Plus, Tiling, Window};
 use diffuse_spirv::image::{GroupStats, GroupSums};
 use diffuse_spirv::plan::{Kind, Plan};
-use diffuse_spirv::video::{DepthToSpace, Ends, FillEnds, PixelNorm, Video, VideoGroupNorm, VideoIn, VideoOut};
+use diffuse_spirv::video::{DepthToSpace, Ends, FillEnds, Lead, PixelNorm, SpaceToDepth, Video, VideoGroupNorm, VideoIn, VideoOut};
 use diffuse_vk::{Gpu, Loaded};
 use diffuse_weights::{Dtype, WeightFile};
 use std::time::{Duration, Instant};
@@ -285,6 +293,171 @@ impl Upsampler {
     }
 }
 
+/// The encoder for frames of `32 rows x 32 cols` pixels, `8 (frames - 1) + 1` of them: a latent of `frames x
+/// rows x cols` tokens.
+#[derive(Clone, Copy, Debug)]
+pub struct VideoEncoder {
+    pub frames: u32,
+    pub rows: u32,
+    pub cols: u32,
+}
+
+/// A stage of the encoder: residual blocks at so many channels, then (but for the last) a downsampling to so many
+/// channels, of so many frames and pixels into one.
+type Down = (u32, u32, Option<(u32, u32, u32)>);
+
+impl VideoEncoder {
+    /// The file's `encoder_blocks`: (residual blocks, channels, then the downsampling: its outputs, frames,
+    /// pixels).
+    const STAGES: [Down; 5] =
+        [(4, 128, Some((256, 1, 2))), (6, 256, Some((512, 2, 1))), (4, 512, Some((1024, 2, 2))), (2, 1024, Some((1024, 2, 2))), (2, 1024, None)];
+    /// Slots each video holds before its own: a causal convolution reads two frames before the first, three where a
+    /// downsampling in time reads the first twice.
+    const BEFORE: u32 = 2;
+
+    /// The frames and pixels it encodes.
+    pub fn pixels(&self) -> (u32, u32, u32) {
+        (8 * (self.frames - 1) + 1, 32 * self.rows, 32 * self.cols)
+    }
+
+    /// The frames patched into 4 x 4 pixels of 48 channels.
+    pub fn input(&self) -> Video {
+        let (f, h, w) = self.pixels();
+        Video::new(f, h / 4, w / 4)
+    }
+
+    /// Bytes of one of the plan's videos, the slots before it included.
+    fn bytes(video: Video, channels: u32) -> u64 {
+        video.bytes(channels, BF) + video.slot_bytes(Self::BEFORE, channels, BF)
+    }
+
+    /// Where a video's own layout starts in its buffer, from the slots before it.
+    fn base(video: Video, channels: u32) -> u64 {
+        video.slot_bytes(Self::BEFORE, channels, BF)
+    }
+
+    /// The plan. Given before a run: `pixels` (`pixels_of`'s bytes). The result is `latent`: `frames x rows x
+    /// cols` tokens of 128 bf16, normalised.
+    pub fn plan(&self) -> Plan {
+        let mut b = Build { p: Plan::new() };
+        let v0 = self.input();
+        let pixels = b.p.buffer("pixels", Self::bytes(v0, 48), Kind::Input);
+        let stats = b.p.weights("statistics", &STATS.map(String::from), 2 * LATENT as u64 * 2);
+        let mut x = b.p.buffer("encoder.x", 0, Kind::Scratch);
+        let normed = b.p.buffer("encoder.normed", 0, Kind::Scratch);
+        let mut hidden = b.p.buffer("encoder.hidden", 0, Kind::Scratch);
+        let wide = b.p.buffer("encoder.wide", 0, Kind::Scratch);
+
+        // A causal convolution of `from` (its frame aligned with the result's first in slot `first`, 1 but where
+        // the first frame is read twice) into `to`'s frames of `video`, added to `start`'s if there is one.
+        #[allow(clippy::too_many_arguments)]
+        fn conv(b: &mut Build, name: &str, video: Video, ins: u32, outs: u32, from: usize, first: u32, to: usize, start: Option<usize>) {
+            b.grow(to, VideoEncoder::bytes(video, outs));
+            let g = Gemm {
+                conv: Some(Conv::video(video.image, Window::ALL, video.frames, 3)),
+                bias: true,
+                plus: start.map(|_| Plus::Start),
+                panel: 0,
+                ..Gemm::new(video.image.pixels() * video.frames, outs, ins, BF, tiling(outs, ins))
+            };
+            let weights = b.p.buffer(&format!("{name}.weight"), (27 * outs * ins) as u64 * 2, Kind::Weight);
+            let bias = b.p.buffer(&format!("{name}.bias"), outs as u64 * 2, Kind::Weight);
+            // (Output frame t reads the slots from `first + t - 2`: two frames before, then its own.)
+            let a_at = VideoEncoder::base(video, ins) + video.slot_bytes(first, ins, BF) - video.slot_bytes(2, ins, BF);
+            let out_at = VideoEncoder::base(video, outs) + video.slot_bytes(1, outs, BF);
+            let mut binds = vec![(from, a_at), (weights, 0), (to, out_at)];
+            binds.extend(start.map(|s| (s, out_at)));
+            binds.push((bias, 0));
+            let flops = 2.0 * (video.frames * video.image.height * video.image.width) as f64 * (27 * outs) as f64 * ins as f64;
+            b.p.call(format!("{name}: convolution"), g.kernel(), g.groups(), &binds, flops);
+        }
+        // Copies of the first frame into the `before` slots before it.
+        fn lead(b: &mut Build, name: &str, video: Video, channels: u32, buffer: usize, before: u32) {
+            let k = Lead { video, channels, before, elem: BF };
+            let at = VideoEncoder::base(video, channels) + video.slot_bytes(1, channels, BF) - video.slot_bytes(before, channels, BF);
+            b.p.call(format!("{name}: frames before"), k.kernel(), k.groups(), &[(buffer, at)], 0.0);
+        }
+        // Pixel norm and SiLU into `to`, the frames before the first copies of it.
+        fn norm(b: &mut Build, name: &str, video: Video, channels: u32, from: usize, to: usize) {
+            b.grow(to, VideoEncoder::bytes(video, channels));
+            let k = PixelNorm { video, channels, eps: 1e-8, silu: true, ends: Ends::Copies, elem: BF };
+            let base = VideoEncoder::base(video, channels);
+            b.p.call(format!("{name}: pixel norm"), k.kernel(), k.groups(), &[(from, base), (to, base)], 0.0);
+            lead(b, name, video, channels, to, 2);
+        }
+
+        conv(&mut b, "encoder.conv_in.conv", v0, 48, 128, pixels, 1, x, None);
+        let mut video = v0;
+        for (stage, (blocks, channels, down)) in Self::STAGES.into_iter().enumerate() {
+            let at = 2 * stage;
+            for r in 0..blocks {
+                let name = format!("encoder.down_blocks.{at}.res_blocks.{r}");
+                norm(&mut b, &format!("{name}.norm1"), video, channels, x, normed);
+                conv(&mut b, &format!("{name}.conv1.conv"), video, channels, channels, normed, 1, hidden, None);
+                norm(&mut b, &format!("{name}.norm2"), video, channels, hidden, normed);
+                // (Into the other buffer, not in place: a product's last tiles overlap their neighbours'.)
+                conv(&mut b, &format!("{name}.conv2.conv"), video, channels, channels, normed, 1, hidden, Some(x));
+                std::mem::swap(&mut x, &mut hidden);
+            }
+            if let Some((outs, time, space)) = down {
+                let name = format!("encoder.down_blocks.{}.conv.conv", at + 1);
+                let s2d = SpaceToDepth { video, channels, outputs: outs, time, space, elem: BF };
+                // The input's frames before its first (and, read twice, the first itself) are copies of it.
+                lead(&mut b, &name, video, channels, x, if time == 2 { 3 } else { 2 });
+                let first = if time == 2 { 0 } else { 1 };
+                conv(&mut b, &name, s2d.conv_video(), channels, s2d.conv_channels(), x, first, wide, None);
+                let next = s2d.result();
+                b.grow(hidden, Self::bytes(next, outs));
+                let binds =
+                    [(x, Self::base(video, channels)), (wide, Self::base(s2d.conv_video(), s2d.conv_channels())), (hidden, Self::base(next, outs))];
+                b.p.call(format!("{name}: space to depth"), s2d.kernel(), s2d.groups(), &binds, 0.0);
+                std::mem::swap(&mut x, &mut hidden);
+                video = next;
+            }
+        }
+        norm(&mut b, "encoder.conv_norm_out", video, 1024, x, normed);
+        conv(&mut b, "encoder.conv_out.conv", video, 1024, LATENT, normed, 1, wide, None);
+        let out = VideoOut { video, channels: LATENT, normalize: true, elem: BF };
+        let tokens = (video.frames * video.image.height * video.image.width) as u64;
+        let latent = b.p.buffer("latent", tokens * LATENT as u64 * 2, Kind::Output);
+        b.p.call("latents out", out.kernel(), out.groups(), &[(wide, Self::base(video, LATENT)), (stats, 0), (latent, 0)], 0.0);
+        b.p
+    }
+
+    /// The plan's `pixels`: frames (`frames x height x width x 3` bytes, red, green, blue) as the makers feed them
+    /// (`x / 127.5 - 1` rounded to bf16), patched into 4 x 4 pixels of 48 channels (channel `colour * 16 + column * 4
+    /// + row`), in the plan's layout with copies of the first frame before it and of the last after.
+    pub fn pixels_of(&self, rgb: &[u8]) -> Result<Vec<u8>> {
+        let (f, h, w) = self.pixels();
+        let (f, h, w) = (f as usize, h as usize, w as usize);
+        ensure!(rgb.len() == f * h * w * 3, "{f} frames of {w} x {h} pixels are {} bytes, not {}", f * h * w * 3, rgb.len());
+        let video = self.input();
+        let mut out = vec![0u8; Self::bytes(video, 48) as usize];
+        let before = (Self::BEFORE * video.image.pixels()) as usize;
+        let value: Vec<[u8; 2]> = (0..256).map(|v| crate::flux2::to_bf16(v as f32 / 127.5 - 1.0).to_le_bytes()).collect();
+        // Slot s (from -BEFORE to frames) shows frame s - 1 held to the frames.
+        for slot in -(Self::BEFORE as i64)..=f as i64 {
+            let frame = (slot - 1).clamp(0, f as i64 - 1) as usize;
+            for y in 0..h / 4 {
+                for x in 0..w / 4 {
+                    let pixel = before as i64 + (slot * video.image.pixels() as i64) + video.image.at(y as u32, x as u32) as i64;
+                    let at = pixel as usize * 48;
+                    for c in 0..3 {
+                        for r in 0..4 {
+                            for q in 0..4 {
+                                let v = rgb[((frame * h + 4 * y + q) * w + 4 * x + r) * 3 + c];
+                                let to = (at + c * 16 + r * 4 + q) * 2;
+                                out[to..to + 2].copy_from_slice(&value[v as usize]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// Fills a decoder's or an upsampler's weights: from its own file, the statistics from the video autoencoder's
 /// (`stats`, the same file for the decoder). A convolution's weights go to the card with their window first
 /// (`flux2_vae::window_first`), a group norm's weights and biases as floats, the rest as they are.
@@ -303,7 +476,13 @@ pub fn weights(gpu: &Gpu, loaded: &Loaded, file: &WeightFile, stats: &WeightFile
         let bytes: Vec<u8> = if count * 4 == space.bytes {
             parts.iter().flat_map(|(n, _)| n.iter().flat_map(|v| v.to_le_bytes())).collect()
         } else {
-            parts.iter().flat_map(|(n, shape)| window_first(n, shape, shape[0] as usize)).collect()
+            // (A buffer of fewer rows than its one tensor holds its first: the encoder's last convolution makes
+            // the means, not the log variance.)
+            let held = |n: &Vec<f32>, shape: &Vec<u64>| match parts.len() {
+                1 => (space.bytes as usize / 2 / (n.len() / shape[0] as usize)).min(shape[0] as usize),
+                _ => shape[0] as usize,
+            };
+            parts.iter().flat_map(|(n, shape)| window_first(n, shape, held(n, shape))).collect()
         };
         ensure!(bytes.len() as u64 == space.bytes, "{} holds {} bytes once converted, the model expects {}", space.name, bytes.len(), space.bytes);
         gpu.fill(loaded, &space.name, &bytes)?;
@@ -341,6 +520,28 @@ mod tests {
         // The file's decoder, every number of it (its header's count), and the statistics.
         let numbers: u64 = plan.buffers.iter().filter(|b| b.kind == Kind::Weight).map(|b| b.bytes / 2).sum();
         assert_eq!(numbers, 407_169_072 + 256);
+    }
+
+    #[test]
+    fn the_encoder_makes_a_latent_frame_of_eight_frames_and_reads_the_first_twice() {
+        let e = VideoEncoder { frames: 2, rows: 8, cols: 8 };
+        assert_eq!(e.pixels(), (9, 256, 256));
+        let plan = e.plan();
+        let latent = plan.buffers.iter().find(|b| b.name == "latent").unwrap();
+        assert_eq!(latent.bytes, 2 * 8 * 8 * 128 * 2);
+        // The convolutions: in, two in each residual block, four downsamplings, out (its 128 means of 129).
+        let convs = plan.buffers.iter().filter(|b| b.kind == Kind::Weight && b.name.ends_with(".weight")).count();
+        assert_eq!(convs, 1 + 2 * (4 + 6 + 4 + 2 + 2) + 4 + 1);
+        let out = plan.buffers.iter().find(|b| b.name == "encoder.conv_out.conv.weight").unwrap();
+        assert_eq!(out.bytes, 27 * 128 * 1024 * 2);
+        // A frame of the input from each of 9, the first copied into the two slots before it.
+        let rgb: Vec<u8> = (0..9 * 256 * 256 * 3).map(|i| (i / (256 * 256 * 3)) as u8 * 10).collect();
+        let pixels = e.pixels_of(&rgb).unwrap();
+        let v = e.input();
+        let at = |slot: i64| ((2 + slot) * v.image.pixels() as i64 + v.image.at(0, 0) as i64) as usize * 48 * 2;
+        let value = |slot: i64| crate::flux2::from_bf16(u16::from_le_bytes([pixels[at(slot)], pixels[at(slot) + 1]]));
+        assert_eq!([value(-2), value(-1), value(0), value(1)], [-1.0; 4]);
+        assert!((value(2) - (10.0 / 127.5 - 1.0)).abs() < 1e-2 && (value(9) - (80.0 / 127.5 - 1.0)).abs() < 1e-2);
     }
 
     #[test]

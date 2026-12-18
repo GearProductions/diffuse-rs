@@ -3,6 +3,17 @@
 ## Unreleased
 
 ### Features
+- Command: `diffuse video --lora <file> --guide <clip> [--stages 1]` makes a clip from another with an IC-LoRA
+  of LTX-2.5 (Refine-Details, Restore, Colorization...): the guide encoded by the video autoencoder's encoder, its
+  tokens after the clip's in every pass at a timestep of their own, the LoRA merged into the weights just before each
+  product. The makers' recipes: two stages (the guide on the first, on both when tiled across) or one at the size,
+  tiled or not. A pass of 768 x 512 x 49 with its guide is 2.1 % (rms) from the makers' prediction, against 80 %
+  without the LoRA and the guide; Refine-Details at that size in 130 s against their pipeline's 347 s, both as
+  close to the guide (25.0 and 24.7 dB). `--lora` alone adds any LoRA.
+
+- Models: LTX-2.5's video encoder (`ltx_video::VideoEncoder`), causal in time, and its tiled encode: 0.80 % (rms)
+  from the makers' float32 encode, their own bf16 0.82 %; 49 frames of 768 x 512 in 0.83 s.
+
 - Command: `diffuse video --tile WxH [--tile-overlap XxY] [--tile-frames N] [--frame-overlap F]` samples a clip in
   tiles across and in time, as LTX-2's tiled pipeline does: each step the transformer runs a tile at a time over
   one latent, the tiles' denoised latents blended with the makers' ramps, one noise field for all; a tile's place

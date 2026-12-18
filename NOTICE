@@ -36,5 +36,8 @@ LTX-2.5 (Lightricks), which `diffuse video` runs:
   projections, comes with the model's files. The transformer's products are packed to 8 bits in memory as it
   loads; no packed file is written.
 
+  The IC-LoRAs Lightricks publishes for LTX-2.5 (Lightricks/LTX-2.5-22b-IC-LoRA-*, which `diffuse video --lora`
+  reads; Refine-Details was checked at revision 92ff7368) are under the same agreement.
+
   The makers' pipeline can stamp its outputs with VideoSeal and AudioSeal when given their marking pack; it does
   not by default, and neither does this engine. Nothing the model's files carry is removed.

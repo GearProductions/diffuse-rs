@@ -160,6 +160,11 @@ impl Kb {
         let top = self.b.bitwise_and(self.t_u32, None, word, high).unwrap();
         (self.b.bitcast(f, None, low).unwrap(), self.b.bitcast(f, None, top).unwrap())
     }
+    /// An unsigned integer's bits as a float.
+    pub fn as_float(&mut self, word: Word) -> Word {
+        let f = self.f32();
+        self.b.bitcast(f, None, word).unwrap()
+    }
     /// `if cond { a } else { b }`, floats.
     pub fn fselect(&mut self, cond: Word, a: Word, b: Word) -> Word {
         let t = self.f32();
@@ -311,6 +316,29 @@ impl Kb {
     /// Bitwise and, unsigned.
     pub fn band(&mut self, a: Word, b: Word) -> Word {
         self.b.bitwise_and(self.t_u32, None, a, b).unwrap()
+    }
+    /// `a >> by`, unsigned.
+    pub fn ushr(&mut self, a: Word, by: Word) -> Word {
+        self.b.shift_right_logical(self.t_u32, None, a, by).unwrap()
+    }
+    /// `a << by`.
+    pub fn ushl(&mut self, a: Word, by: Word) -> Word {
+        self.b.shift_left_logical(self.t_u32, None, a, by).unwrap()
+    }
+    /// `a | b`.
+    pub fn bor(&mut self, a: Word, b: Word) -> Word {
+        self.b.bitwise_or(self.t_u32, None, a, b).unwrap()
+    }
+    /// A float's bits as an unsigned integer.
+    pub fn bits(&mut self, value: Word) -> Word {
+        self.b.bitcast(self.t_u32, None, value).unwrap()
+    }
+    /// Sixteen bytes written to a buffer of quads (`storage_quads`) at `index` (counted in quads).
+    pub fn store_quad(&mut self, buf: crate::Buf, index: Word, words: [Word; 4]) {
+        let t = self.b.type_vector(self.t_u32, 4);
+        let v = self.b.composite_construct(t, None, words).unwrap();
+        let ptr = self.at(buf, index);
+        self.b.store(ptr, v, None, []).unwrap();
     }
     /// `a != b`, unsigned.
     pub fn une(&mut self, a: Word, b: Word) -> Word {

@@ -34,7 +34,13 @@ pub struct Request {
     /// The lyrics' language as a code, "en".
     pub language: Option<String>,
     pub seed: u64,
+    /// The language model's layers' weights: 16 bits (bf16, as published) or 4 (packed as its makers' runtime
+    /// packs them by default: about twice as fast, further from the published model); 0 for `LM_BITS`.
+    pub lm_bits: u32,
 }
+
+/// The language model's weights' bits when a request names none: its makers' default.
+pub const LM_BITS: u32 = 4;
 
 /// A song made.
 pub struct Song {
@@ -71,7 +77,9 @@ pub fn make(gpu: &Gpu, folder: &Path, request: &Request, threads: usize, say: &m
         ensure!(s > 6.0 && s <= MAX_SECONDS, "a song of {s} s: more than 6 s and at most {MAX_SECONDS}");
     }
     let begun = Instant::now();
-    let mut lm = Lm::open(gpu, &folder.join("lm"), threads)?;
+    let bits = if request.lm_bits == 0 { LM_BITS } else { request.lm_bits };
+    ensure!(bits == 16 || bits == 4, "the language model's weights are of 16 or 4 bits, not {bits}");
+    let mut lm = Lm::open(gpu, &folder.join("lm"), threads, bits)?;
     let (mut plan, meta) = lm.plan(request, say)?;
     // A length the plan's own was kept from is written in its place, as the makers' stage writes it.
     if let Some(written) = fields(&plan).iter().find(|f| f.1 == "duration")
@@ -80,7 +88,13 @@ pub fn make(gpu: &Gpu, folder: &Path, request: &Request, threads: usize, say: &m
         let end = plan[written.0..].find('\n').map_or(plan.len(), |n| written.0 + n);
         plan = format!("{}duration: {}{}", &plan[..written.0], number_text(meta.duration as f64), &plan[end..]);
     }
-    say(format!("the plan ({:.1} s):\n{plan}", begun.elapsed().as_secs_f64()));
+    say(format!(
+        "the plan ({:.1} s; {} tokens drawn in {:.1} s, the stages made ready in {:.2} s):\n{plan}",
+        begun.elapsed().as_secs_f64(),
+        lm.drawn,
+        lm.drawing,
+        lm.ready
+    ));
     let seconds = meta.duration;
     let chat = ace_lm::chat(&ace_lm::user_prompt(&request.caption, &request.lyrics), false);
     let prefix = lm.tokenizer.encode(&format!("{chat}{plan}\n\n"));
@@ -89,10 +103,11 @@ pub fn make(gpu: &Gpu, folder: &Path, request: &Request, threads: usize, say: &m
     let codes = lm.music(&prefix, limit, request.seed, say)?;
     let took = started.elapsed().as_secs_f64();
     say(format!(
-        "{} music tokens ({:.1} s of music) in {took:.1} s ({:.0} a second)",
+        "{} music tokens ({:.1} s of music) in {took:.1} s ({:.0} a second); the language model's stages made ready in {:.2} s in all",
         codes.len(),
         codes.len() as f64 / 25.0,
-        codes.len() as f64 / took
+        codes.len() as f64 / took,
+        lm.ready
     ));
     lm.close();
     ensure!(codes.len() >= 128, "the language model ended the song after {} tokens: too short to render", codes.len());
@@ -118,6 +133,7 @@ pub fn make(gpu: &Gpu, folder: &Path, request: &Request, threads: usize, say: &m
     let started = Instant::now();
     let decoder_file = WeightFile::open(folder.join("decoder").join("weights.safetensors")).context("the audio decoder's weights")?;
     let decoder = SongDecoder::load(gpu, &decoder_file, threads)?;
+    say(format!("the decoder ready in {:.2} s", started.elapsed().as_secs_f64()));
     let mut timeline = Timeline::default();
     for w in &windows {
         timeline.accept(w, decoder.decode(&w.latents)?.samples);
@@ -349,6 +365,12 @@ struct Lm<'a> {
     tokenizer: Tokenizer,
     loaded: Option<Loaded>,
     threads: usize,
+    /// Seconds spent loading and laying out its stages.
+    ready: f64,
+    /// Tokens drawn so far, and the seconds their prompts and draws took.
+    drawn: usize,
+    drawing: f64,
+    bits: u32,
 }
 
 /// Why a stage stopped.
@@ -361,7 +383,7 @@ enum Stop {
 }
 
 impl<'a> Lm<'a> {
-    fn open(gpu: &'a Gpu, folder: &Path, threads: usize) -> Result<Lm<'a>> {
+    fn open(gpu: &'a Gpu, folder: &Path, threads: usize, bits: u32) -> Result<Lm<'a>> {
         Ok(Lm {
             gpu,
             file: WeightFile::open(folder.join("model.safetensors")).context("the language model's weights")?,
@@ -369,6 +391,10 @@ impl<'a> Lm<'a> {
             tokenizer: Tokenizer::from_tokenizer_json(&folder.join("tokenizer.json"))?,
             loaded: None,
             threads,
+            ready: 0.0,
+            drawn: 0,
+            drawing: 0.0,
+            bits,
         })
     }
 
@@ -392,29 +418,58 @@ impl<'a> Lm<'a> {
         stops: &[u32],
         repeats: bool,
     ) -> Result<(Vec<u32>, Stop)> {
-        let mut out = written.to_vec();
         let remaining = limit.saturating_sub(written.len()).min((ace_lm::CONTEXT as usize).saturating_sub(prompt.len()));
         if remaining == 0 {
-            return Ok((out, Stop::Length));
+            return Ok((written.to_vec(), Stop::Length));
         }
-        let lm = AceLm { prompt: prompt.len() as u32, limit: remaining as u32, head };
+        let lm = AceLm { prompt: prompt.len() as u32, limit: remaining as u32, head, bits: self.bits };
+        let begun = Instant::now();
         let loaded = match self.loaded.take() {
             Some(old) => lm.replan(self.gpu, old)?,
             None => lm.load(self.gpu, &self.file, &self.loop_file, self.threads)?,
         };
+        self.ready += begun.elapsed().as_secs_f64();
         let loaded = self.loaded.insert(loaded);
+        let drawing = Instant::now();
+        let result = Self::draw(self.gpu, loaded, &lm, prompt, written, remaining, head, sampling, seed, stops, repeats);
+        self.drawing += drawing.elapsed().as_secs_f64();
+        if let Ok((out, _)) = &result {
+            self.drawn += out.len() - written.len();
+        }
+        result
+    }
+
+    /// A stage's prompt run and its tokens drawn.
+    #[allow(clippy::too_many_arguments)]
+    fn draw(
+        gpu: &Gpu,
+        loaded: &Loaded,
+        lm: &AceLm,
+        prompt: &[u32],
+        written: &[u32],
+        remaining: usize,
+        head: Head,
+        sampling: Sampling,
+        seed: u64,
+        stops: &[u32],
+        repeats: bool,
+    ) -> Result<(Vec<u32>, Stop)> {
+        let mut out = written.to_vec();
         let (_, prompt_calls) = lm.plan();
         let calls = loaded.plan.calls.len();
-        lm.start(self.gpu, loaded, prompt)?;
-        self.gpu.run_plan(loaded, 0..prompt_calls, 1)?;
+        lm.start(gpu, loaded, prompt)?;
+        gpu.run_plan(loaded, 0..prompt_calls, 1)?;
         let mut rng = Rng::new(seed);
         let allowed = |id: u32| match head {
-            Head::All => !(ids::MUSIC..ids::VOCAB).contains(&id),
+            Head::Text => id < ids::MUSIC,
             Head::Music => id >= ids::MUSIC || stops.contains(&id),
         };
+        let floats = |bytes: &[u8]| -> Vec<f32> { bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect() };
+        let mut logits = floats(&gpu.read(loaded, "logits")?);
+        // A token's step recorded once: the token in and the scores out in the same submission.
+        let mut next = gpu.repeat_plan(loaded, prompt_calls..calls, "step", "logits")?;
         let mut run = 0usize;
         for i in 0..remaining {
-            let logits: Vec<f32> = self.gpu.read(loaded, "logits")?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
             let id = ace_lm::pick(&logits, head.first(), allowed, &out, sampling, &mut rng);
             run = if out.last() == Some(&id) { run + 1 } else { 1 };
             out.push(id);
@@ -429,8 +484,7 @@ impl<'a> Lm<'a> {
                 break;
             }
             let step: Vec<u8> = [id, (prompt.len() + i) as u32].iter().flat_map(|v| v.to_le_bytes()).collect();
-            self.gpu.fill(loaded, "step", &step)?;
-            self.gpu.run_plan(loaded, prompt_calls..calls, 1)?;
+            logits = floats(next.run(&step)?);
         }
         Ok((out, Stop::Length))
     }
@@ -469,7 +523,7 @@ impl<'a> Lm<'a> {
             }
             let prompt: Vec<u32> = prefix.iter().chain(&written).copied().collect();
             let seed = r.seed + attempt * 1_000_003;
-            let (out, _) = self.stage(&prompt, &written, 1024, Head::All, Sampling::PLAN, seed, &stops, false)?;
+            let (out, _) = self.stage(&prompt, &written, 1024, Head::Text, Sampling::PLAN, seed, &stops, false)?;
             let text = self.tokenizer.decode(&out);
             let failed = |why: String| -> Result<()> {
                 if attempt + 1 >= 5 {
@@ -643,6 +697,7 @@ fn render(
     let tokenizer = Tokenizer::from_files(&t.join("vocab.json"), &t.join("merges.txt"), &t.join("tokenizer_config.json"))?;
     let (prompt_text, lyric_text) = condition.texts();
     // The two texts' states.
+    let begun = Instant::now();
     let mut states = Vec::new();
     for (encoder, text, limit) in [(Encoder::Prompt, &prompt_text, 512), (Encoder::Lyric, &lyric_text, 2048)] {
         let mut ids = tokenizer.encode(text);
@@ -659,6 +714,7 @@ fn render(
         gpu.unload(loaded);
         states.push((ids.len() as u32, run?));
     }
+    say(format!("the caption's and the lyrics' encoders in {:.2} s", begun.elapsed().as_secs_f64()));
     let times: Vec<Vec<u8>> = ace_dit::midpoint_passes(STEPS).iter().map(|t| AceDit::time(&file, *t)).collect::<Result<_>>()?;
     let total = codes.len() as u32;
     let noise_all = ace_dit::seeded_noise(WINDOW, seed);
@@ -673,12 +729,14 @@ fn render(
         let end = total.min(start + WINDOW);
         let frames = end - start;
         let dit = AceDit { prompt: states[0].0, lyric: states[1].0, frames };
+        let begun = Instant::now();
         let window = match loaded.take() {
             Some((f, l)) if f == frames => l,
             Some((_, l)) => gpu.replan(l, dit.plan(), kept)?,
             None => dit.load(gpu, &file, threads)?,
         };
         let window = &loaded.insert((frames, window)).1;
+        let ready = begun.elapsed().as_secs_f64();
         let rows = dit.tokens().next_multiple_of(128);
         gpu.fill(window, "prompt", &states[0].1)?;
         gpu.fill(window, "lyric", &states[1].1)?;
@@ -705,7 +763,7 @@ fn render(
         latent.truncate(start as usize * 128);
         latent.extend_from_slice(&result);
         windows.push(Window { start, end, last: end == total, latents: result });
-        say(format!("frames {start} to {end} of {total}"));
+        say(format!("frames {start} to {end} of {total}: {:.2} s ({ready:.2} s to make it ready)", begun.elapsed().as_secs_f64()));
         prev = end;
     }
     if let Some((_, l)) = loaded {

@@ -89,7 +89,10 @@ impl DeltaPrep {
         let per = n.dim / THREADS;
         // A channel's convolution at this token: its 4 taps over the tokens before it (or after it, reversed),
         // past either end zeros; then SiLU.
-        let conv = |kb: &mut Kb, channel: u32| -> u32 {
+        // A step's moves of the memory, made once every channel has been read: a store before a later channel's
+        // reads of the same buffer would hold those reads back, one channel's round trip to memory after another.
+        let mut moves: Vec<(u32, u32)> = Vec::new();
+        let mut conv = |kb: &mut Kb, channel: u32| -> u32 {
             let (four, zero) = (kb.cu(4), kb.cf(0.0));
             let first_tap = kb.mul(channel, four);
             let mut sum = zero;
@@ -115,7 +118,7 @@ impl DeltaPrep {
                     let r = kb.cu(j);
                     let at = kb.mul(r, channels);
                     let at = kb.add(at, channel);
-                    kb.store(memory, at, rows[j as usize + 1]);
+                    moves.push((at, rows[j as usize + 1]));
                 }
                 return kb.silu(sum);
             }
@@ -183,6 +186,11 @@ impl DeltaPrep {
                 })
                 .collect();
             parts.push(numbers);
+        }
+        if let Some(memory) = memory {
+            for (at, v) in moves {
+                kb.store(memory, at, v);
+            }
         }
         // Divided by their length: `x / sqrt(sum(x^2) + 1e-6)`, the queries by `sqrt(dim)` too.
         let eps = kb.cf(1e-6);
@@ -276,8 +284,9 @@ pub struct DeltaScan {
     pub reverse: bool,
     /// The type of the scan's input (`DeltaPrep::input`).
     pub input: Elem,
-    /// The state, an extra buffer last (floats, a head's `dim` x `dim`, keys' numbers by values'): kept after the
-    /// last token, or read first and kept again.
+    /// The state, an extra buffer last (floats, a head's `dim` x `dim`, a value's number's column of the keys'
+    /// numbers after another, so that a subgroup's reads of a column are side by side): kept after the last token,
+    /// or read first and kept again.
     pub carry: Carry,
 }
 
@@ -343,7 +352,8 @@ impl DeltaScan {
         let per = (n.dim / THREADS) as usize;
         let cols = n.columns as usize;
         let state: Vec<Vec<crate::Var>> = (0..per).map(|_| (0..cols).map(|_| kb.var(f32t)).collect()).collect();
-        // Where this thread's numbers of the state are kept: row `me + 32 i`, column `block * columns + c`.
+        // Where this thread's numbers of the state are kept: row `me + 32 i`, column `block * columns + c`, a
+        // column's rows side by side.
         let kept_at: Vec<Vec<u32>> = (0..per)
             .map(|i| {
                 (0..cols)
@@ -351,13 +361,13 @@ impl DeltaScan {
                         let (dim, columns) = (kb.cu(n.dim), kb.cu(n.columns));
                         let row = kb.cu(i as u32 * THREADS);
                         let row = kb.add(row, me);
-                        let at = kb.mul(head, dim);
-                        let at = kb.add(at, row);
-                        let at = kb.mul(at, dim);
                         let column = kb.mul(block, columns);
                         let c = kb.cu(c as u32);
                         let column = kb.add(column, c);
-                        kb.add(at, column)
+                        let at = kb.mul(head, dim);
+                        let at = kb.add(at, column);
+                        let at = kb.mul(at, dim);
+                        kb.add(at, row)
                     })
                     .collect()
             })

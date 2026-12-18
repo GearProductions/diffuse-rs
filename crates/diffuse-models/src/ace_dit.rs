@@ -118,6 +118,9 @@ pub(crate) enum Derived {
     Out,
     /// Their biases, folded (floats).
     OutBias,
+    /// A weight packed to 4 bits (`gemv::pack_int4`, rows of `k` numbers): its codes, then its scales. Its rows are
+    /// these tensors' one after another, or (with `attention`, the layer's name) attention's first product's.
+    Packed { tensors: Vec<String>, attention: Option<String>, k: u32 },
 }
 
 pub(crate) struct Build {
@@ -555,6 +558,21 @@ fn fill_derived(gpu: &Gpu, loaded: &Loaded, derived: &[(usize, Derived)], file: 
         Ok((v, tensor.shape.clone()))
     };
     let floats = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    // Attention's first product: `q_proj`'s queries apart from their gates, the gates, `k_proj`, `v_proj`.
+    let attention = |layer: &str| -> Result<Vec<f32>> {
+        let mut out = Vec::new();
+        let (q, shape) = numbers(&format!("{layer}.self_attn.q_proj.weight"))?;
+        let ins = shape[1] as usize;
+        let d = Tower::DIM as usize;
+        for half in 0..2 {
+            for h in 0..Tower::HEADS as usize {
+                out.extend_from_slice(&q[(h * 2 * d + half * d) * ins..][..d * ins]);
+            }
+        }
+        out.extend(numbers(&format!("{layer}.self_attn.k_proj.weight"))?.0);
+        out.extend(numbers(&format!("{layer}.self_attn.v_proj.weight"))?.0);
+        Ok(out)
+    };
     let halves = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| to_bf16(*x).to_le_bytes()).collect() };
     let w = AceDit::WIDTH as usize;
     for (buffer, how) in derived {
@@ -567,19 +585,43 @@ fn fill_derived(gpu: &Gpu, loaded: &Loaded, derived: &[(usize, Derived)], file: 
                 let (dt, _) = numbers(&format!("{lin}.dt_bias"))?;
                 floats(&a.iter().map(|v| -v.exp()).chain(dt).collect::<Vec<_>>())
             }
-            Derived::Attention(layer) => {
-                let mut out = Vec::new();
-                let (q, shape) = numbers(&format!("{layer}.self_attn.q_proj.weight"))?;
-                let ins = shape[1] as usize;
-                let d = Tower::DIM as usize;
-                for half in 0..2 {
-                    for h in 0..Tower::HEADS as usize {
-                        out.extend_from_slice(&q[(h * 2 * d + half * d) * ins..][..d * ins]);
+            Derived::Attention(layer) => halves(&attention(layer)?),
+            Derived::Packed { tensors, attention: layer, k } => {
+                // The rows straight from the file's bf16 numbers, in the product's order.
+                let k = *k as usize;
+                let rows_of = |name: &str| -> Result<Vec<&[u8]>> {
+                    let tensor = file.get(name).with_context(|| format!("{}: no tensor named {name}", file.path().display()))?;
+                    ensure!(matches!(tensor.dtype, Dtype::BF16), "{name} is {}, not bf16", tensor.dtype.name());
+                    ensure!(tensor.shape.last() == Some(&(k as u64)), "{name} is not of rows of {k} numbers");
+                    Ok(file.bytes(name)?.chunks(2 * k).collect())
+                };
+                let rows: Vec<&[u8]> = match layer {
+                    Some(layer) => {
+                        // `q_proj`'s queries apart from their gates, the gates, `k_proj`, `v_proj`.
+                        let q = rows_of(&format!("{layer}.self_attn.q_proj.weight"))?;
+                        let d = Tower::DIM as usize;
+                        let mut rows = Vec::new();
+                        for half in 0..2 {
+                            for h in 0..Tower::HEADS as usize {
+                                rows.extend_from_slice(&q[h * 2 * d + half * d..][..d]);
+                            }
+                        }
+                        rows.extend(rows_of(&format!("{layer}.self_attn.k_proj.weight"))?);
+                        rows.extend(rows_of(&format!("{layer}.self_attn.v_proj.weight"))?);
+                        rows
                     }
-                }
-                out.extend(numbers(&format!("{layer}.self_attn.k_proj.weight"))?.0);
-                out.extend(numbers(&format!("{layer}.self_attn.v_proj.weight"))?.0);
-                halves(&out)
+                    None => {
+                        let mut rows = Vec::new();
+                        for t in tensors {
+                            rows.extend(rows_of(t)?);
+                        }
+                        rows
+                    }
+                };
+                let (codes, scales) = diffuse_spirv::gemv::pack_int4_bf16(&rows, k, threads);
+                let mut bytes = codes;
+                bytes.extend(scales.iter().flat_map(|v| v.to_le_bytes()));
+                bytes
             }
             Derived::InRest | Derived::InValue | Derived::InBias => {
                 let (proj, _) = numbers("model.proj_in.weight")?;

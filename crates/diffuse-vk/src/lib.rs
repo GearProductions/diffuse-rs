@@ -12,4 +12,4 @@ mod run;
 
 pub use device::{Caps, Coop2, CoopKind, FlexKind, Gpu, Number};
 pub use plan::Loaded;
-pub use run::{Buffer, Pipeline, Step};
+pub use run::{Buffer, Pipeline, Repeated, Step};

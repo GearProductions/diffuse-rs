@@ -8,9 +8,10 @@
 //!   diffuse upscale picture.png -o larger.png [--scale 4] [--creativity 4] [--models <folder>] [--threads 8]
 //!                                          a picture 1, 2 or 4 times larger (Kandinsky ImageSR 2.0; 1 corrects it)
 //!   diffuse music "a caption" -o song.wav [--lyrics lyrics.txt] [--seconds 60] [--bpm 120] [--key "C major"]
-//!                 [--time-signature 4] [--language en] [--seed 1] [--models <folder>] [--threads 8]
+//!                 [--time-signature 4] [--language en] [--seed 1] [--lm-bits 4|16] [--models <folder>] [--threads 8]
 //!                                          a song with ACE Music V1 Flash ("ACE Music", https://acemusic.ai):
-//!                                          its folder, ACE-Music-V1-Flash, as published
+//!                                          its folder, ACE-Music-V1-Flash, as published; its language model's
+//!                                          weights at 4 bits as its makers' runtime runs it, or at 16 as published
 //!   diffuse models [--models <folder>]     which of each model's files are in the folder
 //!   diffuse gpu                            the card the engine would run on
 //!
@@ -96,7 +97,7 @@ const UPSCALER: [(&str, &str); 2] = [
 
 const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base|z-image] [--size 1024x1024] [--steps 4] [--guidance 4] [--seed 1] [--count 1]
 diffuse upscale picture.png -o larger.png [--scale 4] [--creativity 4] [--models <folder>]
-diffuse music \"a caption\" -o song.wav [--lyrics lyrics.txt|\"the lyrics\"] [--seconds 60] [--bpm 120] [--key \"C major\"] [--time-signature 4] [--language en] [--seed 1] [--models <folder>]
+diffuse music \"a caption\" -o song.wav [--lyrics lyrics.txt|\"the lyrics\"] [--seconds 60] [--bpm 120] [--key \"C major\"] [--time-signature 4] [--language en] [--seed 1] [--lm-bits 4|16] [--models <folder>]
 diffuse models [--models <folder>]
 diffuse gpu
 
@@ -426,6 +427,7 @@ fn music(words: &Words) -> Result<()> {
         "--time-signature",
         "--language",
         "--seed",
+        "--lm-bits",
         "--models",
         "--threads",
         "--keep",
@@ -443,6 +445,9 @@ fn music(words: &Words) -> Result<()> {
     let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64 % (1 << 32)).unwrap_or(1);
     let seed: u64 = words.number("--seed", clock)?;
     let threads: usize = words.number("--threads", 8)?;
+    // The language model's weights: 4 bits as its makers' runtime packs them by default, or 16 as published.
+    let lm_bits: u32 = words.number("--lm-bits", diffuse_models::ace_music::LM_BITS)?;
+    ensure!(lm_bits == 4 || lm_bits == 16, "--lm-bits is 4 or 16, not {lm_bits}");
     let folders = words.models()?;
     let folder = ace_music_folder(&folders).with_context(|| format!("ACE Music V1 Flash's folder ({ACE_MUSIC}) is not under {}", shown(&folders)))?;
     let request = diffuse_models::ace_music::Request {
@@ -454,10 +459,14 @@ fn music(words: &Words) -> Result<()> {
         time_signature: words.option(&["--time-signature"]).map(str::to_string),
         language: words.option(&["--language"]).map(str::to_string),
         seed,
+        lm_bits,
     };
     std::fs::File::create(out).with_context(|| format!("{out} cannot be written"))?;
     let gpu = Gpu::open()?;
-    eprintln!("ACE Music V1 Flash (\"ACE Music\", https://acemusic.ai), seed {seed}, on {} (driver {})", gpu.caps.name, gpu.caps.driver);
+    eprintln!(
+        "ACE Music V1 Flash (\"ACE Music\", https://acemusic.ai), seed {seed}, its language model at {lm_bits} bits, on {} (driver {})",
+        gpu.caps.name, gpu.caps.driver
+    );
     let song = diffuse_models::ace_music::make(&gpu, &folder, &request, threads, &mut |line| eprintln!("{line}"))?;
     let (bytes, gain) = diffuse_models::ace_music::master(&song.samples, threads);
     if let Some(keep) = words.option(&["--keep"]) {

@@ -25,7 +25,7 @@ use diffuse_spirv::attention::Attention;
 use diffuse_spirv::decode::{AttendMerge, AttendOne, Embed, Inject, Place};
 use diffuse_spirv::delta::{Carry, DeltaPrep, DeltaScan};
 use diffuse_spirv::gemm::{Gemm, Plus};
-use diffuse_spirv::gemv::Gemv;
+use diffuse_spirv::gemv::{Gemv, Unpack4};
 use diffuse_spirv::plan::{Kind, Plan, Space};
 use diffuse_spirv::rows::{GatedNorm, QkRope, RmsNorm, Side, SigmoidGate};
 use diffuse_vk::{Gpu, Loaded};
@@ -73,8 +73,8 @@ pub fn visits() -> Vec<u32> {
 /// The rows the output head scores.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Head {
-    /// All of the vocabulary (the plan's stage).
-    All,
+    /// The vocabulary before the music tokens (the plan's stage, which may not write them).
+    Text,
     /// From `<|endoftext|>` on: the control tokens and the music tokens (the music stage, which may write only those).
     Music,
 }
@@ -82,12 +82,15 @@ pub enum Head {
 impl Head {
     pub fn first(self) -> u32 {
         match self {
-            Head::All => 0,
+            Head::Text => 0,
             Head::Music => ids::END_OF_TEXT,
         }
     }
     pub fn rows(self) -> u32 {
-        ids::VOCAB - self.first()
+        match self {
+            Head::Text => ids::MUSIC,
+            Head::Music => ids::VOCAB - self.first(),
+        }
     }
 }
 
@@ -97,6 +100,39 @@ pub struct AceLm {
     pub prompt: u32,
     pub limit: u32,
     pub head: Head,
+    /// The layers' products' weights: 16 (bf16, as the file has them) or 4 (packed as ACE Music's runtime packs
+    /// them by default, `gemv::pack_int4`; the head and the loop's projection stay bf16).
+    pub bits: u32,
+}
+
+/// A product's weight: bf16, or packed to 4 bits (its scales after its codes, from this byte).
+#[derive(Clone, Copy)]
+struct Lin {
+    buffer: usize,
+    scales_at: Option<u64>,
+}
+
+/// The scratch a prompt's 4-bit weight is unpacked into: the largest, the MLP's two halves.
+const UNPACKED: u64 = 2 * INTER as u64 * WIDTH as u64 * 2;
+
+/// A product's weight of `rows` rows of `k` numbers: these tensors one after another (named `name` together),
+/// or attention's first product (`attention`, the layer's name).
+fn linear(b: &mut Build, bits: u32, name: &str, tensors: &[String], attention: Option<&str>, rows: u32, k: u32) -> Lin {
+    // (A single tensor goes by its own name.)
+    let name = if name.is_empty() { tensors[0].as_str() } else { name };
+    if bits == 4 {
+        let codes = rows as u64 * k as u64 / 2;
+        let bytes = codes + rows as u64 * k as u64 / 64 * 4;
+        let how = Derived::Packed { tensors: tensors.to_vec(), attention: attention.map(str::to_string), k };
+        Lin { buffer: b.derived(&format!("{name}.q4"), bytes, how), scales_at: Some(codes) }
+    } else {
+        let buffer = match attention {
+            Some(layer) => b.derived(name, size(rows, k), Derived::Attention(layer.to_string())),
+            None if tensors.len() == 1 => b.weight(&tensors[0], size(rows, k)),
+            None => b.p.weights(name, tensors, size(rows, k)),
+        };
+        Lin { buffer, scales_at: None }
+    }
 }
 
 /// Which pass a layer's calls are for.
@@ -132,6 +168,7 @@ impl AceLm {
 
     fn build(&self) -> (Plan, Vec<(usize, Derived)>, usize) {
         ensure_fits(self);
+        assert!(self.bits == 16 || self.bits == 4, "the layers' weights are of 16 or 4 bits, not {}", self.bits);
         let (rows, places) = (self.rows(), self.places());
         let mut b = Build::new();
         let ids = b.p.buffer("ids", rows as u64 * 4, Kind::Input);
@@ -155,7 +192,7 @@ impl AceLm {
         for (visit, physical) in visits().into_iter().enumerate() {
             let to = if from == stream[0] { stream[1] } else { stream[0] };
             boundary(&mut b, pass, visit as u32, from, &loop_);
-            layer(&mut b, pass, visit as u32, physical, from, to, turns, step, places);
+            layer(&mut b, pass, visit as u32, physical, from, to, turns, step, places, self.bits);
             from = to;
         }
         let x1 = b.p.buffer("x1", size(1, WIDTH), Kind::Scratch);
@@ -170,7 +207,7 @@ impl AceLm {
         b.p.call("the token's row", e.kernel(), e.groups(), &[(embed, 0), (step, 0), (h, 0)], 0.0);
         for (visit, physical) in visits().into_iter().enumerate() {
             boundary(&mut b, Pass::Step, visit as u32, h, &loop_);
-            layer(&mut b, Pass::Step, visit as u32, physical, h, h, turns, step, places);
+            layer(&mut b, Pass::Step, visit as u32, physical, h, h, turns, step, places, self.bits);
         }
         b.p.call("last norm", norm.kernel(), norm.groups(), &[(h, 0), (final_norm, 0), (x1, 0)], 0.0);
         b.p.call("the head", head.kernel(), head.groups(), &[(embed, 0), (x1, 0), (logits, 0)], 2.0 * head.bytes() / 2.0);
@@ -231,7 +268,7 @@ fn boundary(b: &mut Build, pass: Pass, visit: u32, stream: usize, l: &Loop) {
 /// One visit of a layer: its mixer (a DeltaNet or attention) and its MLP, from the stream `from` to `to` (for a
 /// step both are the token's row, added to in place).
 #[allow(clippy::too_many_arguments)]
-fn layer(b: &mut Build, pass: Pass, visit: u32, physical: u32, from: usize, to: usize, turns: usize, step: usize, places: u32) {
+fn layer(b: &mut Build, pass: Pass, visit: u32, physical: u32, from: usize, to: usize, turns: usize, step: usize, places: u32, bits: u32) {
     let (heads, dim) = (Tower::LINEAR_HEADS, Tower::LINEAR_DIM);
     let inner = heads * dim;
     let name = format!("{PREFIX}.layers.{physical}");
@@ -247,14 +284,45 @@ fn layer(b: &mut Build, pass: Pass, visit: u32, physical: u32, from: usize, to: 
     let hidden = buf(b, "hidden", size(rows, INTER));
     let middle = if one { from } else { buf(b, "middle", size(rows, WIDTH)) };
     let norm = RmsNorm { tokens: rows, width: WIDTH, elem: BF, weights: Elem::F32, eps: 1e-6 };
-    let weights = b.norm(&format!("{name}.input_layernorm.weight"), WIDTH);
-    b.p.call(format!("{n}: norm"), norm.kernel(), norm.groups(), &[(from, 0), (weights, 0), (normed, 0)], 0.0);
-    // A product of the layer's: of the prompt's rows, or of the token's (`plus`: added to the stream in place).
-    let product = |b: &mut Build, label: String, weight: usize, n_out: u32, k: u32, x: usize, out: usize, plus: Option<usize>| {
+    // The token's norms are made by the products that read them (`Gemv::norm`), each workgroup its own.
+    let first_norm = b.norm(&format!("{name}.input_layernorm.weight"), WIDTH);
+    if !one {
+        b.p.call(format!("{n}: norm"), norm.kernel(), norm.groups(), &[(from, 0), (first_norm, 0), (normed, 0)], 0.0);
+    }
+    // A 4-bit weight as bf16 rows for a prompt's product (in the scratch), or a bf16 weight as it is.
+    let unpacked = |b: &mut Build, label: &str, w: Lin, n: u32, k: u32| -> usize {
+        match w.scales_at {
+            None => w.buffer,
+            Some(at) => {
+                let scratch = b.p.buffer("unpacked", UNPACKED, Kind::Scratch);
+                let u = Unpack4 { n, k };
+                b.p.call(format!("{label}: unpacked"), u.kernel(), u.groups(), &[(w.buffer, 0), (w.buffer, at), (scratch, 0)], 0.0);
+                scratch
+            }
+        }
+    };
+    // A product of the layer's: of the prompt's rows, or of the token's (`plus`: added to the stream in place;
+    // `normed`: the token's row is the stream, normed by those weights first).
+    #[allow(clippy::too_many_arguments)]
+    let product = |b: &mut Build, label: String, w: Lin, n_out: u32, k: u32, x: usize, out: usize, plus: Option<usize>, normed_by: Option<usize>| {
         if one {
-            let g = Gemv { plus: plus.is_some(), ..Gemv::new(n_out, k, BF) };
-            b.p.call(label, g.kernel(), g.groups(), &[(weight, 0), (x, 0), (out, 0)], g.bytes());
+            let shape = if w.scales_at.is_some() { Gemv { rows: 2, ..Gemv::int4(n_out, k, BF) } } else { Gemv::new(n_out, k, BF) };
+            // A 4-bit product's workgroups are many and each reads little weight: the norm is a call of its own.
+            let normed_by = match normed_by {
+                Some(weights) if w.scales_at.is_some() => {
+                    let norm = RmsNorm { tokens: 1, width: WIDTH, elem: BF, weights: Elem::F32, eps: 1e-6 };
+                    b.p.call(format!("{n}: norm"), norm.kernel(), norm.groups(), &[(from, 0), (weights, 0), (x, 0)], 0.0);
+                    None
+                }
+                other => other,
+            };
+            let g = Gemv { plus: plus.is_some(), norm: normed_by.map(|_| 1e-6), ..shape };
+            let mut binds = vec![(w.buffer, 0), (if normed_by.is_some() { from } else { x }, 0), (out, 0)];
+            binds.extend(normed_by.map(|w| (w, 0)));
+            binds.extend(w.scales_at.map(|at| (w.buffer, at)));
+            b.p.call(label, g.kernel(), g.groups(), &binds, g.bytes());
         } else {
+            let weight = unpacked(b, &label, w, n_out, k);
             let mut g = Gemm::new(rows, n_out, k, BF, TILE);
             let mut binds = vec![(x, 0), (weight, 0), (out, 0)];
             if let Some(start) = plus {
@@ -267,8 +335,8 @@ fn layer(b: &mut Build, pass: Pass, visit: u32, physical: u32, from: usize, to: 
     if Tower::attention(physical) {
         let qkv = buf(b, "qkv", size(rows, Tower::QKV));
         let attended = buf(b, "attended", size(rows, inner));
-        let weights = b.derived(&format!("{name}.self_attn.qkv"), size(Tower::QKV, WIDTH), Derived::Attention(name.clone()));
-        product(b, format!("{n}: queries, gates, keys, values"), weights, Tower::QKV, WIDTH, normed, qkv, None);
+        let weights = linear(b, bits, &format!("{name}.self_attn.qkv"), &[], Some(&name), Tower::QKV, WIDTH);
+        product(b, format!("{n}: queries, gates, keys, values"), weights, Tower::QKV, WIDTH, normed, qkv, None, Some(first_norm));
         let scales = [b.norm(&format!("{name}.self_attn.q_norm.weight"), Tower::DIM), b.norm(&format!("{name}.self_attn.k_norm.weight"), Tower::DIM)];
         let rope = QkRope {
             tokens: rows,
@@ -357,8 +425,8 @@ fn layer(b: &mut Build, pass: Pass, visit: u32, physical: u32, from: usize, to: 
         }
         let gate = SigmoidGate { tokens: rows, width: inner, stride: Tower::QKV, gate_at: inner, elem: BF };
         b.p.call(format!("{n}: gate"), gate.kernel(), gate.groups(), &[(attended, 0), (qkv, 0), (gated, 0)], 0.0);
-        let weights = b.weight(&format!("{name}.self_attn.o_proj.weight"), size(WIDTH, inner));
-        product(b, format!("{n}: attention's layer and sum"), weights, WIDTH, inner, gated, middle, Some(from));
+        let weights = linear(b, bits, "", &[format!("{name}.self_attn.o_proj.weight")], None, WIDTH, inner);
+        product(b, format!("{n}: attention's layer and sum"), weights, WIDTH, inner, gated, middle, Some(from), None);
     } else {
         let lin = format!("{name}.linear_attn");
         let proj = buf(b, "proj", size(rows, Tower::PROJ));
@@ -370,8 +438,8 @@ fn layer(b: &mut Build, pass: Pass, visit: u32, physical: u32, from: usize, to: 
             b.p.zeros_from(scan_out, tokens as u64 * inner as u64 * 4);
         }
         let parts = ["in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"].map(|part| format!("{lin}.{part}.weight"));
-        let weights = b.p.weights(&format!("{lin}.proj"), &parts, size(Tower::PROJ, WIDTH));
-        product(b, format!("{n}: queries, keys, values, gates"), weights, Tower::PROJ, WIDTH, normed, proj, None);
+        let weights = linear(b, bits, &format!("{lin}.proj"), &parts, None, Tower::PROJ, WIDTH);
+        product(b, format!("{n}: queries, keys, values, gates"), weights, Tower::PROJ, WIDTH, normed, proj, None, Some(first_norm));
         let carry = if one { Carry::Step } else { Carry::Keep };
         let input = Elem::F16;
         let prep = DeltaPrep {
@@ -404,25 +472,42 @@ fn layer(b: &mut Build, pass: Pass, visit: u32, physical: u32, from: usize, to: 
         let norm_weights = b.weight(&format!("{lin}.norm.weight"), size(1, dim));
         let gn = GatedNorm { tokens: rows, heads, dim, z_stride: Tower::PROJ, z_at: Tower::Z_AT, elem: BF, weights: BF, eps: 1e-6 };
         b.p.call(format!("{n}: gated norm"), gn.kernel(), gn.groups(), &[(scan_out, 0), (proj, 0), (norm_weights, 0), (gated, 0)], 0.0);
-        let weights = b.weight(&format!("{lin}.out_proj.weight"), size(WIDTH, inner));
-        product(b, format!("{n}: the DeltaNet's layer and sum"), weights, WIDTH, inner, gated, middle, Some(from));
+        let weights = linear(b, bits, &format!("{lin}.out_proj"), &[format!("{lin}.out_proj.weight")], None, WIDTH, inner);
+        product(b, format!("{n}: the DeltaNet's layer and sum"), weights, WIDTH, inner, gated, middle, Some(from), None);
     }
-    let weights = b.norm(&format!("{name}.post_attention_layernorm.weight"), WIDTH);
-    b.p.call(format!("{n}: second norm"), norm.kernel(), norm.groups(), &[(middle, 0), (weights, 0), (normed, 0)], 0.0);
+    let second_norm = b.norm(&format!("{name}.post_attention_layernorm.weight"), WIDTH);
+    if !one {
+        b.p.call(format!("{n}: second norm"), norm.kernel(), norm.groups(), &[(middle, 0), (second_norm, 0), (normed, 0)], 0.0);
+    }
     let parts = ["gate_proj", "up_proj"].map(|part| format!("{name}.mlp.{part}.weight"));
-    let weights = b.p.weights(&format!("{name}.mlp.gate_up"), &parts, size(2 * INTER, WIDTH));
+    let w = linear(b, bits, &format!("{name}.mlp.gate_up"), &parts, None, 2 * INTER, WIDTH);
     if one {
-        let g = Gemv { rows: 2, pair: Some(INTER), ..Gemv::new(INTER, WIDTH, BF) };
-        b.p.call(format!("{n}: the MLP, gated"), g.kernel(), g.groups(), &[(weights, 0), (normed, 0), (hidden, 0)], g.bytes());
+        let packed = w.scales_at.is_some();
+        let shape = if packed { Gemv { rows: 1, ..Gemv::int4(INTER, WIDTH, BF) } } else { Gemv { rows: 2, ..Gemv::new(INTER, WIDTH, BF) } };
+        if packed {
+            b.p.call(format!("{n}: second norm"), norm.kernel(), norm.groups(), &[(middle, 0), (second_norm, 0), (normed, 0)], 0.0);
+        }
+        let g = Gemv { pair: Some(INTER), norm: (!packed).then_some(1e-6), ..shape };
+        let mut binds = vec![(w.buffer, 0), (if packed { normed } else { middle }, 0), (hidden, 0)];
+        if !packed {
+            binds.push((second_norm, 0));
+        }
+        binds.extend(w.scales_at.map(|at| (w.buffer, at)));
+        b.p.call(format!("{n}: the MLP, gated"), g.kernel(), g.groups(), &binds, g.bytes());
     } else {
+        let weights = unpacked(b, &format!("{n}: the MLP"), w, 2 * INTER, WIDTH);
         let g = Gemm { pair: INTER, ..Gemm::new(rows, INTER, WIDTH, BF, HALF_TILE) }.cached();
         b.p.call(format!("{n}: the MLP, gated"), g.kernel(), g.groups(), &[(normed, 0), (weights, 0), (hidden, 0)], flops(&g));
     }
-    let weights = b.weight(&format!("{name}.mlp.down_proj.weight"), size(WIDTH, INTER));
+    let w = linear(b, bits, "", &[format!("{name}.mlp.down_proj.weight")], None, WIDTH, INTER);
     if one {
-        let g = Gemv { plus: true, ..Gemv::new(WIDTH, INTER, BF) };
-        b.p.call(format!("{n}: second layer and sum"), g.kernel(), g.groups(), &[(weights, 0), (hidden, 0), (to, 0)], g.bytes());
+        let shape = if w.scales_at.is_some() { Gemv { rows: 2, ..Gemv::int4(WIDTH, INTER, BF) } } else { Gemv::new(WIDTH, INTER, BF) };
+        let g = Gemv { plus: true, ..shape };
+        let mut binds = vec![(w.buffer, 0), (hidden, 0), (to, 0)];
+        binds.extend(w.scales_at.map(|at| (w.buffer, at)));
+        b.p.call(format!("{n}: second layer and sum"), g.kernel(), g.groups(), &binds, g.bytes());
     } else {
+        let weights = unpacked(b, &format!("{n}: second layer"), w, WIDTH, INTER);
         let g = Gemm { plus: Some(Plus::Start), ..Gemm::new(rows, WIDTH, INTER, BF, TILE) };
         b.p.call(format!("{n}: second layer and sum"), g.kernel(), g.groups(), &[(hidden, 0), (weights, 0), (to, 0), (middle, 0)], flops(&g));
     }
@@ -634,42 +719,73 @@ impl Rng {
 /// each is under `top_p` (the first always kept), and a draw among them. `logits` are the head's rows, the first
 /// at id `first`; `history` is the stage's tokens so far (ids).
 pub fn pick(logits: &[f32], first: u32, allowed: impl Fn(u32) -> bool, history: &[u32], s: Sampling, rng: &mut Rng) -> u32 {
-    let mut scores: Vec<f32> = logits.iter().enumerate().map(|(i, v)| if allowed(first + i as u32) { *v } else { f32::NEG_INFINITY }).collect();
+    // The recent tokens' penalised scores (a run of one id counted together).
+    let mut penalised: Vec<(f32, u32)> = Vec::new();
     if s.window > 0 && s.penalty != 1.0 {
-        let mut counts: std::collections::HashMap<u32, i32> = std::collections::HashMap::new();
-        for id in &history[history.len().saturating_sub(s.window)..] {
-            *counts.entry(*id).or_default() += 1;
-        }
-        for (id, count) in counts {
-            if let Some(v) = id.checked_sub(first).and_then(|i| scores.get_mut(i as usize)) {
-                let f = s.penalty.powi(count);
-                *v = if *v < 0.0 { *v * f } else { *v / f };
+        let mut recent: Vec<u32> = history[history.len().saturating_sub(s.window)..].to_vec();
+        recent.sort_unstable();
+        for run in recent.chunk_by(|a, b| a == b) {
+            if let Some(i) = run[0].checked_sub(first).filter(|i| (*i as usize) < logits.len() && allowed(run[0])) {
+                let v = logits[i as usize];
+                let f = s.penalty.powi(run.len() as i32);
+                penalised.push((if v < 0.0 { v * f } else { v / f }, i));
             }
         }
     }
-    let t = s.temperature.max(1e-5) as f64;
-    let top = scores.iter().fold(f32::NEG_INFINITY, |a, b| a.max(*b)) as f64;
-    let mut probs: Vec<(f64, u32)> = scores.iter().enumerate().map(|(i, v)| (((*v as f64 - top) / t).exp(), i as u32)).collect();
-    let total: f64 = probs.iter().map(|p| p.0).sum();
-    // The likeliest first, ties to the lowest id.
-    let order = |a: &(f64, u32), b: &(f64, u32)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
-    let k = if s.top_k > 0 { s.top_k.min(probs.len()) } else { probs.len() };
-    if k < probs.len() {
-        probs.select_nth_unstable_by(k - 1, order);
-        probs.truncate(k);
+    // The k likeliest, ties to the lowest id: the softmax keeps the scores' order, so they are the k highest
+    // scores, and only their probabilities are needed (top-p weighs the mass of the k kept). One pass keeps the k
+    // best of the tokens not penalised, a number compared with the worst kept for most; the penalised join them.
+    let order = |a: &(f32, u32), b: &(f32, u32)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
+    let k = if s.top_k > 0 { s.top_k } else { usize::MAX };
+    let mut kept: Vec<(f32, u32)> = Vec::with_capacity(k.min(logits.len()) + 1);
+    for (i, v) in logits.iter().enumerate() {
+        let i = i as u32;
+        if k == usize::MAX {
+            // No top-k: all of them, sorted once below.
+            if allowed(first + i) && !penalised.iter().any(|p| p.1 == i) {
+                kept.push((*v, i));
+            }
+            continue;
+        }
+        if kept.len() == k && v.total_cmp(&kept[k - 1].0).is_le() {
+            continue;
+        }
+        if !allowed(first + i) || penalised.iter().any(|p| p.1 == i) {
+            continue;
+        }
+        let at = kept.partition_point(|e| order(e, &(*v, i)).is_lt());
+        kept.insert(at, (*v, i));
+        kept.truncate(k);
     }
-    probs.sort_by(order);
-    let kept: f64 = probs.iter().map(|p| p.0).sum();
+    if k == usize::MAX {
+        kept.extend(penalised);
+        kept.sort_by(order);
+    } else {
+        for p in penalised {
+            let at = kept.partition_point(|e| order(e, &p).is_lt());
+            kept.insert(at, p);
+            kept.truncate(k);
+        }
+    }
+    if kept.is_empty() {
+        // Nothing allowed: the likeliest of all.
+        kept = logits.iter().enumerate().map(|(i, v)| (*v, i as u32)).collect();
+        kept.sort_by(order);
+        kept.truncate(k);
+    }
+    let t = s.temperature.max(1e-5) as f64;
+    let top = kept[0].0 as f64;
+    let probs: Vec<(f64, u32)> = kept.iter().map(|(v, i)| (((*v as f64 - top) / t).exp(), *i)).collect();
+    let mass: f64 = probs.iter().map(|p| p.0).sum();
     let mut before = 0.0;
     let mut n = 0;
     for p in &probs {
-        if n > 0 && before / kept >= s.top_p as f64 {
+        if n > 0 && before / mass >= s.top_p as f64 {
             break;
         }
         before += p.0;
         n += 1;
     }
-    let _ = total;
     let mut draw = rng.unit() * before;
     for p in &probs[..n] {
         if draw < p.0 {
@@ -698,13 +814,19 @@ mod tests {
     #[test]
     fn a_stage_is_laid_out() {
         assert_eq!(visits().len(), 32);
-        let lm = AceLm { prompt: 288, limit: 256, head: Head::Music };
+        let lm = AceLm { prompt: 288, limit: 256, head: Head::Music, bits: 16 };
         assert_eq!((lm.rows(), lm.places()), (384, 544));
         let (plan, prompt_calls) = lm.plan();
         // 24 DeltaNet visits of 9 calls, 8 attention visits of 11, the boundary (3 calls), the rows, the norm and
-        // the head; the same for a step, whose attention has one call more.
+        // the head; for a step, whose products make their norms (two calls fewer) and whose attention has one call
+        // more, the same.
         assert_eq!(prompt_calls, 1 + 24 * 9 + 8 * 11 + 3 + 2);
-        assert_eq!(plan.calls.len() - prompt_calls, 1 + 24 * 9 + 8 * 12 + 3 + 2);
+        assert_eq!(plan.calls.len() - prompt_calls, 1 + 24 * 7 + 8 * 10 + 3 + 2);
+        // With 4-bit weights each of a prompt's four products a visit first unpacks its weight; a step's norms are
+        // calls of their own again.
+        let (packed, packed_prompt) = AceLm { bits: 4, ..lm }.plan();
+        assert_eq!(packed_prompt, prompt_calls + 32 * 4);
+        assert_eq!(packed.calls.len() - packed_prompt, plan.calls.len() - prompt_calls + 32 * 2);
         assert_eq!(Head::Music.rows(), 32801);
         assert_eq!(ids::MUSIC + ids::MUSIC_CODES, ids::VOCAB);
     }
@@ -714,6 +836,79 @@ mod tests {
         assert_eq!(user_prompt(" A song ", "[verse]\r\n la \n"), "# Caption\nA song\n\n# Lyric\n[verse]\nla\n");
         assert_eq!(user_prompt("x", "[intro]\n\n[00:12][outro] "), "# Caption\nx\n\n# Lyric\n[Instrumental]\n");
         assert!(chat("u", false).ends_with("u\n\n# Reference\nnone\nuse_abc: false<|im_end|>\n<|im_start|>assistant\n"));
+    }
+
+    /// The draw as it was written first: every score penalised, then sorted.
+    fn pick_by_sorting(logits: &[f32], first: u32, allowed: impl Fn(u32) -> bool, history: &[u32], s: Sampling, rng: &mut Rng) -> u32 {
+        let mut scores: Vec<f32> = logits.iter().enumerate().map(|(i, v)| if allowed(first + i as u32) { *v } else { f32::NEG_INFINITY }).collect();
+        if s.window > 0 && s.penalty != 1.0 {
+            let mut recent: Vec<u32> = history[history.len().saturating_sub(s.window)..].to_vec();
+            recent.sort_unstable();
+            for run in recent.chunk_by(|a, b| a == b) {
+                if let Some(v) = run[0].checked_sub(first).and_then(|i| scores.get_mut(i as usize)) {
+                    let f = s.penalty.powi(run.len() as i32);
+                    *v = if *v < 0.0 { *v * f } else { *v / f };
+                }
+            }
+        }
+        // The k likeliest, ties to the lowest id: the softmax keeps the scores' order, so they are the k highest
+        // scores, and only their probabilities are needed (top-p weighs the mass of the k kept).
+        let order = |a: &(f32, u32), b: &(f32, u32)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
+        let mut kept: Vec<(f32, u32)> = scores.iter().enumerate().filter(|(_, v)| **v > f32::NEG_INFINITY).map(|(i, v)| (*v, i as u32)).collect();
+        if kept.is_empty() {
+            kept = scores.iter().enumerate().map(|(i, v)| (*v, i as u32)).collect();
+        }
+        let k = if s.top_k > 0 { s.top_k.min(kept.len()) } else { kept.len() };
+        if k < kept.len() {
+            kept.select_nth_unstable_by(k - 1, order);
+            kept.truncate(k);
+        }
+        kept.sort_by(order);
+        let t = s.temperature.max(1e-5) as f64;
+        let top = kept[0].0 as f64;
+        let probs: Vec<(f64, u32)> = kept.iter().map(|(v, i)| (((*v as f64 - top) / t).exp(), *i)).collect();
+        let mass: f64 = probs.iter().map(|p| p.0).sum();
+        let mut before = 0.0;
+        let mut n = 0;
+        for p in &probs {
+            if n > 0 && before / mass >= s.top_p as f64 {
+                break;
+            }
+            before += p.0;
+            n += 1;
+        }
+        let mut draw = rng.unit() * before;
+        for p in &probs[..n] {
+            if draw < p.0 {
+                return first + p.1;
+            }
+            draw -= p.0;
+        }
+        first + probs[n - 1].1
+    }
+
+    #[test]
+    fn one_pass_draws_as_sorting_draws() {
+        let mut numbers = Rng::new(3);
+        for case in 0..300 {
+            // Scores with ties, a few disallowed, a history with repeats.
+            let n = 50 + case % 200;
+            let logits: Vec<f32> = (0..n).map(|_| ((numbers.unit() * 40.0) as i32 as f32 - 20.0) / 4.0).collect();
+            let history: Vec<u32> = (0..case % 70).map(|_| 7 + (numbers.unit() * 60.0) as u32).collect();
+            let s = Sampling {
+                temperature: 0.5 + case as f32 / 300.0,
+                top_k: [0, 1, 5, 30, 100][case % 5],
+                top_p: 0.9,
+                penalty: [1.0, 1.2, 0.8][case % 3],
+                window: 50,
+            };
+            let allowed = |id: u32| id % 11 != 3;
+            let seed = (numbers.unit() * 1e15) as u64;
+            let (mut a, mut b) = (Rng::new(seed), Rng::new(seed));
+            for _ in 0..5 {
+                assert_eq!(pick(&logits, 7, allowed, &history, s, &mut a), pick_by_sorting(&logits, 7, allowed, &history, s, &mut b), "case {case}");
+            }
+        }
     }
 
     #[test]

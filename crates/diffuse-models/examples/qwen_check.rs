@@ -3,6 +3,8 @@
 //! `cargo run --release -p diffuse-models --example qwen_check -- pass <transformer folder> <pass.safetensors> [--group 128]`
 //!     the modulation of the reference's timestep (and of timestep 0), then one pass of the transformer on the
 //!     reference's inputs, against its vectors and its velocity; in 8 bits with a scale for each `group` numbers
+//! `cargo run --release -p diffuse-models --example qwen_check -- vae <vae folder> <vae.safetensors>`
+//!     the reference's picture encoded and its latents decoded, against its latents and its picture
 //!
 //! The transformer's weights are 41 GB in bf16: the 8-bit pass holds 14 GB of them on the card.
 
@@ -10,6 +12,7 @@ use anyhow::{Context as _, Result, ensure};
 use diffuse_models::flux2::{from_bf16, to_bf16};
 use diffuse_models::qwen_image::{Modulation, QwenImage, WIDTH};
 use diffuse_models::qwen_image_pipeline::{Transformer, modulation};
+use diffuse_models::qwen_vae;
 use diffuse_vk::Gpu;
 use diffuse_weights::WeightFile;
 use std::time::Instant;
@@ -40,8 +43,58 @@ fn apart(a: &[f32], b: &[f32]) -> (f64, f64) {
     ((d / s.max(1e-30)).sqrt(), worst)
 }
 
+/// Peak signal to noise, in decibels, of pictures from -1 to 1.
+fn psnr(a: &[f32], b: &[f32]) -> f64 {
+    let mse = a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).sum::<f64>() / a.len() as f64;
+    10.0 * (4.0 / mse.max(1e-20)).log10()
+}
+
+fn vae(args: &[String]) -> Result<()> {
+    let folder = std::path::Path::new(&args[1]);
+    let file = WeightFile::open(folder.join("diffusion_pytorch_model.safetensors"))?;
+    let reference = WeightFile::open(&args[2])?;
+    let picture = floats(&reference, "picture")?;
+    let shape = &reference.get("picture").context("no picture")?.shape;
+    let (height, width) = (shape[0] as u32, shape[1] as u32);
+    let gpu = Gpu::open()?;
+    println!("{} (driver {}); a picture of {width} x {height}", gpu.caps.name, gpu.caps.driver);
+
+    let encoder = qwen_vae::Encoder { height, width };
+    let held = gpu.load(encoder.plan())?;
+    qwen_vae::weights(&gpu, &held, &file)?;
+    gpu.fill(&held, "picture", &encoder.given(&picture))?;
+    gpu.run_plan(&held, 0..held.plan.calls.len(), 1)?;
+    let took = gpu.run_plan(&held, 0..held.plan.calls.len(), 1)?;
+    let tokens = encoder.tokens(&gpu.read(&held, "latents")?);
+    gpu.unload(held);
+    let want = floats(&reference, "tokens")?;
+    let (d, w) = apart(&tokens, &want);
+    println!("encoded in {:.0} ms: the latents {d:.4} of rms from the reference's (worst {w:.3})", took.as_secs_f64() * 1e3);
+
+    let decoder = qwen_vae::Decoder { rows: height / 16, cols: width / 16 };
+    let held = gpu.load(decoder.plan())?;
+    qwen_vae::weights(&gpu, &held, &file)?;
+    let given: Vec<u8> = want.iter().flat_map(|v| v.to_le_bytes()).collect();
+    gpu.fill(&held, "tokens", &given)?;
+    gpu.run_plan(&held, 0..held.plan.calls.len(), 1)?;
+    let took = gpu.run_plan(&held, 0..held.plan.calls.len(), 1)?;
+    let decoded = decoder.numbers(&gpu.read(&held, "picture")?);
+    gpu.unload(held);
+    let want = floats(&reference, "decoded")?;
+    println!(
+        "decoded in {:.0} ms: {:.1} dB from the reference's picture (the reference {:.1} dB from the picture encoded)",
+        took.as_secs_f64() * 1e3,
+        psnr(&decoded, &want),
+        psnr(&want, &picture)
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "vae") && args.len() >= 3 {
+        return vae(&args);
+    }
     ensure!(args.len() >= 3 && args[0] == "pass", "qwen_check pass <transformer folder> <pass.safetensors> [--group 128]");
     let group: u32 =
         args.iter().position(|a| a == "--group").and_then(|i| args.get(i + 1)).map(|v| v.parse()).transpose()?.unwrap_or(QwenImage::GROUP);

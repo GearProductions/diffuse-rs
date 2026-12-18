@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Features
+- Benchmarks: `scripts/reference/comfy_bench.py` times a ComfyUI workflow (a checkout of its own, localhost, no custom
+  nodes), cold and warm; FLUX.2 Klein against ComfyUI 0.45.3 in the README and `docs/BENCH.md`.
+
 - Licence: diffuse-rs is under the Apache License 2.0 (`LICENSE`); `NOTICE` names every model's licence and what
   the repository carries from others (the Qwen3 tokenizer's files).
 - README: one table of every model's speed beside what it was measured against, with the cards' caveats; ComfyUI

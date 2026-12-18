@@ -13,9 +13,20 @@ the open problems are said below and in `docs/BENCH.md`.
 ## Speed
 
 Every time here was taken on the same machine, the same day, as the time it is set beside, and every result was
-checked against the reference's; `docs/BENCH.md` has how. **Not yet measured: ComfyUI**, usually the fastest way
-these models run under PyTorch (its own model code, half-precision or 8-bit weights as its users load them). Until
-it is, the engine is not claimed faster than PyTorch in general: the table says what it was measured against.
+checked against the reference's; `docs/BENCH.md` has how. The reference to beat is **ComfyUI**, usually the fastest
+way these models run under PyTorch (its own model code, the weights in the type it picks for the card). It has been
+measured on FLUX.2 Klein so far, and there **its sampling is 10 % faster than the engine's** on a Quadro RTX 6000;
+the engine makes a whole picture faster and in less than half the memory. The other rows are against the makers'
+own code, which ComfyUI usually beats: the engine is not claimed faster than PyTorch in general.
+
+| FLUX.2 Klein 4B distilled, 4 steps at 1024 x 1024, Quadro RTX 6000 | diffuse-rs | ComfyUI 0.45.3 (fp16) |
+|---|---:|---:|
+| The sampling | 2.16 s | **1.94 s** |
+| A picture with the models loaded (sampling, decoding, the PNG) | **3.1 s** | 3.64 s |
+| The first picture, from the disk | **6.6 s** from the command's start | 6.69 s once started (16.7 s) |
+| The card's memory | **8.3 GB** | 18.6 GB |
+
+Against the makers' code:
 
 | Model, work | diffuse-rs | Measured against | Card |
 |---|---:|---|---|

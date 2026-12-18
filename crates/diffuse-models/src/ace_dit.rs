@@ -783,3 +783,179 @@ mod tests {
         assert_eq!(midpoint_passes(16)[..3], [1.0, 0.96875, 0.9375]);
     }
 }
+
+/// The makers' starting noise for `frames` rows of 128 (`seeded_noise` in their `dit_noise.py`, which matches MLX's
+/// `random.normal`): Threefry2x32 with 20 rounds over a counter split in two halves, the 32 bits read as a float
+/// in [-1, 1) and taken through the inverse error function. The same seed gives the same song as their code.
+pub fn seeded_noise(frames: u32, seed: u64) -> Vec<f32> {
+    let half = frames as usize * 128 / 2;
+    let (hi, lo) = ((seed >> 32) as u32, seed as u32);
+    let keys = [hi, lo, hi ^ lo ^ 0x1BD1_1BDA];
+    const ROTATIONS: [[u32; 4]; 2] = [[13, 15, 26, 6], [17, 29, 16, 24]];
+    let mut bits = vec![0u32; 2 * half];
+    for i in 0..half {
+        let (mut left, mut right) = ((i as u32).wrapping_add(hi), ((half + i) as u32).wrapping_add(lo));
+        for block in 0..5usize {
+            for shift in ROTATIONS[block % 2] {
+                left = left.wrapping_add(right);
+                right = left ^ right.rotate_left(shift);
+            }
+            left = left.wrapping_add(keys[(block + 1) % 3]);
+            right = right.wrapping_add(keys[(block + 2) % 3].wrapping_add(block as u32 + 1));
+        }
+        bits[i] = left;
+        bits[half + i] = right;
+    }
+    // The float steps as numpy takes them, in single precision; the inverse error function in double.
+    let upper = f32::from_bits(1.0f32.to_bits() - 1);
+    let root2 = std::f64::consts::SQRT_2 as f32;
+    bits.iter()
+        .map(|&b| {
+            let u = ((b as f32) * 2f32.powi(-32)).min(upper);
+            let u = u * 2.0 - upper;
+            (erfinv(u as f64) as f32) * root2
+        })
+        .collect()
+}
+
+/// The error function's complement, `1 - erf(x)` for `x >= 0`, to about 1e-15: its series below 3, its continued
+/// fraction beyond.
+fn erfc(x: f64) -> f64 {
+    let two_by_root_pi = std::f64::consts::FRAC_2_SQRT_PI;
+    if x < 3.0 {
+        let (mut term, mut sum, x2) = (x, x, x * x);
+        for n in 1..200 {
+            term *= -x2 / n as f64;
+            let add = term / (2 * n + 1) as f64;
+            sum += add;
+            if add.abs() < 1e-17 * sum.abs() {
+                break;
+            }
+        }
+        1.0 - two_by_root_pi * sum
+    } else {
+        // erfc(x) = exp(-x²)/√π · 1/(x + 1/2/(x + 1/(x + 3/2/(x + ...)))), by Lentz's method.
+        let tiny = 1e-300;
+        let mut f = x;
+        let (mut c, mut d) = (x, 0.0);
+        for n in 1..300 {
+            let a = n as f64 / 2.0;
+            d = x + a * d;
+            d = if d == 0.0 { tiny } else { 1.0 / d };
+            c = x + a / c;
+            let delta = c * d;
+            f *= delta;
+            if (delta - 1.0).abs() < 1e-16 {
+                break;
+            }
+        }
+        (-x * x).exp() / std::f64::consts::PI.sqrt() / f
+    }
+}
+
+/// The inverse of the error function on (-1, 1): Giles' approximation, then Newton's steps on `erfc`.
+fn erfinv(y: f64) -> f64 {
+    let (sign, y) = (y.signum(), y.abs());
+    if y == 0.0 {
+        return 0.0;
+    }
+    let w = -((1.0 - y) * (1.0 + y)).ln();
+    let mut x = if w < 5.0 {
+        let w = w - 2.5;
+        let mut p = 2.810_226_36e-08;
+        for c in [
+            3.432_739_39e-07,
+            -3.523_387_7e-06,
+            -4.391_506_54e-06,
+            0.000_218_580_87,
+            -0.001_253_725_03,
+            -0.004_177_681_64,
+            0.246_640_727,
+            1.501_409_41,
+        ] {
+            p = c + p * w;
+        }
+        p * y
+    } else {
+        let w = w.sqrt() - 3.0;
+        let mut p = -0.000_200_214_257;
+        for c in
+            [0.000_100_950_558, 0.001_349_343_22, -0.003_673_428_44, 0.005_739_507_73, -0.007_622_461_3, 0.009_438_870_47, 1.001_674_06, 2.832_976_82]
+        {
+            p = c + p * w;
+        }
+        p * y
+    };
+    for _ in 0..3 {
+        // erf(x) - y, as (1 - y) - erfc(x) so that it keeps its digits near 1.
+        let off = (1.0 - y) - erfc(x);
+        x -= off / (std::f64::consts::FRAC_2_SQRT_PI * (-x * x).exp());
+    }
+    sign * x
+}
+
+/// What a song is asked to be, as the DiT is told it (`Condition` in the makers' `lm/conditions.py`).
+#[derive(Clone, Debug, Default)]
+pub struct Condition {
+    pub caption: String,
+    pub lyrics: String,
+    pub seconds: f32,
+    pub bpm: Option<String>,
+    pub time_signature: Option<String>,
+    pub key: Option<String>,
+    /// The lyrics' language as a code ("en"). The makers guess it from the lyrics when the plan names none; here
+    /// it must be given (English when not).
+    pub language: Option<String>,
+}
+
+/// A metadata field as the makers write it: "N/A" for none.
+fn meta(value: &Option<String>) -> String {
+    match value.as_deref().map(str::trim) {
+        None | Some("" | "-1" | "None" | "none" | "null" | "N/A") => "N/A".into(),
+        Some(text) => text.into(),
+    }
+}
+
+impl Condition {
+    /// The prompt's and the lyrics' texts (`format_condition`).
+    pub fn texts(&self) -> (String, String) {
+        let mut signature = meta(&self.time_signature);
+        if signature != "N/A" {
+            signature = signature.replace("time signature", "").trim().to_string();
+            if signature.is_empty() {
+                signature = "N/A".into();
+            }
+        }
+        let metas = format!(
+            "- bpm: {}\n- timesignature: {signature}\n- keyscale: {}\n- duration: {} seconds\n",
+            meta(&self.bpm),
+            meta(&self.key),
+            self.seconds.ceil() as u32
+        );
+        let prompt = format!(
+            "# Instruction\nGenerate audio semantic tokens based on the given conditions:\n\n# Caption\n{}\n\n# Metas\n{metas}<|endoftext|>\n",
+            self.caption
+        );
+        // Lyrics with no words outside their [section] tags are an instrumental, "zxx".
+        let mut words = String::new();
+        let mut inside = false;
+        for c in self.lyrics.chars() {
+            match c {
+                '[' => inside = true,
+                ']' if inside => inside = false,
+                _ if !inside => words.push(c),
+                _ => {}
+            }
+        }
+        let planned = self.language.as_deref().map(|l| l.split(',').next().unwrap_or("").trim()).unwrap_or("");
+        let language = if words.trim().is_empty() {
+            "zxx"
+        } else if !planned.is_empty() && !["unknown", "und", "zxx", "None", "none", "null", "N/A"].contains(&planned) {
+            planned
+        } else {
+            "en"
+        };
+        let lyric = format!("# Languages\n{language}\n\n# Lyric\n{}<|endoftext|>\n", self.lyrics);
+        (prompt, lyric)
+    }
+}

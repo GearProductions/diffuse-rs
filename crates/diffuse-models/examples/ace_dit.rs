@@ -133,6 +133,45 @@ fn main() -> Result<()> {
     times.sort_by(f64::total_cmp);
     println!("a pass, settled: {:.1} ms on the card ({:.0} TFLOPS)", times[2], flops / (times[2] * 1e-3) / 1e12);
 
+    // The request's texts and their tokens, made here, against the makers'.
+    {
+        let condition = ace_dit::Condition {
+            caption: "An upbeat synth-pop song with bright female vocals, punchy drums and a warm analog bass line.".into(),
+            lyrics: "[verse]\nCity lights are calling out my name\nEvery corner hums a different flame\n\n[chorus]\nWe run, we run into the night\nHolding on, holding on so tight".into(),
+            seconds: 30.0,
+            bpm: Some("120".into()),
+            time_signature: Some("4".into()),
+            key: Some("C major".into()),
+            language: Some("en".into()),
+        };
+        let folder = std::path::Path::new(paths[0].as_str()).parent().unwrap().join("tokenizer");
+        let tokenizer =
+            diffuse_text::Tokenizer::from_files(&folder.join("vocab.json"), &folder.join("merges.txt"), &folder.join("tokenizer_config.json"))?;
+        let (prompt, lyric) = condition.texts();
+        for (name, text, limit) in [("prompt", prompt, 512), ("lyric", lyric, 2048)] {
+            let mut ours = tokenizer.encode(&text);
+            ours.truncate(limit);
+            let theirs: Vec<u32> =
+                reference.bytes(&format!("ids.{name}"))?.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap()) as u32).collect();
+            println!(
+                "the {name}'s tokens: {} here, {} the makers'; {}",
+                ours.len(),
+                theirs.len(),
+                if ours == theirs { "the same" } else { "DIFFERENT" }
+            );
+            anyhow::ensure!(ours == theirs, "the {name}'s tokens are not the makers': {ours:?} against {theirs:?}");
+        }
+    }
+    // The makers' seeded noise, made here, against theirs.
+    {
+        let theirs = get("noise")?;
+        let ours = ace_dit::seeded_noise(768, 5);
+        let ours = &ours[..theirs.len()];
+        let worst = ours.iter().zip(&theirs).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let same = ours.iter().zip(&theirs).filter(|(a, b)| a == b).count();
+        println!("the seeded noise: {same} of {} numbers the same as the makers', the worst {worst:.2e} apart", theirs.len());
+        anyhow::ensure!(worst < 1e-4, "the seeded noise is not the makers'");
+    }
     // A whole window from our own states and the reference's noise.
     if !args.iter().any(|a| a == "--no-window") {
         let begun = Instant::now();

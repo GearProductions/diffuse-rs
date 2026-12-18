@@ -61,6 +61,52 @@ impl Gpu {
         }
     }
 
+    /// Another plan of the same model in place of `old` (a window of another length, say), keeping the buffers
+    /// `keep` says to whose name, size and kind are the same in both, with what they hold: the weights are not read
+    /// again. The others are made anew (and those the new plan names as zeros cleared), the old ones not kept
+    /// freed. On a failure, what was made and `old` are freed.
+    pub fn replan(&self, old: Loaded, plan: Plan, keep: impl Fn(&diffuse_spirv::plan::Space) -> bool) -> Result<Loaded> {
+        let Loaded { plan: old_plan, buffers: old_buffers, pipelines: old_pipelines, .. } = old;
+        for p in old_pipelines {
+            self.free_pipeline(p);
+        }
+        let mut spare: Vec<Option<Buffer>> = old_buffers.into_iter().map(Some).collect();
+        let mut loaded = Loaded { plan, buffers: Vec::new(), pipelines: Vec::new(), allocating: Duration::ZERO, compiling: Duration::ZERO };
+        let made = (|| -> Result<()> {
+            let start = Instant::now();
+            let mut fresh = Vec::new();
+            for (i, space) in loaded.plan.buffers.iter().enumerate() {
+                let same = old_plan.buffers.iter().position(|b| b.name == space.name && b.bytes == space.bytes && b.kind == space.kind);
+                match same.filter(|_| keep(space)).and_then(|j| spare[j].take()) {
+                    Some(buffer) => loaded.buffers.push(buffer),
+                    None => {
+                        ensure!(space.bytes <= self.caps.max_binding, "{} is {} MB: more than one binding covers", space.name, space.bytes >> 20);
+                        loaded.buffers.push(self.buffer(space.bytes).with_context(|| format!("the buffer {}", space.name))?);
+                        fresh.push(i);
+                    }
+                }
+            }
+            let zeros: Vec<_> = loaded.plan.zeros.iter().filter(|(b, _)| fresh.contains(b)).map(|(b, at)| (&loaded.buffers[*b], *at)).collect();
+            self.clear(&zeros)?;
+            loaded.allocating = start.elapsed();
+            let start = Instant::now();
+            loaded.pipelines = self.pipelines(&loaded.plan.kernels)?;
+            loaded.compiling = start.elapsed();
+            let _ = self.keep_kernels();
+            Ok(())
+        })();
+        for buffer in spare.into_iter().flatten() {
+            self.free(buffer);
+        }
+        match made {
+            Ok(()) => Ok(loaded),
+            Err(e) => {
+                self.unload(loaded);
+                Err(e)
+            }
+        }
+    }
+
     /// Writes a buffer of the plan, whole: the bytes must be exactly its size.
     pub fn fill(&self, loaded: &Loaded, name: &str, bytes: &[u8]) -> Result<()> {
         let i = loaded.index(name)?;

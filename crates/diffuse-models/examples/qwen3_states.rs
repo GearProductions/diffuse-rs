@@ -12,7 +12,7 @@
 use anyhow::{Context, Result, ensure};
 use diffuse_models::flux2::SingleBlock;
 use diffuse_models::load;
-use diffuse_models::qwen3::Qwen3;
+use diffuse_models::qwen3::{Qwen3, Size};
 use diffuse_spirv::plan::Kind;
 use diffuse_text::Tokenizer;
 use diffuse_vk::Gpu;
@@ -60,19 +60,19 @@ fn main() -> Result<()> {
     ensure!(ids == their_ids, "the tokenizer's ids differ from the reference's");
 
     let mut bound = 0f32;
-    let layers = Qwen3 { tokens, bounded: false, states }.layers();
-    for (queries, keys) in Qwen3::attention_scales(layers) {
+    let layout = Qwen3 { tokens, bounded: false, states, size: Size::QWEN3_4B };
+    for (queries, keys) in layout.attention_scales() {
         bound =
             bound.max(SingleBlock::klein(128, false).score_bound(&Qwen3::numbers(weights.bytes(&queries)?), &Qwen3::numbers(weights.bytes(&keys)?)));
     }
     // Opened first: the products' walks are written for this card as the plan is made (`Gpu::rolled_walks`).
     let gpu = Gpu::open()?;
     println!("{} (driver {})", gpu.caps.name, gpu.caps.driver);
-    let plan = Qwen3 { tokens, bounded: bound < SingleBlock::BOUNDED_UNDER, states }.plan();
+    let plan = Qwen3 { bounded: bound < SingleBlock::BOUNDED_UNDER, ..layout }.plan();
     let flops = plan.flops();
     let (held, written, given) = (plan.bytes(Kind::Weight), plan.bytes(Kind::Scratch) + plan.bytes(Kind::Output), plan.bytes(Kind::Input));
 
-    println!("Qwen3-4B's first {layers} layers, {tokens} tokens: {:.2} TFLOP of products; scores under {bound:.1}", flops / 1e12);
+    println!("Qwen3-4B's first {} layers, {tokens} tokens: {:.2} TFLOP of products; scores under {bound:.1}", layout.layers(), flops / 1e12);
     println!("{} kernels compiled for {} runs", plan.kernels.len(), plan.calls.len());
     println!("memory: {} MB of weights, {} MB of inputs, {} MB written (the results among it)", held >> 20, given >> 20, written >> 20);
     let loaded = gpu.load(plan)?;

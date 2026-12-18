@@ -107,6 +107,9 @@ impl RmsNorm {
 
     pub fn kernel(&self) -> Kernel {
         let n = *self;
+        if n.width.is_multiple_of(THREADS) && n.width / THREADS <= HELD {
+            return self.held();
+        }
         let mut kb = Kb::new(THREADS);
         let x = kb.storage(n.elem, true);
         let weights = kb.storage(n.weights, true);
@@ -137,6 +140,49 @@ impl RmsNorm {
             let v = kb.fmul(v, w);
             kb.store(out, at, v);
         });
+        kb.finish()
+    }
+}
+
+/// The most numbers a thread holds at once (a row of 2048 over 32 threads).
+const HELD: u32 = 64;
+
+impl RmsNorm {
+    /// The kernel for a row a thread can hold whole: its numbers read once, all their reads issued before the
+    /// first is used, and kept for the second pass.
+    fn held(&self) -> Kernel {
+        let n = *self;
+        let mut kb = Kb::new(THREADS);
+        let x = kb.storage(n.elem, true);
+        let weights = kb.storage(n.weights, true);
+        let out = kb.storage(n.elem, false);
+        let (token, me) = (kb.workgroup_id(0), kb.local_index());
+        let width = kb.cu(n.width);
+        let base = kb.mul(token, width);
+        let base = kb.add(base, me);
+        let at: Vec<(u32, u32)> = (0..n.width / THREADS)
+            .map(|i| {
+                let i = kb.cu(i * THREADS);
+                (kb.add(base, i), kb.add(me, i))
+            })
+            .collect();
+        let values: Vec<u32> = at.iter().map(|(a, _)| kb.load(x, *a)).collect();
+        let mut sum = kb.cf(0.0);
+        for v in &values {
+            let v2 = kb.fmul(*v, *v);
+            sum = kb.fadd(sum, v2);
+        }
+        let all = kb.subgroup_add(sum);
+        let (count, eps) = (kb.cf(n.width as f32), kb.cf(n.eps));
+        let mean = kb.fdiv(all, count);
+        let mean = kb.fadd(mean, eps);
+        let by = kb.inv_sqrt(mean);
+        for (v, (a, i)) in values.iter().zip(&at) {
+            let w = kb.load(weights, *i);
+            let v = kb.fmul(*v, by);
+            let v = kb.fmul(v, w);
+            kb.store(out, *a, v);
+        }
         kb.finish()
     }
 }
@@ -295,6 +341,9 @@ pub struct QkRope {
     /// Queries, keys, or both: a model whose keys have fewer heads than its queries runs the kernel once for
     /// each, with each one's `heads`.
     pub side: Side,
+    /// A head's first numbers that are turned (`dim` for all of them; Qwen3.5 turns a quarter): the rest are
+    /// normed and scaled only, and the rotations' buffer holds `turned / 2` pairs a token.
+    pub turned: u32,
 }
 
 impl QkRope {
@@ -305,6 +354,7 @@ impl QkRope {
     pub fn kernel(&self) -> Kernel {
         let n = *self;
         assert!(n.dim.is_multiple_of(2 * THREADS), "a head's pairs are shared evenly between the threads");
+        assert!(n.turned.is_multiple_of(2) && n.turned <= n.dim, "the turned numbers are pairs of the head's");
         let mut kb = Kb::new(THREADS);
         let x = kb.storage(n.elem, false);
         let q_scale = kb.storage(n.scales, true);
@@ -320,7 +370,10 @@ impl QkRope {
         let (pairs, step) = (kb.cu(n.dim / 2), kb.cu(THREADS));
         let (spread, apart) = if n.halves { (kb.cu(1), kb.cu(n.dim / 2)) } else { (kb.cu(2), kb.cu(1)) };
         let (count, eps, zero, one) = (kb.cf(n.dim as f32), kb.cf(n.eps), kb.cf(0.0), kb.cu(1));
-        let turn_row = kb.mul(token, dim);
+        // The turned pairs: of the first `turned` numbers, paired the same way.
+        let (turned_pairs, turned_apart) = (kb.cu(n.turned / 2), if n.halves { kb.cu(n.turned / 2) } else { apart });
+        let turned = kb.cu(n.turned);
+        let turn_row = kb.mul(token, turned);
         let sides = [(n.q_at, q_scale, Side::Keys), (n.k_at, k_scale, Side::Queries)];
         for (start, scale, _) in sides.into_iter().filter(|(_, _, other)| n.side != *other) {
             let start = kb.cu(start);
@@ -344,9 +397,9 @@ impl QkRope {
             let mean = kb.fdiv(all, count);
             let mean = kb.fadd(mean, eps);
             let by = kb.inv_sqrt(mean);
-            kb.for_range(me, pairs, step, |kb, p| {
+            kb.for_range(me, turned_pairs, step, |kb, p| {
                 let i = kb.mul(p, spread);
-                let i1 = kb.add(i, apart);
+                let i1 = kb.add(i, turned_apart);
                 let (at, at1) = (kb.add(base, i), kb.add(base, i1));
                 let (a, b) = (kb.load(x, at), kb.load(x, at1));
                 let (sa, sb) = (kb.load(scale, i), kb.load(scale, i1));
@@ -362,6 +415,16 @@ impl QkRope {
                 kb.store(x, at, ra);
                 kb.store(x, at1, rb);
             });
+            if n.turned < n.dim {
+                let first = kb.add(turned, me);
+                kb.for_range(first, dim, step, |kb, i| {
+                    let at = kb.add(base, i);
+                    let (v, s) = (kb.load(x, at), kb.load(scale, i));
+                    let v = kb.fmul(v, by);
+                    let v = kb.fmul(v, s);
+                    kb.store(x, at, v);
+                });
+            }
         }
         kb.finish()
     }
@@ -599,6 +662,213 @@ impl Copy {
     }
 }
 
+/// What closes a Gated DeltaNet (Qwen3.5's linear attention): each head's `dim` numbers of the recurrence's result
+/// divided by their root mean square, multiplied by the learnt weights and gated by `silu(z)`, `z` from the layer's
+/// first product. Buffers: the result (floats, a token's heads one after another), the product's rows (`z` at
+/// `z_at` of rows of `z_stride`, `heads * dim` numbers), the weights (`dim`), what goes to the layer's last product
+/// (`tokens` x `heads * dim`).
+#[derive(Clone, Copy, Debug)]
+pub struct GatedNorm {
+    pub tokens: u32,
+    pub heads: u32,
+    pub dim: u32,
+    pub z_stride: u32,
+    pub z_at: u32,
+    pub elem: Elem,
+    pub weights: Elem,
+    pub eps: f32,
+}
+
+impl GatedNorm {
+    pub fn groups(&self) -> [u32; 3] {
+        [self.tokens, self.heads, 1]
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        let mut kb = Kb::new(THREADS);
+        let o = kb.storage(Elem::F32, true);
+        let z = kb.storage(n.elem, true);
+        let weights = kb.storage(n.weights, true);
+        let out = kb.storage(n.elem, false);
+        let (token, head, me) = (kb.workgroup_id(0), kb.workgroup_id(1), kb.local_index());
+        let (dim, width, step) = (kb.cu(n.dim), kb.cu(n.heads * n.dim), kb.cu(THREADS));
+        let row = kb.mul(token, width);
+        let in_head = kb.mul(head, dim);
+        let base = kb.add(row, in_head);
+        let by = rms(&mut kb, o, base, dim, step, me, n.dim, n.eps);
+        let (z_stride, z_at) = (kb.cu(n.z_stride), kb.cu(n.z_at));
+        let z_row = kb.mul(token, z_stride);
+        let z_base = kb.add(z_row, z_at);
+        let z_base = kb.add(z_base, in_head);
+        kb.for_range(me, dim, step, |kb, i| {
+            let (at, z_at) = (kb.add(base, i), kb.add(z_base, i));
+            let (v, w, g) = (kb.load(o, at), kb.load(weights, i), kb.load(z, z_at));
+            let v = kb.fmul(v, by);
+            let v = kb.fmul(v, w);
+            let g = kb.silu(g);
+            let v = kb.fmul(v, g);
+            kb.store(out, at, v);
+        });
+        kb.finish()
+    }
+}
+
+/// An attention's result gated, number by number: `x * sigmoid(gate)` (Qwen3.5's gated attention), the gates at
+/// `gate_at` of rows of `stride`. Buffers: the result (`tokens` x `width`), the gates' rows, where it goes.
+#[derive(Clone, Copy, Debug)]
+pub struct SigmoidGate {
+    pub tokens: u32,
+    pub width: u32,
+    pub stride: u32,
+    pub gate_at: u32,
+    pub elem: Elem,
+}
+
+impl SigmoidGate {
+    pub fn groups(&self) -> [u32; 3] {
+        [self.width.div_ceil(THREADS * RUN), self.tokens, 1]
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        let mut kb = Kb::new(THREADS);
+        let x = kb.storage(n.elem, true);
+        let gates = kb.storage(n.elem, true);
+        let out = kb.storage(n.elem, false);
+        let (chunk, token, me) = (kb.workgroup_id(0), kb.workgroup_id(1), kb.local_index());
+        let (per_group, run, width, one) = (kb.cu(THREADS * RUN), kb.cu(RUN), kb.cu(n.width), kb.cu(1));
+        let first = kb.mul(chunk, per_group);
+        let mine = kb.mul(me, run);
+        let first = kb.add(first, mine);
+        let end = kb.add(first, run);
+        let end = kb.umin(end, width);
+        let row = kb.mul(token, width);
+        let (stride, gate_at) = (kb.cu(n.stride), kb.cu(n.gate_at));
+        let gate_row = kb.mul(token, stride);
+        let gate_row = kb.add(gate_row, gate_at);
+        kb.for_range(first, end, one, |kb, i| {
+            let (at, g) = (kb.add(row, i), kb.add(gate_row, i));
+            let (v, g) = (kb.load(x, at), kb.load(gates, g));
+            let g = kb.sigmoid(g);
+            let v = kb.fmul(v, g);
+            kb.store(out, at, v);
+        });
+        kb.finish()
+    }
+}
+
+/// ACE Music's refiner: in a DiT's last layers, each audio token's query (as the layer's mixer saw it) also reads
+/// `keys` learnt rows, an attention of its own per head, and the result times a learnt scale is added to the
+/// mixer's. Here that is added to the layer's stream instead, which the mixer's last product then adds to: the
+/// same sum. Rows before `first` (the text and the time) are the stream as it is. Buffers: the queries (`heads` x
+/// `dim` at `q_at` of rows of `q_stride`), the learnt keys and values (`keys` rows of `heads * dim` each), the
+/// scale (one float), the stream, where it goes.
+#[derive(Clone, Copy, Debug)]
+pub struct Refine {
+    pub tokens: u32,
+    pub first: u32,
+    pub heads: u32,
+    pub dim: u32,
+    pub q_stride: u32,
+    pub q_at: u32,
+    pub keys: u32,
+    pub elem: Elem,
+}
+
+impl Refine {
+    pub fn groups(&self) -> [u32; 3] {
+        [self.tokens, self.heads, 1]
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        assert!(n.dim.is_multiple_of(THREADS), "a head's numbers are shared evenly between the threads");
+        let mut kb = Kb::new(THREADS);
+        let q = kb.storage(n.elem, true);
+        let keys = kb.storage(n.elem, true);
+        let values = kb.storage(n.elem, true);
+        let scale = kb.storage(Elem::F32, true);
+        let stream = kb.storage(n.elem, true);
+        let out = kb.storage(n.elem, false);
+        let (token, head, me) = (kb.workgroup_id(0), kb.workgroup_id(1), kb.local_index());
+        let (dim, width) = (kb.cu(n.dim), kb.cu(n.heads * n.dim));
+        let in_head = kb.mul(head, dim);
+        let per = n.dim / THREADS;
+        let (q_stride, q_at) = (kb.cu(n.q_stride), kb.cu(n.q_at));
+        let q_row = kb.mul(token, q_stride);
+        let q_row = kb.add(q_row, q_at);
+        let q_row = kb.add(q_row, in_head);
+        let mine: Vec<u32> = (0..per)
+            .map(|i| {
+                let i = kb.cu(i * THREADS);
+                kb.add(i, me)
+            })
+            .collect();
+        let query: Vec<u32> = mine
+            .iter()
+            .map(|i| {
+                let at = kb.add(q_row, *i);
+                kb.load(q, at)
+            })
+            .collect();
+        // The scores, their largest, the weights and their sum.
+        let by = kb.cf(1.0 / (n.dim as f32).sqrt());
+        let mut scores = Vec::new();
+        for j in 0..n.keys {
+            let row = kb.cu(j * n.heads * n.dim);
+            let row = kb.add(row, in_head);
+            let mut sum = kb.cf(0.0);
+            for (i, v) in mine.iter().zip(&query) {
+                let at = kb.add(row, *i);
+                let k = kb.load(keys, at);
+                let p = kb.fmul(*v, k);
+                sum = kb.fadd(sum, p);
+            }
+            let all = kb.subgroup_add(sum);
+            scores.push(kb.fmul(all, by));
+        }
+        let mut largest = scores[0];
+        for s in &scores[1..] {
+            largest = kb.fmax(largest, *s);
+        }
+        let mut total = kb.cf(0.0);
+        let weights: Vec<u32> = scores
+            .iter()
+            .map(|s| {
+                let d = kb.fsub(*s, largest);
+                let w = kb.exp(d);
+                total = kb.fadd(total, w);
+                w
+            })
+            .collect();
+        let zero = kb.cu(0);
+        let s = kb.load(scale, zero);
+        let s = kb.fdiv(s, total);
+        let (tokens_first, row) = (kb.cu(n.first), kb.mul(token, width));
+        let audio = kb.uge(token, tokens_first);
+        let base = kb.add(row, in_head);
+        for i in &mine {
+            let mut u = kb.cf(0.0);
+            for (j, w) in weights.iter().enumerate() {
+                let at = kb.cu(j as u32 * n.heads * n.dim);
+                let at = kb.add(at, in_head);
+                let at = kb.add(at, *i);
+                let v = kb.load(values, at);
+                let p = kb.fmul(*w, v);
+                u = kb.fadd(u, p);
+            }
+            let at = kb.add(base, *i);
+            let x = kb.load(stream, at);
+            let u = kb.fmul(u, s);
+            let refined = kb.fadd(x, u);
+            let v = kb.fselect(audio, refined, x);
+            kb.store(out, at, v);
+        }
+        kb.finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,6 +890,7 @@ mod tests {
             eps: 1e-6,
             halves: false,
             side: Side::Both,
+            turned: 128,
         };
         assert_eq!((qk.kernel().buffers, qk.groups()), (4, [4608, 24, 1]));
         let gated = Gated { tokens: 4608, width: 9216, stride: 27648, a_at: 9216, out_stride: 12288, out_at: 3072, elem: Elem::Bf16 };
@@ -638,6 +909,12 @@ mod tests {
         assert_eq!((gated.kernel().buffers, plain.kernel().buffers), (5, 4));
         let closing = GateAdd { tokens: 4096, width: 2560, elem: Elem::Bf16, gates: Elem::Bf16, gate_at: 5120 };
         assert_eq!((closing.kernel().buffers, closing.groups()), (5, [10, 4096, 1]));
+        let gated = GatedNorm { tokens: 898, heads: 16, dim: 128, z_stride: 8224, z_at: 6144, elem: Elem::Bf16, weights: Elem::Bf16, eps: 1e-6 };
+        assert_eq!((gated.kernel().buffers, gated.groups()), (4, [898, 16, 1]));
+        let gate = SigmoidGate { tokens: 898, width: 2048, stride: 5120, gate_at: 2048, elem: Elem::Bf16 };
+        assert_eq!((gate.kernel().buffers, gate.groups()), (3, [8, 898, 1]));
+        let refine = Refine { tokens: 898, first: 130, heads: 8, dim: 256, q_stride: 5120, q_at: 0, keys: 16, elem: Elem::Bf16 };
+        assert_eq!((refine.kernel().buffers, refine.groups()), (6, [898, 8, 1]));
         let copy = Copy { tokens: 128, width: 3840, elem: Elem::Bf16 };
         assert_eq!((copy.kernel().buffers, copy.groups()), (2, [15, 128, 1]));
     }

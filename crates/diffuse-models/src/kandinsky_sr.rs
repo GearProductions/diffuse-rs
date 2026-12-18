@@ -146,6 +146,7 @@ impl KandinskySr {
                 eps: Self::QK_EPS,
                 halves: false,
                 side: Side::Both,
+                turned: Self::DIM,
             };
             let scales = [
                 weight(&mut p, &of("self_attention.query_norm.weight"), rows_of(1, Self::DIM)),

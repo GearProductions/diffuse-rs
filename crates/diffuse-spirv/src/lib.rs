@@ -7,6 +7,7 @@
 
 pub mod attention;
 mod build;
+pub mod delta;
 pub mod gemm;
 pub mod image;
 pub mod plan;

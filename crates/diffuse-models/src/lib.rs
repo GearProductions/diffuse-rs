@@ -2,6 +2,7 @@
 //! them is the device's part (`diffuse-vk`), reading their weights the weight files' (`diffuse-weights`).
 
 pub mod ace_decoder;
+pub mod ace_dit;
 pub mod flux2;
 pub mod flux2_vae;
 pub mod flux3;

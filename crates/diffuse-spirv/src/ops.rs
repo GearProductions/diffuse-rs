@@ -42,6 +42,25 @@ impl Kb {
         let t = self.f32();
         self.b.ext_inst(t, None, self.glsl, 13, [Operand::IdRef(a)]).unwrap()
     }
+    /// The natural logarithm.
+    pub fn ln(&mut self, a: Word) -> Word {
+        // GLSL.std.450 Log.
+        let t = self.f32();
+        self.b.ext_inst(t, None, self.glsl, 28, [Operand::IdRef(a)]).unwrap()
+    }
+    /// `1 / (1 + exp(-a))`.
+    pub fn sigmoid(&mut self, a: Word) -> Word {
+        let (zero, one) = (self.cf(0.0), self.cf(1.0));
+        let minus = self.fsub(zero, a);
+        let e = self.exp(minus);
+        let d = self.fadd(one, e);
+        self.fdiv(one, d)
+    }
+    /// `a * sigmoid(a)`.
+    pub fn silu(&mut self, a: Word) -> Word {
+        let s = self.sigmoid(a);
+        self.fmul(a, s)
+    }
     /// `tanh`, as `1 - 2 / (exp(2a) + 1)`: exact enough for a gate, and 1 or -1 where `exp` overflows or
     /// vanishes (never not-a-number).
     pub fn tanh(&mut self, a: Word) -> Word {
@@ -95,6 +114,11 @@ impl Kb {
         let e1 = self.fadd(one, e);
         let h = self.fmul(a, half);
         self.fmul(h, e1)
+    }
+    /// `a > b`, floats (false if either is not a number).
+    pub fn fgt(&mut self, a: Word, b: Word) -> Word {
+        let t = self.t_bool;
+        self.b.f_ord_greater_than(t, None, a, b).unwrap()
     }
     pub fn uge(&mut self, a: Word, b: Word) -> Word {
         self.b.u_greater_than_equal(self.t_bool, None, a, b).unwrap()
@@ -235,6 +259,37 @@ impl Kb {
         self.needs.subgroup = true;
         let (t, scope) = (self.f32(), self.cu(3));
         self.b.group_non_uniform_f_add(t, None, scope, GroupOperation::Reduce, a, None).unwrap()
+    }
+
+    /// `a` of the thread whose place in the subgroup is this one's with the bits of `mask` flipped.
+    pub fn subgroup_xor(&mut self, a: Word, mask: u32) -> Word {
+        self.cap(Capability::GroupNonUniform);
+        self.cap(Capability::GroupNonUniformShuffle);
+        self.needs.subgroup = true;
+        let (t, scope, mask) = (self.f32(), self.cu(3), self.cu(mask));
+        self.b.group_non_uniform_shuffle_xor(t, None, scope, a, mask).unwrap()
+    }
+
+    /// `a` of the thread at place `lane` of the subgroup.
+    pub fn subgroup_from(&mut self, a: Word, lane: Word) -> Word {
+        self.cap(Capability::GroupNonUniform);
+        self.cap(Capability::GroupNonUniformShuffle);
+        self.needs.subgroup = true;
+        let (t, scope) = (self.f32(), self.cu(3));
+        self.b.group_non_uniform_shuffle(t, None, scope, a, lane).unwrap()
+    }
+
+    /// Bitwise and, unsigned.
+    pub fn band(&mut self, a: Word, b: Word) -> Word {
+        self.b.bitwise_and(self.t_u32, None, a, b).unwrap()
+    }
+    /// `a != b`, unsigned.
+    pub fn une(&mut self, a: Word, b: Word) -> Word {
+        self.b.i_not_equal(self.t_bool, None, a, b).unwrap()
+    }
+    /// `a == b`, unsigned.
+    pub fn ueq(&mut self, a: Word, b: Word) -> Word {
+        self.b.i_equal(self.t_bool, None, a, b).unwrap()
     }
 
     /// A function beside `main`, of result type `ret` and parameter types `params`: `body` is given the parameters

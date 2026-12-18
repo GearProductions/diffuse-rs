@@ -37,6 +37,11 @@ impl Kb {
         let t = self.f32();
         self.b.ext_inst(t, None, self.glsl, 27, [Operand::IdRef(a)]).unwrap()
     }
+    pub fn sin(&mut self, a: Word) -> Word {
+        // GLSL.std.450 Sin.
+        let t = self.f32();
+        self.b.ext_inst(t, None, self.glsl, 13, [Operand::IdRef(a)]).unwrap()
+    }
     /// `tanh`, as `1 - 2 / (exp(2a) + 1)`: exact enough for a gate, and 1 or -1 where `exp` overflows or
     /// vanishes (never not-a-number).
     pub fn tanh(&mut self, a: Word) -> Word {
@@ -166,8 +171,12 @@ impl Kb {
     /// 6000 on 581.42 cuts toward zero, whatever rounding the kernel asks for, where an RTX PRO 6000 Blackwell on
     /// 621.61 gives the nearest; and a model's stream written 54 times loses 7 % when cut (`docs/BENCH.md`). The
     /// device turns this off (`ROUNDS`) where it has measured that the conversion alone gives the nearest.
-    /// Any other type than bf16 is left to the conversion.
+    /// An f16 is rounded so always (`nearest_f16`): the measurement is of bf16. Other types are left to the
+    /// conversion.
     pub fn nearest(&mut self, to: Elem, value: Word) -> Word {
+        if to == Elem::F16 {
+            return self.nearest_f16(value);
+        }
         if to != Elem::Bf16 {
             return value;
         }
@@ -189,6 +198,33 @@ impl Kb {
         let number = self.b.logical_not(b, None, nan).unwrap();
         let rounds = self.b.logical_and(b, None, ours, number).unwrap();
         self.b.select(f, None, rounds, rounded, value).unwrap()
+    }
+
+    /// The float nearest to `value` among those an f16 holds (a tie to the even one). An f16 keeps 10 of a float's
+    /// 23 bits of mantissa: as for a bf16, just under half of the lowest bit kept and that bit are added and the 13
+    /// bits below cut. Under 2^-14 an f16 is subnormal, its numbers 2^-24 apart: `value` is rounded to the nearest
+    /// such. The Quadro RTX 6000's conversion (581.42) cuts toward zero, which put ACE Music's decoder 4 times
+    /// further from f32 than PyTorch's f16 (`docs/BENCH.md`).
+    pub fn nearest_f16(&mut self, value: Word) -> Word {
+        let (u, f, b) = (self.t_u32, self.f32(), self.t_bool);
+        let (thirteen, one, under_half, kept) = (self.cu(13), self.cu(1), self.cu(0x0FFF), self.cu(0xFFFF_E000));
+        let bits = self.b.bitcast(u, None, value).unwrap();
+        let lowest = self.b.shift_right_logical(u, None, bits, thirteen).unwrap();
+        let odd = self.b.bitwise_and(u, None, lowest, one).unwrap();
+        let up = self.b.i_add(u, None, bits, under_half).unwrap();
+        let up = self.b.i_add(u, None, up, odd).unwrap();
+        let rounded = self.b.bitwise_and(u, None, up, kept).unwrap();
+        let rounded = self.b.bitcast(f, None, rounded).unwrap();
+        // (Subnormal: a multiple of 2^-24, by GLSL.std.450 RoundEven.)
+        let (scale, unscale, smallest) = (self.cf(16_777_216.0), self.cf(5.960_464_5e-8), self.cf(6.103_515_6e-5));
+        let size = self.fabs(value);
+        let small = self.b.f_ord_less_than(b, None, size, smallest).unwrap();
+        let scaled = self.fmul(value, scale);
+        let even = self.b.ext_inst(f, None, self.glsl, 2, [Operand::IdRef(scaled)]).unwrap();
+        let sub = self.fmul(even, unscale);
+        let rounded = self.b.select(f, None, small, sub, rounded).unwrap();
+        let nan = self.b.is_nan(b, None, value).unwrap();
+        self.b.select(f, None, nan, value, rounded).unwrap()
     }
 
     /// The sum of `a` over the threads of the subgroup, given to each of them. The kernel's workgroup must be one
@@ -255,15 +291,15 @@ impl Kb {
     /// Every element of a matrix of floats as the nearest number `to` holds (`nearest`), before the matrix is
     /// converted to that type. A kernel whose sums already go through a function of its own rounds there instead.
     pub fn coop_nearest(&mut self, coop_ty: Word, m: Word, to: Elem) -> Word {
-        if to != Elem::Bf16 {
+        if to != Elem::Bf16 && to != Elem::F16 {
             return m;
         }
-        let func = match self.nearest_fn {
-            Some(func) => func,
+        let func = match self.nearest_fn.iter().find(|(e, _)| *e == to) {
+            Some((_, func)) => *func,
             None => {
                 let (f, u) = (self.f32(), self.t_u32);
                 let func = self.func(f, &[u, u, f], move |kb, p| kb.nearest(to, p[2]));
-                self.nearest_fn = Some(func);
+                self.nearest_fn.push((to, func));
                 func
             }
         };

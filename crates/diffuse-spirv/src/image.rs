@@ -1,5 +1,7 @@
 //! Images, and the kernels of a convolutional autoencoder between its convolutions: the group norm (sums, statistics,
 //! then the norm itself with its activation), the doubling and halving of an image, the unpacking of latent tokens into one.
+//! And those of a spectral audio decoder (ACE Music's): the Snake activation, a transposed convolution's phases
+//! interleaved into the larger image, and a 7 x 7 convolution's taps gathered into a spectrum.
 //!
 //! An `Image` is laid out for the convolution in `gemm`: pixels row after row, each pixel its channels, inside a
 //! border of zeros, so that a 3 x 3 window is nine reads at fixed distances with no test at the edges. Every
@@ -552,6 +554,263 @@ impl Spread {
             let v = kb.fadd(a, b);
             let v = kb.fselect(real, v, zero);
             kb.store(image, to, v);
+        });
+        kb.finish()
+    }
+}
+
+/// Which number of a Snake activation's parameters a number takes: its channel's, or its pixel's column's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Along {
+    /// Rows of `channels` numbers (no image): parameters a channel.
+    Channels(u32),
+    /// An image, with its border: parameters a column of pixels (a spectrum's frequency bin).
+    Columns(Image),
+}
+
+/// The Snake activation, `x + sin(alpha x)^2 * inverse_beta`, with `alpha` and `inverse_beta` learnt for each
+/// channel or each column of an image (ACE Music's decoder; the file holds them as they are used, `exp` and the
+/// inverse taken). An image's border is written as zeros.
+/// Buffers: the numbers; the parameters, floats, the alphas then the inverse betas; the result.
+#[derive(Clone, Copy, Debug)]
+pub struct Snake {
+    pub along: Along,
+    pub channels: u32,
+    pub elem: Elem,
+}
+
+impl Snake {
+    /// Numbers a row walked, and rows: an image's rows of pixels with their border, or the rows of numbers.
+    fn shape(&self) -> (u32, u32) {
+        match self.along {
+            Along::Channels(rows) => (self.channels, rows),
+            Along::Columns(image) => (image.row * self.channels, image.height + 2),
+        }
+    }
+    pub fn groups(&self) -> [u32; 3] {
+        let (per_row, rows) = self.shape();
+        walk_groups(per_row, rows)
+    }
+    /// The parameters' numbers, alphas and inverse betas.
+    pub fn parameters(&self) -> u32 {
+        match self.along {
+            Along::Channels(_) => self.channels,
+            Along::Columns(image) => image.width,
+        }
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        let (per_row, _) = n.shape();
+        let mut kb = Kb::new(THREADS);
+        let x = kb.storage(n.elem, true);
+        let params = kb.storage(Elem::F32, true);
+        let out = kb.storage(n.elem, false);
+        let walk = walk(&mut kb, per_row, n.channels);
+        let (one, zero, inverse) = (kb.cu(1), kb.cf(0.0), kb.cu(n.parameters()));
+        // Where the row starts, whether the run's pixel is the picture's, and the column's parameters.
+        let (start, column) = match n.along {
+            Along::Channels(_) => {
+                let channels = kb.cu(n.channels);
+                (kb.mul(walk.y, channels), None)
+            }
+            Along::Columns(image) => {
+                let (row, lead, channels) = (kb.cu(image.row), kb.cu(image.lead()), kb.cu(n.channels));
+                let at = kb.mul(walk.y, row);
+                let at = kb.add(at, lead);
+                let at = kb.mul(at, channels);
+                let last = kb.cu(image.width - 1);
+                let column = kb.sub(walk.pixel, one);
+                let column = kb.umin(column, last);
+                let real = inside(&mut kb, image, walk.y, walk.pixel);
+                (at, Some((column, real)))
+            }
+        };
+        let per_column = column.map(|(c, _)| {
+            let ib_at = kb.add(c, inverse);
+            (kb.load(params, c), kb.load(params, ib_at))
+        });
+        kb.for_range(walk.first, walk.end, one, |kb, i| {
+            let at = kb.add(start, i);
+            let v = kb.load(x, at);
+            let (alpha, inverse_beta) = match per_column {
+                Some(both) => both,
+                None => {
+                    let ib_at = kb.add(i, inverse);
+                    (kb.load(params, i), kb.load(params, ib_at))
+                }
+            };
+            let s = kb.fmul(v, alpha);
+            let s = kb.sin(s);
+            let s = kb.fmul(s, s);
+            let s = kb.fmul(s, inverse_beta);
+            let mut y = kb.fadd(v, s);
+            if let Some((_, real)) = column {
+                y = kb.fselect(real, y, zero);
+            }
+            kb.store(out, at, y);
+        });
+        kb.finish()
+    }
+}
+
+/// A transposed convolution's results put in place, with the shortcut added: a transposed convolution of stride
+/// (`stride[0]` down, `stride[1]` across) is computed as one convolution for each place of an output pixel in its
+/// stride's block (a phase), over the input's grid; output pixel (y, x) is phase (y % s0, x % s1)'s result at
+/// input pixel (y / s0, x / s1), plus the shortcut there (the nearest pixel of the input's resolution). The
+/// border is written as zeros.
+/// Buffers: the phases, `stride[0] * stride[1]` images of `image` one after the other (each `image.bytes()`); the
+/// shortcut, an image of `image`; the result, an image of `stride` times `image`'s sides (`to()`).
+#[derive(Clone, Copy, Debug)]
+pub struct Interleaved {
+    pub image: Image,
+    pub stride: [u32; 2],
+    pub channels: u32,
+    pub elem: Elem,
+}
+
+impl Interleaved {
+    pub fn to(&self) -> Image {
+        Image::new(self.stride[0] * self.image.height, self.stride[1] * self.image.width)
+    }
+    pub fn groups(&self) -> [u32; 3] {
+        let to = self.to();
+        walk_groups(to.row * self.channels, to.height + 2)
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let (n, to) = (*self, self.to());
+        let mut kb = Kb::new(THREADS);
+        let phases = kb.storage(n.elem, true);
+        let shortcut = kb.storage(n.elem, true);
+        let out = kb.storage(n.elem, false);
+        let walk = walk(&mut kb, to.row * n.channels, n.channels);
+        let (one, channels, zero) = (kb.cu(1), kb.cu(n.channels), kb.cf(0.0));
+        let (to_row, to_lead) = (kb.cu(to.row), kb.cu(to.lead()));
+        let write = kb.mul(walk.y, to_row);
+        let write = kb.add(write, to_lead);
+        let write = kb.mul(write, channels);
+        // The output pixel in the picture (kept inside it for the border, whose result is 0), its input pixel and
+        // its phase.
+        let (s0, s1) = (kb.cu(n.stride[0]), kb.cu(n.stride[1]));
+        let (last_y, last_x) = (kb.cu(to.height - 1), kb.cu(to.width - 1));
+        let y = kb.sub(walk.y, one);
+        let y = kb.umin(y, last_y);
+        let x = kb.sub(walk.pixel, one);
+        let x = kb.umin(x, last_x);
+        let (iy, ix) = (kb.udiv(y, s0), kb.udiv(x, s1));
+        let (by, bx) = (kb.mul(iy, s0), kb.mul(ix, s1));
+        let (py, px) = (kb.sub(y, by), kb.sub(x, bx));
+        let phase = kb.mul(py, s1);
+        let phase = kb.add(phase, px);
+        let (row, lead) = (kb.cu(n.image.row), kb.cu(n.image.lead()));
+        let src = kb.add(iy, one);
+        let src = kb.mul(src, row);
+        let src = kb.add(src, lead);
+        let src = kb.add(src, ix);
+        let src = kb.add(src, one);
+        let src = kb.mul(src, channels);
+        let per_phase = kb.cu((n.image.pixels() + 2 * n.image.lead()) * n.channels);
+        let from = kb.mul(phase, per_phase);
+        let from = kb.add(from, src);
+        let real = inside(&mut kb, to, walk.y, walk.pixel);
+        kb.for_range(walk.first, walk.end, one, |kb, i| {
+            let channel = kb.sub(i, walk.base);
+            let (p, s) = (kb.add(from, channel), kb.add(src, channel));
+            let (a, b) = (kb.load(phases, p), kb.load(shortcut, s));
+            let v = kb.fadd(a, b);
+            let v = kb.fselect(real, v, zero);
+            let to = kb.add(write, i);
+            kb.store(out, to, v);
+        });
+        kb.finish()
+    }
+}
+
+/// A convolution of `side` x `side` pixels to `outs` numbers, from its taps computed by a product (a 1 x 1
+/// convolution to `side * side * outs` numbers a pixel, `held` with the padding): output pixel (y, x)'s number
+/// `c` is the bias plus, for each tap (ty, tx) of the window, the tap's number `c` of pixel (y + ty - side / 2,
+/// x + tx - side / 2), the pixels outside the picture adding nothing. Written as floats, flat (row after row, no
+/// border): `outs` numbers a pixel.
+/// Buffers: the taps, an image with `held` numbers a pixel (tap (ty, tx)'s at `(ty * side + tx) * outs`); the
+/// bias, `outs` floats; the result.
+#[derive(Clone, Copy, Debug)]
+pub struct Gathered {
+    pub image: Image,
+    pub side: u32,
+    pub outs: u32,
+    pub held: u32,
+    pub elem: Elem,
+}
+
+/// Pixels of a row a workgroup of `Gathered` computes.
+const GATHERED: u32 = 64;
+
+impl Gathered {
+    pub fn groups(&self) -> [u32; 3] {
+        [self.image.width.div_ceil(GATHERED), self.image.height, 1]
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        assert!(n.side % 2 == 1 && n.side * n.side * n.outs <= n.held, "an odd window, its taps held by a pixel");
+        let mut kb = Kb::new(GATHERED);
+        let taps = kb.storage(n.elem, true);
+        let bias = kb.storage(Elem::F32, true);
+        let out = kb.storage(Elem::F32, false);
+        let (wx, y, me) = (kb.workgroup_id(0), kb.workgroup_id(1), kb.local_index());
+        let (per, width) = (kb.cu(GATHERED), kb.cu(n.image.width));
+        let x = kb.mul(wx, per);
+        let x = kb.add(x, me);
+        let here = kb.ult(x, width);
+        let (half, row, lead, held) = (n.side / 2, kb.cu(n.image.row), kb.cu(n.image.lead()), kb.cu(n.held));
+        let (h, w) = (kb.cu(n.image.height), kb.cu(n.image.width));
+        kb.if_(here, |kb| {
+            let mut sums: Vec<Word> = (0..n.outs)
+                .map(|c| {
+                    let c = kb.cu(c);
+                    kb.load(bias, c)
+                })
+                .collect();
+            for ty in 0..n.side {
+                for tx in 0..n.side {
+                    // The pixel read: (y + ty - half, x + tx - half), outside the picture when it wraps below 0
+                    // (unsigned) or passes the last.
+                    let (dy, dx, back) = (kb.cu(ty), kb.cu(tx), kb.cu(half));
+                    let sy = kb.add(y, dy);
+                    let sy = kb.sub(sy, back);
+                    let sx = kb.add(x, dx);
+                    let sx = kb.sub(sx, back);
+                    let (in_y, in_x) = (kb.ult(sy, h), kb.ult(sx, w));
+                    let real = kb.and(in_y, in_x);
+                    // (Kept inside the buffer for the reads outside, whose numbers are not used.)
+                    let one = kb.cu(1);
+                    let (cy, cx) = (kb.add(sy, one), kb.add(sx, one));
+                    let (top, left) = (kb.cu(n.image.height + 1), kb.cu(n.image.width + 1));
+                    let (cy, cx) = (kb.umin(cy, top), kb.umin(cx, left));
+                    let at = kb.mul(cy, row);
+                    let at = kb.add(at, lead);
+                    let at = kb.add(at, cx);
+                    let at = kb.mul(at, held);
+                    let zero = kb.cf(0.0);
+                    for c in 0..n.outs {
+                        let number = kb.cu((ty * n.side + tx) * n.outs + c);
+                        let from = kb.add(at, number);
+                        let v = kb.load(taps, from);
+                        let v = kb.fselect(real, v, zero);
+                        sums[c as usize] = kb.fadd(sums[c as usize], v);
+                    }
+                }
+            }
+            let outs = kb.cu(n.outs);
+            let at = kb.mul(y, w);
+            let at = kb.add(at, x);
+            let at = kb.mul(at, outs);
+            for (c, v) in sums.into_iter().enumerate() {
+                let c = kb.cu(c as u32);
+                let to = kb.add(at, c);
+                kb.store(out, to, v);
+            }
         });
         kb.finish()
     }

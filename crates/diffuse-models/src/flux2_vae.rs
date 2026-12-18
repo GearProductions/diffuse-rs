@@ -18,7 +18,7 @@ use crate::flux2::{SingleBlock, to_bf16};
 use anyhow::{Context, Result, bail};
 use diffuse_spirv::Elem;
 use diffuse_spirv::attention::Attention;
-use diffuse_spirv::gemm::{Conv, Gemm, Plus, Tiling};
+use diffuse_spirv::gemm::{Conv, Gemm, Plus, Tiling, Window};
 use diffuse_spirv::image::{Doubled, GroupNorm, GroupStats, GroupSums, Halved, Image, Spread, Unpatched};
 use diffuse_spirv::plan::{Kind, Plan};
 use diffuse_vk::{Gpu, Loaded};
@@ -88,8 +88,9 @@ impl Build {
     /// A convolution of `from` (`ins` channels) into `to` (`outs`, of which the file has `real`), with its bias,
     /// added to `start` if there is one. `taps` is 9 or 1.
     fn conv(&mut self, name: &str, image: Image, taps: u32, ins: u32, outs: u32, from: usize, to: usize, start: Option<usize>) {
+        let window = if taps == 9 { Window::ALL } else { Window::ONE };
         let g = Gemm {
-            conv: Some(Conv { image, taps }),
+            conv: Some(Conv { image, window }),
             bias: true,
             plus: start.map(|_| Plus::Start),
             panel: 0,

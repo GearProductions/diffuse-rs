@@ -1,6 +1,7 @@
 //! The models diffuse-rs runs. A model is laid out as kernels and the buffers each reads and writes; running
 //! them is the device's part (`diffuse-vk`), reading their weights the weight files' (`diffuse-weights`).
 
+pub mod ace_decoder;
 pub mod flux2;
 pub mod flux2_vae;
 pub mod flux3;

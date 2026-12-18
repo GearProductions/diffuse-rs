@@ -4,6 +4,13 @@
 
 ### Features
 
+- Models: ACE Music V1 Flash's audio decoder ("ACE Music", https://acemusic.ai; `ace_decoder`): a song's latents to
+  48 kHz stereo, chunk by chunk as the makers' player decodes them, the card's next chunk computed while the CPU
+  makes the last one's samples. 128 frames (5.1 s) in 104 ms on a Quadro RTX 6000 against the makers' network's
+  108 compiled and 186 as it runs, twice as close to f32 as their f16; a 40 s song in 1.36 s.
+- Kernels: a convolution's window is any rectangle of the 3 x 3 (`gemm::Window`): a transposed convolution runs
+  as its phases. The Snake activation, a transposed convolution's phases put in place, a 7 x 7 convolution's taps
+  gathered. Results written as f16 are rounded to the nearest (the Quadro RTX 6000's conversion cuts toward zero).
 - Command: `diffuse upscale picture.png -o larger.png [--scale 4] [--creativity 4]` makes a picture 1, 2 or 4
   times larger with Kandinsky ImageSR 2.0 (its published folder): 512 x 512 to 2048 x 2048 in 11.1 s on a
   Quadro RTX 6000 against its makers' pipeline's 79 s (45 s in f32), as close to the f32 picture as theirs, in

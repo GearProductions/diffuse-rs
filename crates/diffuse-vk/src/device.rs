@@ -113,6 +113,8 @@ pub struct Caps {
     pub coop_reserved_shared: u32,
     /// The largest range one binding of a storage buffer may cover.
     pub max_binding: u64,
+    /// The most workgroups one dispatch may have along x, y and z.
+    pub max_groups: [u32; 3],
     /// A binding may start at any multiple of this many bytes of its buffer.
     pub offset_align: u64,
     /// Whether the driver's own conversion of a float to bf16 gives the nearest bf16, for a number alone and for
@@ -391,6 +393,7 @@ impl Gpu {
                 coop_max_threads: coop2_props.max_threads,
                 coop_reserved_shared: coop2_props.reserved_shared,
                 max_binding: props.limits.max_storage_buffer_range as u64,
+                max_groups: props.limits.max_compute_work_group_count,
                 offset_align: props.limits.min_storage_buffer_offset_alignment.max(1),
                 bf16_nearest: false,
                 rolled_walks: false,

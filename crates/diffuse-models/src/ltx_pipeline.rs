@@ -7,6 +7,7 @@ use crate::load;
 use crate::ltx::{Connector, PromptPath};
 use crate::ltx_transformer::Transformer as Layout;
 use crate::ltx_video::{Upsampler as UpsamplerPlan, VideoDecoder};
+use crate::tiles::{Grid, Span};
 use anyhow::{Context as _, Result, ensure};
 use diffuse_spirv::gemm::pack_int8;
 use diffuse_spirv::plan::Kind;
@@ -126,6 +127,8 @@ pub struct Transformer<'a> {
     fps: f32,
     /// Where the 8-bit weights' load went.
     pub packed: Packed,
+    /// The latent frame of the video the turns and `start.video` on the card are for (the first of a tile).
+    first: std::cell::Cell<u32>,
 }
 
 /// The time the 8-bit weights took: reading their bf16 rows (on a thread of its own, beside the rest), packing
@@ -220,7 +223,7 @@ impl<'a> Transformer<'a> {
         gpu.fill(&held, "context.video", &context.video)?;
         gpu.fill(&held, "context.audio", &context.audio)?;
         let loading = Loading { ready: start.elapsed(), compiling: held.compiling, weights: filled.took };
-        Ok(Transformer { held, model, loading, weights, keyframe, fps, packed })
+        Ok(Transformer { held, model, loading, weights, keyframe, fps, packed, first: std::cell::Cell::new(0) })
     }
 
     /// The same transformer laid out for another size (the second stage's), its weights and the prompt's context
@@ -240,6 +243,23 @@ impl<'a> Transformer<'a> {
         gpu.fill(held, "start.video", &model.video_start(&self.keyframe))?;
         gpu.fill(held, "counts", &model.counts())?;
         self.model = model;
+        self.first.set(0);
+        Ok(())
+    }
+
+    /// Places the passes that follow on a tile of the video whose first frame is latent frame `first`: its tokens'
+    /// turns and the first frame's vector, made again only when the tile's frames change.
+    pub fn at(&self, first: u32) -> Result<()> {
+        if self.first.get() == first {
+            return Ok(());
+        }
+        let (gpu, held, m) = (self.held.gpu, &*self.held, self.model);
+        let to_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let [video, cross, _] = m.turns_at(first, self.fps);
+        gpu.fill(held, "turns.video", &to_bytes(&video))?;
+        gpu.fill(held, "turns.video_cross", &to_bytes(&cross))?;
+        gpu.fill(held, "start.video", &m.video_start_at(first, &self.keyframe))?;
+        self.first.set(first);
         Ok(())
     }
 
@@ -484,7 +504,92 @@ impl<'a> Decoder<'a> {
         gpu.run_plan(loaded, 0..loaded.plan.calls.len(), 1)?;
         gpu.read(loaded, "patches")
     }
+
+    /// The frames of a latent decoded tile by tile over `tiles` (this decoder laid out for one tile), as the makers'
+    /// `tiled_decode` does: each tile decoded as a video of its own, its pixels weighted by its blend masks in
+    /// pixels (`map_spatial_slice`, `map_temporal_slice`: a tile after the first in time fades in from 0 at its first
+    /// frame, the one its first latent frame makes alone), added up in floats and divided by the weights' sum, which
+    /// is not 1 where frames are shared. Frames are made into bytes as soon as no later tile reaches them. With one
+    /// tile, `decode`'s frames.
+    pub fn decode_tiled(&self, latent: &[u8], tiles: &Grid) -> Result<(Vec<u8>, std::time::Duration)> {
+        let m = self.model;
+        ensure!(tiles.tile() == [m.frames, m.rows, m.cols], "the decoder is laid out for the tiles");
+        let (gpu, loaded) = (self.held.gpu, &*self.held);
+        let [f, r, c] = tiles.shape.map(|v| v as usize);
+        let lengths = [8 * (f - 1) + 1, 32 * r, 32 * c];
+        let (count, height, width) = (lengths[0], lengths[1], lengths[2]);
+        let pixels = |axis: usize, s: &Span| -> (usize, Vec<f32>) {
+            if axis == 0 {
+                let left = if s.left == 0 { 0 } else { 1 + 8 * (s.left - 1) };
+                (8 * s.start as usize, crate::tiles::trapezoid(1 + 8 * (s.len - 1), left, 8 * s.right, true))
+            } else {
+                (32 * s.start as usize, crate::tiles::trapezoid(32 * s.len, 32 * s.left, 32 * s.right, false))
+            }
+        };
+        let masks: [Vec<(usize, Vec<f32>)>; 3] = [0, 1, 2].map(|a| tiles.spans[a].iter().map(|s| pixels(a, s)).collect());
+        let sums: [Vec<f32>; 3] = [0, 1, 2].map(|a| {
+            let mut sum = vec![0f32; lengths[a]];
+            for (start, w) in &masks[a] {
+                for (k, v) in w.iter().enumerate() {
+                    sum[start + k] += v;
+                }
+            }
+            sum
+        });
+        let frame = height * width * 3;
+        let mut out = vec![0u8; count * frame];
+        let mut open: std::collections::BTreeMap<usize, Vec<f32>> = std::collections::BTreeMap::new();
+        let mut took = std::time::Duration::ZERO;
+        for (ti, (t0, wt)) in masks[0].iter().enumerate() {
+            for (ri, (y0, wy)) in masks[1].iter().enumerate() {
+                for (ci, (x0, wx)) in masks[2].iter().enumerate() {
+                    gpu.fill(loaded, "latent", &tiles.gather(latent, 128 * 2, [ti, ri, ci]))?;
+                    took += gpu.run_plan(loaded, 0..loaded.plan.calls.len(), 1)?;
+                    let values = m.values(&gpu.read(loaded, "patches")?);
+                    let (th, tw) = (wy.len(), wx.len());
+                    for (k, &a) in wt.iter().enumerate() {
+                        if a == 0.0 {
+                            continue;
+                        }
+                        let sum = open.entry(t0 + k).or_insert_with(|| vec![0f32; frame]);
+                        for (y, &b) in wy.iter().enumerate() {
+                            let (to, from) = (((y0 + y) * width + x0) * 3, (k * th + y) * tw * 3);
+                            for (x, &cw) in wx.iter().enumerate() {
+                                let w = a * b * cw;
+                                for ch in 0..3 {
+                                    sum[to + 3 * x + ch] += w * values[from + 3 * x + ch];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // The frames before the next tile in time are whole.
+            let done = masks[0].get(ti + 1).map_or(count, |next| next.0);
+            let whole: Vec<usize> = open.range(..done).map(|(t, _)| *t).collect();
+            for t in whole {
+                let sum = open.remove(&t).expect("an open frame");
+                for y in 0..height {
+                    for x in 0..width {
+                        let weight = sums[0][t] * sums[1][y] * sums[2][x];
+                        for ch in 0..3 {
+                            let at = (y * width + x) * 3 + ch;
+                            out[t * frame + at] = crate::ltx_video::byte(sum[at] / weight);
+                        }
+                    }
+                }
+            }
+        }
+        ensure!(open.is_empty(), "every frame made");
+        Ok((out, took))
+    }
 }
+
+/// The video decoder's tiles in latent cells (frames, rows, columns) and what neighbours share: the makers' default
+/// in pixels (`TileSizeConfig.default()`: 768 sharing 64) and their 24 frames shared, but 121 frames a tile rather
+/// than 80, as a 5 s clip of 768 x 512 decodes whole on a 24 GB card.
+pub const DECODE_TILE: [u32; 3] = [16, 24, 24];
+pub const DECODE_OVERLAP: [u32; 3] = [3, 2, 2];
 
 /// The latent upsampler on the card, for latents of one size.
 pub struct Upsampler<'a> {
@@ -785,11 +890,43 @@ pub fn ancestral(latent: &[u8], denoised: &[u8], sigma: f32, next: f32, noise: &
         .collect()
 }
 
+/// The denoised latents of one step at level `sigma`, made tile by tile over `tiles` (the transformer laid out for
+/// one tile): each tile's video weighted by its blend masks and added up, the audio's averaged over the tiles, as
+/// every tile sees all of it (`TiledDiffusionModel`); in floats, then rounded to bf16. With one tile, the pass's own
+/// denoised latents.
+pub fn denoised(
+    transformer: &Transformer,
+    tiles: &Grid,
+    step: usize,
+    sigma: f32,
+    video: &[u8],
+    audio: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>, std::time::Duration)> {
+    let row = 128 * 2;
+    let all = tiles.tiles();
+    let (mut sum_v, mut sum_a) = (vec![0f32; video.len() / 2], vec![0f32; audio.len() / 2]);
+    let mut took = std::time::Duration::ZERO;
+    for &tile in &all {
+        transformer.at(tiles.start(tile)[0])?;
+        let latent = tiles.gather(video, row, tile);
+        let (v, a, t) = transformer.pass(step, &latent, audio)?;
+        took += t;
+        tiles.add(&mut sum_v, 128, tile, &floats(&Layout::denoised(&latent, &v, sigma)).collect::<Vec<_>>());
+        for (s, d) in sum_a.iter_mut().zip(floats(&Layout::denoised(audio, &a, sigma))) {
+            *s += d;
+        }
+    }
+    let n = all.len() as f32;
+    let bf16 = |v: f32| crate::flux2::to_bf16(v).to_le_bytes();
+    Ok((sum_v.into_iter().flat_map(bf16).collect(), sum_a.into_iter().flat_map(|v| bf16(v / n)).collect(), took))
+}
+
 /// A stage of the sampler from `video` and `audio` (tokens x 128 bf16, already noised to the first level): each
-/// level a pass, the denoised latents, an ancestral step to the next level; the last level's denoised latents. Logs
-/// each step through `log`.
+/// level the denoised latents (a pass a tile of `tiles`), an ancestral step to the next level; the last level's
+/// denoised latents. Logs each step through `log`.
 pub fn stage(
     transformer: &Transformer,
+    tiles: &Grid,
     sigmas: &[f32],
     mut video: Vec<u8>,
     mut audio: Vec<u8>,
@@ -797,12 +934,15 @@ pub fn stage(
     log: &mut dyn FnMut(String),
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     let steps = sigmas.len() - 1;
+    let m = transformer.model;
+    ensure!(tiles.tile() == [m.frames, m.rows, m.cols], "the transformer is laid out for the tiles");
     transformer.prepare(&sigmas[..steps])?;
+    let count = tiles.tiles().len();
     for (i, pair) in sigmas.windows(2).enumerate() {
         let (sigma, next) = (pair[0], pair[1]);
-        let (v, a, took) = transformer.pass(i, &video, &audio)?;
-        let (dv, da) = (Layout::denoised(&video, &v, sigma), Layout::denoised(&audio, &a, sigma));
-        log(format!("step {}/{steps} at {sigma}: {:.0} ms", i + 1, took.as_secs_f64() * 1e3));
+        let (dv, da, took) = denoised(transformer, tiles, i, sigma, &video, &audio)?;
+        let tiled = if count > 1 { format!(" ({count} tiles)") } else { String::new() };
+        log(format!("step {}/{steps} at {sigma}: {:.0} ms{tiled}", i + 1, took.as_secs_f64() * 1e3));
         if next == 0.0 {
             return Ok((dv, da));
         }
@@ -826,6 +966,62 @@ pub struct Request {
     /// The transformer's 8-bit weights: a scale for each `group` numbers of a row (`Layout::GROUP`, or 32 for
     /// results closer to the bf16 model's, 1.7 GB more).
     pub group: u32,
+    /// How the sampling is tiled; none by default.
+    pub tiling: Tiling,
+}
+
+/// The window each pass of the transformer sees, in the video's pixels and frames, and what neighbouring windows
+/// share (`ltx-pipelines`' `FixedSizeSpatialTiling` over the frames too); 0 leaves an axis whole. The frames' window
+/// tiles both stages; the pixels' tiles the second (the first, at half the size, is sampled whole, so that the
+/// picture is made once and the second stage's windows only add detail to it).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Tiling {
+    pub width: u32,
+    pub height: u32,
+    pub frames: u32,
+    /// Pixels shared across and down, frames shared.
+    pub overlap: [u32; 3],
+}
+
+impl Tiling {
+    /// The makers' share when none is given: half a window, to a multiple of 32 pixels (`spatial_tiled_ic_lora_
+    /// stages`' `overlap_fraction`), 24 frames (`TileSizeConfig.default()`).
+    pub fn new(width: u32, height: u32, frames: u32) -> Tiling {
+        Tiling { width, height, frames, overlap: [width / 2 / 32 * 32, height / 2 / 32 * 32, 24.min(frames.saturating_sub(1) / 2 / 8 * 8)] }
+    }
+
+    fn check(&self) -> Result<()> {
+        for (side, name) in [(self.width, "width"), (self.height, "height")] {
+            ensure!(side == 0 || (side >= 64 && side.is_multiple_of(32)), "a window's {name} is 64 pixels or more, a multiple of 32: {side} is not");
+        }
+        ensure!(
+            self.frames == 0 || (self.frames >= 9 && self.frames % 8 == 1),
+            "a window's frames are one more than a multiple of 8, 9 or more: {} is not",
+            self.frames
+        );
+        let [x, y, f] = self.overlap;
+        ensure!(x.is_multiple_of(32) && y.is_multiple_of(32) && f.is_multiple_of(8), "the windows share multiples of 32 pixels and 8 frames");
+        ensure!(self.width == 0 || 2 * x <= self.width, "the windows share at most half their width");
+        ensure!(self.height == 0 || 2 * y <= self.height, "the windows share at most half their height");
+        ensure!(self.frames == 0 || 2 * f < self.frames, "the windows share less than half their frames");
+        Ok(())
+    }
+
+    /// The tiles of a latent of `shape` (frames, rows, columns of 32 pixels) at the second stage's size.
+    fn second(&self, shape: [u32; 3]) -> Result<Grid> {
+        let window = [
+            if self.frames == 0 { shape[0] } else { (self.frames - 1) / 8 + 1 },
+            if self.height == 0 { shape[1] } else { self.height / 32 },
+            if self.width == 0 { shape[2] } else { self.width / 32 },
+        ];
+        Grid::new(shape, window, [self.overlap[2] / 8, self.overlap[1] / 32, self.overlap[0] / 32])
+    }
+
+    /// The tiles of the first stage's latent: its frames only.
+    fn first(&self, shape: [u32; 3]) -> Result<Grid> {
+        let frames = if self.frames == 0 { shape[0] } else { (self.frames - 1) / 8 + 1 };
+        Grid::new(shape, [frames, shape[1], shape[2]], [self.overlap[2] / 8, 0, 0])
+    }
 }
 
 impl Request {
@@ -857,7 +1053,7 @@ impl Request {
         );
         ensure!(self.frames % 8 == 1, "the frames are one more than a multiple of 8 (49, 97, 121...): {} is not", self.frames);
         ensure!(self.fps > 0.0 && self.audio_tokens() >= 1, "at least a twenty-fifth of a second");
-        Ok(())
+        self.tiling.check()
     }
 }
 
@@ -887,7 +1083,23 @@ pub fn make(gpu: &Gpu, files: &[WeightFile; 5], request: &Request, threads: usiz
     log(format!("the prompt ({} tokens) read in {:.1} s", ids.len(), start.elapsed().as_secs_f64()));
 
     let start = Instant::now();
-    let first = request.first();
+    let whole = request.first();
+    let size = |m: Layout| [m.frames, m.rows, m.cols];
+    let (tiles1, tiles2) = (request.tiling.first(size(whole))?, request.tiling.second([whole.frames, 2 * whole.rows, 2 * whole.cols])?);
+    let window = |tiles: &Grid, steps: usize| {
+        let [frames, rows, cols] = tiles.tile();
+        Layout { frames, rows, cols, steps: steps as u32 - 1, ..whole }
+    };
+    let first = window(&tiles1, STAGE1.len());
+    for (stage, tiles) in [(1, &tiles1), (2, &tiles2)] {
+        let n = tiles.tiles().len();
+        if n > 1 {
+            let [f, r, c] = tiles.tile();
+            // (A latent cell is 64 pixels of the video at the first stage, 32 at the second.)
+            let px = 32 * (3 - stage);
+            log(format!("stage {stage}: {n} tiles of {} frames, {} x {} pixels", 8 * (f - 1) + 1, px * c, px * r));
+        }
+    }
     let mut transformer = Transformer::load(gpu, &files[1], first, &context, request.fps, threads)?;
     let p = transformer.packed;
     log(format!(
@@ -901,29 +1113,31 @@ pub fn make(gpu: &Gpu, files: &[WeightFile; 5], request: &Request, threads: usiz
     ));
     // The makers' two generators: the first stage's, then the second's.
     let mut noise = Gaussian::new(request.seed.wrapping_add(10_000));
-    let (tokens, audio_numbers) = (first.video_tokens() as usize * 128, first.audio as usize * 128);
+    let (tokens, audio_numbers) = (whole.video_tokens() as usize * 128, whole.audio as usize * 128);
     // (Noised to level 1 from nothing: the noise itself.)
     let (video, audio) = (noise.draw(tokens), noise.draw(audio_numbers));
-    let (video, audio) = stage(&transformer, &STAGE1, video, audio, &mut noise, log)?;
+    let (video, audio) = stage(&transformer, &tiles1, &STAGE1, video, audio, &mut noise, log)?;
     let upsampled = {
-        let model = UpsamplerPlan { frames: first.frames, rows: first.rows, cols: first.cols };
+        let model = UpsamplerPlan { frames: whole.frames, rows: whole.rows, cols: whole.cols };
         Upsampler::load(gpu, &files[2], &files[3], model)?.upsample(&video)?.0
     };
-    let second = Layout { rows: 2 * first.rows, cols: 2 * first.cols, steps: STAGE2.len() as u32 - 1, ..first };
-    transformer.restage(second)?;
+    transformer.restage(window(&tiles2, STAGE2.len()))?;
     let mut noise = Gaussian::new(request.seed.wrapping_add(20_000));
     let (nv, na) = (noise.draw(upsampled.len() / 2), noise.draw(audio.len() / 2));
     let (video, audio) = (renoised(&upsampled, &nv, STAGE2[0]), renoised(&audio, &na, STAGE2[0]));
-    let (video, audio) = stage(&transformer, &STAGE2, video, audio, &mut noise, log)?;
+    let (video, audio) = stage(&transformer, &tiles2, &STAGE2, video, audio, &mut noise, log)?;
     drop(transformer);
     log(format!("sampled in {:.1} s", start.elapsed().as_secs_f64()));
 
     let start = Instant::now();
-    let model = VideoDecoder { frames: second.frames, rows: second.rows, cols: second.cols };
-    let (frames, _) = Decoder::load(gpu, &files[3], model)?.decode(&video)?;
-    let sound = SoundDecoder::load(gpu, &files[4], crate::ltx_audio::AudioDecoder::new(first.audio), threads)?.decode(&audio)?;
-    log(format!("decoded in {:.1} s", start.elapsed().as_secs_f64()));
-    let (count, height, width) = model.pixels();
+    let shape = tiles2.shape;
+    let tiles = Grid::new(shape, DECODE_TILE, DECODE_OVERLAP)?;
+    let [frames, rows, cols] = tiles.tile();
+    let (frames, _) = Decoder::load(gpu, &files[3], VideoDecoder { frames, rows, cols })?.decode_tiled(&video, &tiles)?;
+    let sound = SoundDecoder::load(gpu, &files[4], crate::ltx_audio::AudioDecoder::new(whole.audio), threads)?.decode(&audio)?;
+    let n = tiles.tiles().len();
+    log(format!("decoded in {:.1} s{}", start.elapsed().as_secs_f64(), if n > 1 { format!(" ({n} tiles)") } else { String::new() }));
+    let (count, height, width) = VideoDecoder { frames: shape[0], rows: shape[1], cols: shape[2] }.pixels();
     Ok(Clip { frames, width, height, count, fps: request.fps, sound: sound.samples })
 }
 
@@ -932,7 +1146,7 @@ mod tests {
     use super::*;
 
     fn request(width: u32, height: u32, frames: u32) -> Request {
-        Request { prompt: String::new(), width, height, frames, fps: 24.0, seed: 1, group: Layout::GROUP }
+        Request { prompt: String::new(), width, height, frames, fps: 24.0, seed: 1, group: Layout::GROUP, tiling: Tiling::default() }
     }
 
     #[test]

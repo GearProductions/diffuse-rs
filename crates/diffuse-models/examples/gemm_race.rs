@@ -4,6 +4,8 @@
 //! another buffer agree. (It found the panels' spare workgroups moved back onto a last block, which added a sum
 //! to a stream more than once when they did not run at the same moment: `Gemm::cached`.)
 //!
+//! Then a product of more blocks of rows than one dispatch takes, against two products that each fit one.
+//!
 //!   gemm_race [runs]
 
 use anyhow::Result;
@@ -107,5 +109,43 @@ fn main() -> Result<()> {
         );
         gpu.unload(loaded);
     }
+
+    // A product of more blocks of rows than a dispatch takes along y (`gemm::MOST_GROUPS`: folded into z), in place
+    // with gates and a bias, against the same rows made by two products that each fit a dispatch.
+    let (blocks, n, k) = (70_001u32, 32u32, 16u32);
+    let (m, half) = (32 * blocks, 32 * blocks.div_ceil(2));
+    let made = |parts: &[(u32, u32)]| -> Result<(Vec<u8>, Vec<[u32; 3]>)> {
+        let mut p = Plan::new();
+        let a = p.buffer("a", m as u64 * k as u64 * 2, Kind::Input);
+        let w = p.buffer("w", n as u64 * k as u64 * 2, Kind::Input);
+        let stream = p.buffer("stream", m as u64 * n as u64 * 2, Kind::Input);
+        let gates = p.buffer("gates", n as u64 * 2, Kind::Input);
+        let bias = p.buffer("bias", n as u64 * 2, Kind::Input);
+        let mut groups = Vec::new();
+        for (i, &(first, rows)) in parts.iter().enumerate() {
+            let g = Gemm { bias: true, plus: Some(Plus::Gated(0)), ..Gemm::new(rows, n, k, Elem::Bf16, Tiling::subgroup(2, 2, 16)) };
+            let (at_a, at_c) = (first as u64 * k as u64 * 2, first as u64 * n as u64 * 2);
+            groups.push(g.groups());
+            p.call(format!("part {i}"), g.kernel(), g.groups(), &[(a, at_a), (w, 0), (stream, at_c), (stream, at_c), (gates, 0), (bias, 0)], 0.0);
+        }
+        let loaded = gpu.load(p)?;
+        gpu.fill(&loaded, "a", &numbers((m * k) as usize, 1, 2.0))?;
+        gpu.fill(&loaded, "w", &numbers((n * k) as usize, 2, 0.2))?;
+        gpu.fill(&loaded, "stream", &numbers((m * n) as usize, 3, 4.0))?;
+        gpu.fill(&loaded, "gates", &numbers(n as usize, 4, 1.0))?;
+        gpu.fill(&loaded, "bias", &numbers(n as usize, 5, 0.5))?;
+        gpu.run_plan(&loaded, 0..parts.len(), 1)?;
+        let result = gpu.read(&loaded, "stream")?;
+        gpu.unload(loaded);
+        Ok((result, groups))
+    };
+    let (whole, folded) = made(&[(0, m)])?;
+    let (split, _) = made(&[(0, half), (half, m - half)])?;
+    let differ = whole.chunks(2).zip(split.chunks(2)).filter(|(a, b)| a != b).count();
+    println!(
+        "{m} x {n} x {k} in place ({blocks} blocks of rows, dispatched as {:?}): {}",
+        folded[0],
+        if differ == 0 { "the same as two products, bit for bit".to_string() } else { format!("{differ} numbers DIFFERENT from two products") }
+    );
     Ok(())
 }

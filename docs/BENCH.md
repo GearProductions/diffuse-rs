@@ -10,6 +10,51 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 18 December 2026, night (LTX-2.5 sampled in tiles: 49 frames in 8 tiles in 120 s against its makers' tiled pipeline's 429 s; 1536 x 1024 x 121 in 288 s)
+
+The machine, weights, code and prompt of the section below. Their tiled pipeline is `TiledDiffusionModel`
+(`ltx-pipelines/utils/tiled_diffusion.py`) over their `DistilledPipeline`, with CPU offload. `ltx_ref.py --tile
+5,12,16,2,4,8` sets its tiles: the first stage tiled in time only, 5 latent frames sharing 2; the second also across,
+12 x 16 cells sharing 4 x 8, which makes 8 tiles. Ours used the same tiles: `diffuse video --tile 512x384
+--tile-overlap 256x128 --tile-frames 33 --frame-overlap 16`.
+
+| 49 frames of 768 x 512, the second stage in 8 tiles | diffuse-rs (seed 10) | the makers' tiled pipeline (seed 10) |
+|---|---:|---:|
+| In all | 119.7 s (a second-stage step 6.7 s, 0.84 s a tile) | 429 s |
+| The card's memory, most above the desktop's | 21.3 GB | 8.9 GB (its weights in the CPU's memory) |
+
+Against their tiled run, part by part (`ltx_check run --tile 5,12,16,2,4,8`):
+
+- Each step from their latents: the denoised video 1.6 to 11.7 % of rms apart (the 8 bits; 1.4 to 7.5 % untiled).
+  The error is no larger in the later tile in time, and the frames where tiles blend are closer.
+- The sound: 0.5 to 4.8 %.
+- The whole run with their noise: the last video latent 0.28 of rms from theirs (0.36 untiled), the frames at
+  PSNR 25.2 dB (21.8 untiled).
+
+The tiled decoder against the whole one on the same latent:
+
+- In 18 tiles (4 latent frames and 8 x 12 cells, each sharing 1 to 2 with the next): 38.6 dB. The first frame is
+  at 50.2 dB, so the seams across are negligible; most of the gap is where time tiles meet (37.1 dB at frame 24).
+- In 8 tiles sharing 2 cells each way: 36.7 dB.
+
+Sizes one pass does not hold. Their pipeline was not run at these sizes: with CPU offload it would take most of
+an hour per clip.
+
+| Clip | Tiles | Sampled (with the load) | Decoded | In all | Card's memory |
+|---|---|---:|---:|---:|---:|
+| 1536 x 1024, 121 frames, `--tile 768x512` | second stage 9 | 219.8 s | 36.1 s (6 tiles) | 287.7 s | 21.9 GB |
+| 768 x 512, 241 frames, `--tile-frames 97` | 3 in time, both stages | 129.4 s | 18.7 s (2 tiles) | 171.4 s | 21.3 GB |
+
+In the 241-frame clip the change from frame to frame stays even across the joins (6 to 8 of 255). In the large
+clip, nothing shows where tiles meet.
+
+**Found on the way:** in the 1536 x 1024 clip, every frame from the tenth on came out as noise. The decoder's last
+convolution over a 768 x 768 x 121 tile had 71 156 blocks of rows in one dispatch. The device takes at most 65 535
+along that axis, and the driver ran the call partly without an error. Blocks past the limit are now folded into the
+third axis (`Gemm::groups`; `gemm_race` checks a folded product of 70 001 blocks against two smaller ones, bit for
+bit). A plan with a call too large for the device is now refused when it loads, so this cannot fail silently again.
+`ltx_check decoder-size` puts that decoder at 0.4 of 255 rms from a 768 x 512 one on every frame.
+
 ## 18 December 2026, evening (LTX-2.5 distilled: 49 frames of 768 x 512 with sound in 98 s against its makers' pipeline's 203 s)
 
 Quadro RTX 6000, driver 581.42, 36 threads, 64 GB of memory, the files on a Samsung 980 (NVMe); Lightricks/LTX-2.5

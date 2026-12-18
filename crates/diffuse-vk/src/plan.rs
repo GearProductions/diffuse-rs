@@ -1,7 +1,7 @@
 //! A plan on the card: its buffers allocated, its kernels compiled, and runs of its calls.
 
 use crate::{Buffer, Gpu, Pipeline, Step};
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use diffuse_spirv::plan::Plan;
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -23,8 +23,20 @@ impl Loaded {
 }
 
 impl Gpu {
+    /// Refuses a plan with a call of more workgroups along an axis than the device dispatches: a driver runs such a
+    /// call in part, or not at all, without a word (an LTX-2.5 decoder of 768 x 768 pixels, 121 frames, made frames
+    /// of noise from the tenth on).
+    fn dispatchable(&self, plan: &Plan) -> Result<()> {
+        let most = self.caps.max_groups;
+        match plan.calls.iter().find(|c| (0..3).any(|a| c.groups[a] > most[a])) {
+            Some(c) => bail!("{} dispatches {:?} workgroups; the device dispatches at most {most:?}", c.label, c.groups),
+            None => Ok(()),
+        }
+    }
+
     /// Allocates a plan's buffers and compiles its kernels. On a failure, what was made is freed.
     pub fn load(&self, plan: Plan) -> Result<Loaded> {
+        self.dispatchable(&plan)?;
         let mut loaded = Loaded { plan, buffers: Vec::new(), pipelines: Vec::new(), allocating: Duration::ZERO, compiling: Duration::ZERO };
         let made = (|| -> Result<()> {
             let start = Instant::now();
@@ -66,6 +78,7 @@ impl Gpu {
     /// again. The others are made anew (and those the new plan names as zeros cleared), the old ones not kept
     /// freed. On a failure, what was made and `old` are freed.
     pub fn replan(&self, old: Loaded, plan: Plan, keep: impl Fn(&diffuse_spirv::plan::Space) -> bool) -> Result<Loaded> {
+        self.dispatchable(&plan)?;
         let Loaded { plan: old_plan, buffers: old_buffers, pipelines: old_pipelines, .. } = old;
         for p in old_pipelines {
             self.free_pipeline(p);

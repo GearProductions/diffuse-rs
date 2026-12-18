@@ -86,11 +86,21 @@ impl Transformer {
     /// The video tokens' places as the makers compute them (`VideoLatentTools`, `get_pixel_coords` with the
     /// causal fix, middles of each token's span): time in seconds over 20, rows and columns in pixels over 2048.
     pub fn video_places(&self, fps: f32) -> Vec<[f32; 3]> {
+        self.video_places_at(0, fps)
+    }
+
+    /// The places of a tile of this size whose first frame is latent frame `first` of a longer video: the makers'
+    /// places of those tokens, moved so that the tile's start is 0 on every axis (`VideoModalityTilingHelper` with
+    /// `normalize_positions`). Spans of rows and columns move with their tile, so only the time differs from a video
+    /// of the tile's size, and it is the same for every `first` after 0 (each latent frame after the first spans 8
+    /// of the video's frames) but for the rounding of the floats, which is the makers'.
+    pub fn video_places_at(&self, first: u32, fps: f32) -> Vec<[f32; 3]> {
+        let span = |f: u32| (((8 * f + 1) as i64 - 8).max(0) as f32 / fps, (8 * f + 1) as f32 / fps);
+        let origin = span(first).0;
         let mut places = Vec::with_capacity(self.video_tokens() as usize);
-        for f in 0..self.frames {
-            let start = ((8 * f + 1) as i64 - 8).max(0) as f32 / fps;
-            let end = (8 * f + 1) as f32 / fps;
-            let t = (start + end) / 2.0 / 20.0;
+        for f in first..first + self.frames {
+            let (start, end) = span(f);
+            let t = ((start - origin) + (end - origin)) / 2.0 / 20.0;
             for i in 0..self.rows {
                 let h = (32 * i) as f32 + 16.0;
                 for j in 0..self.cols {
@@ -116,7 +126,12 @@ impl Transformer {
     /// 2048), `turns.audio` (time, over 2048; the audio's side of the cross-attention too), each to its rows (the
     /// padding turns by nothing).
     pub fn turns(&self, fps: f32) -> [Vec<f32>; 3] {
-        let places = self.video_places(fps);
+        self.turns_at(0, fps)
+    }
+
+    /// The turns of a tile whose first frame is latent frame `first` (`video_places_at`).
+    pub fn turns_at(&self, first: u32, fps: f32) -> [Vec<f32>; 3] {
+        let places = self.video_places_at(first, fps);
         let pad = |mut turns: Vec<f32>, rows: u32, width: u32| {
             turns.extend(std::iter::repeat_n([1.0f32, 0.0], ((rows * width / 2) as usize).saturating_sub(turns.len() / 2)).flatten());
             turns
@@ -153,10 +168,18 @@ impl Transformer {
     /// The plan's `start.video`: the learnt vector of the first frame's place (`keyframes_abs_pos_embedding`) on
     /// the first frame's tokens, zeros elsewhere.
     pub fn video_start(&self, keyframe: &[u8]) -> Vec<u8> {
+        self.video_start_at(0, keyframe)
+    }
+
+    /// The `start.video` of a tile whose first frame is latent frame `first`: the vector only on the video's own
+    /// first frame (the one latent frame made from a single frame), so in no tile that starts after it (the makers
+    /// slice their `keyframes_mask`, made for the whole video, to each tile).
+    pub fn video_start_at(&self, first: u32, keyframe: &[u8]) -> Vec<u8> {
         let row = VIDEO as usize * 2;
         assert_eq!(keyframe.len(), row, "the keyframe's vector is 4096 bf16");
         let mut out = vec![0u8; self.video_rows() as usize * row];
-        for t in 0..(self.rows * self.cols) as usize {
+        let marked = if first == 0 { self.rows * self.cols } else { 0 };
+        for t in 0..marked as usize {
             out[t * row..(t + 1) * row].copy_from_slice(keyframe);
         }
         out
@@ -673,6 +696,19 @@ impl Transformer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tile_s_places_start_at_zero_and_only_the_first_frame_is_marked() {
+        let t = Transformer { frames: 2, rows: 1, cols: 2, audio: 1, steps: 1, group: Transformer::GROUP, exact: &[] };
+        // From frame 0, a tile is the video of its size; from frame 3, its frames span 0..8 and 8..16 of the video's.
+        assert_eq!(t.video_places_at(0, 24.0), t.video_places(24.0));
+        let later = t.video_places_at(3, 24.0);
+        assert!((later[0][0] - 4.0 / 24.0 / 20.0).abs() < 1e-7 && (later[2][0] - 12.0 / 24.0 / 20.0).abs() < 1e-7, "{later:?}");
+        assert!(later.iter().zip(t.video_places_at(7, 24.0)).all(|(a, b)| (a[0] - b[0]).abs() < 1e-7 && a[1..] == b[1..]));
+        let key = vec![1u8; 4096 * 2];
+        assert!(t.video_start_at(0, &key)[..2 * 4096 * 2].iter().all(|&b| b == 1));
+        assert!(t.video_start_at(3, &key).iter().all(|&b| b == 0));
+    }
 
     #[test]
     fn places_follow_the_causal_fix_and_the_middles_of_spans() {

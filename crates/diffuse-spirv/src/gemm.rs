@@ -319,6 +319,10 @@ pub enum Plus {
 /// up to 6 MB ran at full speed, 12 MB 3 % slower, 50 MB 15 % slower, the whole 170 MB 29 % slower.
 const CACHED_WEIGHTS: u64 = 6 << 20;
 
+/// The most workgroups a dispatch has along y or z: the least Vulkan asks of a device (`maxComputeWorkGroupCount`),
+/// and NVIDIA's.
+pub const MOST_GROUPS: u32 = 65535;
+
 impl Gemm {
     /// A plain product: all of `W`, `C` written row after row, in panels chosen for the cache.
     pub fn new(m: u32, n: u32, k: u32, elem: Elem, tiling: Tiling) -> Gemm {
@@ -368,12 +372,20 @@ impl Gemm {
     }
 
     /// The workgroups to dispatch: along x the outputs' blocks of a panel, along y the rows' blocks, along z the
-    /// panels.
+    /// panels. Rows' blocks past what a dispatch takes along y (`MOST_GROUPS`) are folded into z: `fold` times the
+    /// panels, each fold the next `y` blocks.
     pub fn groups(&self) -> [u32; 3] {
+        let (panel, down, panels) = self.blocks();
+        let fold = down.div_ceil(MOST_GROUPS);
+        [panel, down.div_ceil(fold), panels * fold]
+    }
+
+    /// The outputs' blocks of a panel, the rows' blocks, the panels.
+    fn blocks(&self) -> (u32, u32, u32) {
         let t = self.tiling;
         let (across, down) = (self.n.div_ceil(t.cols * t.tn), self.m.div_ceil(t.rows * t.tm));
         let panel = if self.panel == 0 { across } else { self.panel.min(across) };
-        [panel, down, across.div_ceil(panel)]
+        (panel, down, across.div_ceil(panel))
     }
 
     /// The kernel. Buffers: `A` (m x k), `W` (its outputs x k), `C` (m rows), then the start and the gates when
@@ -580,6 +592,23 @@ impl Gemm {
         // The block's first row and first output. The last block along each side is moved back to end where the
         // product ends: it computes again what its neighbour did, rather than past the end.
         let (wx, wy, wz) = (kb.workgroup_id(0), kb.workgroup_id(1), kb.workgroup_id(2));
+        // (Rows' blocks folded into z: z is a fold's panels, then the next fold's. A workgroup past the last block
+        // ends at once; moved back onto it, it would add its sums twice to a product added to its own start.)
+        let [_, ys, _] = g.groups();
+        let (_, down, panels) = g.blocks();
+        let (wy, wz) = if ys < down {
+            let p = kb.cu(panels);
+            let (fold, wz) = (kb.udiv(wz, p), kb.umod(wz, p));
+            let ys = kb.cu(ys);
+            let before = kb.mul(fold, ys);
+            let wy = kb.add(before, wy);
+            let d = kb.cu(down);
+            let past = kb.uge(wy, d);
+            kb.return_if(past);
+            (wy, wz)
+        } else {
+            (wy, wz)
+        };
         // (The outputs' block: its place in its panel, after the panels before. Past the last one it is moved back.)
         let panel = kb.cu(g.groups()[0]);
         let before = kb.mul(wz, panel);
@@ -815,6 +844,35 @@ mod tests {
         assert_eq!(g.groups(), [8, 8, 1]);
         // Results written as f16 are rounded to the nearest number by number, which takes the second extension.
         assert!(Gemm { out: Elem::F16, ..g }.kernel().needs.coop2);
+    }
+
+    #[test]
+    fn rows_past_a_dispatch_fold_into_z_each_block_once() {
+        // 70 000 blocks of 64 rows, two panels: two folds of 35 000 along y, z the panels of each fold.
+        let tiling = Tiling::workgroup(64, 64, 64, 32);
+        let g = Gemm { panel: 2, ..product(64 * 70_000, 256, 64, tiling) };
+        let (panel, down, panels) = g.blocks();
+        assert_eq!((panel, down, panels), (2, 70_000, 2));
+        assert_eq!(g.groups(), [2, 35_000, 4]);
+        // The kernel's arithmetic: each row block and panel once; workgroups past the last block end.
+        let mut seen = std::collections::HashSet::new();
+        let [_, ys, zs] = g.groups();
+        for wz in 0..zs {
+            for wy in 0..ys {
+                let (fold, p) = (wz / panels, wz % panels);
+                let row = fold * ys + wy;
+                if row < down {
+                    assert!(seen.insert((row, p)), "block {row} of panel {p} twice");
+                }
+            }
+        }
+        assert_eq!(seen.len(), (down * panels) as usize);
+        // 65 535 blocks or fewer: as before, nothing folded.
+        assert_eq!(product(64 * 65_535, 256, 64, tiling).groups()[1..], [65_535, 1]);
+        // An odd count leaves the last fold short.
+        let odd = product(64 * 65_537, 256, 64, tiling);
+        assert_eq!(odd.groups()[1..], [32_769, 2]);
+        assert!(odd.kernel().words.len() > product(64 * 65_535, 256, 64, tiling).kernel().words.len());
     }
 
     #[test]

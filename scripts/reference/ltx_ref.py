@@ -81,6 +81,24 @@ class StopAfterBlocks(Exception):
     """Raised after the blocks LTX_BLOCKS asked for, to end the run there."""
 
 
+# `--tile f,r,c,sf,sr,sc`: each transformer call of the second stage made in tiles of f latent frames, r rows and c
+# columns sharing sf, sr and sc, by the makers' `TiledDiffusionModel`; the first stage's in tiles of its frames alone.
+TILE: list[int] | None = None
+
+
+class Pinned:
+    """Tiles of one size on each axis given, the frames too (`split_by_size_pinned`, the makers' layout for a
+    transformer's windows, `FixedSizeSpatialTiling`): what diffuse-rs tiles a sampling with."""
+
+    def __init__(self, sizes):
+        self.sizes = sizes  # (size, overlap) or None for each of frames, rows, columns
+
+    def to_splitters(self, scale_factors, min_tile_size=None, *, causal_temporal=False):
+        from ltx_core.tiling import DEFAULT_SPLIT_OPERATION, split_by_size_pinned
+
+        return tuple(DEFAULT_SPLIT_OPERATION if s is None else split_by_size_pinned(*s) for s in self.sizes)
+
+
 def video(folder: str, prompt_file: str, out: str, height: str, width: str, frames: str, seed: str = "10") -> None:
     from ltx_pipelines.distilled import DistilledPipeline
     from ltx_pipelines.utils import denoisers
@@ -120,6 +138,25 @@ def video(folder: str, prompt_file: str, out: str, height: str, width: str, fram
 
     def denoise(self, transformer, video_state, audio_state, sigmas, step_index, v_context=None, a_context=None):
         n = calls[0]
+        if TILE is not None:
+            from ltx_core.components.patchifiers import VideoLatentPatchifier
+            from ltx_core.tools import VideoLatentTools
+            from ltx_core.types import VideoLatentShape
+            from ltx_pipelines.utils.tiled_diffusion import TiledDiffusionModel
+
+            f, (sf, sr, sc) = (int(frames) - 1) // 8 + 1, TILE[3:]
+            if n < 8:
+                shape, sizes = (f, int(height) // 64, int(width) // 64), [(TILE[0], sf), None, None]
+            else:
+                shape, sizes = (f, int(height) // 32, int(width) // 32), [(TILE[0], sf), (TILE[1], sr), (TILE[2], sc)]
+            tools = VideoLatentTools(
+                patchifier=VideoLatentPatchifier(patch_size=1),
+                target_shape=VideoLatentShape(batch=1, channels=128, frames=shape[0], height=shape[1], width=shape[2]),
+                fps=24.0,
+            )
+            transformer = TiledDiffusionModel(transformer, video_tools=tools, tiling=Pinned(sizes))
+            if step_index == 0:
+                print(f"stage {1 if n < 8 else 2}: {len(transformer.tiles)} tiles", flush=True)
         keep(f"step.{n}.video", video_state.latent[0])
         keep(f"step.{n}.audio", audio_state.latent[0])
         keep(f"step.{n}.sigma", sigmas[step_index].reshape(1).float())
@@ -324,4 +361,8 @@ def audio(folder: str, video_file: str, out: str) -> None:
 
 if __name__ == "__main__":
     mode, *args = sys.argv[1:]
+    if "--tile" in args:
+        i = args.index("--tile")
+        TILE = [int(v) for v in args[i + 1].split(",")]
+        del args[i : i + 2]
     {"states": states, "video": video, "exact": exact, "audio": audio}[mode](*args)

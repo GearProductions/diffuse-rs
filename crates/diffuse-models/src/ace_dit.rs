@@ -24,7 +24,7 @@ use crate::flux2::{from_bf16, to_bf16};
 use anyhow::{Context, Result, ensure};
 use diffuse_spirv::Elem;
 use diffuse_spirv::attention::Attention;
-use diffuse_spirv::delta::{DeltaPrep, DeltaScan};
+use diffuse_spirv::delta::{Carry, DeltaPrep, DeltaScan};
 use diffuse_spirv::gemm::{Gemm, Plus, Tiling};
 use diffuse_spirv::plan::{Kind, Plan};
 use diffuse_spirv::rows::{Copy, GatedNorm, QkRope, Refine, RmsNorm, Side, SigmoidGate};
@@ -63,9 +63,9 @@ impl Tower {
     /// A DeltaNet's first product: queries, keys, values, `z` (the gate of its norm), then `b` and `a` (a number a
     /// head each).
     pub const PROJ: u32 = 4 * 2048 + 2 * 16;
-    const Z_AT: u32 = 3 * 2048;
-    const B_AT: u32 = 4 * 2048;
-    const A_AT: u32 = 4 * 2048 + 16;
+    pub const Z_AT: u32 = 3 * 2048;
+    pub const B_AT: u32 = 4 * 2048;
+    pub const A_AT: u32 = 4 * 2048 + 16;
     /// Attention's first product: the queries, their gates, the keys, the values.
     pub const QKV: u32 = 2 * 2048 + 2 * 512;
     /// Learnt rows the refiner reads.
@@ -98,7 +98,7 @@ impl Tower {
 
 /// A weight buffer made from the file's tensors at load.
 #[derive(Clone, Debug)]
-enum Derived {
+pub(crate) enum Derived {
     /// A Qwen3.5 norm's weights `w` as the floats `1 + w`.
     Norm(String),
     /// A DeltaNet's convolution (`[channels][1][4]`) as floats.
@@ -120,17 +120,17 @@ enum Derived {
     OutBias,
 }
 
-struct Build {
-    p: Plan,
-    derived: Vec<(usize, Derived)>,
+pub(crate) struct Build {
+    pub(crate) p: Plan,
+    pub(crate) derived: Vec<(usize, Derived)>,
 }
 
 impl Build {
-    fn new() -> Build {
+    pub(crate) fn new() -> Build {
         Build { p: Plan::new(), derived: Vec::new() }
     }
 
-    fn derived(&mut self, name: &str, bytes: u64, how: Derived) -> usize {
+    pub(crate) fn derived(&mut self, name: &str, bytes: u64, how: Derived) -> usize {
         let i = self.p.buffer(&format!("derived:{name}"), bytes, Kind::Input);
         if !self.derived.iter().any(|(b, _)| *b == i) {
             self.derived.push((i, how));
@@ -138,25 +138,25 @@ impl Build {
         i
     }
 
-    fn weight(&mut self, name: &str, bytes: u64) -> usize {
+    pub(crate) fn weight(&mut self, name: &str, bytes: u64) -> usize {
         self.p.buffer(name, bytes, Kind::Weight)
     }
 
-    fn norm(&mut self, name: &str, width: u32) -> usize {
+    pub(crate) fn norm(&mut self, name: &str, width: u32) -> usize {
         self.derived(name, width as u64 * 4, Derived::Norm(name.to_string()))
     }
 }
 
-fn size(rows: u32, numbers: u32) -> u64 {
+pub(crate) fn size(rows: u32, numbers: u32) -> u64 {
     rows as u64 * numbers as u64 * 2
 }
 
-fn flops(g: &Gemm) -> f64 {
+pub(crate) fn flops(g: &Gemm) -> f64 {
     2.0 * g.m as f64 * g.n as f64 * g.k as f64 * if g.pair == 0 { 1.0 } else { 2.0 }
 }
 
-const TILE: Tiling = Tiling { scope: diffuse_spirv::Scope::Workgroup, threads: 128, rows: 128, cols: 128, depth: 64, tm: 1, tn: 1 };
-const HALF_TILE: Tiling = Tiling { scope: diffuse_spirv::Scope::Workgroup, threads: 128, rows: 128, cols: 64, depth: 64, tm: 1, tn: 1 };
+pub(crate) const TILE: Tiling = Tiling { scope: diffuse_spirv::Scope::Workgroup, threads: 128, rows: 128, cols: 128, depth: 64, tm: 1, tn: 1 };
+pub(crate) const HALF_TILE: Tiling = Tiling { scope: diffuse_spirv::Scope::Workgroup, threads: 128, rows: 128, cols: 64, depth: 64, tm: 1, tn: 1 };
 
 /// The calls of a tower's layers over `tokens` tokens (buffers of `rows` rows), from `from` to the stream buffer
 /// returned. `prefix` names the weights (`...transformer.layers.N`); `first` is the first audio row (the
@@ -201,6 +201,7 @@ fn tower(b: &mut Build, t: Tower, prefix: &str, tokens: u32, rows: u32, from: us
                 halves: true,
                 side: Side::Queries,
                 turned: Tower::TURNED,
+                position: false,
             };
             let binds = [(qkv, 0), (scales[0], 0), (scales[1], 0), (turns, 0)];
             b.p.call(format!("{n}: queries, norm and RoPE"), rope.kernel(), rope.groups(), &binds, 0.0);
@@ -284,8 +285,19 @@ fn tower(b: &mut Build, t: Tower, prefix: &str, tokens: u32, rows: u32, from: us
             let reverse = t.reversed(n);
             // (f16 for the scan's input: it is read by every subgroup of a head, and the reference holds it in bf16.)
             let input = Elem::F16;
-            let prep =
-                DeltaPrep { tokens, heads, dim, stride: Tower::PROJ, b_at: Tower::B_AT, a_at: Tower::A_AT, elem: BF, reverse, raw: refiner, input };
+            let prep = DeltaPrep {
+                tokens,
+                heads,
+                dim,
+                stride: Tower::PROJ,
+                b_at: Tower::B_AT,
+                a_at: Tower::A_AT,
+                elem: BF,
+                reverse,
+                raw: refiner,
+                input,
+                carry: Carry::None,
+            };
             let taps = b.derived(&format!("{lin}.conv1d.weight"), 3 * inner as u64 * 4 * 4, Derived::Taps(format!("{lin}.conv1d.weight")));
             let decays = b.derived(&format!("{lin}.decays"), 2 * heads as u64 * 4, Derived::Decays(lin.clone()));
             let raw = b.p.buffer("raw", size(rows, inner), Kind::Scratch);
@@ -294,7 +306,7 @@ fn tower(b: &mut Build, t: Tower, prefix: &str, tokens: u32, rows: u32, from: us
                 binds.push((raw, 0));
             }
             b.p.call(format!("{n}: convolution, norms, gates"), prep.kernel(), prep.groups(), &binds, 0.0);
-            let scan = DeltaScan { tokens, heads, dim, columns: 4, ahead: 4, reverse, input };
+            let scan = DeltaScan { tokens, heads, dim, columns: 4, ahead: 4, reverse, input, carry: Carry::None };
             // (Each token: two passes over the state, of two operations a number.)
             let scan_flops = 4.0 * tokens as f64 * heads as f64 * dim as f64 * dim as f64;
             b.p.call(format!("{n}: the recurrence"), scan.kernel(), scan.groups(), &[(scan_in, 0), (gates, 0), (scan_out, 0)], scan_flops);
@@ -630,7 +642,7 @@ fn fold(rows: usize, cols: usize, threads: usize, f: impl Fn(usize, usize) -> f6
 }
 
 /// A plan on the card with its weights: the file's (read straight to the card) and the derived ones.
-fn load(gpu: &Gpu, plan: Plan, derived: &[(usize, Derived)], file: &WeightFile, threads: usize) -> Result<Loaded> {
+pub(crate) fn load(gpu: &Gpu, plan: Plan, derived: &[(usize, Derived)], file: &WeightFile, threads: usize) -> Result<Loaded> {
     let loaded = gpu.load(plan)?;
     let filled = crate::load::weights(gpu, &loaded, file, threads).and_then(|_| fill_derived(gpu, &loaded, derived, file, threads));
     if let Err(e) = filled {
@@ -734,9 +746,24 @@ pub fn midpoint_passes(steps: u32) -> Vec<f32> {
 /// `(1 - t) x0 + t eps` in bf16. `loaded` has run its window's calls (`AceDit::PREP`); `times` are the time's
 /// tokens of `midpoint_passes(steps)` in order (`AceDit::time`).
 pub fn sample(gpu: &Gpu, loaded: &Loaded, noise: &[f32], steps: u32, times: &[Vec<u8>]) -> Result<Vec<f32>> {
+    sample_held(gpu, loaded, noise, steps, times, &[])
+}
+
+/// The same for a window that continues another: its first rows held to `held` (the latents the window before
+/// made there, frames x 128): each pass reads them at its time, `(1 - t) held + t noise`, whatever the sampler's
+/// state holds (the makers' `generate` with a reference).
+pub fn sample_held(gpu: &Gpu, loaded: &Loaded, noise: &[f32], steps: u32, times: &[Vec<u8>], held: &[f32]) -> Result<Vec<f32>> {
     let pass = AceDit::PREP..loaded.plan.calls.len();
     let predict = |x0: &[f32], eps: &[f32], t: f32, k: usize| -> Result<Vec<f32>> {
-        let value: Vec<u8> = x0.iter().zip(eps).flat_map(|(a, b)| to_bf16((1.0 - t) * a + t * b).to_le_bytes()).collect();
+        let value: Vec<u8> = x0
+            .iter()
+            .zip(eps)
+            .enumerate()
+            .flat_map(|(i, (a, b))| {
+                let v = if i < held.len() { (1.0 - t) * held[i] + t * noise[i] } else { (1.0 - t) * a + t * b };
+                to_bf16(v).to_le_bytes()
+            })
+            .collect();
         gpu.fill(loaded, "value", &value)?;
         gpu.fill(loaded, "time", &times[k])?;
         gpu.run_plan(loaded, pass.clone(), 1)?;
@@ -903,9 +930,66 @@ pub struct Condition {
     pub bpm: Option<String>,
     pub time_signature: Option<String>,
     pub key: Option<String>,
-    /// The lyrics' language as a code ("en"). The makers guess it from the lyrics when the plan names none; here
-    /// it must be given (English when not).
+    /// The lyrics' language as a code ("en"). When the plan names none the makers guess it from the lyrics with
+    /// a language identifier (py3langid); here it is guessed from their script (`script_language`).
     pub language: Option<String>,
+}
+
+/// The language of words told by their script, among the languages the DiT was trained on: the script most of
+/// their letters (outside [section] tags) are in (Japanese where any kana is, Ukrainian for Cyrillic with its own letters); English for the
+/// Latin script, whose languages a script does not tell apart.
+pub fn script_language(words: &str) -> &'static str {
+    let mut counts = [0usize; 10];
+    let mut kana = false;
+    let mut ukrainian = false;
+    let mut tag = false;
+    for c in words.chars() {
+        // A [section] tag is not the lyrics' words.
+        match c {
+            '[' => tag = true,
+            ']' => tag = false,
+            _ => {}
+        }
+        if tag {
+            continue;
+        }
+        let k = c as u32;
+        let script = match k {
+            0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF => 1,
+            0x3040..=0x30FF => {
+                kana = true;
+                2
+            }
+            0x4E00..=0x9FFF | 0x3400..=0x4DBF => 3,
+            0x0E00..=0x0E7F => 4,
+            0x0900..=0x097F => 5,
+            0x0600..=0x06FF => 6,
+            0x0590..=0x05FF => 7,
+            0x0370..=0x03FF => 8,
+            0x0400..=0x04FF => {
+                ukrainian |= "іїєґІЇЄҐ".contains(c);
+                9
+            }
+            _ if c.is_alphabetic() => 0,
+            _ => continue,
+        };
+        counts[script] += 1;
+    }
+    let most = (0..counts.len()).max_by_key(|i| (counts[*i], usize::MAX - i)).unwrap_or(0);
+    match most {
+        _ if counts[most] == 0 => "en",
+        1 => "ko",
+        2 | 3 if kana => "ja",
+        3 => "zh",
+        4 => "th",
+        5 => "hi",
+        6 => "ar",
+        7 => "he",
+        8 => "el",
+        9 if ukrainian => "uk",
+        9 => "ru",
+        _ => "en",
+    }
 }
 
 /// A metadata field as the makers write it: "N/A" for none.
@@ -953,7 +1037,7 @@ impl Condition {
         } else if !planned.is_empty() && !["unknown", "und", "zxx", "None", "none", "null", "N/A"].contains(&planned) {
             planned
         } else {
-            "en"
+            script_language(&words)
         };
         let lyric = format!("# Languages\n{language}\n\n# Lyric\n{}<|endoftext|>\n", self.lyrics);
         (prompt, lyric)

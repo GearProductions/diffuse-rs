@@ -112,6 +112,7 @@ impl Qwen3 {
             halves: true,
             side: Side::Queries,
             turned: dim,
+            position: false,
         };
         let norm = RmsNorm { tokens: t, width: w, elem: bf, weights: bf, eps: 1e-6 };
 

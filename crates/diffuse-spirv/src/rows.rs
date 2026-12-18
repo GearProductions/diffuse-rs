@@ -344,6 +344,9 @@ pub struct QkRope {
     /// A head's first numbers that are turned (`dim` for all of them; Qwen3.5 turns a quarter): the rest are
     /// normed and scaled only, and the rotations' buffer holds `turned / 2` pairs a token.
     pub turned: u32,
+    /// The tokens' places are not their rows: an extra buffer last (unsigned integers) holds the first token's
+    /// place as its second number (a language model writing its tokens one at a time).
+    pub position: bool,
 }
 
 impl QkRope {
@@ -360,6 +363,7 @@ impl QkRope {
         let q_scale = kb.storage(n.scales, true);
         let k_scale = kb.storage(n.scales, true);
         let turns = kb.storage(Elem::F32, true);
+        let step_buf = n.position.then(|| kb.storage(Elem::U32, true));
         let f32t = kb.ty(Elem::F32);
         let (token, head, me) = (kb.workgroup_id(0), kb.workgroup_id(1), kb.local_index());
         let (stride, dim, two) = (kb.cu(n.stride), kb.cu(n.dim), kb.cu(2));
@@ -373,7 +377,15 @@ impl QkRope {
         // The turned pairs: of the first `turned` numbers, paired the same way.
         let (turned_pairs, turned_apart) = (kb.cu(n.turned / 2), if n.halves { kb.cu(n.turned / 2) } else { apart });
         let turned = kb.cu(n.turned);
-        let turn_row = kb.mul(token, turned);
+        let place = match step_buf {
+            Some(step) => {
+                let one = kb.cu(1);
+                let first = kb.load_u32(step, one);
+                kb.add(first, token)
+            }
+            None => token,
+        };
+        let turn_row = kb.mul(place, turned);
         let sides = [(n.q_at, q_scale, Side::Keys), (n.k_at, k_scale, Side::Queries)];
         for (start, scale, _) in sides.into_iter().filter(|(_, _, other)| n.side != *other) {
             let start = kb.cu(start);
@@ -891,6 +903,7 @@ mod tests {
             halves: false,
             side: Side::Both,
             turned: 128,
+            position: false,
         };
         assert_eq!((qk.kernel().buffers, qk.groups()), (4, [4608, 24, 1]));
         let gated = Gated { tokens: 4608, width: 9216, stride: 27648, a_at: 9216, out_stride: 12288, out_at: 3072, elem: Elem::Bf16 };

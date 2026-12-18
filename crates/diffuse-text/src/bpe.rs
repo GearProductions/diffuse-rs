@@ -79,6 +79,43 @@ impl Tokenizer {
             .with_context(|| format!("{} and the files beside it are not a byte-level BPE vocabulary", vocab.display()))
     }
 
+    /// A tokenizer from a model's `tokenizer.json` (the `tokenizers` library's one file: its BPE model's vocabulary
+    /// and merges, its added tokens), with the pad token of the `tokenizer_config.json` beside it when there is one
+    /// (`<|endoftext|>` otherwise). Only byte-level BPE with the GPT-2 / Qwen split is read as such.
+    pub fn from_tokenizer_json(path: &Path) -> Result<Tokenizer> {
+        let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+        let json: Value = serde_json::from_str(&text).with_context(|| format!("{} is not JSON", path.display()))?;
+        let model = &json["model"];
+        ensure!(model["type"] == "BPE", "{}: its model is not BPE", path.display());
+        let vocab = serde_json::to_string(&model["vocab"])?;
+        let mut merges = String::new();
+        for merge in model["merges"].as_array().with_context(|| format!("{}: no merges", path.display()))? {
+            match merge {
+                Value::String(line) => merges.push_str(line),
+                Value::Array(pair) if pair.len() == 2 => {
+                    merges.push_str(pair[0].as_str().unwrap_or_default());
+                    merges.push(' ');
+                    merges.push_str(pair[1].as_str().unwrap_or_default());
+                }
+                other => anyhow::bail!("{}: a merge that is neither a line nor a pair: {other}", path.display()),
+            }
+            merges.push('\n');
+        }
+        let mut added = serde_json::Map::new();
+        for token in json["added_tokens"].as_array().map(Vec::as_slice).unwrap_or_default() {
+            let id = token["id"].as_u64().with_context(|| format!("{}: an added token without an id", path.display()))?;
+            added.insert(id.to_string(), token.clone());
+        }
+        let beside = path.with_file_name("tokenizer_config.json");
+        let pad = std::fs::read_to_string(&beside)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|c| c["pad_token"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| "<|endoftext|>".to_owned());
+        let config = serde_json::json!({ "added_tokens_decoder": added, "pad_token": pad });
+        Tokenizer::new(&vocab, &merges, &config.to_string()).with_context(|| format!("{} is not a byte-level BPE vocabulary", path.display()))
+    }
+
     /// A tokenizer from the contents of `vocab.json` (token to id), `merges.txt` (one merge a line, first learnt
     /// first) and `tokenizer_config.json` (the added tokens and the pad token).
     pub fn new(vocab: &str, merges: &str, config: &str) -> Result<Tokenizer> {

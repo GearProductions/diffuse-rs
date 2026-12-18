@@ -67,6 +67,8 @@ pub enum Layout {
 pub struct Buf {
     var: Word,
     pub elem: Elem,
+    /// An array of four unsigned integers at a time (16 bytes, `storage_quads`), read whole by `load_quad`.
+    quads: bool,
 }
 
 /// A variable of the function.
@@ -200,7 +202,17 @@ impl Kb {
 
     /// The next storage buffer (set 0, bindings in the order of the calls): an array of `elem`.
     pub fn storage(&mut self, elem: Elem, read_only: bool) -> Buf {
-        let t = self.ty(elem);
+        self.storage_of(elem, read_only, false)
+    }
+
+    /// A buffer read 16 bytes at a time, as four unsigned integers (`load_quad`): the widest load, for the kernels
+    /// whose speed is the memory's (a weight's bf16 numbers, eight a load).
+    pub fn storage_quads(&mut self, read_only: bool) -> Buf {
+        self.storage_of(Elem::U32, read_only, true)
+    }
+
+    fn storage_of(&mut self, elem: Elem, read_only: bool, quads: bool) -> Buf {
+        let t = if quads { self.b.type_vector(self.t_u32, 4) } else { self.ty(elem) };
         match elem.bytes() {
             2 => self.cap(Capability::StorageBuffer16BitAccess),
             1 => self.cap(Capability::StorageBuffer8BitAccess),
@@ -210,7 +222,7 @@ impl Kb {
         // decorate it twice.)
         let arr = self.b.id();
         self.b.type_runtime_array_id(Some(arr), t);
-        self.b.decorate(arr, Decoration::ArrayStride, [Operand::LiteralBit32(elem.bytes())]);
+        self.b.decorate(arr, Decoration::ArrayStride, [Operand::LiteralBit32(if quads { 16 } else { elem.bytes() })]);
         let st = self.b.id();
         self.b.type_struct_id(Some(st), [arr]);
         self.b.decorate(st, Decoration::Block, []);
@@ -231,7 +243,7 @@ impl Kb {
         }
         self.buffers += 1;
         self.interface.push(var);
-        Buf { var, elem }
+        Buf { var, elem, quads }
     }
 
     fn builtin(&mut self, which: BuiltIn, vector: bool) -> Word {
@@ -368,7 +380,7 @@ impl Kb {
 
     /// A pointer to element `index` of a buffer.
     pub fn at(&mut self, buf: Buf, index: Word) -> Word {
-        let t = self.ty(buf.elem);
+        let t = if buf.quads { self.b.type_vector(self.t_u32, 4) } else { self.ty(buf.elem) };
         let ptr = self.b.type_pointer(None, StorageClass::StorageBuffer, t);
         let zero = self.cu(0);
         self.b.access_chain(ptr, None, buf.var, [zero, index]).unwrap()

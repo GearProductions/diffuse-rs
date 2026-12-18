@@ -94,6 +94,7 @@ fn main() -> Result<()> {
             eps: 1e-6,
             halves: false,
             side: Side::Both,
+            turned: dim,
         };
         for (name, kernel) in [("norm", norm.kernel()), ("gated", gated.kernel()), ("qk", qk.kernel())] {
             std::fs::write(format!("{folder}/{name}.spv"), bytemuck::cast_slice::<u32, u8>(&kernel.words))?;
@@ -188,6 +189,7 @@ fn main() -> Result<()> {
             eps: 1e-6,
             halves: false,
             side: Side::Both,
+            turned: dim,
         };
         let pipeline = gpu.pipeline(&n.kernel())?;
         let steps = [Step { pipeline: &pipeline, buffers: &[&x, &qs, &ks, &tb], groups: n.groups(), offsets: &[] }];

@@ -99,8 +99,20 @@ impl Qwen3 {
         };
         // A causal attention walks, on average, half the keys.
         let attention_flops = 2.0 * t as f64 * t as f64 * q as f64;
-        let rope =
-            QkRope { tokens: t, heads, dim, stride: qkv, q_at: 0, k_at: q, elem: bf, scales: bf, eps: 1e-6, halves: true, side: Side::Queries };
+        let rope = QkRope {
+            tokens: t,
+            heads,
+            dim,
+            stride: qkv,
+            q_at: 0,
+            k_at: q,
+            elem: bf,
+            scales: bf,
+            eps: 1e-6,
+            halves: true,
+            side: Side::Queries,
+            turned: dim,
+        };
         let norm = RmsNorm { tokens: t, width: w, elem: bf, weights: bf, eps: 1e-6 };
 
         let mut from = embeddings;

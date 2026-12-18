@@ -1,0 +1,780 @@
+//! ACE Music V1 Flash's DiT and its two text encoders (ACE-Music/ACE-Music-V1-Flash, `dit/`; the makers' code is
+//! `acemusic/backend/pytorch/dit*.py` over transformers' Qwen3.5 layers).
+//!
+//! All three are towers of 24 Qwen3.5 layers: three in four mix the tokens with a Gated DeltaNet (a recurrence,
+//! `diffuse_spirv::delta`), the fourth with attention (8 heads of 256 queries, keys and values shared by 4 heads,
+//! a quarter of each head turned by position, the result gated by `sigmoid` of a second set of queries); each layer
+//! then a gated MLP. A Qwen3.5 norm multiplies by `1 + w`, kept here as floats.
+//!
+//! The text encoders (1024 wide, causal) read the caption with its metadata and the lyrics. The DiT (2048 wide)
+//! reads, in one sequence: the caption's states, the lyrics', a learnt "no vocal reference" token, the time's
+//! token and a window of audio frames (up to 768, 25 a second), each frame's row made of its state, the silence
+//! the training began from, a mark every fifth frame and the language model's music token. The DiT is
+//! bidirectional: attention sees every token, and every other DeltaNet layer runs from the last token to the first.
+//! Its last six layers read the refiner: each audio row's query also attends to 16 learnt rows. It predicts the
+//! velocity of a flow from noise (t = 1) to the frames' latents (t = 0), which the audio decoder turns into sound.
+//!
+//! The input's three products (the frame's state through `target_proj` then `proj_in`; `proj_out` then
+//! `flow_head`) are each folded into one at load. What does not change during a window (the silence, the marks, the
+//! music tokens, the texts) is computed once a window (`AceDit::PREP` calls); a pass is the rest.
+//!
+//! "ACE Music" (https://acemusic.ai): the weights are under the ACE Music v1 Flash Community License Agreement.
+
+use crate::flux2::{from_bf16, to_bf16};
+use anyhow::{Context, Result, ensure};
+use diffuse_spirv::Elem;
+use diffuse_spirv::attention::Attention;
+use diffuse_spirv::delta::{DeltaPrep, DeltaScan};
+use diffuse_spirv::gemm::{Gemm, Plus, Tiling};
+use diffuse_spirv::plan::{Kind, Plan};
+use diffuse_spirv::rows::{Copy, GatedNorm, QkRope, Refine, RmsNorm, Side, SigmoidGate};
+use diffuse_vk::{Gpu, Loaded};
+use diffuse_weights::{Dtype, WeightFile};
+
+const BF: Elem = Elem::Bf16;
+
+/// A tower of Qwen3.5 layers as ACE uses it.
+#[derive(Clone, Copy, Debug)]
+pub struct Tower {
+    pub width: u32,
+    /// The MLP's hidden numbers.
+    pub inter: u32,
+    pub layers: u32,
+    /// The DiT's: attention sees every token and every other DeltaNet layer runs backwards. The text encoders'
+    /// see the tokens before.
+    pub bidirectional: bool,
+    /// Layers from this one on read the refiner.
+    pub refiner_from: Option<u32>,
+}
+
+impl Tower {
+    pub const DIT: Tower = Tower { width: 2048, inter: 6144, layers: 24, bidirectional: true, refiner_from: Some(18) };
+    pub const TEXT: Tower = Tower { width: 1024, inter: 3584, layers: 24, bidirectional: false, refiner_from: None };
+    /// A DeltaNet's heads and their numbers (queries, keys and values alike).
+    pub const LINEAR_HEADS: u32 = 16;
+    pub const LINEAR_DIM: u32 = 128;
+    /// Attention's heads of queries, of keys and values, and their numbers; the numbers of a head turned.
+    pub const HEADS: u32 = 8;
+    pub const KV_HEADS: u32 = 2;
+    pub const DIM: u32 = 256;
+    pub const TURNED: u32 = 64;
+    /// The base of RoPE's frequencies.
+    pub const THETA: f64 = 1e7;
+    /// A DeltaNet's first product: queries, keys, values, `z` (the gate of its norm), then `b` and `a` (a number a
+    /// head each).
+    pub const PROJ: u32 = 4 * 2048 + 2 * 16;
+    const Z_AT: u32 = 3 * 2048;
+    const B_AT: u32 = 4 * 2048;
+    const A_AT: u32 = 4 * 2048 + 16;
+    /// Attention's first product: the queries, their gates, the keys, the values.
+    pub const QKV: u32 = 2 * 2048 + 2 * 512;
+    /// Learnt rows the refiner reads.
+    pub const REFINER_ROWS: u32 = 16;
+
+    /// Whether a layer is attention (every fourth) rather than a DeltaNet.
+    pub fn attention(layer: u32) -> bool {
+        layer % 4 == 3
+    }
+
+    /// Whether a DeltaNet layer runs from the last token to the first.
+    pub fn reversed(&self, layer: u32) -> bool {
+        self.bidirectional && layer % 2 == 1 && !Self::attention(layer)
+    }
+
+    /// The rotations of tokens `0..tokens`: a cosine and a sine for each of a head's 32 turned pairs.
+    pub fn turns(tokens: u32) -> Vec<f32> {
+        let pairs = Self::TURNED / 2;
+        let mut turns = Vec::with_capacity((tokens * Self::TURNED) as usize);
+        for n in 0..tokens {
+            for pair in 0..pairs {
+                let frequency = 1.0 / Self::THETA.powf(pair as f64 / pairs as f64);
+                let (sin, cos) = (n as f64 * frequency).sin_cos();
+                turns.extend([cos as f32, sin as f32]);
+            }
+        }
+        turns
+    }
+}
+
+/// A weight buffer made from the file's tensors at load.
+#[derive(Clone, Debug)]
+enum Derived {
+    /// A Qwen3.5 norm's weights `w` as the floats `1 + w`.
+    Norm(String),
+    /// A DeltaNet's convolution (`[channels][1][4]`) as floats.
+    Taps(String),
+    /// A DeltaNet's decays (the layer's name): `-exp(A_log)` of each head, then `dt_bias`, floats.
+    Decays(String),
+    /// Attention's first product (the layer's name): `q_proj`'s queries apart from their gates (the file has each
+    /// head's 256 queries then its 256 gates), the gates, `k_proj`, `v_proj`.
+    Attention(String),
+    /// `proj_in` after `target_proj`, folded: the frame's 128 numbers to 2048.
+    InValue,
+    /// `proj_in`'s bias with `target_proj`'s folded in.
+    InBias,
+    /// `proj_in`'s other inputs: the silence, the mask and the mark.
+    InRest,
+    /// `flow_head` after `proj_out`, folded: 2048 to the velocity's 128.
+    Out,
+    /// Their biases, folded (floats).
+    OutBias,
+}
+
+struct Build {
+    p: Plan,
+    derived: Vec<(usize, Derived)>,
+}
+
+impl Build {
+    fn new() -> Build {
+        Build { p: Plan::new(), derived: Vec::new() }
+    }
+
+    fn derived(&mut self, name: &str, bytes: u64, how: Derived) -> usize {
+        let i = self.p.buffer(&format!("derived:{name}"), bytes, Kind::Input);
+        if !self.derived.iter().any(|(b, _)| *b == i) {
+            self.derived.push((i, how));
+        }
+        i
+    }
+
+    fn weight(&mut self, name: &str, bytes: u64) -> usize {
+        self.p.buffer(name, bytes, Kind::Weight)
+    }
+
+    fn norm(&mut self, name: &str, width: u32) -> usize {
+        self.derived(name, width as u64 * 4, Derived::Norm(name.to_string()))
+    }
+}
+
+fn size(rows: u32, numbers: u32) -> u64 {
+    rows as u64 * numbers as u64 * 2
+}
+
+fn flops(g: &Gemm) -> f64 {
+    2.0 * g.m as f64 * g.n as f64 * g.k as f64 * if g.pair == 0 { 1.0 } else { 2.0 }
+}
+
+const TILE: Tiling = Tiling { scope: diffuse_spirv::Scope::Workgroup, threads: 128, rows: 128, cols: 128, depth: 64, tm: 1, tn: 1 };
+const HALF_TILE: Tiling = Tiling { scope: diffuse_spirv::Scope::Workgroup, threads: 128, rows: 128, cols: 64, depth: 64, tm: 1, tn: 1 };
+
+/// The calls of a tower's layers over `tokens` tokens (buffers of `rows` rows), from `from` to the stream buffer
+/// returned. `prefix` names the weights (`...transformer.layers.N`); `first` is the first audio row (the
+/// refiner's).
+fn tower(b: &mut Build, t: Tower, prefix: &str, tokens: u32, rows: u32, from: usize, turns: usize, first: u32) -> usize {
+    let (w, heads, dim) = (t.width, Tower::LINEAR_HEADS, Tower::LINEAR_DIM);
+    let inner = heads * dim;
+    let stream = [b.p.buffer("stream.a", size(rows, w), Kind::Scratch), b.p.buffer("stream.b", size(rows, w), Kind::Scratch)];
+    let middle = b.p.buffer("middle", size(rows, w), Kind::Scratch);
+    let normed = b.p.buffer("normed", size(rows, w), Kind::Scratch);
+    let gated = b.p.buffer("gated", size(rows, inner), Kind::Scratch);
+    let hidden = b.p.buffer("hidden", size(rows, t.inter), Kind::Scratch);
+    let refined = b.p.buffer("refined", size(rows, w), Kind::Scratch);
+    let norm = RmsNorm { tokens, width: w, elem: BF, weights: Elem::F32, eps: 1e-6 };
+    let mut from = from;
+    for n in 0..t.layers {
+        let layer = format!("{prefix}.layers.{n}");
+        let to = if from == stream[0] { stream[1] } else { stream[0] };
+        let refiner = t.refiner_from.is_some_and(|r| n >= r);
+        let weights = b.norm(&format!("{layer}.input_layernorm.weight"), w);
+        b.p.call(format!("{n}: norm"), norm.kernel(), norm.groups(), &[(from, 0), (weights, 0), (normed, 0)], 0.0);
+        let start = if Tower::attention(n) {
+            let qkv = b.p.buffer("qkv", size(rows, Tower::QKV), Kind::Scratch);
+            // (The keys and values past the last token, which the attention reads and does not use, stay zeros.)
+            b.p.zeros_from(qkv, 0);
+            let attended = b.p.buffer("attended", size(rows, inner), Kind::Scratch);
+            let weights = b.derived(&format!("{layer}.self_attn.qkv"), size(Tower::QKV, w), Derived::Attention(layer.clone()));
+            let g = Gemm::new(tokens, Tower::QKV, w, BF, TILE);
+            b.p.call(format!("{n}: queries, gates, keys, values"), g.kernel(), g.groups(), &[(normed, 0), (weights, 0), (qkv, 0)], flops(&g));
+            let scales =
+                [b.norm(&format!("{layer}.self_attn.q_norm.weight"), Tower::DIM), b.norm(&format!("{layer}.self_attn.k_norm.weight"), Tower::DIM)];
+            let rope = QkRope {
+                tokens,
+                heads: Tower::HEADS,
+                dim: Tower::DIM,
+                stride: Tower::QKV,
+                q_at: 0,
+                k_at: 2 * inner,
+                elem: BF,
+                scales: Elem::F32,
+                eps: 1e-6,
+                halves: true,
+                side: Side::Queries,
+                turned: Tower::TURNED,
+            };
+            let binds = [(qkv, 0), (scales[0], 0), (scales[1], 0), (turns, 0)];
+            b.p.call(format!("{n}: queries, norm and RoPE"), rope.kernel(), rope.groups(), &binds, 0.0);
+            let keys = QkRope { heads: Tower::KV_HEADS, side: Side::Keys, ..rope };
+            b.p.call(format!("{n}: keys, norm and RoPE"), keys.kernel(), keys.groups(), &binds, 0.0);
+            let attention = Attention {
+                heads: Tower::HEADS,
+                tokens,
+                dim: Tower::DIM / 2,
+                elem: BF,
+                scale: 1.0 / (Tower::DIM as f32).sqrt(),
+                stride: Tower::QKV,
+                q_at: 0,
+                k_at: 2 * inner,
+                v_at: 2 * inner + Tower::KV_HEADS * Tower::DIM,
+                out_stride: inner,
+                out_offset: 0,
+                threads: 256,
+                rows: 128,
+                keys: 64,
+                narrow: 32,
+                bounded: false,
+                shift: 0.0,
+                reload: true,
+                kv_group: Tower::HEADS / Tower::KV_HEADS,
+                causal: !t.bidirectional,
+                limit: false,
+                parts: 2,
+                walk: 1,
+            };
+            let reach = if t.bidirectional { tokens as f64 } else { tokens as f64 / 2.0 };
+            let attention_flops = 4.0 * tokens as f64 * reach * inner as f64;
+            b.p.call(
+                format!("{n}: attention"),
+                attention.kernel(),
+                attention.groups(),
+                &[(qkv, 0), (qkv, 0), (qkv, 0), (attended, 0)],
+                attention_flops,
+            );
+            let gate = SigmoidGate { tokens, width: inner, stride: Tower::QKV, gate_at: inner, elem: BF };
+            b.p.call(format!("{n}: gate"), gate.kernel(), gate.groups(), &[(attended, 0), (qkv, 0), (gated, 0)], 0.0);
+            let start = if refiner {
+                let r = Refine {
+                    tokens,
+                    first,
+                    heads: Tower::HEADS,
+                    dim: Tower::DIM,
+                    q_stride: Tower::QKV,
+                    q_at: 0,
+                    keys: Tower::REFINER_ROWS,
+                    elem: BF,
+                };
+                let binds = refiner_binds(b, &layer, w, qkv, from, refined);
+                b.p.call(format!("{n}: refiner"), r.kernel(), r.groups(), &binds, 0.0);
+                refined
+            } else {
+                from
+            };
+            let weights = b.weight(&format!("{layer}.self_attn.o_proj.weight"), size(w, inner));
+            let g = Gemm { plus: Some(Plus::Start), ..Gemm::new(tokens, w, inner, BF, TILE) };
+            b.p.call(
+                format!("{n}: attention's layer and sum"),
+                g.kernel(),
+                g.groups(),
+                &[(gated, 0), (weights, 0), (middle, 0), (start, 0)],
+                flops(&g),
+            );
+            start
+        } else {
+            let lin = format!("{layer}.linear_attn");
+            let proj = b.p.buffer("proj", size(rows, Tower::PROJ), Kind::Scratch);
+            let scan_in = b.p.buffer("scan.in", rows as u64 * heads as u64 * 3 * dim as u64 * 4, Kind::Scratch);
+            let gates = b.p.buffer("scan.gates", rows as u64 * heads as u64 * 2 * 4, Kind::Scratch);
+            let scan_out = b.p.buffer("scan.out", rows as u64 * inner as u64 * 4, Kind::Scratch);
+            let parts = ["in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"].map(|part| format!("{lin}.{part}.weight"));
+            let weights = b.p.weights(&format!("{lin}.proj"), &parts, size(Tower::PROJ, w));
+            let g = Gemm::new(tokens, Tower::PROJ, w, BF, TILE);
+            b.p.call(format!("{n}: queries, keys, values, gates"), g.kernel(), g.groups(), &[(normed, 0), (weights, 0), (proj, 0)], flops(&g));
+            let reverse = t.reversed(n);
+            let prep = DeltaPrep { tokens, heads, dim, stride: Tower::PROJ, b_at: Tower::B_AT, a_at: Tower::A_AT, elem: BF, reverse, raw: refiner };
+            let taps = b.derived(&format!("{lin}.conv1d.weight"), 3 * inner as u64 * 4 * 4, Derived::Taps(format!("{lin}.conv1d.weight")));
+            let decays = b.derived(&format!("{lin}.decays"), 2 * heads as u64 * 4, Derived::Decays(lin.clone()));
+            let raw = b.p.buffer("raw", size(rows, inner), Kind::Scratch);
+            let mut binds = vec![(proj, 0), (taps, 0), (decays, 0), (scan_in, 0), (gates, 0)];
+            if refiner {
+                binds.push((raw, 0));
+            }
+            b.p.call(format!("{n}: convolution, norms, gates"), prep.kernel(), prep.groups(), &binds, 0.0);
+            let scan = DeltaScan { tokens, heads, dim, columns: 2, reverse };
+            // (Each token: two passes over the state, of two operations a number.)
+            let scan_flops = 4.0 * tokens as f64 * heads as f64 * dim as f64 * dim as f64;
+            b.p.call(format!("{n}: the recurrence"), scan.kernel(), scan.groups(), &[(scan_in, 0), (gates, 0), (scan_out, 0)], scan_flops);
+            let norm_weights = b.weight(&format!("{lin}.norm.weight"), size(1, dim));
+            let gn = GatedNorm { tokens, heads, dim, z_stride: Tower::PROJ, z_at: Tower::Z_AT, elem: BF, weights: BF, eps: 1e-6 };
+            b.p.call(format!("{n}: gated norm"), gn.kernel(), gn.groups(), &[(scan_out, 0), (proj, 0), (norm_weights, 0), (gated, 0)], 0.0);
+            let start = if refiner {
+                let r = Refine { tokens, first, heads, dim, q_stride: inner, q_at: 0, keys: Tower::REFINER_ROWS, elem: BF };
+                let binds = refiner_binds(b, &layer, w, raw, from, refined);
+                b.p.call(format!("{n}: refiner"), r.kernel(), r.groups(), &binds, 0.0);
+                refined
+            } else {
+                from
+            };
+            let weights = b.weight(&format!("{lin}.out_proj.weight"), size(w, inner));
+            let g = Gemm { plus: Some(Plus::Start), ..Gemm::new(tokens, w, inner, BF, TILE) };
+            b.p.call(
+                format!("{n}: the DeltaNet's layer and sum"),
+                g.kernel(),
+                g.groups(),
+                &[(gated, 0), (weights, 0), (middle, 0), (start, 0)],
+                flops(&g),
+            );
+            start
+        };
+        let _ = start;
+        let weights = b.norm(&format!("{layer}.post_attention_layernorm.weight"), w);
+        b.p.call(format!("{n}: second norm"), norm.kernel(), norm.groups(), &[(middle, 0), (weights, 0), (normed, 0)], 0.0);
+        let parts = ["gate_proj", "up_proj"].map(|part| format!("{layer}.mlp.{part}.weight"));
+        let weights = b.p.weights(&format!("{layer}.mlp.gate_up"), &parts, size(2 * t.inter, w));
+        let g = Gemm { pair: t.inter, ..Gemm::new(tokens, t.inter, w, BF, HALF_TILE) }.cached();
+        b.p.call(format!("{n}: the MLP, gated"), g.kernel(), g.groups(), &[(normed, 0), (weights, 0), (hidden, 0)], flops(&g));
+        let weights = b.weight(&format!("{layer}.mlp.down_proj.weight"), size(w, t.inter));
+        let g = Gemm { plus: Some(Plus::Start), ..Gemm::new(tokens, w, t.inter, BF, TILE) };
+        b.p.call(format!("{n}: second layer and sum"), g.kernel(), g.groups(), &[(hidden, 0), (weights, 0), (to, 0), (middle, 0)], flops(&g));
+        from = to;
+    }
+    from
+}
+
+/// The refiner's buffers: the queries, the learnt keys and values, the scale, the stream, where it goes.
+fn refiner_binds(b: &mut Build, layer: &str, w: u32, queries: usize, from: usize, to: usize) -> [(usize, u64); 6] {
+    let rows = Tower::REFINER_ROWS;
+    let keys = b.weight(&format!("{layer}.refiner_key"), size(rows, w));
+    let values = b.weight(&format!("{layer}.refiner_value"), size(rows, w));
+    let scale = b.weight(&format!("{layer}.refiner_scale"), 4);
+    [(queries, 0), (keys, 0), (values, 0), (scale, 0), (from, 0), (to, 0)]
+}
+
+/// Which text encoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Encoder {
+    /// The caption with its metadata.
+    Prompt,
+    Lyric,
+}
+
+impl Encoder {
+    /// Where its weights are in the file.
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Encoder::Prompt => "prompt_encoder",
+            Encoder::Lyric => "lyrics_encoder",
+        }
+    }
+    /// The most tokens it reads (more are cut, as the makers' tokenizer call cuts them).
+    pub fn limit(self) -> usize {
+        match self {
+            Encoder::Prompt => 512,
+            Encoder::Lyric => 2048,
+        }
+    }
+}
+
+/// Rows a text of `tokens` tokens is held in: whole blocks of 128.
+pub fn text_rows(tokens: u32) -> u32 {
+    tokens.next_multiple_of(128).max(128)
+}
+
+/// A text encoder over a text's tokens (held in `text_rows`; the rows past the text are zeros, and no token
+/// before them sees them).
+#[derive(Clone, Copy, Debug)]
+pub struct AceText {
+    pub encoder: Encoder,
+    pub tokens: u32,
+}
+
+impl AceText {
+    /// The plan. Given: `embeddings` (the tokens' rows of the encoder's table, bf16), `turns`
+    /// (`Tower::turns`). The result is `states` (bf16, 1024 a token), the tower's last norm.
+    pub fn plan(&self) -> Plan {
+        self.build().p
+    }
+
+    fn build(&self) -> Build {
+        let t = Tower::TEXT;
+        let rows = text_rows(self.tokens);
+        let mut b = Build::new();
+        let embeddings = b.p.buffer("embeddings", size(rows, t.width), Kind::Input);
+        let turns = b.p.buffer("turns", rows as u64 * Tower::TURNED as u64 * 4, Kind::Input);
+        let prefix = self.encoder.prefix();
+        let last = tower(&mut b, t, &format!("{prefix}.transformer"), rows, rows, embeddings, turns, rows);
+        let states = b.p.buffer("states", size(rows, t.width), Kind::Output);
+        let weights = b.norm(&format!("{prefix}.norm.weight"), t.width);
+        let norm = RmsNorm { tokens: rows, width: t.width, elem: BF, weights: Elem::F32, eps: 1e-6 };
+        b.p.call("last norm", norm.kernel(), norm.groups(), &[(last, 0), (weights, 0), (states, 0)], 0.0);
+        b
+    }
+
+    /// The `embeddings` buffer for a text's ids, from the file's table.
+    pub fn embeddings(&self, file: &WeightFile, ids: &[u32]) -> Result<Vec<u8>> {
+        let mut bytes = rows_of(file, &format!("{}.embed_tokens.weight", self.encoder.prefix()), ids)?;
+        bytes.resize(size(text_rows(self.tokens), Tower::TEXT.width) as usize, 0);
+        Ok(bytes)
+    }
+}
+
+/// The rows `ids` of a bf16 table of the file, one after another.
+pub fn rows_of(file: &WeightFile, name: &str, ids: &[u32]) -> Result<Vec<u8>> {
+    let tensor = file.get(name).with_context(|| format!("{}: no tensor named {name}", file.path().display()))?;
+    ensure!(tensor.dtype == Dtype::BF16 && tensor.shape.len() == 2, "{name} is not a table of bf16");
+    let row = tensor.shape[1] as usize * 2;
+    let table = file.bytes(name)?;
+    let mut bytes = Vec::with_capacity(ids.len() * row);
+    for id in ids {
+        ensure!((*id as u64) < tensor.shape[0], "{name} has no row {id}");
+        bytes.extend_from_slice(&table[*id as usize * row..][..row]);
+    }
+    Ok(bytes)
+}
+
+/// The DiT over a window: the caption's `prompt` tokens, the lyrics' `lyric`, `frames` audio frames.
+#[derive(Clone, Copy, Debug)]
+pub struct AceDit {
+    pub prompt: u32,
+    pub lyric: u32,
+    pub frames: u32,
+}
+
+impl AceDit {
+    pub const WIDTH: u32 = 2048;
+    pub const LATENT: u32 = 128;
+    /// The music tokens' embedding, and its table's rows.
+    pub const MUSIC: u32 = 512;
+    /// The calls made once a window; the rest are a pass.
+    pub const PREP: usize = 8;
+
+    /// Rows before the time's token: the caption's, the lyrics', the vocal reference's one.
+    pub fn prefix(&self) -> u32 {
+        self.prompt + self.lyric + 1
+    }
+    /// The first audio row.
+    pub fn first(&self) -> u32 {
+        self.prefix() + 1
+    }
+    pub fn tokens(&self) -> u32 {
+        self.first() + self.frames
+    }
+
+    /// The plan. Given once a window: `prompt` and `lyric` (the encoders' states, in `text_rows`), `turns`
+    /// (`Tower::turns` of `tokens()`), `silence` (the frames' rows of the silence, bf16), `music` (the frames'
+    /// music tokens' rows of their table), `tail` (a frame's 6144 numbers: 2048 the silence's product writes, then
+    /// the mask's row and the frame's mark's). Given each pass: `time` (the time's token, 2048 numbers) and
+    /// `value` (the frames' state, bf16). The result is `velocity` (floats, 128 a frame).
+    pub fn plan(&self) -> Plan {
+        self.build().p
+    }
+
+    fn build(&self) -> Build {
+        let t = Tower::DIT;
+        let (w, f, tokens) = (Self::WIDTH, self.frames, self.tokens());
+        assert!(f >= 128, "a window of {f} frames: 128 at least");
+        let rows = tokens.next_multiple_of(128);
+        let mut b = Build::new();
+        let texts = [(self.prompt, "prompt", "model.prompt_proj"), (self.lyric, "lyric", "model.lyric_proj")];
+        let text_inputs: Vec<usize> =
+            texts.iter().map(|(n, name, _)| b.p.buffer(name, size(text_rows(*n), Tower::TEXT.width), Kind::Input)).collect();
+        let turns = b.p.buffer("turns", rows as u64 * Tower::TURNED as u64 * 4, Kind::Input);
+        let time = b.p.buffer("time", size(1, w), Kind::Input);
+        let silence = b.p.buffer("silence", size(f, Self::LATENT), Kind::Input);
+        let music = b.p.buffer("music", size(f, Self::MUSIC), Kind::Input);
+        let tail = b.p.buffer("tail", size(f, 3 * w), Kind::Input);
+        let value = b.p.buffer("value", size(f, Self::LATENT), Kind::Input);
+        let packed = b.p.buffer("packed", size(rows, w), Kind::Scratch);
+        let music_h = b.p.buffer("music.h", size(f, w), Kind::Scratch);
+        let fixed = b.p.buffer("static", size(f, w), Kind::Scratch);
+        let row = |r: u32| size(r, w);
+
+        // Once a window: the texts' rows and the vocal reference's, then what of the frames' rows does not change.
+        let mut at = 0;
+        for ((n, name, proj), input) in texts.iter().zip(&text_inputs) {
+            let h = b.p.buffer(&format!("{name}.h"), size(text_rows(*n), w), Kind::Scratch);
+            let weights = b.weight(&format!("{proj}.weight"), size(w, Tower::TEXT.width));
+            let bias = b.weight(&format!("{proj}.bias"), size(1, w));
+            let g = Gemm { bias: true, ..Gemm::new(text_rows(*n), w, Tower::TEXT.width, BF, TILE) };
+            b.p.call(format!("the {name}'s rows"), g.kernel(), g.groups(), &[(*input, 0), (weights, 0), (h, 0), (bias, 0)], flops(&g));
+            let copy = Copy { tokens: *n, width: w, elem: BF };
+            b.p.call(format!("the {name}'s rows placed"), copy.kernel(), copy.groups(), &[(h, 0), (packed, row(at))], 0.0);
+            at += n;
+        }
+        let null = b.weight("model.vocal_ref_encoder.null_token", size(1, w));
+        let copy = Copy { tokens: 1, width: w, elem: BF };
+        b.p.call("the vocal reference's row", copy.kernel(), copy.groups(), &[(null, 0), (packed, row(at))], 0.0);
+        let (weights, bias) = (b.weight("model.src_proj.weight", size(w, Self::LATENT)), b.weight("model.src_proj.bias", size(1, w)));
+        let g = Gemm { bias: true, out_stride: 3 * w, ..Gemm::new(f, w, Self::LATENT, BF, TILE) };
+        b.p.call("the silence's rows", g.kernel(), g.groups(), &[(silence, 0), (weights, 0), (tail, 0), (bias, 0)], flops(&g));
+        let weights = b.weight("model.embeddings.ace_music_token_proj.weight", size(w, Self::MUSIC));
+        let g = Gemm::new(f, w, Self::MUSIC, BF, TILE);
+        b.p.call("the music tokens' rows", g.kernel(), g.groups(), &[(music, 0), (weights, 0), (music_h, 0)], flops(&g));
+        let weights = b.derived("in.rest", size(w, 3 * w), Derived::InRest);
+        let bias = b.derived("in.bias", size(1, w), Derived::InBias);
+        let g = Gemm { bias: true, plus: Some(Plus::Start), ..Gemm::new(f, w, 3 * w, BF, TILE) };
+        b.p.call("the frames' fixed rows", g.kernel(), g.groups(), &[(tail, 0), (weights, 0), (fixed, 0), (music_h, 0), (bias, 0)], flops(&g));
+        assert_eq!(b.p.calls.len(), Self::PREP, "the calls made once a window");
+
+        // A pass: the time's row, the frames' rows, the tower, the velocity.
+        b.p.call("the time's row", copy.kernel(), copy.groups(), &[(time, 0), (packed, row(self.prefix()))], 0.0);
+        let weights = b.derived("in.value", size(w, Self::LATENT), Derived::InValue);
+        let g = Gemm { plus: Some(Plus::Start), ..Gemm::new(f, w, Self::LATENT, BF, TILE) };
+        b.p.call("the frames' rows", g.kernel(), g.groups(), &[(value, 0), (weights, 0), (packed, row(self.first())), (fixed, 0)], flops(&g));
+        let last = tower(&mut b, t, "model.transformer", tokens, rows, packed, turns, self.first());
+        let normed = b.p.buffer("normed", size(rows, w), Kind::Scratch);
+        let weights = b.norm("model.final_norm.weight", w);
+        let norm = RmsNorm { tokens: f, width: w, elem: BF, weights: Elem::F32, eps: 1e-6 };
+        b.p.call("last norm", norm.kernel(), norm.groups(), &[(last, row(self.first())), (weights, 0), (normed, 0)], 0.0);
+        let velocity = b.p.buffer("velocity", f as u64 * Self::LATENT as u64 * 4, Kind::Output);
+        let weights = b.derived("out", size(Self::LATENT, w), Derived::Out);
+        let bias = b.derived("out.bias", Self::LATENT as u64 * 4, Derived::OutBias);
+        let g = Gemm { bias: true, out: Elem::F32, ..Gemm::new(f, Self::LATENT, w, BF, TILE) };
+        b.p.call("the velocity", g.kernel(), g.groups(), &[(normed, 0), (weights, 0), (velocity, 0), (bias, 0)], flops(&g));
+        b
+    }
+}
+
+/// Fills a plan's derived weights (`AceText` or `AceDit`, the same file) from the file, `threads` folding the
+/// products.
+fn fill_derived(gpu: &Gpu, loaded: &Loaded, derived: &[(usize, Derived)], file: &WeightFile, threads: usize) -> Result<()> {
+    let numbers = |name: &str| -> Result<(Vec<f32>, Vec<u64>)> {
+        let tensor = file.get(name).with_context(|| format!("{}: no tensor named {name}", file.path().display()))?;
+        let bytes = file.bytes(name)?;
+        let v = match &tensor.dtype {
+            Dtype::BF16 => bytes.as_chunks::<2>().0.iter().map(|b| from_bf16(u16::from_le_bytes(*b))).collect(),
+            Dtype::F32 => bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect(),
+            other => anyhow::bail!("{name} is {}, not bf16 or f32", other.name()),
+        };
+        Ok((v, tensor.shape.clone()))
+    };
+    let floats = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let halves = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| to_bf16(*x).to_le_bytes()).collect() };
+    let w = AceDit::WIDTH as usize;
+    for (buffer, how) in derived {
+        let space = &loaded.plan.buffers[*buffer];
+        let bytes = match how {
+            Derived::Norm(name) => floats(&numbers(name)?.0.iter().map(|v| 1.0 + v).collect::<Vec<_>>()),
+            Derived::Taps(name) => floats(&numbers(name)?.0),
+            Derived::Decays(lin) => {
+                let (a, _) = numbers(&format!("{lin}.A_log"))?;
+                let (dt, _) = numbers(&format!("{lin}.dt_bias"))?;
+                floats(&a.iter().map(|v| -v.exp()).chain(dt).collect::<Vec<_>>())
+            }
+            Derived::Attention(layer) => {
+                let mut out = Vec::new();
+                let (q, shape) = numbers(&format!("{layer}.self_attn.q_proj.weight"))?;
+                let ins = shape[1] as usize;
+                let d = Tower::DIM as usize;
+                for half in 0..2 {
+                    for h in 0..Tower::HEADS as usize {
+                        out.extend_from_slice(&q[(h * 2 * d + half * d) * ins..][..d * ins]);
+                    }
+                }
+                out.extend(numbers(&format!("{layer}.self_attn.k_proj.weight"))?.0);
+                out.extend(numbers(&format!("{layer}.self_attn.v_proj.weight"))?.0);
+                halves(&out)
+            }
+            Derived::InRest | Derived::InValue | Derived::InBias => {
+                let (proj, _) = numbers("model.proj_in.weight")?;
+                let ins = 4 * w;
+                match how {
+                    Derived::InRest => halves(&(0..w).flat_map(|o| proj[o * ins + w..(o + 1) * ins].iter().copied()).collect::<Vec<_>>()),
+                    Derived::InValue => {
+                        let (target, _) = numbers("model.target_proj.weight")?;
+                        let latent = AceDit::LATENT as usize;
+                        // `proj_in`'s first 2048 inputs after `target_proj`: output o, input i.
+                        halves(&fold(w, latent, threads, |o, i| (0..w).map(|j| proj[o * ins + j] as f64 * target[j * latent + i] as f64).sum()))
+                    }
+                    _ => {
+                        let (bias, _) = numbers("model.proj_in.bias")?;
+                        let (target_bias, _) = numbers("model.target_proj.bias")?;
+                        halves(&fold(w, 1, threads, |o, _| {
+                            bias[o] as f64 + (0..w).map(|j| proj[o * ins + j] as f64 * target_bias[j] as f64).sum::<f64>()
+                        }))
+                    }
+                }
+            }
+            Derived::Out | Derived::OutBias => {
+                let (head, _) = numbers("model.flow_head.weight")?;
+                let (out, _) = numbers("model.proj_out.weight")?;
+                let latent = AceDit::LATENT as usize;
+                if matches!(how, Derived::Out) {
+                    // `proj_out` (a transposed 1 x 1 convolution: `[in][out]`) then `flow_head`: output o, input i.
+                    halves(&fold(latent, w, threads, |o, i| (0..w).map(|j| head[o * w + j] as f64 * out[i * w + j] as f64).sum()))
+                } else {
+                    let (out_bias, _) = numbers("model.proj_out.bias")?;
+                    let (head_bias, _) = numbers("model.flow_head.bias")?;
+                    floats(&fold(latent, 1, threads, |o, _| {
+                        head_bias[o] as f64 + (0..w).map(|j| head[o * w + j] as f64 * out_bias[j] as f64).sum::<f64>()
+                    }))
+                }
+            }
+        };
+        ensure!(bytes.len() as u64 == space.bytes, "{} made {} bytes, the plan holds {}", space.name, bytes.len(), space.bytes);
+        gpu.fill(loaded, &space.name, &bytes)?;
+    }
+    Ok(())
+}
+
+/// A `rows` x `cols` matrix of floats, each number from `f(row, column)` in doubles, the rows shared by `threads`.
+fn fold(rows: usize, cols: usize, threads: usize, f: impl Fn(usize, usize) -> f64 + Sync) -> Vec<f32> {
+    let mut out = vec![0f32; rows * cols];
+    let per = rows.div_ceil(threads.max(1));
+    std::thread::scope(|s| {
+        for (part, chunk) in out.chunks_mut(per * cols).enumerate() {
+            let f = &f;
+            s.spawn(move || {
+                for (k, v) in chunk.iter_mut().enumerate() {
+                    let (r, c) = (part * per + k / cols, k % cols);
+                    *v = f(r, c) as f32;
+                }
+            });
+        }
+    });
+    out
+}
+
+/// A plan on the card with its weights: the file's (read straight to the card) and the derived ones.
+fn load(gpu: &Gpu, plan: Plan, derived: &[(usize, Derived)], file: &WeightFile, threads: usize) -> Result<Loaded> {
+    let loaded = gpu.load(plan)?;
+    let filled = crate::load::weights(gpu, &loaded, file, threads).and_then(|_| fill_derived(gpu, &loaded, derived, file, threads));
+    if let Err(e) = filled {
+        gpu.unload(loaded);
+        return Err(e);
+    }
+    Ok(loaded)
+}
+
+impl AceText {
+    /// The encoder on the card.
+    pub fn load(&self, gpu: &Gpu, file: &WeightFile, threads: usize) -> Result<Loaded> {
+        let b = self.build();
+        load(gpu, b.p, &b.derived, file, threads)
+    }
+}
+
+impl AceDit {
+    /// The DiT on the card.
+    pub fn load(&self, gpu: &Gpu, file: &WeightFile, threads: usize) -> Result<Loaded> {
+        let b = self.build();
+        load(gpu, b.p, &b.derived, file, threads)
+    }
+
+    /// The time's token for a time `t` (0 to 1): `t_embed`'s sinusoids of 256 frequencies, then its two layers
+    /// (SiLU between), in floats on the CPU from the file's weights. bf16 bytes.
+    pub fn time(file: &WeightFile, t: f32) -> Result<Vec<u8>> {
+        let read =
+            |name: &str| -> Result<Vec<f32>> { Ok(file.bytes(name)?.as_chunks::<2>().0.iter().map(|b| from_bf16(u16::from_le_bytes(*b))).collect()) };
+        let half = 128;
+        let mut x: Vec<f64> = Vec::with_capacity(2 * half);
+        let args: Vec<f64> = (0..half).map(|i| t as f64 * (-(10000f64.ln()) * i as f64 / half as f64).exp()).collect();
+        x.extend(args.iter().map(|a| a.cos()));
+        x.extend(args.iter().map(|a| a.sin()));
+        let layer = |x: &[f64], weight: &[f32], bias: &[f32]| -> Vec<f64> {
+            let ins = x.len();
+            (0..bias.len()).map(|o| bias[o] as f64 + (0..ins).map(|i| weight[o * ins + i] as f64 * x[i]).sum::<f64>()).collect()
+        };
+        let h = layer(&x, &read("model.t_embed.mlp.0.weight")?, &read("model.t_embed.mlp.0.bias")?);
+        let h: Vec<f64> = h.iter().map(|v| v / (1.0 + (-v).exp())).collect();
+        let out = layer(&h, &read("model.t_embed.mlp.2.weight")?, &read("model.t_embed.mlp.2.bias")?);
+        Ok(out.iter().flat_map(|v| to_bf16(*v as f32).to_le_bytes()).collect())
+    }
+
+    /// The `tail` buffer: for each frame, 2048 zeros (the silence's product's place), the mask's row for a frame
+    /// that is generated, the frame's mark (every fifth frame `frame / 5 + 1`, the others 0) of the time table.
+    pub fn tail(&self, file: &WeightFile, first_frame: u32) -> Result<Vec<u8>> {
+        let w = Self::WIDTH as usize;
+        let mask = rows_of(file, "model.embeddings.mask_embed.weight", &[1])?;
+        let table = file.get("model.embeddings.time_embed.weight").context("no time_embed")?;
+        let last = table.shape[0] as u32 - 1;
+        let marks: Vec<u32> = (first_frame..first_frame + self.frames).map(|p| if p % 5 == 0 { (p / 5 + 1).min(last) } else { 0 }).collect();
+        let marks = rows_of(file, "model.embeddings.time_embed.weight", &marks)?;
+        let mut out = Vec::with_capacity(self.frames as usize * 3 * w * 2);
+        for f in 0..self.frames as usize {
+            out.extend(std::iter::repeat_n(0u8, w * 2));
+            out.extend_from_slice(&mask);
+            out.extend_from_slice(&marks[f * w * 2..][..w * 2]);
+        }
+        Ok(out)
+    }
+
+    /// The `silence` buffer: the frames' rows of the silence the training began from, bf16.
+    pub fn silence(&self, file: &WeightFile) -> Result<Vec<u8>> {
+        let tensor = file.get("silence_latents").context("no silence_latents")?;
+        ensure!(tensor.dtype == Dtype::F32, "silence_latents is not f32");
+        let rows = tensor.shape[1] as usize;
+        let numbers = file.bytes("silence_latents")?;
+        let latent = Self::LATENT as usize;
+        Ok((0..self.frames as usize)
+            .flat_map(|f| {
+                numbers[(f % rows) * latent * 4..][..latent * 4]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| to_bf16(f32::from_le_bytes(*b)))
+                    .collect::<Vec<_>>()
+            })
+            .flat_map(|v| v.to_le_bytes())
+            .collect())
+    }
+}
+
+/// The times of the makers' default sampler (`flow_sample`'s "midpoint", shift 1): `steps` intervals from t = 1
+/// to t = 0 as `torch.linspace(1, 0, steps + 1)` gives them in floats.
+pub fn midpoint_times(steps: u32) -> Vec<f32> {
+    let n = steps + 1;
+    let step = -1.0f32 / steps as f32;
+    // (PyTorch's linspace counts the first half from the start and the second from the end.)
+    (0..n).map(|i| if i < n / 2 { 1.0 + i as f32 * step } else { 0.0 - (n - 1 - i) as f32 * step }).collect()
+}
+
+/// The times at which the sampler's passes run, in order: each interval's start, then its middle.
+pub fn midpoint_passes(steps: u32) -> Vec<f32> {
+    midpoint_times(steps).windows(2).flat_map(|t| [t[0], ((t[0] as f64 + t[1] as f64) / 2.0) as f32]).collect()
+}
+
+/// A window sampled as the makers' `generate` samples a first window (none of its frames given): the midpoint
+/// sampler, `steps` intervals of two passes, from `noise` (frames x 128 floats) at t = 1 to the frames' latents at
+/// t = 0. The state is a pair (the latents and the noise as estimated so far, floats on the CPU), the pass's input
+/// `(1 - t) x0 + t eps` in bf16. `loaded` has run its window's calls (`AceDit::PREP`); `times` are the time's
+/// tokens of `midpoint_passes(steps)` in order (`AceDit::time`).
+pub fn sample(gpu: &Gpu, loaded: &Loaded, noise: &[f32], steps: u32, times: &[Vec<u8>]) -> Result<Vec<f32>> {
+    let pass = AceDit::PREP..loaded.plan.calls.len();
+    let predict = |x0: &[f32], eps: &[f32], t: f32, k: usize| -> Result<Vec<f32>> {
+        let value: Vec<u8> = x0.iter().zip(eps).flat_map(|(a, b)| to_bf16((1.0 - t) * a + t * b).to_le_bytes()).collect();
+        gpu.fill(loaded, "value", &value)?;
+        gpu.fill(loaded, "time", &times[k])?;
+        gpu.run_plan(loaded, pass.clone(), 1)?;
+        Ok(gpu.read(loaded, "velocity")?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
+    };
+    ensure!(times.len() == 2 * steps as usize, "a time's token for each of the {} passes", 2 * steps);
+    let grid = midpoint_times(steps);
+    let (mut x0, mut eps) = (vec![0f32; noise.len()], noise.to_vec());
+    for (i, t) in grid.windows(2).enumerate() {
+        let (start, end) = (t[0], t[1]);
+        let state: Vec<f32> = x0.iter().zip(&eps).map(|(a, b)| (1.0 - start) * a + start * b).collect();
+        let first = predict(&x0, &eps, start, 2 * i)?;
+        let half_x0: Vec<f32> = state.iter().zip(&first).map(|(s, v)| s - start * v).collect();
+        let half_eps: Vec<f32> = state.iter().zip(&first).map(|(s, v)| s + (1.0 - start) * v).collect();
+        let middle = predict(&half_x0, &half_eps, ((start as f64 + end as f64) / 2.0) as f32, 2 * i + 1)?;
+        for ((x, e), (s, v)) in x0.iter_mut().zip(eps.iter_mut()).zip(state.iter().zip(&middle)) {
+            *x = s - start * v;
+            *e = s + (1.0 - start) * v;
+        }
+    }
+    Ok(x0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_dit_and_its_encoders_are_laid_out() {
+        let dit = AceDit { prompt: 75, lyric: 53, frames: 768 };
+        assert_eq!((dit.prefix(), dit.first(), dit.tokens()), (129, 130, 898));
+        let plan = dit.plan();
+        // Once a window 8 calls; a pass 2, then 18 DeltaNet layers of 9 (6 with the refiner, 10), 6 attention
+        // layers of 10 (2 with the refiner, 11), and the last norm and product.
+        assert_eq!(plan.calls.len(), 8 + 2 + 18 * 9 + 4 + 6 * 10 + 2 + 2);
+        let weights = plan.bytes(Kind::Weight) + plan.buffers.iter().filter(|b| b.name.starts_with("derived:")).map(|b| b.bytes).sum::<u64>();
+        assert!((2_750_000_000..2_820_000_000).contains(&weights), "{weights}");
+        let text = AceText { encoder: Encoder::Lyric, tokens: 53 }.plan();
+        assert_eq!(text.calls.len(), 18 * 9 + 6 * 10 + 1);
+        assert_eq!(Tower::turns(2)[64..66], [1f32.cos(), 1f32.sin()]);
+        assert!((0..24).filter(|&n| Tower::DIT.reversed(n)).eq([1, 5, 9, 13, 17, 21]));
+        let times = midpoint_times(16);
+        assert_eq!((times.len(), times[0], times[8], times[16]), (17, 1.0, 0.5, 0.0));
+        assert_eq!(midpoint_passes(16)[..3], [1.0, 0.96875, 0.9375]);
+    }
+}

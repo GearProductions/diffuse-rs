@@ -91,7 +91,7 @@ impl Attention {
         let a = *self;
         assert!(a.walk >= 1 && (a.walk == 1 || !a.causal), "a causal attention's walk stops at the query");
         assert!(a.tokens >= a.rows, "a block of queries must fit the tokens");
-        assert!(a.parts >= 1 && (a.parts == 1 || (a.reload && a.kv_group == 1)), "a wide head's queries are read part by part, its keys its own");
+        assert!(a.parts >= 1 && (a.parts == 1 || a.reload), "a wide head's queries are read part by part");
         let mut kb = Kb::new(a.threads);
         let q = kb.storage(a.elem, true);
         let k = kb.storage(a.elem, true);
@@ -195,20 +195,21 @@ impl Attention {
             n
         };
         // (A wide head: the workgroup's part of it, and where the head starts.)
-        let (head, part) = if a.parts > 1 {
+        let (real, head, part) = if a.parts > 1 {
             let parts = kb.cu(a.parts);
             let h = kb.udiv(head, parts);
             let before = kb.mul(h, parts);
-            (before, Some(kb.sub(head, before)))
+            (h, before, Some(kb.sub(head, before)))
         } else {
-            (head, None)
+            (head, head, None)
         };
         let (in_stride, head_off) = (kb.cu(a.stride), kb.mul(head, dim));
-        // Where the head's keys and values are: its own, or those of its group.
+        // Where the head's keys and values are: its own, or those of its group (a group's heads `parts` wide).
         let kv_off = if a.kv_group > 1 {
             let group = kb.cu(a.kv_group);
-            let shared = kb.udiv(head, group);
-            kb.mul(shared, dim)
+            let shared = kb.udiv(real, group);
+            let wide = kb.cu(a.parts * a.dim);
+            kb.mul(shared, wide)
         } else {
             head_off
         };

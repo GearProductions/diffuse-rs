@@ -143,7 +143,20 @@ impl SingleBlock {
 
         let norm = Norm { tokens, width, elem: bf, mods: bf, shift_at: 0, scale_at: width, eps: 1e-6 };
         let first = Gemm::new(tokens, qkv, width, bf, tile);
-        let qk = QkRope { tokens, heads, dim, stride: qkv, q_at: 0, k_at: width, elem: bf, scales: bf, eps: 1e-6, halves: false, side: Side::Both };
+        let qk = QkRope {
+            tokens,
+            heads,
+            dim,
+            stride: qkv,
+            q_at: 0,
+            k_at: width,
+            elem: bf,
+            scales: bf,
+            eps: 1e-6,
+            halves: false,
+            side: Side::Both,
+            turned: dim,
+        };
         let attention = Attention {
             heads,
             tokens,
@@ -343,6 +356,7 @@ impl Klein {
                     eps: 1e-6,
                     halves: false,
                     side: Side::Both,
+                    turned: dim,
                 };
                 let queries = p.buffer(&format!("{at}.norm.query_norm.scale"), dim as u64 * 2, Kind::Weight);
                 let keys = p.buffer(&format!("{at}.norm.key_norm.scale"), dim as u64 * 2, Kind::Weight);

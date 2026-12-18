@@ -22,6 +22,8 @@ pub mod ltx_pipeline;
 pub mod ltx_transformer;
 pub mod ltx_video;
 pub mod qwen3;
+pub mod qwen_image;
+pub mod qwen_image_pipeline;
 pub mod tiles;
 pub mod zimage;
 pub mod zimage_pipeline;

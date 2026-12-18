@@ -75,6 +75,104 @@ pub fn weights_from(gpu: &Gpu, loaded: &Loaded, files: &[WeightFile], threads: u
     Ok(WeightsLoaded { bytes: report.total(), took: start.elapsed(), reading, cached: report.cached == report.total() })
 }
 
+/// A model's weights at `path`: the file, or every `.safetensors` file of the folder (its shards), in order.
+pub fn opened(path: &std::path::Path) -> Result<Vec<WeightFile>> {
+    if !path.is_dir() {
+        return Ok(vec![WeightFile::open(path)?]);
+    }
+    let mut shards: Vec<std::path::PathBuf> =
+        std::fs::read_dir(path)?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|e| e == "safetensors")).collect();
+    shards.sort();
+    ensure!(!shards.is_empty(), "{} holds no .safetensors file", path.display());
+    shards.iter().map(WeightFile::open).collect()
+}
+
+/// The time the 8-bit weights took: reading their bf16 rows (on a thread of its own, beside the rest), packing
+/// them, sending them to the card.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Packed {
+    pub reading: Duration,
+    pub packing: Duration,
+    pub sending: Duration,
+}
+
+/// Fills every 8-bit product of a plan (its `{name}.codes` and `{name}.scales` inputs, whose `parts` name the
+/// tensors one after another) from the model's bf16 files: each tensor's rows packed with a scale for each `group`
+/// numbers (`gemm::pack_int8`). A thread reads the next product's rows while this one is packed and sent. Returns
+/// the bytes sent and the time each part took.
+pub fn packed(gpu: &Gpu, loaded: &Loaded, files: &[WeightFile], group: u32, threads: usize) -> Result<(u64, Packed)> {
+    use diffuse_spirv::gemm::pack_int8;
+    let quantized: Vec<(String, Vec<String>)> = loaded
+        .plan
+        .buffers
+        .iter()
+        .filter(|b| b.kind == Kind::Input && b.name.ends_with(".codes"))
+        .map(|b| (b.name.trim_end_matches(".codes").to_string(), b.parts.clone()))
+        .collect();
+    let find = |name: &str| -> Result<(&WeightFile, &diffuse_weights::TensorInfo)> {
+        files.iter().find_map(|f| f.get(name).map(|t| (f, t))).with_context(|| format!("the model has no tensor named {name}"))
+    };
+    let (mut reading, mut packing, mut sending, mut bytes) = (Duration::ZERO, Duration::ZERO, Duration::ZERO, 0u64);
+    std::thread::scope(|scope| -> Result<()> {
+        // A tensor's rows read, and where each part's rows start and end in them.
+        type Rows = (Vec<u8>, Vec<(usize, usize)>);
+        type Read = Result<(Vec<u8>, Vec<(usize, usize)>, Duration)>;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Read>(1);
+        let read = &quantized;
+        scope.spawn(move || {
+            for (_, parts) in read {
+                let begun = Instant::now();
+                let result = (|| -> Result<Rows> {
+                    let tensors: Vec<_> = parts.iter().map(|p| find(p)).collect::<Result<_>>()?;
+                    let mut rows = vec![0u8; tensors.iter().map(|(_, t)| t.len as usize).sum()];
+                    let mut rest = &mut rows[..];
+                    let mut jobs: Vec<Vec<(u64, &mut [u8])>> = files.iter().map(|_| Vec::new()).collect();
+                    for (file, t) in &tensors {
+                        let (part, after) = rest.split_at_mut(t.len as usize);
+                        let f = files.iter().position(|x| std::ptr::eq(x, *file)).unwrap_or(0);
+                        jobs[f].push((t.offset, part));
+                        rest = after;
+                    }
+                    for (file, jobs) in files.iter().zip(jobs) {
+                        if !jobs.is_empty() {
+                            file.read_many(jobs, &ReadOptions { threads, ..ReadOptions::default() })?;
+                        }
+                    }
+                    // (Each tensor's length and its rows' width.)
+                    Ok((rows, tensors.iter().map(|(_, t)| (t.len as usize, t.shape.last().copied().unwrap_or(0) as usize)).collect()))
+                })();
+                let failed = result.is_err();
+                if tx.send(result.map(|(rows, widths)| (rows, widths, begun.elapsed()))).is_err() || failed {
+                    return;
+                }
+            }
+        });
+        for (name, parts) in &quantized {
+            let (rows, widths, took) = rx.recv().context("the weights' reader stopped")??;
+            reading += took;
+            let begun = Instant::now();
+            let (mut codes, mut scales) = (Vec::new(), Vec::new());
+            let mut at = 0;
+            for (part, (len, k)) in parts.iter().zip(widths) {
+                ensure!(k > 0, "{part} has no rows");
+                let (c, s) = pack_int8(&rows[at..at + len], k, group as usize, threads);
+                at += len;
+                codes.extend(c);
+                scales.extend(s);
+            }
+            let scales: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+            packing += begun.elapsed();
+            let begun = Instant::now();
+            gpu.fill(loaded, &format!("{name}.codes"), &codes)?;
+            gpu.fill(loaded, &format!("{name}.scales"), &scales)?;
+            sending += begun.elapsed();
+            bytes += (codes.len() + scales.len()) as u64;
+        }
+        Ok(())
+    })?;
+    Ok((bytes, Packed { reading, packing, sending }))
+}
+
 impl std::fmt::Display for WeightsLoaded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (took, how) = (self.took.as_secs_f64(), if self.cached { "through" } else { "past" });

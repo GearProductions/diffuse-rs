@@ -367,14 +367,7 @@ fn image(words: &Words) -> Result<()> {
 
 /// A model's file, or each of its shards in a folder (in the order of their names).
 fn opened(path: &Path) -> Result<Vec<WeightFile>> {
-    if !path.is_dir() {
-        return Ok(vec![WeightFile::open(path)?]);
-    }
-    let mut shards: Vec<PathBuf> =
-        std::fs::read_dir(path)?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|e| e == "safetensors")).collect();
-    shards.sort();
-    ensure!(!shards.is_empty(), "{} holds no .safetensors file", path.display());
-    shards.iter().map(WeightFile::open).collect()
+    diffuse_models::load::opened(path)
 }
 
 /// A picture written as a PNG.

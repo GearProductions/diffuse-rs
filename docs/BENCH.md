@@ -10,6 +10,32 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 18 December 2026, later (Kandinsky ImageSR 2.0 in 13.8 s: the softmax shifted, results read through cached memory)
+
+The same card, files and picture as the section below. Two changes:
+
+- The learnt scales bound Kandinsky's attention scores at 73.2, over the 70 under which the softmax needs no
+  largest score. Weights `exp(score - 3.2)` keep that softmax (the shift cancels in the division): the attention
+  alone (`attn_bench --heads 20 --tokens 4096 --walk 8 --narrow 32 --tile 256,128,64`) 6.97 ms as it was, 4.17
+  ms bounded, 4.01 ms bounded and shifted by 3.2.
+- A result read back went through memory the driver writes combined, which the CPU reads slowly: the decoder's
+  33 MB of picture took 172 ms past its 462 on the card. Read through memory the CPU caches: 40 ms.
+
+| `ksr_tile`, settled | Before | After |
+|---|---:|---:|
+| The transformer on the card | 750 ms (54 TFLOPS) | 696 ms (59 TFLOPS) |
+| The decoder, called (filling, running, reading) | 635 ms | 499 ms |
+| The tile through all three | 1694 ms | 1496 ms |
+| The whole tile's error against f32 (PyTorch bf16: 0.00574) | 0.00556 | 0.00557 |
+
+The whole picture (`diffuse upscale`, 512 x 512 to 2048 x 2048): 13.8 s (was 15.5), 17.7 s from the command;
+5.19 levels rms from the f32 picture as before, 3.34 from PyTorch's bf16 one.
+
+The rest of the time on the card, run by run (`ksr_tile --parts`, each the least of three): the transformer's
+attention 244 ms of 725 (35 TFLOPS before the shift), its products 64 to 76 TFLOPS; the encoder's and decoder's
+convolutions over 128 channels at 1024 x 1024 at 20 to 22 TFLOPS (183 ms of the two), over 256 at 512 x 512 at
+25, over 512 at 45 to 48; the 1024 x 1024 attention of one head of 512 59 ms in each (23 TFLOPS).
+
 ## 18 December 2026 (Kandinsky ImageSR 2.0: a picture four times larger in 15.5 s against PyTorch's 45 and 79)
 
 Quadro RTX 6000, driver 581.42; kandinskylab/Kandinsky-ImageSR-2.0 at `124c46de` (published 24 November 2026; the

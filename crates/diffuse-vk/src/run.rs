@@ -181,11 +181,14 @@ impl Gpu {
             bail!("{len} bytes at {offset} are past a buffer of {}", from.size);
         }
         unsafe {
-            let stage = self.raw_buffer(
-                len,
-                vk::BufferUsageFlags::TRANSFER_DST,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            )?;
+            // Memory the CPU's cache holds, where the driver offers it: the plain kind is written-combined (or the
+            // card's own, mapped), which the CPU reads a few times slower (a 1024 x 1024 picture's 33 MB: 170 ms
+            // on a Quadro RTX 6000's driver).
+            let (visible, cached) =
+                (vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT, vk::MemoryPropertyFlags::HOST_CACHED);
+            let stage = self
+                .raw_buffer(len, vk::BufferUsageFlags::TRANSFER_DST, visible | cached)
+                .or_else(|_| self.raw_buffer(len, vk::BufferUsageFlags::TRANSFER_DST, visible))?;
             let region = [vk::BufferCopy::default().src_offset(offset).size(len)];
             self.submit(|cmd| self.device.cmd_copy_buffer(cmd, from.buffer, stage.buffer, &region))?;
             let at = self.device.map_memory(stage.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?;

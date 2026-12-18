@@ -50,6 +50,9 @@ pub struct Attention {
     /// where `exp` of a score and the sums of 100 000 of them fit a float: the softmax then needs no largest score,
     /// and nothing summed is ever rescaled. The result is the same up to rounding.
     pub bounded: bool,
+    /// Bounded scores' weights are `exp(score - shift)`: the same softmax (the shift cancels in the division), with
+    /// the largest weight `exp(70)` for scores bounded at `70 + shift` (`SingleBlock::shift`).
+    pub shift: f32,
     /// Queries read again at every block of keys, instead of once and held.
     pub reload: bool,
     /// Heads that share one head of keys and values (1: each its own): head `h` reads the keys and values of
@@ -150,10 +153,17 @@ impl Attention {
             kb.fselect(unseen, never, scaled)
         });
         // The same for bounded scores, as a weight: `exp` of the score scaled, or nothing for a key not seen.
+        let shift = a.shift;
         let f_weight = kb.func(f32t, &[u32t, u32t, f32t, u32t, u32t, u32t], move |kb, p| {
             let unseen = unseen(kb, p);
             let (zero, by) = (kb.cf(0.0), kb.cf(scale));
             let scaled = kb.fmul(p[2], by);
+            let scaled = if shift != 0.0 {
+                let shift = kb.cf(shift);
+                kb.fsub(scaled, shift)
+            } else {
+                scaled
+            };
             let weight = kb.exp(scaled);
             let weight = kb.nearest(elem, weight);
             kb.fselect(unseen, zero, weight)
@@ -324,6 +334,7 @@ mod tests {
             keys: 128,
             narrow: 32,
             bounded: false,
+            shift: 0.0,
             reload: false,
             kv_group: 1,
             causal: false,

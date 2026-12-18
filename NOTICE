@@ -11,3 +11,14 @@ ACE Music V1 Flash ("ACE Music", https://acemusic.ai), which `diffuse music` run
   (ACE-Music/ACE-Music-V1-Flash at revision 24af681c). Its language model is derived from Qwen3.5-2B-Base by the
   Qwen team, under the Apache License 2.0 (the agreement's Exhibit B). The engine packs that language model's
   layers to 4 bits in memory as it loads them, as the makers' own runtime does; no packed file is written.
+
+Ideogram 4.6 dev, which `diffuse image --model ideogram` runs:
+
+  Ideogram 4.6 is provided under and subject to the Ideogram Non-Commercial Model Agreement available at
+  https://github.com/ideogram-oss/ideogram4.6/blob/main/model_licenses/LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL. All
+  rights reserved. Copyright © Ideogram, Inc.
+
+  A copy of the agreement is in licenses/Ideogram-4.6-Non-Commercial-Model-Agreement.txt, as published with the
+  model's code (ideogram-oss/ideogram4.6 at commit 8d4685de). The latents' statistics in
+  crates/diffuse-models/src/ideogram.rs (LATENT_SHIFT, LATENT_SCALE) are copied from that code's
+  src/ideogram4/latent_norm.py, under the Apache License 2.0.

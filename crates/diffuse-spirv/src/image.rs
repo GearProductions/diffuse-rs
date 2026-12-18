@@ -1,5 +1,5 @@
-//! Images, and the kernels of a convolutional decoder between its convolutions: the group norm (sums, statistics,
-//! then the norm itself with its activation), the doubling of an image, the unpacking of latent tokens into one.
+//! Images, and the kernels of a convolutional autoencoder between its convolutions: the group norm (sums, statistics,
+//! then the norm itself with its activation), the doubling and halving of an image, the unpacking of latent tokens into one.
 //!
 //! An `Image` is laid out for the convolution in `gemm`: pixels row after row, each pixel its channels, inside a
 //! border of zeros, so that a 3 x 3 window is nine reads at fixed distances with no test at the edges. Every
@@ -51,6 +51,10 @@ impl Image {
     /// The same image twice as high and wide.
     pub fn doubled(&self) -> Image {
         Image::new(2 * self.height, 2 * self.width)
+    }
+    /// The same image half as high and wide.
+    pub fn halved(&self) -> Image {
+        Image::new(self.height / 2, self.width / 2)
     }
 }
 
@@ -380,6 +384,59 @@ impl Doubled {
     }
 }
 
+/// Every second pixel of every second row, from the second: what a convolution of stride 2 is, of the same
+/// convolution at stride 1 (an encoder's halving, `diffusers`' `Downsample2D`, pads one row and column of zeros
+/// after the picture and none before, so its window over output pixel (y, x) is centred on input (2y+1, 2x+1)).
+/// Buffers: the image (of even sides); the halved image (`image.halved()`), with its border.
+#[derive(Clone, Copy, Debug)]
+pub struct Halved {
+    pub image: Image,
+    pub channels: u32,
+    pub elem: Elem,
+}
+
+impl Halved {
+    pub fn groups(&self) -> [u32; 3] {
+        let to = self.image.halved();
+        walk_groups(to.row * self.channels, to.height + 2)
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let (n, to) = (*self, self.image.halved());
+        assert!(n.image.height.is_multiple_of(2) && n.image.width.is_multiple_of(2), "an image halved has even sides");
+        let mut kb = Kb::new(THREADS);
+        let x = kb.storage(n.elem, true);
+        let out = kb.storage(n.elem, false);
+        let walk = walk(&mut kb, to.row * n.channels, n.channels);
+        let (one, two, channels, zero) = (kb.cu(1), kb.cu(2), kb.cu(n.channels), kb.cf(0.0));
+        let (row, lead, to_row, to_lead) = (kb.cu(n.image.row), kb.cu(n.image.lead()), kb.cu(to.row), kb.cu(to.lead()));
+        let (last_y, last_x) = (kb.cu(n.image.height), kb.cu(n.image.width));
+        let write = kb.mul(walk.y, to_row);
+        let write = kb.add(write, to_lead);
+        let write = kb.mul(write, channels);
+        // Output row y (from the border's) is the picture's y - 1, read from the picture's 2y - 1: the border's row
+        // 2y. Kept inside the buffer for the border's rows, whose result is 0.
+        let y = kb.mul(walk.y, two);
+        let y = kb.umin(y, last_y);
+        let read = kb.mul(y, row);
+        let read = kb.add(read, lead);
+        let px = kb.mul(walk.pixel, two);
+        let px = kb.umin(px, last_x);
+        let read = kb.add(read, px);
+        let read = kb.mul(read, channels);
+        let real = inside(&mut kb, to, walk.y, walk.pixel);
+        kb.for_range(walk.first, walk.end, one, |kb, i| {
+            let channel = kb.sub(i, walk.base);
+            let from = kb.add(read, channel);
+            let v = kb.load(x, from);
+            let v = kb.fselect(real, v, zero);
+            let to = kb.add(write, i);
+            kb.store(out, to, v);
+        });
+        kb.finish()
+    }
+}
+
 /// Latent tokens unpacked into the image a decoder starts from: a token is a 2 x 2 patch of pixels of
 /// `channels` numbers (a channel's four pixels one after the other: top left, top right, bottom left, bottom
 /// right), and each of a token's numbers is first scaled and shifted (the latents' statistics, undone).
@@ -527,6 +584,8 @@ mod tests {
         assert_eq!((doubled.kernel().buffers, doubled.groups()), (2, [516, 258, 1]));
         let unpatched = Unpatched { rows: 64, cols: 64, channels: 32, tokens: Elem::F32, elem };
         assert_eq!((unpatched.image(), unpatched.kernel().buffers, unpatched.groups()), (image, 3, [17, 130, 1]));
+        let halved = Halved { image, channels: 128, elem };
+        assert_eq!((halved.kernel().buffers, halved.groups()), (2, [33, 66, 1]));
         let spread = Spread { image, channels: 512, elem };
         assert_eq!((spread.kernel().buffers, spread.groups()), (2, [260, 130, 1]));
     }

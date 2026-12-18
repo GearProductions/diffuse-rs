@@ -5,6 +5,8 @@
 //!
 //! With `--count 4` the pictures are of seeds 1 to 4, written as picture-1.png to picture-4.png: each model is
 //! loaded once for all of them.
+//!   diffuse upscale picture.png -o larger.png [--scale 4] [--creativity 4] [--models <folder>] [--threads 8]
+//!                                          a picture 1, 2 or 4 times larger (Kandinsky ImageSR 2.0; 1 corrects it)
 //!   diffuse models [--models <folder>]     which of each model's files are in the folder
 //!   diffuse gpu                            the card the engine would run on
 //!
@@ -16,6 +18,8 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use diffuse_models::flux2::Klein;
+use diffuse_models::kandinsky_sr::KandinskySr;
+use diffuse_models::kandinsky_sr_pipeline::Upscaler;
 use diffuse_models::klein;
 use diffuse_models::qwen3::Qwen3;
 use diffuse_models::zimage_pipeline;
@@ -80,7 +84,14 @@ const MODELS: [Model; 3] = [
     },
 ];
 
+/// The upscaler's files (kandinskylab/Kandinsky-ImageSR-2.0 as published).
+const UPSCALER: [(&str, &str); 2] = [
+    ("transformer", "Kandinsky-ImageSR-2.0/transformer/diffusion_pytorch_model.safetensors"),
+    ("autoencoder", "Kandinsky-ImageSR-2.0/vae/diffusion_pytorch_model.safetensors"),
+];
+
 const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base|z-image] [--size 1024x1024] [--steps 4] [--guidance 4] [--seed 1] [--count 1]
+diffuse upscale picture.png -o larger.png [--scale 4] [--creativity 4] [--models <folder>]
 diffuse models [--models <folder>]
 diffuse gpu";
 
@@ -326,6 +337,69 @@ fn z_image(
     Ok(())
 }
 
+/// A PNG as three bytes a pixel (red, green, blue): grey is made colour, a palette looked up, 16 bits cut to 8, and
+/// an alpha channel dropped (as the reference's `convert("RGB")`). Its colour profile, if it has one, is not applied.
+fn picture(path: &Path) -> Result<(Vec<u8>, u32, u32)> {
+    let file = std::fs::File::open(path).with_context(|| format!("{} cannot be read", path.display()))?;
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().with_context(|| format!("{} is not a PNG", path.display()))?;
+    let mut bytes = vec![0u8; reader.output_buffer_size().context("a picture too large to hold")?];
+    let info = reader.next_frame(&mut bytes)?;
+    let channels = match info.color_type {
+        png::ColorType::Grayscale => 1,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        other => bail!("{}: {other:?} pictures are not read", path.display()),
+    };
+    let pixels = (info.width * info.height) as usize;
+    let rgb = (0..pixels * 3)
+        .map(|i| {
+            let (pixel, c) = (i / 3, i % 3);
+            bytes[pixel * channels + if channels < 3 { 0 } else { c }]
+        })
+        .collect();
+    Ok((rgb, info.width, info.height))
+}
+
+fn upscale(words: &Words) -> Result<()> {
+    words.only(&["-o", "--out", "--models", "--scale", "--creativity", "--threads"])?;
+    ensure!(words.plain.len() == 2, "one picture to upscale\n{USAGE}");
+    let out = words.option(&["-o", "--out"]).context("say where to write the picture: -o larger.png")?;
+    let (factor, level, threads): (u32, u32, usize) = (words.number("--scale", 4)?, words.number("--creativity", 4)?, words.number("--threads", 8)?);
+    let t =
+        KandinskySr::creativity(factor, level).with_context(|| format!("--scale is 1, 2 or 4 and --creativity 0 to 8, not {factor} and {level}"))?;
+    let folders = words.models()?;
+    let paths = UPSCALER
+        .iter()
+        .map(|(what, name)| find_in(&folders, name).with_context(|| format!("the upscaler's {what} is not under {}: {name}", shown(&folders))))
+        .collect::<Result<Vec<_>>>()?;
+    let (rgb, width, height) = picture(Path::new(&words.plain[1]))?;
+    let file = std::fs::File::create(out).with_context(|| format!("{out} cannot be written"))?;
+    let (model, vae) = (WeightFile::open(&paths[0])?, WeightFile::open(&paths[1])?);
+    let (start, gpu) = (Instant::now(), Gpu::open()?);
+    eprintln!("Kandinsky ImageSR 2.0, x{factor} at creativity {level} (t = {t}), on {} (driver {})", gpu.caps.name, gpu.caps.driver);
+    let upscaler = Upscaler::load(&gpu, &model, &vae, t, threads)?;
+    eprintln!("ready: {:.1} s", upscaler.loading.ready.as_secs_f64());
+    let up = upscaler.upscale(&rgb, width, height, factor)?;
+    let p = up.on_card;
+    eprintln!(
+        "{width} x {height} to {} x {}: {} tiles in {:.1} s (on the card: encoder {:.1} s, transformer {:.1} s, decoder {:.1} s)",
+        up.width,
+        up.height,
+        up.tiles,
+        up.took.as_secs_f64(),
+        p.encoder.as_secs_f64(),
+        p.transformer.as_secs_f64(),
+        p.decoder.as_secs_f64()
+    );
+    let decoded = klein::Decoded { width: up.width, height: up.height, rgb: up.rgb, numbers: Vec::new(), took: up.took };
+    written(decoded, file, Path::new(out))?;
+    eprintln!("{:.1} s in all", start.elapsed().as_secs_f64());
+    Ok(())
+}
+
 fn models(words: &Words) -> Result<()> {
     words.only(&["--models"])?;
     let folders = words.models()?;
@@ -338,6 +412,13 @@ fn models(words: &Words) -> Result<()> {
                 Some(path) => println!("  {what:<13} {}", path.display()),
                 None => println!("  {what:<13} missing: {name}"),
             }
+        }
+    }
+    println!("upscale (Kandinsky ImageSR 2.0): x1, x2 or x4, creativity 0 to 8");
+    for (what, name) in UPSCALER {
+        match find_in(&folders, name) {
+            Some(path) => println!("  {what:<13} {}", path.display()),
+            None => println!("  {what:<13} missing: {name}"),
         }
     }
     Ok(())
@@ -357,6 +438,7 @@ fn main() -> Result<()> {
     let words = Words::read(&args)?;
     match words.plain.first().map(String::as_str) {
         Some("image") => image(&words),
+        Some("upscale") => upscale(&words),
         Some("models") => models(&words),
         Some("gpu") => gpu(&words),
         _ => bail!("{USAGE}"),

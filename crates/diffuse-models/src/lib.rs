@@ -8,6 +8,8 @@ pub mod ace_music;
 pub mod flux2;
 pub mod flux2_vae;
 pub mod flux3;
+pub mod ideogram;
+pub mod ideogram_pipeline;
 pub mod kandinsky_sr;
 pub mod kandinsky_sr_pipeline;
 pub mod klein;

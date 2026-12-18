@@ -1,7 +1,11 @@
 //! `diffuse`, the command.
 //!
-//!   diffuse image "a prompt" -o picture.png [--models <folder>] [--model klein|klein-base|z-image]
+//!   diffuse image "a prompt" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram]
 //!                 [--size 1024x1024] [--steps 4] [--guidance 4] [--seed 1] [--count 1] [--threads 8]
+//!
+//! Ideogram 4.6 dev (`--model ideogram`) is its makers' folder, `Ideogram-4.6-dev`, as published; its weights are
+//! under the Ideogram Non-Commercial Model Agreement (NOTICE). The prompt is read as written: the makers' "magic
+//! prompt", which rewrites it as a JSON caption first, is not run.
 //!
 //! With `--count 4` the pictures are of seeds 1 to 4, written as picture-1.png to picture-4.png: each model is
 //! loaded once for all of them.
@@ -23,6 +27,8 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use diffuse_models::flux2::Klein;
+use diffuse_models::ideogram;
+use diffuse_models::ideogram_pipeline;
 use diffuse_models::kandinsky_sr::KandinskySr;
 use diffuse_models::kandinsky_sr_pipeline::Upscaler;
 use diffuse_models::klein;
@@ -50,10 +56,11 @@ struct Model {
 enum Family {
     Klein,
     ZImage,
+    Ideogram,
 }
 
 /// The fastest first: it is the one run when no `--model` is given and its files are there.
-const MODELS: [Model; 3] = [
+const MODELS: [Model; 4] = [
     Model {
         name: "klein",
         title: "FLUX.2 Klein 4B",
@@ -87,6 +94,20 @@ const MODELS: [Model; 3] = [
         steps: zimage_pipeline::STEPS,
         guidance: Some(zimage_pipeline::GUIDANCE),
     },
+    // (ideogram-ai/Ideogram-4.6-dev as published: its text encoder is Qwen3-VL-8B's text tower, its autoencoder
+    // FLUX.2's.)
+    Model {
+        name: "ideogram",
+        title: "Ideogram 4.6 dev",
+        family: Family::Ideogram,
+        files: [
+            ("text encoder", "Ideogram-4.6-dev/text_encoder/model.safetensors"),
+            ("transformer", "Ideogram-4.6-dev/transformer"),
+            ("autoencoder", "Ideogram-4.6-dev/vae/diffusion_pytorch_model.safetensors"),
+        ],
+        steps: ideogram::STEPS,
+        guidance: None,
+    },
 ];
 
 /// The upscaler's files (kandinskylab/Kandinsky-ImageSR-2.0 as published).
@@ -95,13 +116,14 @@ const UPSCALER: [(&str, &str); 2] = [
     ("autoencoder", "Kandinsky-ImageSR-2.0/vae/diffusion_pytorch_model.safetensors"),
 ];
 
-const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base|z-image] [--size 1024x1024] [--steps 4] [--guidance 4] [--seed 1] [--count 1]
+const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram] [--size 1024x1024] [--steps 4] [--guidance 4] [--seed 1] [--count 1]
 diffuse upscale picture.png -o larger.png [--scale 4] [--creativity 4] [--models <folder>]
 diffuse music \"a caption\" -o song.wav [--lyrics lyrics.txt|\"the lyrics\"] [--seconds 60] [--bpm 120] [--key \"C major\"] [--time-signature 4] [--language en] [--seed 1] [--lm-bits 4|16] [--models <folder>]
 diffuse models [--models <folder>]
 diffuse gpu
 
-Music by ACE Music V1 Flash: \"ACE Music\", https://acemusic.ai (the ACE Music v1 Flash Community License Agreement).";
+Music by ACE Music V1 Flash: \"ACE Music\", https://acemusic.ai (the ACE Music v1 Flash Community License Agreement).
+Ideogram 4.6 dev's weights are under the Ideogram Non-Commercial Model Agreement, Copyright (c) Ideogram, Inc.";
 
 impl Model {
     /// Its files under `folders`, in the order of `files`, or what is missing of them.
@@ -239,7 +261,7 @@ fn image(words: &Words) -> Result<()> {
     let guidance = match model.guidance {
         Some(theirs) => Some(words.number("--guidance", theirs)?),
         None => {
-            ensure!(words.option(&["--guidance"]).is_none(), "{} is distilled to sample without guidance: --guidance is for klein-base", model.title);
+            ensure!(words.option(&["--guidance"]).is_none(), "{} samples without guidance: --guidance is for klein-base and z-image", model.title);
             None
         }
     };
@@ -254,8 +276,14 @@ fn image(words: &Words) -> Result<()> {
     if model.family == Family::ZImage {
         ensure!((rows * cols).is_multiple_of(32), "Z-Image's pictures are a multiple of 32 squares of 16 pixels: {width}x{height} is not");
     }
+    if model.family == Family::Ideogram {
+        ideogram_pipeline::check_size(width, height)?;
+    }
     let (start, gpu) = (Instant::now(), Gpu::open()?);
     eprintln!("{}, on {} (driver {})", model.title, gpu.caps.name, gpu.caps.driver);
+    if model.family == Family::Ideogram {
+        return ideogram(&gpu, &files, prompt, (rows, cols), steps, (seed, threads), outs, start);
+    }
     if model.family == Family::ZImage {
         return z_image(&gpu, &files, prompt, (rows, cols), steps, guidance.unwrap_or(zimage_pipeline::GUIDANCE), (seed, threads), outs, start);
     }
@@ -338,6 +366,41 @@ fn z_image(
         }
     }
     let decoder = zimage_pipeline::Decoder::load(gpu, &files[2][0], rows, cols)?;
+    for (latents, (file, path)) in latents.iter().zip(outs) {
+        written(decoder.decode(latents)?, file, &path)?;
+    }
+    eprintln!("{:.1} s in all", start.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// Ideogram's pictures: the prompt's states, the samplings, the decodings. Each model is on the card once for all
+/// the pictures, and freed before the next is loaded: the text encoder and the transformer are never there together.
+#[allow(clippy::too_many_arguments)]
+fn ideogram(
+    gpu: &Gpu,
+    files: &[Vec<WeightFile>],
+    prompt: &str,
+    (rows, cols): (u32, u32),
+    steps: u32,
+    (seed, threads): (u64, usize),
+    outs: Vec<(std::fs::File, PathBuf)>,
+    start: Instant,
+) -> Result<()> {
+    let ids = ideogram_pipeline::ids(prompt)?;
+    let states = ideogram_pipeline::TextEncoder::load(gpu, &files[0][0], ids.len() as u32, threads)?.states(&ids)?;
+    eprintln!("the prompt read ({} tokens): {:.1} s", ids.len(), start.elapsed().as_secs_f64());
+    let mut latents = Vec::new();
+    {
+        let transformer = ideogram_pipeline::Transformer::load(gpu, &files[1], rows, cols, ids.len() as u32, steps, threads)?;
+        eprintln!("the transformer ready: {:.1} s", transformer.loading.ready.as_secs_f64());
+        for picture in 0..outs.len() as u64 {
+            let noise = klein::noise(seed + picture, (rows * cols * ideogram::Ideogram::LATENT) as usize);
+            let sampled = transformer.sample(&states, &noise)?;
+            eprintln!("seed {}: {steps} steps in {:.2} s ({})", seed + picture, sampled.took.as_secs_f64(), sampled.slow_steps());
+            latents.push(sampled.latents);
+        }
+    }
+    let decoder = ideogram_pipeline::Decoder::load(gpu, &files[2][0], rows, cols)?;
     for (latents, (file, path)) in latents.iter().zip(outs) {
         written(decoder.decode(latents)?, file, &path)?;
     }
@@ -552,7 +615,10 @@ fn main() -> Result<()> {
         Some("upscale") => upscale(&words),
         Some("music") => music(&words),
         Some("--version" | "version") => {
-            println!("diffuse {}\nMusic by ACE Music V1 Flash: \"ACE Music\", https://acemusic.ai", env!("CARGO_PKG_VERSION"));
+            println!(
+                "diffuse {}\nMusic by ACE Music V1 Flash: \"ACE Music\", https://acemusic.ai\nIdeogram 4.6 dev's weights: the Ideogram Non-Commercial Model Agreement, Copyright (c) Ideogram, Inc.",
+                env!("CARGO_PKG_VERSION")
+            );
             Ok(())
         }
         Some("models") => models(&words),

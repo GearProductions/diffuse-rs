@@ -1,6 +1,6 @@
 //! Attention in one kernel on the matrix units, timed and checked:
 //! `cargo run --release -p diffuse-vk --example attn_bench -- [--heads 24] [--tokens 4608] [--dim 128] [--reps 20]
-//! [--elem bf16|f16] [--tile threads,rows,keys] [--sharp 4]`.
+//! [--elem bf16|f16] [--tile threads,rows,keys] [--sharp 4] [--parts 1]`.
 //!
 //! The sizes are those of FLUX.2 Klein at 1024 x 1024 (4096 image tokens and 512 of text, 24 heads of 128). Rows of
 //! the result are compared with a softmax made on the CPU in doubles. `--sharp` multiplies the usual scale
@@ -68,7 +68,11 @@ fn main() -> Result<()> {
     let sharp: f32 = text("--sharp").and_then(|v| v.parse().ok()).unwrap_or(4.0);
     let tile: Vec<u32> = text("--tile").map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
     let (threads, rows, keys) = if tile.len() == 3 { (tile[0], tile[1], tile[2]) } else { (128, 64, 64) };
-    let scale = sharp / (dim as f32).sqrt();
+    // `--parts n`: a head is n times `dim` wide, the kernel's matrices `dim` a side (Ideogram's heads of 256 as two
+    // of 128).
+    let parts = arg("--parts", 1);
+    let wide = parts * dim;
+    let scale = sharp / (wide as f32).sqrt();
     // `--narrow n`: the columns of the matrices holding one number a query; `--bounded`: no largest score (the
     // scores here are under `sharp * sqrt(dim)`); `--reload`: queries read again at every block of keys.
     let flag = |name: &str| std::env::args().any(|a| a == name);
@@ -80,11 +84,11 @@ fn main() -> Result<()> {
         dim,
         elem,
         scale,
-        stride: heads * dim,
+        stride: heads * wide,
         q_at: 0,
         k_at: 0,
         v_at: 0,
-        out_stride: heads * dim,
+        out_stride: heads * wide,
         out_offset: 0,
         threads,
         rows,
@@ -97,7 +101,7 @@ fn main() -> Result<()> {
         kv_group: 1,
         causal: false,
         limit: false,
-        parts: 1,
+        parts,
         // `--walk n`: the keys are walked in a whole number of n blocks.
         walk: arg("--walk", 1),
     };
@@ -111,17 +115,17 @@ fn main() -> Result<()> {
     let gpu = Gpu::open()?;
     println!("{} (driver {})", gpu.caps.name, gpu.caps.driver);
     // Two products of tokens x tokens x dim a head: the scores, and the weights times the values.
-    let flop = 4.0 * heads as f64 * tokens as f64 * tokens as f64 * dim as f64;
-    println!("{heads} heads, {tokens} tokens of {dim}, {elem:?}: {:.1} GFLOP an attention, {reps} a run", flop / 1e9);
+    let flop = 4.0 * heads as f64 * tokens as f64 * tokens as f64 * wide as f64;
+    println!("{heads} heads, {tokens} tokens of {wide} ({parts} x {dim}), {elem:?}: {:.1} GFLOP an attention, {reps} a run", flop / 1e9);
 
-    let count = (heads * tokens * dim) as usize;
+    let count = (heads * tokens * wide) as usize;
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let (q_bytes, q_vals) = fill(elem, count, &mut rng);
     let (mut k_bytes, k_vals) = fill(elem, count, &mut rng);
     let (mut v_bytes, v_vals) = fill(elem, count, &mut rng);
     // The padding a block of keys past the last token reads: ones, so that a key wrongly used would show.
     let one = if elem == Elem::F16 { half::f16::from_f32(1.0).to_bits() } else { half::bf16::from_f32(1.0).to_bits() };
-    for _ in 0..a.slack().max(keys) * heads * dim {
+    for _ in 0..a.slack().max(keys) * heads * wide {
         k_bytes.extend_from_slice(&one.to_le_bytes());
         v_bytes.extend_from_slice(&one.to_le_bytes());
     }
@@ -140,7 +144,7 @@ fn main() -> Result<()> {
 
     // Rows of the result against the CPU's: the first and last query of the first and last head, then at random.
     let got = gpu.download(&o, 0, o.size)?;
-    let (t, d) = (tokens as usize, dim as usize);
+    let (t, d) = (tokens as usize, wide as usize);
     let (mut sq, mut worst, mut ref_sq) = (0.0f64, 0.0f64, 0.0f64);
     let samples = 48;
     for s in 0..samples {

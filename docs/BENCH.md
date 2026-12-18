@@ -10,6 +10,52 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 18 December 2026, morning (Ideogram 4.6 dev: a 1024 x 1024 picture in 28 s against its makers' code's 264 s)
+
+Quadro RTX 6000, driver 581.42; ideogram-ai/Ideogram-4.6-dev at `3293483f` (published 1 December 2026, updated
+9 December; the Ideogram Non-Commercial Model Agreement), `text_encoder/`, `transformer/` and `vae/`, each file
+checked against its published SHA-256; the makers' code (ideogram-oss/ideogram4.6 at `8d4685de`, 9 December
+2026, Apache-2.0) under PyTorch 2.10.0+cu128 and transformers 5.15.0, driven by
+`scripts/reference/ideogram_ref.py`. Their pipeline holds its three models at once (35 GB), more than this card
+has: the script puts them on the card in turn, as `diffuse image` does, and runs the rest of their `__call__` as
+written. No magic prompt on either side (their `--no-magic-prompt`). The prompt: "A red fox asleep on a mossy
+stone wall at dawn, mist in the valley behind, 85 mm photograph" (32 tokens; the engine's Qwen3 tokenizer gives
+the same ids as theirs).
+
+| 1024 x 1024, seed 1, 12 steps | diffuse-rs (`diffuse image --model ideogram`) | the makers' code |
+|---|---:|---:|
+| The text encoder loaded, and the prompt read | 3.3 s | 40.6 s |
+| The transformer loaded | 3.8 s | 81.5 s |
+| 12 steps | 19.7 s (1639 ms a step) | 138.3 s (11 522 ms a step) |
+| The decoder loaded, and the decoding | 0.3 s | 2.4 s |
+| In all | 28.1 s | 263.7 s |
+| The card's memory, most above the desktop's | 18.2 GB | 23.1 GB (24.0 of the card's 24.6 GB in use) |
+
+The parts, each against the same computed in f32 (`ideogram_check` against `ideogram_ref.py states`, `pass` and
+`exact`; the f32 runs make each layer f32 on the card in turn):
+
+| Part | diffuse-rs | PyTorch, bf16 | Error, diffuse-rs / PyTorch |
+|---|---:|---:|---|
+| The prompt's 13 states (Qwen3-VL-8B's text tower, 36 layers) | 70 ms | 2040 ms | the last state (rms 19.0) 0.272 / 0.549; the ten middle ones (rms 37 to 40) 0.45 to 0.53 / 0.81 to 0.90 |
+| A pass at 512 x 512 (1024 picture tokens and the prompt's 32) | 346 ms | 2573 ms | 0.01736 / 0.01754 (velocity of rms 0.954) |
+| A pass at 1024 x 1024 (4096 and 32) | 1608 ms (51 TFLOPS) | 11 522 ms (a step in the pipeline) | |
+| 12 steps at 1024 x 1024 from the same noise and states: the final latents | 19.6 s | 138.3 s | 0.084 / 0.143 (rms 1.062); 0.156 apart |
+
+- The two pictures are 6.3 levels rms apart and the same picture by eye; their final latents through the engine's
+  decoder are 0.31 levels from their own picture. The schedule's 13 times are theirs to the bit (the inverse of the
+  normal distribution by Wichura's AS241, the points as `torch.linspace` makes them in floats).
+- The engine's encoder holds 13.4 GB of the card (the text tower only, the embedding table read on the CPU);
+  theirs 17.1 GB with the vision tower. Ready in 4.3 s, 2.7 of it the weights; theirs loaded in 10.5 s.
+- What a 1024 x 1024 pass spends (the pass without each kind of call, settled): the attention and its layer 568
+  ms of 1624, the queries, keys and values 240 ms (74 TFLOPS), the gated MLP 415 ms (77), its second layer 230 ms
+  (69). The attention is the slow part: 34 of them over 4128 tokens are 10.7 TFLOP, at about 20 TFLOPS.
+- **Heads of 256.** Ideogram's heads are twice the width of every model's before. The kernel's matrices a whole
+  head wide spill (`attn_bench`, 18 heads of 256, 4133 tokens: 17.5 to 18.5 ms keeping a running largest score,
+  as slow as two parts of 128 that compute the scores twice; 36 heads of 128, the same work, 11.4 ms). With the
+  softmax bounded by the learnt scales (every block's scores under 50 but block 27's, 71.2: a shift of 1.22) a
+  whole head takes 13.8 ms, and the pass 1608 ms instead of 1707 (the velocity's error 0.01736 against 0.01656
+  unbounded, PyTorch's 0.01754). Wider workgroups (512 threads) give wrong results or run slower.
+
 ## 18 December 2026, early morning (ACE Music V1 Flash whole: a 40 s song in 21 to 26 s and 3.0 GB against its makers' pipeline's 68 to 74 s and 9.6 GB)
 
 Quadro RTX 6000, driver 581.42; ACE-Music/ACE-Music-V1-Flash at `24af681c` (published 11 December 2026, the ACE

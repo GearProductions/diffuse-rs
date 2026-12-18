@@ -7,7 +7,7 @@
 use crate::flux2::{Klein, SingleBlock, TimeIn, to_bf16};
 use crate::flux2_vae;
 use crate::load;
-use crate::qwen3::Qwen3;
+use crate::qwen3::{Qwen3, Size};
 use anyhow::{Result, ensure};
 use diffuse_spirv::plan::{Kind, Plan};
 use diffuse_text::Tokenizer;
@@ -72,8 +72,8 @@ impl<'a> TextEncoder<'a> {
     pub fn load_for(gpu: &'a Gpu, file: &'a WeightFile, threads: usize, states: &'static [u32]) -> Result<Self> {
         let start = Instant::now();
         let mut bound = 0f32;
-        let layout = Qwen3 { tokens: TEXT, bounded: false, states };
-        for (queries, keys) in Qwen3::attention_scales(layout.layers()) {
+        let layout = Qwen3 { tokens: TEXT, bounded: false, states, size: Size::QWEN3_4B };
+        for (queries, keys) in layout.attention_scales() {
             let block = SingleBlock::klein(128, false);
             bound = bound.max(block.score_bound(&Qwen3::numbers(file.bytes(&queries)?), &Qwen3::numbers(file.bytes(&keys)?)));
         }

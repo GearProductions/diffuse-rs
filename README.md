@@ -28,6 +28,7 @@ ended with the driver resetting the card's engine.
 | FLUX 3 Image Klein | the transformer and its sampling (base and distilled) on the published weights: a pass matches the published code under PyTorch, 714 ms against 6341 at 1024 x 1024 on a Quadro RTX 6000; the text encoder (Qwen3-VL-4B) is next |
 | Z-Image (base, Apache-2.0) | `diffuse image --model z-image`: a prompt to a PNG; the text encoder's states, a guided pass and FLUX.1's decoder each match diffusers' under PyTorch; a 512 x 512 picture of 50 guided steps in 28 s against diffusers' 192 on a Quadro RTX 6000 |
 | Kandinsky ImageSR 2.0 (upscaling, MIT) | `diffuse upscale`: a PNG 1, 2 or 4 times larger; encoder, transformer and decoder each match the makers' pipeline under PyTorch; 512 x 512 to 2048 x 2048 in 11.1 s against 79 (45 in f32) on a Quadro RTX 6000 |
+| Ideogram 4.6 dev (pictures, the Ideogram Non-Commercial Model Agreement) | `diffuse image --model ideogram`: a prompt to a PNG; the text encoder (Qwen3-VL-8B's text tower), a pass of the transformer and the sampling each checked against the makers' code; a 1024 x 1024 picture in 28 s and 18.2 GB against their code's 264 s and 23.1 GB on a Quadro RTX 6000. Text to image: editing from reference pictures and the magic prompt are not done |
 | ACE Music V1 Flash (songs, [ACE Music](https://acemusic.ai) community licence) | `diffuse music`: a caption and lyrics to a mastered song; the looped language model (at 4 bits as its makers' runtime runs it, or as published), the DiT with its text encoders and the audio decoder each checked against the makers' code; a 40 s song in 21 to 26 s and 3.0 GB against their pipeline's 68 to 74 s and 9.6 GB on a Quadro RTX 6000 |
 
 ## Measured
@@ -151,6 +152,14 @@ first whose files are there is run, or the one `--model` names. `--size 1024x768
 (the base model's), `--seed` and `--count` (several seeds' pictures for one load of the models) are the
 options. The same steps are a library (`diffuse_models::klein`: `TextEncoder`, `Transformer`, `Decoder`, each
 loaded once, run as often as wanted and freed when dropped).
+
+`--model ideogram` runs Ideogram 4.6 dev from its published folder (`Ideogram-4.6-dev`, with `text_encoder`,
+`transformer` and `vae`) under `--models`: 12 steps, no guidance, sides multiples of 16 from 256 to 8192 (at most
+4096 x 4096 pixels). Its makers recommend JSON captions (their `docs/prompting.md`); the prompt is read as given,
+without their magic prompt. Its weights are under the Ideogram Non-Commercial Model Agreement: non-commercial use
+(research and evaluation by a company included), commercial use only by those whose yearly revenue, with their
+affiliates', is under US$1M, and no hosted model service without Ideogram's own agreement; `NOTICE` says what a
+distribution carries. Their safety notes expect a filter on what is served to others; the engine adds none.
 
 ## A picture made larger
 

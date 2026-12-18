@@ -4,6 +4,16 @@
 
 ### Features
 
+- Command: `diffuse image --model ideogram` makes a picture with Ideogram 4.6 dev (its published folder,
+  `Ideogram-4.6-dev`): the text tower of Qwen3-VL-8B reads the prompt, the transformer samples in 12 steps without
+  guidance on its makers' schedule, FLUX.2's decoder decodes. A 1024 x 1024 picture in 28 s and 18.2 GB of the card
+  on a Quadro RTX 6000 against its makers' code's 264 s and 23.1 GB; each part checked against their code, the
+  final latents nearer the sampling in f32 than theirs (0.084 against 0.143). The prompt is read as written: their
+  magic prompt is not run.
+- Models: Ideogram 4.6 dev's transformer (`ideogram`): 34 blocks over the prompt's tokens and the picture's
+  together, heads of 256 turned on three interleaved axes, the prompt's part made once a prompt; its timestep's
+  layers on the CPU; its logit-normal schedule. The Qwen3 text encoder at a second size (`qwen3::Size`: Qwen3-VL-8B's
+  text tower, the 13 states Ideogram reads).
 - Command: `diffuse music "a caption" -o song.wav [--lyrics ...] [--seconds 60]` makes a song with ACE Music V1
   Flash ("ACE Music", https://acemusic.ai): its language model plans the song and writes its music tokens, the DiT
   renders them window by window, the decoder makes 48 kHz stereo, mastered to -16 LUFS in 24 bits as its makers'

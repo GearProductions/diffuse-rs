@@ -1,0 +1,400 @@
+{
+ "build": [
+  "build",
+  "--release",
+  "-p",
+  "diffuse-models",
+  "-p",
+  "diffuse-vk",
+  "-p",
+  "diffuse-cli",
+  "--examples",
+  "--bins"
+ ],
+ "checks": [
+  {
+   "name": "klein-pass",
+   "machines": [
+    "blackwell",
+    "turing"
+   ],
+   "needs": [
+    "KLEIN_BASE"
+   ],
+   "run": "$BIN/examples/klein_pass.exe $KLEIN_BASE $REFS/klein_pass_ref.safetensors --reps 5",
+   "times": {
+    "pass ms": "the pass: ([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "klein-pass-spirv",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "KLEIN_BASE"
+   ],
+   "run": "DIFFUSE_PTX=0 $BIN/examples/klein_pass.exe $KLEIN_BASE $REFS/klein_pass_ref.safetensors --reps 5",
+   "times": {
+    "pass ms": "the pass: ([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "klein-pass-f8",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "KLEIN_BASE"
+   ],
+   "run": "$BIN/examples/klein_pass.exe $KLEIN_BASE $REFS/klein_pass_ref.safetensors --reps 5 --f8",
+   "times": {
+    "pass ms": "the pass: ([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "klein-sample",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "KLEIN_BASE",
+    "QWEN3"
+   ],
+   "run": "$BIN/examples/klein_sample.exe $QWEN3 $KLEIN_BASE $REFS/klein_sample_ref.safetensors",
+   "times": {
+    "step ms": "the sampling: [\\d.]+ s, ([\\d.]+) ms a step"
+   }
+  },
+  {
+   "name": "klein-sample-distilled",
+   "machines": [
+    "blackwell",
+    "turing"
+   ],
+   "needs": [
+    "KLEIN",
+    "QWEN3"
+   ],
+   "run": "$BIN/examples/klein_sample.exe $QWEN3 $KLEIN $REFS/klein_distilled_ref.safetensors --again",
+   "times": {
+    "step ms": "the sampling: [\\d.]+ s, ([\\d.]+) ms a step"
+   }
+  },
+  {
+   "name": "klein-decode",
+   "machines": [
+    "blackwell",
+    "turing"
+   ],
+   "needs": [
+    "VAE"
+   ],
+   "run": "$BIN/examples/klein_decode.exe $VAE $REFS/klein_decode_ref.safetensors --reps 5",
+   "times": {
+    "decode ms": "decoding, ms: [\\d.]+ the first time, then ([\\d.]+)"
+   }
+  },
+  {
+   "name": "qwen3-states",
+   "machines": [
+    "blackwell",
+    "turing"
+   ],
+   "needs": [
+    "QWEN3"
+   ],
+   "run": "$BIN/examples/qwen3_states.exe $QWEN3 $REFS/qwen3_states_ref.safetensors",
+   "times": {
+    "encoder ms": "the encoder: ([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "klein-image",
+   "machines": [
+    "blackwell",
+    "turing"
+   ],
+   "needs": [
+    "MODELS"
+   ],
+   "run": "rm -rf regress/out && mkdir -p regress/out\nDIFFUSE_MODELS=\"$MODELS\" $BIN/diffuse.exe image \"A red fox asleep on a mossy stone wall at dawn, mist in the valley behind, 85 mm photograph\" --model klein --count 3 -o regress/out/klein.png\ncd regress/out && sha256sum *.png | awk '{print \"sha256\", $1, $2}'",
+   "times": {
+    "4 steps s": "seed 2: 4 steps in ([\\d.]+) s"
+   },
+   "slower": 0.08
+  },
+  {
+   "name": "klein-image-f8",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "MODELS"
+   ],
+   "run": "rm -rf regress/out && mkdir -p regress/out\nDIFFUSE_MODELS=\"$MODELS\" $BIN/diffuse.exe image \"A red fox asleep on a mossy stone wall at dawn, mist in the valley behind, 85 mm photograph\" --model klein --count 3 --products f8 -o regress/out/klein-f8.png\ncd regress/out && sha256sum *.png | awk '{print \"sha256\", $1, $2}'",
+   "times": {
+    "4 steps s": "seed 2: 4 steps in ([\\d.]+) s"
+   },
+   "slower": 0.08
+  },
+  {
+   "name": "products",
+   "machines": [
+    "blackwell"
+   ],
+   "run": "for a in '--n 9216 --k 3072' '--n 3072 --k 12288 --gated' '--n 18432 --k 3072 --pair' '--n 9216 --k 3072 --f8' '--n 18432 --k 3072 --pair --f8'; do echo \"== $a\"; $BIN/examples/vk_cuda_gemm.exe --m 4608 $a --reps 20 | tail -1; done",
+   "times": {
+    "bf16 ms": "== --n 9216 --k 3072\\n.*?([\\d.]+) ms a product settled",
+    "gated ms": "== --n 3072 --k 12288 --gated\\n.*?([\\d.]+) ms a product settled",
+    "pair ms": "== --n 18432 --k 3072 --pair\\n.*?([\\d.]+) ms a product settled",
+    "f8 ms": "== --n 9216 --k 3072 --f8\\n.*?([\\d.]+) ms a product settled",
+    "f8 pair ms": "== --n 18432 --k 3072 --pair --f8\\n.*?([\\d.]+) ms a product settled"
+   },
+   "errors": {
+    "product": "TFLOPS; error ([\\d.]+) \\(worst"
+   }
+  },
+  {
+   "name": "zimage-pass",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "ZIMAGE"
+   ],
+   "run": "$BIN/examples/zimage_pass.exe \"$ZIMAGE/transformer/diffusion_pytorch_model-00001-of-00002.safetensors\" \"$ZIMAGE/transformer/diffusion_pytorch_model-00002-of-00002.safetensors\" $REFS/zimage_pass_64.safetensors",
+   "times": {
+    "pass ms": "a guided pass \\(the prompts' path apart\\): ([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "zimage-sample",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "ZIMAGE"
+   ],
+   "run": "$BIN/examples/zimage_pass.exe \"$ZIMAGE/transformer/diffusion_pytorch_model-00001-of-00002.safetensors\" \"$ZIMAGE/transformer/diffusion_pytorch_model-00002-of-00002.safetensors\" $REFS/zimage_sample_64.safetensors",
+   "times": {
+    "step ms": "the sampling: [\\d.]+ s, ([\\d.]+) ms a step"
+   }
+  },
+  {
+   "name": "zimage-decode",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "ZIMAGE"
+   ],
+   "run": "$BIN/examples/klein_decode.exe $ZIMAGE/vae/diffusion_pytorch_model.safetensors $REFS/zimage_decode_64.safetensors --reps 5",
+   "times": {
+    "decode ms": "decoding, ms: [\\d.]+ the first time, then ([\\d.]+)"
+   }
+  },
+  {
+   "name": "zimage-states",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "QWEN3"
+   ],
+   "run": "$BIN/examples/qwen3_states.exe $QWEN3 $REFS/qwen3_zimage_ref.safetensors",
+   "times": {
+    "encoder ms": "the encoder: ([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "qwen-edit-pass",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "QWEN_EDIT"
+   ],
+   "run": "$BIN/examples/qwen_check.exe pass $QWEN_EDIT/transformer $REFS/qwen_pass.safetensors",
+   "errors": {
+    "velocity": "the velocity ([\\d.]+) of rms from the reference's",
+    "vectors": "vectors at the step: ([\\d.]+) of rms"
+   },
+   "times": {
+    "pass ms": "a pass: (\\d+) ms \\("
+   }
+  },
+  {
+   "name": "qwen-edit-vae",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "QWEN_EDIT"
+   ],
+   "run": "$BIN/examples/qwen_check.exe vae $QWEN_EDIT/vae $REFS/qwen_vae.safetensors",
+   "errors": {
+    "latents": "the latents ([\\d.]+) of rms"
+   },
+   "scores": {
+    "decoded dB": "decoded in \\d+ ms: ([\\d.]+) dB"
+   }
+  },
+  {
+   "name": "ideogram-pass",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "IDEOGRAM"
+   ],
+   "run": "$BIN/examples/ideogram_check.exe pass $IDEOGRAM $REFS/ideogram/states.safetensors $REFS/ideogram/pass512.safetensors 512 512",
+   "errors": {
+    "velocity": "velocity \\(rms [\\d.]+\\): diffuse-rs ([\\d.]+)"
+   },
+   "times": {
+    "pass ms": "(\\d+) ms settled"
+   }
+  },
+  {
+   "name": "ideogram-states",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "IDEOGRAM"
+   ],
+   "run": "$BIN/examples/ideogram_check.exe states $IDEOGRAM $REFS/ideogram/states.safetensors",
+   "errors": {
+    "state": "^state\\s+\\d+ \\(rms\\s+[\\d.]+\\): diffuse-rs ([\\d.]+)"
+   },
+   "times": {
+    "prompt ms": "the prompt read in \\d+ ms the first time, (\\d+) ms after"
+   },
+   "slower": 0.15
+  },
+  {
+   "name": "ltx-pass",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "LTX"
+   ],
+   "run": "$BIN/examples/ltx_check.exe pass $LTX/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors $REFS/fox_video.safetensors 0",
+   "timeout": 1500,
+   "errors": {
+    "video": "video prediction \\(rms [\\d.]+\\): ([\\d.]+) apart",
+    "audio": "audio prediction \\(rms [\\d.]+\\): ([\\d.]+) apart"
+   },
+   "times": {
+    "pass ms": "a pass: \\d+ ms the first time, (\\d+) ms after"
+   }
+  },
+  {
+   "name": "ltx-sound",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "LTX"
+   ],
+   "run": "$BIN/examples/ltx_check.exe sound $LTX/vae/ltx-2.5-audio-vae-bf16.safetensors $REFS/fox_video.safetensors $REFS/fox_audio.safetensors",
+   "scores": {
+    "SNR dB": "against the reference: SNR ([\\d.]+) dB"
+   },
+   "times": {
+    "card ms": "card ([\\d.]+) ms"
+   },
+   "slower": 0.1
+  },
+  {
+   "name": "ace-dit",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "ACE"
+   ],
+   "run": "$BIN/examples/ace_dit.exe $ACE/dit/weights.safetensors $REFS/ace_dit_768.safetensors --no-window",
+   "errors": {
+    "f32": "against f32: diffuse-rs ([\\d.]+)"
+   },
+   "times": {
+    "pass ms": "a pass, settled: ([\\d.]+) ms"
+   }
+  },
+  {
+   "name": "ace-decode",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "ACE"
+   ],
+   "run": "$BIN/examples/ace_decode.exe $ACE/decoder/weights.safetensors $REFS/ace_decode_128.safetensors",
+   "errors": {
+    "f32": "against f32: diffuse-rs ([\\d.]+)"
+   },
+   "times": {
+    "network ms": "the network, settled: ([\\d.]+) ms"
+   }
+  },
+  {
+   "name": "ace-lm",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "ACE"
+   ],
+   "run": "$BIN/examples/ace_lm.exe $ACE/lm $REFS/ace_lm_256.safetensors",
+   "errors": {
+    "f32": "against f32: diffuse-rs ([\\d.]+)"
+   },
+   "times": {
+    "step ms": "a step, settled: ([\\d.]+) ms"
+   }
+  },
+  {
+   "name": "ksr-tile",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "KSR"
+   ],
+   "run": "$BIN/examples/ksr_tile.exe $KSR/transformer/diffusion_pytorch_model.safetensors $KSR/vae/diffusion_pytorch_model.safetensors $REFS/ksr_tile_x4.safetensors",
+   "errors": {
+    "f32": "against f32: diffuse-rs ([\\d.]+)"
+   },
+   "times": {
+    "tile ms": "a tile, settled: ([\\d.]+) ms"
+   }
+  },
+  {
+   "name": "flux3-pass",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "FLUX3"
+   ],
+   "run": "$BIN/examples/klein3_pass.exe $FLUX3 $REFS/klein3_real_flow_64.safetensors",
+   "times": {
+    "pass ms": "the pass: ([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "kernels",
+   "machines": [
+    "blackwell",
+    "turing"
+   ],
+   "run": "$BIN/examples/image_check.exe",
+   "errors": {
+    "kernel": "^\\S.*?\\s+error ([\\d.]+), worst"
+   }
+  }
+ ]
+}

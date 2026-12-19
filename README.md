@@ -353,6 +353,10 @@ series and later; the fastest path NVIDIA's `VK_NV_cooperative_matrix2`).
 `scripts/remote.sh` builds and runs on a GPU test machine: a workstation whose only GPU drives its display is
 no place for benchmarks.
 
+`python scripts/regress.py <machine> --build` is the regression suite: every model's check against its reference,
+its speed and the command's pictures, against what was recorded on that machine. It fails on an error 2 % larger,
+a pass 6 % slower or a picture not the same bit for bit (`docs/ARCHITECTURE.md`, Checking).
+
 ## Reading on
 
 - `docs/ARCHITECTURE.md`: how the engine is built and why.

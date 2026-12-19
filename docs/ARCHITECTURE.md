@@ -179,6 +179,23 @@ What a thread can hold bounds the block (`BENCH.md`): 64 of the result's sums an
 ## Checking
 
 A kernel is checked three times: its module assembles (a unit test, no GPU); its results match a CPU
-computation in doubles (the benchmarks do this on every run); and a model's activations match the reference
-implementation's on the same input, block by block (to come with the first model). Speed is taken on the test
-machine only, with the reference taken beside it.
+computation in doubles (the benchmarks do this on every run); and a model's results match the reference
+implementation's on the same input (each model's check example: its distance from the reference run in f32,
+against PyTorch's own bf16 run's). Speed is taken on the test machines only, with the reference taken beside it.
+
+**The regression suite** (`scripts/regress.py`, its checks in `tests/regress/suite.json`) runs every model's check
+on a test machine and compares what it says with what was recorded there (`tests/regress/baseline-<machine>.json`):
+
+| What | Fails when |
+|---|---|
+| a check's verdict | it says WRONG, or exits with an error, or the driver logged an error during it |
+| each distance from the f32 reference | it grows by more than 2 % |
+| each time the check names (a pass, a step, a product, a decoding) | it is slower by more than 6 % (8 % for whole pictures) |
+| each picture the command line writes | it is not the recorded one, bit for bit |
+
+Before a change merges: `python scripts/regress.py <machine> --build` on each test machine (an NVIDIA Blackwell card,
+where the PTX products run, and a Turing one, where the SPIR-V does). A change that moves the numbers on purpose
+records them again (`--record`) in the same pull request and says why; faster or nearer than recorded is reported,
+and recorded once it holds. How to reach the machines, and where their models and reference files are, is each
+developer's own `tests/regress/machines.json` (the form in `machines.example.json`); the reference files are
+written by `scripts/reference/`.

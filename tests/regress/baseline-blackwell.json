@@ -1,0 +1,70 @@
+{
+ "kernels": {
+  "error kernel": 0.00104,
+  "error kernel 10": 0.0057,
+  "error kernel 11": 0.0,
+  "error kernel 12": 0.00231,
+  "error kernel 13": 7e-05,
+  "error kernel 2": 0.00141,
+  "error kernel 3": 0.00067,
+  "error kernel 4": 0.00066,
+  "error kernel 5": 0.00047,
+  "error kernel 6": 0.00044,
+  "error kernel 7": 0.00057,
+  "error kernel 8": 0.00102,
+  "error kernel 9": 0.00174
+ },
+ "klein-decode": {
+  "error 1": 0.00153,
+  "time decode ms": 67.1
+ },
+ "klein-image": {
+  "sha256 klein-1.png": "2f6333a331c647d240c1a600471d4fc1f92695b77fda8145f58e2150ba06f495",
+  "sha256 klein-2.png": "b57335f33eef2ca43bf40a7ecbcbf715bbf48cdcceae912424b5a934cb2a1ae6",
+  "sha256 klein-3.png": "d1f7b8cb9c0915846b1380d92646559666ab6b1f1687d2d89f8fcb648c348110",
+  "time 4 steps s": 0.61
+ },
+ "klein-image-f8": {
+  "sha256 klein-f8-1.png": "daeca49d6ffd4a27830788f34873af575d47d8e29f660381c8654e0fba9e884c",
+  "sha256 klein-f8-2.png": "6173a1d377b5e55dd4c758d57931caf3fbf52fd686068a05bc59547c7c1f2c58",
+  "sha256 klein-f8-3.png": "b50f1dad5dc65b78d83d41bd2d89e25ed98aa911d0cfef355d0f720b349c1bb2",
+  "time 4 steps s": 0.41
+ },
+ "klein-pass": {
+  "error 1": 0.0149,
+  "time pass ms": 141.68
+ },
+ "klein-pass-f8": {
+  "error 1": 0.08074,
+  "time pass ms": 93.57
+ },
+ "klein-pass-spirv": {
+  "error 1": 0.0149,
+  "time pass ms": 162.34
+ },
+ "klein-sample": {
+  "error 1": 0.33328,
+  "time step ms": 305.4
+ },
+ "klein-sample-distilled": {
+  "error 1": 0.27845,
+  "time step ms": 149.6
+ },
+ "products": {
+  "error product": 0.0282,
+  "error product 2": 0.0352,
+  "error product 3": 0.3911,
+  "error product 4": 0.0289,
+  "error product 5": 0.4189,
+  "time bf16 ms": 0.944,
+  "time f8 ms": 0.523,
+  "time f8 pair ms": 2.272,
+  "time gated ms": 1.49,
+  "time pair ms": 4.134
+ },
+ "qwen3-states": {
+  "error 1": 0.22477,
+  "error 2": 0.19923,
+  "time encoder ms": 15.52
+ }
+}

@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Features
+
+- A regression suite (`scripts/regress.py`): 32 checks on an NVIDIA Blackwell card and a Turing one, every model
+  against its reference in f32, its speed and the command's pictures, against the numbers recorded there.
 - `diffuse-cuda`: the engine's products in PTX through the display driver's CUDA interface, no toolkit; on an RTX PRO
   6000 Blackwell they run at 1.01 to 1.03 times cuBLAS on FLUX.2 Klein's products.
 - The PTX products run inside the engine's own Vulkan work (`VK_NV_cuda_kernel_launch`) wherever the driver takes

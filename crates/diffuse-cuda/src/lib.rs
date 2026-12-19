@@ -8,6 +8,7 @@
 //! attention) of NVIDIA's cards at the speed the hardware allows, beside the Vulkan device's other kernels.
 
 pub mod gemm;
+pub mod pack;
 
 use anyhow::{Context, Result, bail, ensure};
 use std::ffi::{CStr, CString, c_char, c_void};

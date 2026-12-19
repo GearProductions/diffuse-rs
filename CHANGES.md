@@ -8,6 +8,9 @@
 - The PTX products run inside the engine's own Vulkan work (`VK_NV_cuda_kernel_launch`) wherever the driver takes
   them: FLUX.2 Klein samples 4 steps in 0.60 s on an RTX PRO 6000 Blackwell, against 0.69 before and ComfyUI's 0.66,
   with the same pictures bit for bit (`DIFFUSE_PTX=0` keeps to the Vulkan kernels).
+- `diffuse image --products f8`: FLUX.2 Klein's large products in 8-bit floats with a scale a row and a token, on
+  NVIDIA's cards from Ada on: 4 steps in 0.41 s on an RTX PRO 6000 Blackwell (bf16 0.60, ComfyUI's fp8 mode 0.49),
+  half the weights' memory; approximate, closer to bf16's pictures than ComfyUI's fp8 mode is to its own.
 - The PTX products take a start, a bias, 8-bit weights' scales, GELU and SiLU too: most of every model's products run
   as PTX on NVIDIA's cards from Ampere on.
 - Benchmarks: FLUX.2 Klein against ComfyUI on Blackwell (even; the products are the gap), 8-bit float products with

@@ -20,6 +20,11 @@ impl Loaded {
     fn index(&self, name: &str) -> Result<usize> {
         self.plan.find(name).ok_or_else(|| anyhow!("the plan has no buffer named {name}"))
     }
+
+    /// The plan's buffer of that name, for a kernel run on it outside the plan (`Gpu::run`).
+    pub fn buffer(&self, name: &str) -> Result<&Buffer> {
+        Ok(&self.buffers[self.index(name)?])
+    }
 }
 
 impl Gpu {

@@ -120,6 +120,30 @@ pub struct Gemm {
     /// SiLU of the sum and the bias, rounded to bf16 first as the layer's result is (a timestep's MLP). With a
     /// bias only.
     pub silu: bool,
+    /// One more buffer, the last: a float a row of `A` its sums are multiplied by (8-bit float rows packed on the
+    /// card, `PackF8`). In PTX only: such a product runs on NVIDIA's cards from Ada on.
+    pub row_scales: bool,
+}
+
+/// Rows of bf16 packed to 8-bit floats with a scale a row, for a product of 8-bit floats with `row_scales`
+/// (`diffuse_cuda::pack`). Buffers: the rows, the codes (`rows` x `k` bytes), the scales (`rows` floats). In PTX only.
+#[derive(Clone, Copy, Debug)]
+pub struct PackF8 {
+    pub rows: u32,
+    pub k: u32,
+}
+
+impl PackF8 {
+    pub fn kernel(&self) -> Kernel {
+        let p = diffuse_cuda::pack::Pack { rows: self.rows, k: self.k };
+        let ptx = crate::Ptx { text: p.ptx(), entry: "pack".into(), groups: p.groups(), threads: p.threads(), shared: 0 };
+        Kernel { words: Vec::new(), buffers: 3, needs: crate::Needs::default(), ptx: Some(ptx) }
+    }
+
+    /// (A device that runs it takes the PTX's blocks; these are for the plan's count.)
+    pub fn groups(&self) -> [u32; 3] {
+        [self.rows.min(MOST_GROUPS), self.rows.div_ceil(MOST_GROUPS), 1]
+    }
 }
 
 /// An 8-bit weight's codes (`pack_int8`) widened to bf16: the weight a bf16 product of many rows multiplies by.
@@ -401,6 +425,7 @@ impl Gemm {
             scales: false,
             tanh: false,
             silu: false,
+            row_scales: false,
         };
         plain.cached()
     }
@@ -442,8 +467,20 @@ impl Gemm {
         (panel, down, across.div_ceil(panel))
     }
 
-    /// The kernel, with its PTX form where there is one (`Gemm::ptx`).
+    /// The kernel, with its PTX form where there is one (`Gemm::ptx`). A product with `row_scales` is PTX only.
     pub fn kernel(&self) -> Kernel {
+        if self.row_scales {
+            let ptx = self.ptx().unwrap_or_else(|| panic!("no PTX product computes this one: {self:?}"));
+            let buffers =
+                3 + match self.plus {
+                    Some(Plus::Gated(_)) => 2,
+                    Some(Plus::Start) => 1,
+                    None => 0,
+                } + u32::from(self.bias)
+                    + u32::from(self.scales)
+                    + 1;
+            return Kernel { words: Vec::new(), buffers, needs: crate::Needs::default(), ptx: Some(ptx) };
+        }
         Kernel { ptx: self.ptx(), ..self.spirv() }
     }
 
@@ -452,8 +489,9 @@ impl Gemm {
     /// the gates, a gated sum with a bias, and other types.
     pub fn ptx(&self) -> Option<crate::Ptx> {
         let g = *self;
-        let bf = Elem::Bf16;
-        let kinds = g.a == bf && g.w == bf && g.out == bf && g.acc == Elem::F32;
+        let (bf, f8) = (Elem::Bf16, Elem::F8E4M3);
+        let eight = g.a == f8 && g.w == f8;
+        let kinds = ((g.a == bf && g.w == bf && !g.row_scales) || eight) && g.out == bf && g.acc == Elem::F32;
         let ends = g.conv.is_none() && g.split.is_none();
         let (gated, start) = match g.plus {
             None => (None, false),
@@ -475,6 +513,8 @@ impl Gemm {
             gelu: g.gelu,
             tanh: g.tanh,
             silu: g.silu,
+            f8: eight,
+            row_scales: g.row_scales,
             ..diffuse_cuda::gemm::Product::new(g.m, g.n, g.k)
         };
         // Narrow layers in blocks of 128 x 128: more blocks fill the card's last wave (3072 outputs: 257.5 TFLOPS
@@ -484,11 +524,11 @@ impl Gemm {
         }
         // Weights past a large cache's share are read once a group of rows: all of them in one group (27648 outputs
         // of 3072: 275 TFLOPS against 244 in groups of 8).
-        let w_bytes = g.n as u64 * g.k as u64 * 2 * if g.pair == 0 { 1 } else { 2 };
+        let w_bytes = g.n as u64 * g.k as u64 * g.w.bytes() as u64 * if g.pair == 0 { 1 } else { 2 };
         if w_bytes > 64 << 20 {
             p.group = g.m.div_ceil(p.bm);
         }
-        p.fits().then(|| crate::Ptx { text: p.ptx(), groups: p.groups(), threads: p.threads(), shared: p.shared() })
+        p.fits().then(|| crate::Ptx { text: p.ptx(), entry: "product".into(), groups: p.groups(), threads: p.threads(), shared: p.shared() })
     }
 
     /// The kernel in SPIR-V. Buffers: `A` (m x k), `W` (its outputs x k), `C` (m rows), then the start and the gates

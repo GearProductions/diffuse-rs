@@ -224,6 +224,38 @@ impl Gpu {
         }
     }
 
+    /// Fills one buffer `count` times through one staging area, mapped once: `write(i, bytes)` fills the staging
+    /// area the i-th time, the card copies it into `to`, then `after(i)` runs (a kernel that reads `to` before it is
+    /// filled again). A staging area made for each fill costs more than the copy (80 fills of 170 MB: 3.8 s).
+    pub fn refill(
+        &self,
+        to: &Buffer,
+        count: usize,
+        mut write: impl FnMut(usize, &mut [u8]) -> Result<()>,
+        mut after: impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
+        unsafe {
+            let staging = self.raw_buffer(
+                to.size,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?;
+            let filled = (|| -> Result<()> {
+                let at = self.device.map_memory(staging.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?.cast::<u8>();
+                let bytes = std::slice::from_raw_parts_mut(at, to.size as usize);
+                let region = [vk::BufferCopy::default().size(to.size)];
+                for i in 0..count {
+                    write(i, bytes)?;
+                    self.submit(|cmd| self.device.cmd_copy_buffer(cmd, staging.buffer, to.buffer, &region))?;
+                    after(i)?;
+                }
+                Ok(())
+            })();
+            self.free(staging);
+            filled
+        }
+    }
+
     /// Reads `len` bytes of a buffer, from `offset`.
     pub fn download(&self, from: &Buffer, offset: u64, len: u64) -> Result<Vec<u8>> {
         if offset + len > from.size {
@@ -269,7 +301,7 @@ impl Gpu {
         }
         // The kernel's CUDA form where the device runs it and the driver takes it; else the SPIR-V.
         if let Some(ptx) = kernel.ptx.as_ref().filter(|_| self.caps.cuda && self.use_ptx.load(Ordering::Relaxed)) {
-            match self.cuda_kernel(&ptx.text, "product") {
+            match self.cuda_kernel(&ptx.text, &ptx.entry) {
                 Ok(k) => {
                     return Ok(Pipeline {
                         module: vk::ShaderModule::null(),
@@ -281,8 +313,12 @@ impl Gpu {
                     });
                 }
                 // (A card older than the PTX's: none of it will be taken.)
-                Err(_) => self.use_ptx.store(false, Ordering::Relaxed),
+                Err(_) if !kernel.words.is_empty() => self.use_ptx.store(false, Ordering::Relaxed),
+                Err(e) => bail!("{}: this kernel is written for NVIDIA's cards from Ada on, and the driver refused it: {e}", c.name),
             }
+        }
+        if kernel.words.is_empty() {
+            bail!("{}: this kernel runs only on NVIDIA's cards from Ada on, in a driver that runs CUDA kernels in Vulkan", c.name);
         }
         unsafe {
             let module = self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&kernel.words), None)?;

@@ -14,6 +14,8 @@ pub struct Buffer {
     pub size: u64,
     /// Bytes of the card's own memory it takes: none when it lies in the machine's.
     card: u64,
+    /// Its first byte's address on the card, for CUDA kernels (0 where they do not run).
+    pub(crate) address: u64,
 }
 
 /// A kernel compiled by the driver.
@@ -23,6 +25,9 @@ pub struct Pipeline {
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     buffers: u32,
+    /// In place of the pipeline: the kernel's CUDA form, compiled from its PTX, its blocks, threads and shared
+    /// memory.
+    pub(crate) cuda: Option<(crate::CudaKernel, [u32; 3], u32, u32)>,
 }
 
 /// One dispatch of a run: a kernel, the buffers it binds in order, and its workgroups.
@@ -44,10 +49,17 @@ impl Gpu {
 
     unsafe fn raw_buffer(&self, size: u64, usage: vk::BufferUsageFlags, flags: vk::MemoryPropertyFlags) -> Result<Buffer> {
         unsafe {
+            // A buffer kernels read is given an address too where CUDA kernels may read it (`Gpu::address`).
+            let addressed = self.caps.cuda && usage.contains(vk::BufferUsageFlags::STORAGE_BUFFER);
+            let usage = if addressed { usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS } else { usage };
             let buffer = self.device.create_buffer(&vk::BufferCreateInfo::default().size(size.max(4)).usage(usage), None)?;
             let req = self.device.get_buffer_memory_requirements(buffer);
             let kind = self.memory_type(req.memory_type_bits, flags)?;
-            let alloc = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(kind);
+            let mut addresses = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            let mut alloc = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(kind);
+            if addressed {
+                alloc = alloc.push_next(&mut addresses);
+            }
             let memory = self.device.allocate_memory(&alloc, None).with_context(|| format!("{} MB of GPU memory", size >> 20))?;
             self.device.bind_buffer_memory(buffer, memory, 0)?;
             // Counted when the memory is the card's own (a staging area is, on a driver that maps the card's).
@@ -55,7 +67,8 @@ impl Gpu {
             let card = if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) { req.size } else { 0 };
             let now = self.held.fetch_add(card, Ordering::Relaxed) + card;
             self.most.fetch_max(now, Ordering::Relaxed);
-            Ok(Buffer { buffer, memory, size, card })
+            let address = if addressed { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) } else { 0 };
+            Ok(Buffer { buffer, memory, size, card, address })
         }
     }
 
@@ -254,6 +267,23 @@ impl Gpu {
         if kernel.needs.subgroup && kernel.needs.threads != c.subgroup {
             bail!("{}: this kernel sums over a subgroup of {} threads, and the device's are of {}", c.name, kernel.needs.threads, c.subgroup);
         }
+        // The kernel's CUDA form where the device runs it and the driver takes it; else the SPIR-V.
+        if let Some(ptx) = kernel.ptx.as_ref().filter(|_| self.caps.cuda && self.use_ptx.load(Ordering::Relaxed)) {
+            match self.cuda_kernel(&ptx.text, "product") {
+                Ok(k) => {
+                    return Ok(Pipeline {
+                        module: vk::ShaderModule::null(),
+                        set_layout: vk::DescriptorSetLayout::null(),
+                        layout: vk::PipelineLayout::null(),
+                        pipeline: vk::Pipeline::null(),
+                        buffers: kernel.buffers,
+                        cuda: Some((k, ptx.groups, ptx.threads, ptx.shared)),
+                    });
+                }
+                // (A card older than the PTX's: none of it will be taken.)
+                Err(_) => self.use_ptx.store(false, Ordering::Relaxed),
+            }
+        }
         unsafe {
             let module = self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&kernel.words), None)?;
             let bindings: Vec<_> = (0..kernel.buffers)
@@ -286,7 +316,7 @@ impl Gpu {
             let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
             let pipeline =
                 self.device.create_compute_pipelines(self.kernels, &info, None).map_err(|(_, e)| anyhow!("the driver refused the kernel: {e}"))?[0];
-            Ok(Pipeline { module, set_layout, layout, pipeline, buffers: kernel.buffers })
+            Ok(Pipeline { module, set_layout, layout, pipeline, buffers: kernel.buffers, cuda: None })
         }
     }
 
@@ -312,6 +342,10 @@ impl Gpu {
     }
 
     pub fn free_pipeline(&self, p: Pipeline) {
+        if let Some((k, ..)) = p.cuda {
+            self.free_cuda_kernel(k);
+            return;
+        }
         unsafe {
             self.device.destroy_pipeline(p.pipeline, None);
             self.device.destroy_pipeline_layout(p.layout, None);
@@ -377,7 +411,16 @@ impl Gpu {
     /// Records dispatches into a command buffer, each followed by a barrier: what a step wrote, the next may read.
     pub(crate) unsafe fn record(&self, cmd: vk::CommandBuffer, steps: &[&Step]) {
         unsafe {
-            for s in steps {
+            for (i, s) in steps.iter().enumerate() {
+                if let Some((kernel, groups, threads, shared)) = &s.pipeline.cuda {
+                    let params: Vec<u64> =
+                        s.buffers.iter().enumerate().map(|(b, buffer)| buffer.address + s.offsets.get(b).copied().unwrap_or(0)).collect();
+                    self.record_cuda(
+                        cmd,
+                        &crate::CudaLaunch { kernel, groups: *groups, threads: [*threads, 1, 1], shared: *shared, params: &params },
+                    );
+                    continue;
+                }
                 self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, s.pipeline.pipeline);
                 let infos: Vec<_> = s
                     .buffers
@@ -397,6 +440,11 @@ impl Gpu {
                     .collect();
                 self.push.cmd_push_descriptor_set(cmd, vk::PipelineBindPoint::COMPUTE, s.pipeline.layout, 0, &writes);
                 self.device.cmd_dispatch(cmd, s.groups[0], s.groups[1], s.groups[2]);
+                // (Before a CUDA kernel, the barrier of one: `Gpu::record_cuda`.)
+                if steps.get(i + 1).is_some_and(|next| next.pipeline.cuda.is_some()) {
+                    self.cuda_barrier(cmd);
+                    continue;
+                }
                 let barrier = [vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                     .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];

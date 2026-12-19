@@ -28,6 +28,20 @@ pub struct Kernel {
     pub buffers: u32,
     /// What it asks of the device.
     pub needs: Needs,
+    /// The same work written for NVIDIA's CUDA, faster there: a device that runs CUDA kernels takes it in place of
+    /// the SPIR-V, with the same buffers.
+    pub ptx: Option<Ptx>,
+}
+
+/// A kernel in PTX, the form NVIDIA's driver compiles for its cards. Its entry is `product`; it takes the card's
+/// address of each buffer the SPIR-V binds, in the same order, from where the binding starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ptx {
+    pub text: String,
+    /// Its blocks, threads a block, and bytes of shared memory a block.
+    pub groups: [u32; 3],
+    pub threads: u32,
+    pub shared: u32,
 }
 
 /// What a kernel asks of the device, for the device to refuse it by name instead of by a crash in the driver.

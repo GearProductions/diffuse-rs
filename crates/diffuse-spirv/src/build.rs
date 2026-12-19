@@ -5,8 +5,8 @@
 use crate::{Kernel, Needs};
 use rspirv::dr::{Builder, Instruction, Operand};
 use rspirv::spirv::{
-    AddressingModel, BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel, FPEncoding, FunctionControl, LoopControl, MemoryModel, Op,
-    SelectionControl, StorageClass, Word,
+    AddressingModel, BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel, FPEncoding, FunctionControl, LoopControl, MemoryAccess,
+    MemoryModel, Op, SelectionControl, StorageClass, TensorAddressingOperands, Word,
 };
 use std::collections::HashMap;
 
@@ -438,6 +438,53 @@ impl Kb {
         let ptr = self.at(buf, index);
         let l = self.cu(layout as u32);
         self.b.cooperative_matrix_store_khr(ptr, m, l, Some(stride), None, []).unwrap();
+    }
+
+    /// A buffer's numbers as a matrix of `rows` x `cols`, row after row, for `coop_load_tensor` (NVIDIA's tensor
+    /// addressing): the layout's type and the layout.
+    pub fn tensor_layout(&mut self, rows: u32, cols: u32) -> (Word, Word) {
+        self.cap(Capability::TensorAddressingNV);
+        self.cap(Capability::CooperativeMatrixTensorAddressingNV);
+        self.ext("SPV_NV_tensor_addressing");
+        self.ext("SPV_NV_cooperative_matrix2");
+        self.needs.coop2 = true;
+        // (Two dimensions, no clamping: every tile read is inside the matrix.)
+        let (two, clamp) = (self.cu(2), self.cu(0));
+        let ty = self.b.type_tensor_layout_nv(two, clamp);
+        let made = self.b.create_tensor_layout_nv(ty, None).unwrap();
+        let (r, c) = (self.cu(rows), self.cu(cols));
+        (ty, self.b.tensor_layout_set_dimension_nv(ty, None, made, [r, c]).unwrap())
+    }
+
+    /// A cooperative matrix read through a tensor layout (`tensor_layout`): the block of `span` rows and columns from
+    /// row `at[0]`, column `at[1]`, or that block's transpose (a block of a weight's rows read as a product's `B`).
+    pub fn coop_load_tensor(&mut self, coop_ty: Word, buf: Buf, layout: (Word, Word), at: [Word; 2], span: [u32; 2], transpose: bool) -> Word {
+        let (s0, s1) = (self.cu(span[0]), self.cu(span[1]));
+        let slice = self.b.tensor_layout_slice_nv(layout.0, None, layout.1, [at[0], s0, at[1], s1]).unwrap();
+        let zero = self.cu(0);
+        let ptr = self.at(buf, zero);
+        let object = self.b.constant_null(coop_ty);
+        if transpose {
+            let (two, no, one) = (self.cu(2), self.b.constant_false(self.t_bool), self.cu(1));
+            let view_ty = self.b.type_tensor_view_nv(two, no, [one, zero]);
+            let view = self.b.create_tensor_view_nv(view_ty, None).unwrap();
+            self.b
+                .cooperative_matrix_load_tensor_nv(
+                    coop_ty,
+                    None,
+                    ptr,
+                    object,
+                    slice,
+                    MemoryAccess::NONE,
+                    TensorAddressingOperands::TENSOR_VIEW,
+                    [Operand::IdRef(view)],
+                )
+                .unwrap()
+        } else {
+            self.b
+                .cooperative_matrix_load_tensor_nv(coop_ty, None, ptr, object, slice, MemoryAccess::NONE, TensorAddressingOperands::NONE, [])
+                .unwrap()
+        }
     }
 
     /// `a * b + c` on the matrix units.

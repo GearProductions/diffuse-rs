@@ -10,6 +10,80 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 19 December 2026 (Blackwell against ComfyUI: even; the products are the gap on both cards; the engine's own products in PTX beat cuBLAS)
+
+**FLUX.2 Klein against ComfyUI on the RTX PRO 6000 Blackwell Max-Q** (driver 621.61, nothing else on the card).
+ComfyUI v0.45.3 (`71096d1a`) checked out apart, on the machine's PyTorch 2.10.0+cu130 (Python 3.13), with the two
+packages that version pins newer than the machine has (comfy-kitchen 0.2.41, comfy-aimdo 0.6.0) installed into a
+folder of their own and put first on the path (`COMFY_BENCH_PATH`); nothing of the machine's ComfyUI was imported or
+written. Its defaults on this card: the weights in bf16, PyTorch's attention (cuDNN's flash kernel), dynamic VRAM.
+The workflow, files and prompt of the section below.
+
+| FLUX.2 Klein 4B distilled, 1024 x 1024 | diffuse-rs | ComfyUI |
+|---|---:|---:|
+| The 4 steps | 0.68 to 0.70 s | 0.66 s (a step 0.165 s: 12 steps 2.43 to 2.54 s, 4 steps 1.15 to 1.19 s) |
+| A picture, the models loaded | about 1.07 s (4 pictures in 10.3 s, 1 in 9.0) | 1.15 to 1.19 s |
+| One pass, 4096 image and 512 text tokens | 162.3 ms settled | 155.5 ms (median of 5) |
+| its products | 125.3 ms (215 to 235 TFLOPS) | 95.0 ms (CUTLASS `s16816gemm` 128 x 256 and 256 x 128, 3 stages) |
+| its attention | 29.5 ms | 25.5 ms (cuDNN's flash kernel) |
+| the rest | 6.6 ms | 19.6 ms |
+
+The pass is checked: from the base model's weights its velocity is 0.01490 from the pass in f32, PyTorch's bf16
+0.01482 (as on 17 December; a first run read the distilled weights against the base model's reference and was
+0.41 off, which is that mismatch, not the engine).
+
+**The products alone, settled** (the median of five runs of 20 after 1.5 s of the same work), the 4608 rows of a
+1024 x 1024 pass:
+
+| Outputs x inner | Quadro RTX 6000: Vulkan, best tile | cuBLAS fp16 | RTX PRO 6000: Vulkan, best tile | cuBLAS bf16 |
+|---|---:|---:|---:|---:|
+| 9216 x 3072 | 74.1 | 82.6 | 236.5 | 271.0 |
+| 18432 x 3072 | 72.6 | 81.1 | 241.2 | 267.6 |
+| 3072 x 12288 | 74.4 | 82.4 | 222.8 | 255.4 |
+| 27648 x 3072 | | | | 270.0 |
+
+On both cards the driver's products (`VK_NV_cooperative_matrix2`) stop 12 to 15 % short of cuBLAS. Tried on the
+Quadro, none closing it: other tiles (128 x 128 x 64 by 128 threads stays the best but by 3 %; 128 x 256 by 256
+threads, 256 x 128, deeper or shallower steps); reading the next step's tiles before multiplying the held ones
+(64 TFLOPS at 32 deep against 59, 38 to 42 at 64 deep: the registers overflow); NVIDIA's tensor addressing
+(`coopMatLoadTensorNV`, slices of a tensor layout and a transposing view: 50 to 71, never above the plain loads).
+On the Quadro bf16 and halves run at the same speed (50.9 and 50.6 TFLOPS for the same tile).
+
+**8-bit floats on the Blackwell card** (Vulkan, `--f8`): both operands e4m3, the weights with a scale a row
+(`pack_fp8`), 393 to 416 TFLOPS settled on these shapes, 1.7 times the bf16 products; the results 3.3 % (rms) from
+the bf16 product on numbers uniform in -1 to 1. Reading bf16 rows and converting their tiles to 8 bits inside the
+product gains nothing (240 TFLOPS against 234): an 8-bit mode needs the kernels before the products to write 8-bit
+numbers.
+
+**The engine's own products in PTX** (`diffuse-cuda`, `cuda_gemm`): the driver's CUDA interface (`nvcuda`), PTX
+written from Rust and compiled by the driver, no toolkit. Built as CUTLASS builds its Ampere products: blocks of
+128 x 256 by 8 warps of 64 x 64, steps of 32 copied into shared memory by `cp.async` 3 steps ahead, rows of shared
+memory with their 16-byte pieces swapped against bank conflicts, `ldmatrix`, `mma.sync` 16 x 8 x 16 in bf16 with
+float sums, results rounded to bf16. Each result checked on 400 places against sums in doubles (error 0.028 of
+results of rms 17: bf16's rounding).
+
+| RTX PRO 6000 Blackwell, TFLOPS settled | first version | fragments read ahead | best block order |
+|---|---:|---:|---:|
+| 9216 x 3072 | 251.7 | 278.8 | 278.8 (along the outputs) |
+| 18432 x 3072 | | 275.6 | 275.6 (along the outputs) |
+| 27648 x 3072 | | 199.7 | 275.1 (along the rows) |
+| 3072 x 12288 | | 257.5 (128 x 128 blocks) | 257.5 |
+
+- The first version waited on shared memory at each step: after the step's barrier every warp read its fragments
+  before its first product, and with one block of 8 warps a multiprocessor nothing hid that. Reading the next
+  step's first fragments right after the barrier, and the second half's while the first half multiplies, as
+  CUTLASS does, gave 11 % (202 to 238 registers a thread, none spilled). Stages (3 or 4) and block shapes
+  (128 x 256, 256 x 128) change it by under 1 %; 128 x 128 blocks are 5 % slower except where they fill the last
+  wave (3072 outputs).
+- The order of the blocks matters once a layer's weights pass the card's 128 MB cache: blocks along the outputs read
+  the 170 MB of the 27648-output layer again for every two rows of blocks (200 TFLOPS); groups of rows that go
+  through the outputs together read them once (16 rows: 258; all 36: 275). Where the weights fit, along the outputs
+  stays 1 to 2 % faster.
+
+Not in the models yet: the products' fused starts and ends (the gated pair, the gate and sum, a bias), sharing the
+Vulkan device's buffers, and the Quadro (Turing has neither `cp.async` nor bf16 products: its version multiplies
+halves, as cuBLAS does there).
+
 ## 18 December 2026, ComfyUI (FLUX.2 Klein 4B distilled: the engine samples 24 % faster than ComfyUI on the Quadro RTX 6000, in 45 % of the memory; ComfyUI's products are 18 % faster than the engine's)
 
 ComfyUI is the reference to beat: its own model code under PyTorch, the weights in the type it picks for the card.

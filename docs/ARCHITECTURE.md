@@ -97,6 +97,7 @@ model's plan must give the same SPIR-V, word for word, before and after (a test 
 | Crate | What it is |
 |---|---|
 | `diffuse-spirv` | The kernels. `Kb` builds one compute kernel (buffers, counted loops, cooperative matrices, helper functions); `gemm` is the product (and the convolution), `attention` the attention, `rows` what lies between them (norms, RoPE, the gated activation, sums), `image` what a convolutional decoder needs between its convolutions. No GPU needed to build or test a kernel's module. |
+| `diffuse-cuda` | NVIDIA's cards through the driver's CUDA interface (`nvcuda`, loaded at run time): products written as PTX from Rust, compiled by the driver. Measured, not yet used by the models (`BENCH.md`, 19 December). |
 | `diffuse-vk` | The device: capabilities, buffers in the card's memory, pipelines from kernels, runs of recorded steps. |
 | `diffuse-weights` | safetensors files: every tensor's place known from the header, bytes through a memory map or read by several threads at the disk's speed. |
 | `diffuse-text` | Tokenizers (Qwen3's byte-level BPE first) and the prompt forms the models expect. |

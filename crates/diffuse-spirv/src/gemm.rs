@@ -232,6 +232,56 @@ pub fn pack_int8(rows: &[u8], k: usize, group: usize, threads: usize) -> (Vec<u8
     (codes, scales)
 }
 
+/// A weight for a product of 8-bit floats (`w: Elem::F8E4M3` with `scales`): each row of `k` numbers over its largest magnitude times 448, as
+/// the nearest 8-bit float (`F8E4M3`, ties to even), and the row's scale (that magnitude over 448; a row of zeros
+/// 1). `rows` are bf16 rows of `k` numbers, as a weight file holds them; spread over `threads`.
+pub fn pack_fp8(rows: &[u8], k: usize, threads: usize) -> (Vec<u8>, Vec<f32>) {
+    let n = rows.len() / (2 * k);
+    let mut codes = vec![0u8; n * k];
+    let mut scales = vec![0f32; n];
+    let per = n.div_ceil(threads.max(1)).max(1);
+    std::thread::scope(|s| {
+        for ((codes, scales), first) in codes.chunks_mut(per * k).zip(scales.chunks_mut(per)).zip((0..).step_by(per)) {
+            s.spawn(move || {
+                for (r, (codes, scale)) in codes.chunks_mut(k).zip(scales.iter_mut()).enumerate() {
+                    let row = &rows[(first + r) * 2 * k..][..2 * k];
+                    let value = |i: usize| f32::from_bits((u16::from_le_bytes([row[2 * i], row[2 * i + 1]]) as u32) << 16);
+                    let largest = (0..k).fold(0f32, |m, i| m.max(value(i).abs()));
+                    *scale = if largest > 0.0 { largest / 448.0 } else { 1.0 };
+                    for (i, c) in codes.iter_mut().enumerate() {
+                        *c = to_e4m3(value(i) / *scale);
+                    }
+                }
+            });
+        }
+    });
+    (codes, scales)
+}
+
+/// The 8-bit float (`F8E4M3`) nearest a number, by its code: a tie to the even code, a number past 448 448.
+pub fn to_e4m3(v: f32) -> u8 {
+    // The 8-bit floats from 0 to 448, in order: their codes are 0 to 126 (127 is not a number).
+    static VALUES: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    let values = VALUES.get_or_init(|| (0u8..127).map(e4m3).collect());
+    let x = v.abs().min(448.0);
+    // The nearest of the two 8-bit floats around it.
+    let above = values.partition_point(|&y| y < x).min(126);
+    let code = if above == 0 {
+        0
+    } else {
+        let (lo, hi) = (values[above - 1], values[above]);
+        let (dl, dh) = (x - lo, hi - x);
+        if dl < dh || (dl == dh && (above - 1) % 2 == 0) { above - 1 } else { above }
+    };
+    code as u8 | if v < 0.0 && code != 0 { 0x80 } else { 0 }
+}
+
+/// An 8-bit float (4 bits of exponent, 3 of mantissa, `F8E4M3`) as a float.
+pub fn e4m3(b: u8) -> f32 {
+    let (s, e, m) = (if b & 0x80 != 0 { -1.0 } else { 1.0 }, ((b >> 3) & 15) as i32, (b & 7) as f32);
+    if e == 0 { s * m / 8.0 * 2f32.powi(-6) } else { s * (1.0 + m / 8.0) * 2f32.powi(e - 7) }
+}
+
 /// A convolution over an image as a product. Each of the picture's and its border's pixels is a row (`m` is
 /// `image.pixels()`); the inner numbers are the window's pixels' channels, one pixel of the window after the
 /// other, each read at its fixed distance from the row's pixel, which the border of zeros makes right at the
@@ -851,6 +901,24 @@ mod tests {
 
     fn product(m: u32, n: u32, k: u32, tiling: Tiling) -> Gemm {
         Gemm { out: Elem::F32, panel: 0, ..Gemm::new(m, n, k, Elem::Bf16, tiling) }
+    }
+
+    #[test]
+    fn fp8_weights_are_the_nearest_8_bit_floats_of_each_row_over_its_scale() {
+        let row: Vec<f32> = vec![0.5, -1.0, 0.0, 0.3, 2.0, -0.01, 1e-6, 0.75];
+        let bytes: Vec<u8> = row.iter().flat_map(|&v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect();
+        let (codes, scales) = pack_fp8(&bytes, 8, 1);
+        // bf16 keeps 2.0 whole: the scale is 2 / 448, and 2.0 is the largest 8-bit float.
+        assert_eq!(scales, vec![2.0 / 448.0]);
+        assert_eq!(e4m3(codes[4]) * scales[0], 2.0);
+        for (i, &c) in codes.iter().enumerate() {
+            let v = f32::from_bits(((row[i].to_bits() >> 16) as u32) << 16) / scales[0];
+            let got = e4m3(c);
+            // No 8-bit float is nearer to the number than the one chosen.
+            let best = (0u8..=254).filter(|&b| b & 0x7F != 0x7F).map(e4m3).fold(f32::INFINITY, |m, y| m.min((y - v).abs()));
+            assert_eq!((got - v).abs(), best, "number {i}");
+        }
+        assert_eq!((e4m3(0x7E), e4m3(0x08), e4m3(0x01)), (448.0, 2f32.powi(-6), 2f32.powi(-9)));
     }
 
     #[test]

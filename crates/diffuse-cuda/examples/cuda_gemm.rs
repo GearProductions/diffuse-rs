@@ -1,0 +1,104 @@
+//! The PTX product (`diffuse_cuda::gemm`) on this card, timed and checked:
+//! `cargo run --release -p diffuse-cuda --example cuda_gemm -- [--m 4608] [--n 9216] [--k 3072] [--reps 20]
+//! [--tile 128,256,2,4,4,8]` (rows and outputs of a block, its warps along each, its stages, blocks of rows in a group).
+//!
+//! Timed by the card's events: the median of five runs of `reps` products after 1.5 s of the same work (settled, as
+//! `gemm_bench` times), then a sample of 400 results against the same sums made on the CPU in doubles. It loads the
+//! GPU fully for a few seconds: not for a machine whose GPU drives a display that must stay up.
+
+use anyhow::Result;
+use diffuse_cuda::Cuda;
+use diffuse_cuda::gemm::Product;
+
+fn arg(name: &str, default: u32) -> u32 {
+    let args: Vec<String> = std::env::args().collect();
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+fn main() -> Result<()> {
+    let (m, n, k, reps) = (arg("--m", 4608), arg("--n", 9216), arg("--k", 3072), arg("--reps", 20));
+    let args: Vec<String> = std::env::args().collect();
+    let mut p = Product::new(m, n, k);
+    if let Some(t) = args.iter().position(|a| a == "--tile").and_then(|i| args.get(i + 1)) {
+        let v: Vec<u32> = t.split(',').filter_map(|x| x.parse().ok()).collect();
+        if let [bm, bn, warps_m, warps_n, stages, group] = v[..] {
+            p = Product { bm, bn, warps_m, warps_n, stages, group, ..p };
+        }
+    }
+    let cuda = Cuda::open()?;
+    println!("{} (sm_{}, {} multiprocessors)", cuda.name, cuda.sm, cuda.processors);
+    let kernel = cuda.kernel(&p.ptx(), "product", p.shared())?;
+    println!(
+        "{m} x {k} times {k} x {n}, blocks of {} x {}, {} warps, {} stages: {} registers a thread, {} bytes spilled",
+        p.bm,
+        p.bn,
+        p.warps_m * p.warps_n,
+        p.stages,
+        kernel.registers,
+        kernel.spilled
+    );
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut unit = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+    };
+    let mut numbers = |count: usize| -> (Vec<u8>, Vec<f64>) {
+        let v: Vec<half::bf16> = (0..count).map(|_| half::bf16::from_f32(unit())).collect();
+        (v.iter().flat_map(|x| x.to_bits().to_le_bytes()).collect(), v.iter().map(|x| x.to_f64()).collect())
+    };
+    let (a_bytes, a) = numbers((m * k) as usize);
+    let (w_bytes, w) = numbers((n * k) as usize);
+    let (ba, bw, bc) = (cuda.buffer(a_bytes.len())?, cuda.buffer(w_bytes.len())?, cuda.buffer((m * n * 2) as usize)?);
+    cuda.upload(&ba, &a_bytes)?;
+    cuda.upload(&bw, &w_bytes)?;
+    let run = |times: u32| {
+        cuda.time(|| {
+            for _ in 0..times {
+                cuda.launch(&kernel, p.groups(), p.threads(), p.shared(), &[ba.ptr, bw.ptr, bc.ptr])?;
+            }
+            Ok(())
+        })
+    };
+    let fresh = run(reps)?.as_secs_f64() * 1e3 / reps as f64;
+    let start = std::time::Instant::now();
+    while start.elapsed().as_secs_f64() < 1.5 {
+        run(reps)?;
+    }
+    let mut times: Vec<f64> = (0..5).map(|_| run(reps).map(|d| d.as_secs_f64() * 1e3 / reps as f64)).collect::<Result<_>>()?;
+    times.sort_by(f64::total_cmp);
+    let ms = times[2];
+    let tflops = 2.0 * m as f64 * n as f64 * k as f64 / (ms * 1e-3) / 1e12;
+    let got = cuda.download(&bc)?;
+    let (mut sq, mut worst, mut ref_sq) = (0f64, 0f64, 0f64);
+    let mut pick = 0x2545_F491_4F6C_DD1Du64;
+    for s in 0..400u32 {
+        pick ^= pick << 13;
+        pick ^= pick >> 7;
+        pick ^= pick << 17;
+        let (row, col) = match s {
+            0 => (0, 0),
+            1 => (0, n - 1),
+            2 => (m - 1, 0),
+            3 => (m - 1, n - 1),
+            _ => ((pick % m as u64) as u32, ((pick >> 32) % n as u64) as u32),
+        };
+        let want: f64 = (0..k as usize).map(|q| a[(row * k) as usize + q] * w[(col * k) as usize + q]).sum();
+        let at = 2 * (row * n + col) as usize;
+        let have = half::bf16::from_bits(u16::from_le_bytes([got[at], got[at + 1]])).to_f64();
+        sq += (have - want).powi(2);
+        ref_sq += want * want;
+        worst = worst.max((have - want).abs());
+    }
+    let (rms, ref_rms) = ((sq / 400.0).sqrt(), (ref_sq / 400.0).sqrt());
+    let verdict = if rms.is_finite() && rms < 0.05 * ref_rms { "" } else { "   WRONG" };
+    println!(
+        "{ms:.3} ms a product settled ({fresh:.3} fresh), {tflops:.1} TFLOPS; error {rms:.4} (worst {worst:.4}) of results of rms {ref_rms:.2}{verdict}"
+    );
+    cuda.free(ba);
+    cuda.free(bw);
+    cuda.free(bc);
+    cuda.free_kernel(kernel);
+    Ok(())
+}

@@ -9,7 +9,9 @@ from pathlib import Path
 home = str(Path(sys.argv[1]).resolve())
 model_path, side, text = sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
 reps = int(sys.argv[5]) if len(sys.argv) > 5 else 5
-sys.path = [home] + [p for p in sys.path if not p.rstrip("\\/").lower().endswith("comfyui")]
+# (COMFY_BENCH_PATH, as for comfy_bench.py: packages the checkout needs newer than the Python's own.)
+extra = [p for p in os.environ.get("COMFY_BENCH_PATH", "").split(os.pathsep) if p]
+sys.path = [home] + extra + [p for p in sys.path if not p.rstrip("\\/").lower().endswith("comfyui")]
 sys.argv = [sys.argv[0]]
 os.chdir(home)
 import torch

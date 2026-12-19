@@ -1,0 +1,20 @@
+[package]
+name = "diffuse-cuda"
+description = "The CUDA device of diffuse-rs on NVIDIA cards: the display driver's CUDA interface, kernels in PTX written from Rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+# The driver's library, opened at run time (as ash opens Vulkan's): nothing to install beside the display driver.
+libloading = "0.8"
+
+[dev-dependencies]
+half.workspace = true
+
+[lints]
+workspace = true

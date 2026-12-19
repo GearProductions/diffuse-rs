@@ -82,6 +82,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "diffuse-cuda"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "half",
+ "libloading",
+]
+
+[[package]]
 name = "diffuse-models"
 version = "0.1.0"
 dependencies = [

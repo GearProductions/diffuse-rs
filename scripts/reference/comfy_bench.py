@@ -20,8 +20,10 @@ for sub in ("output", "input", "temp", "user"):
 log = open(str(work) + ".log", "w")
 # A portable ComfyUI's Python puts its own ComfyUI folder on the path (its ._pth file), and would import that one
 # and its custom nodes in place of the checkout's: the path is set to the checkout alone before main.py runs. No
-# custom nodes, no bytecode written: nothing outside the checkout and <out>-files is written.
+# custom nodes, no bytecode written: nothing outside the checkout and <out>-files is written. COMFY_BENCH_PATH (folders
+# written as a PATH is) goes first: packages the checkout needs newer than the Python's own, installed apart.
 comfy = str(Path(comfy).resolve())
+extra = [p for p in os.environ.get("COMFY_BENCH_PATH", "").split(os.pathsep) if p]
 arguments = ["main.py", "--listen", "127.0.0.1", "--port", str(port), "--disable-auto-launch", "--disable-all-custom-nodes",
              "--extra-model-paths-config", paths, "--output-directory", str(folder / "output"),
              "--input-directory", str(folder / "input"), "--temp-directory", str(folder / "temp"),
@@ -29,7 +31,7 @@ arguments = ["main.py", "--listen", "127.0.0.1", "--port", str(port), "--disable
 launch = (
     "import sys, runpy\n"
     f"home = {comfy!r}\n"
-    "sys.path = [home] + [p for p in sys.path if not p.rstrip('\\\\/').lower().endswith('comfyui')]\n"
+    f"sys.path = [home] + {extra!r} + [p for p in sys.path if not p.rstrip('\\\\/').lower().endswith('comfyui')]\n"
     f"sys.argv = {arguments!r}\n"
     "runpy.run_path('main.py', run_name='__main__')\n"
 )

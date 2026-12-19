@@ -1,6 +1,10 @@
 //! What the matrix units multiply on this card, by number type and by how many tiles a subgroup holds:
 //! `cargo run --release -p diffuse-vk --example gemm_bench -- [--m 4096] [--n 3072] [--k 3072] [--reps 20] [--only f16] [--w8]`.
 //!
+//! `--f8`: a product of 8-bit floats: the weights packed with a scale a row (`pack_fp8`), the rows converted to
+//! 8-bit floats as they are (no scale, past 448 held at 448: as ComfyUI's fast 8-bit mode casts them), as a kernel
+//! before the product would write them. The last column says how far that is from the bf16 product.
+//!
 //! `--w8`: the weights packed to 8 bits (`gemm::pack_int8`) for the half products; checked against the same 8-bit
 //! weights on the CPU, and the last column says how far that is from the product by the bf16 weights. `--widen`:
 //! the codes widened to bf16 first (`Widen8`), timed with the bf16 product that follows. `--group g` (with
@@ -12,7 +16,7 @@
 
 use anyhow::Result;
 use diffuse_spirv::Elem;
-use diffuse_spirv::gemm::{Gemm, Tiling, Widen8, pack_int8};
+use diffuse_spirv::gemm::{Gemm, Tiling, Widen8, e4m3 as f8_value, pack_fp8, pack_int8, to_e4m3};
 use diffuse_vk::{Gpu, Number, Step};
 
 /// A small generator of its own (xorshift), so that runs compare.
@@ -129,7 +133,8 @@ fn main() -> Result<()> {
         .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
         .unwrap_or_default();
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-    let w8 = args.iter().any(|a| a == "--w8");
+    let f8 = args.iter().any(|a| a == "--f8");
+    let w8 = f8 || args.iter().any(|a| a == "--w8");
     let widen = w8 && args.iter().any(|a| a == "--widen");
     let group: u32 = args.iter().position(|a| a == "--group").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(0);
     assert!(group == 0 || widen, "--group needs --widen");
@@ -144,27 +149,41 @@ fn main() -> Result<()> {
             continue;
         }
         let (a_bytes, a_vals) = fill(ea, (m * k) as usize, &mut rng);
+        // The 8-bit product's rows: each number as the nearest 8-bit float, the check against the bf16 rows.
+        let (ea, a_bytes, a_vals, bf_a) = if f8 {
+            let codes: Vec<u8> = a_vals.iter().map(|&v| to_e4m3(v as f32)).collect();
+            let vals = codes.iter().map(|&c| f8_value(c) as f64).collect();
+            (Elem::F8E4M3, codes, vals, Some(a_vals))
+        } else {
+            (ea, a_bytes, a_vals, None)
+        };
         let (w_bytes, w_vals) = fill(ew, (n * k) as usize, &mut rng);
         // 8-bit weights: bf16 numbers packed, the check's weights what the codes and scales give back.
         let (ew, w_bytes, w_vals, scales, plain_vals) = if w8 {
             let bf: Vec<u8> = w_vals.iter().flat_map(|&v| half::bf16::from_f64(v).to_bits().to_le_bytes()).collect();
             let per = if group == 0 { k } else { group } as usize;
-            let (codes, scales) = pack_int8(&bf, k as usize, per, 8);
+            let (codes, scales) = if f8 { pack_fp8(&bf, k as usize, 8) } else { pack_int8(&bf, k as usize, per, 8) };
             // A group's weights are widened as bf16 (the code times its scale, rounded); a row's scale is applied to
             // the sums.
             let vals: Vec<f64> = codes
                 .iter()
                 .enumerate()
                 .map(|(i, &c)| {
-                    let v = c as i8 as f32 * scales[i / per];
+                    let v = if f8 { f8_value(c) * scales[i / per] } else { c as i8 as f32 * scales[i / per] };
                     if group == 0 { v as f64 } else { half::bf16::from_f32(v).to_f64() }
                 })
                 .collect();
-            (Elem::I8, codes, vals, Some(scales), Some(w_vals))
+            (if f8 { Elem::F8E4M3 } else { Elem::I8 }, codes, vals, Some(scales), Some(w_vals))
         } else {
             (ew, w_bytes, w_vals, None, None)
         };
-        let label = if w8 { format!("{ea:?} * I8 + {eacc:?}") } else { label };
+        let label = if f8 {
+            format!("F8 * F8 (scaled) + {eacc:?}")
+        } else if w8 {
+            format!("{ea:?} * I8 + {eacc:?}")
+        } else {
+            label
+        };
         let s_buf = match &scales {
             Some(sc) => {
                 let b = gpu.buffer(sc.len() as u64 * 4)?;
@@ -288,7 +307,8 @@ fn main() -> Result<()> {
                 let want: f64 = (0..k as usize).map(|q| a_vals[ar + q] * w_vals[wr + q]).sum();
                 let have = read(eout, &got, (row * n + col) as usize);
                 if let Some(plain) = &plain_vals {
-                    let exact: f64 = (0..k as usize).map(|q| a_vals[ar + q] * plain[wr + q]).sum();
+                    let rows = bf_a.as_ref().unwrap_or(&a_vals);
+                    let exact: f64 = (0..k as usize).map(|q| rows[ar + q] * plain[wr + q]).sum();
                     plain_sq += (have - exact) * (have - exact);
                 }
                 let d = (have - want).abs();

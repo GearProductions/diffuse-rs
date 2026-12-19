@@ -16,9 +16,11 @@ Every time here was taken on the same machine, the same day, as the time it is s
 checked against the reference's; `docs/BENCH.md` has how. The reference to beat is **ComfyUI**, usually the fastest
 way these models run under PyTorch (its own model code, the weights in the type it picks for the card). It has been
 measured on FLUX.2 Klein so far: on a Quadro RTX 6000 the engine samples 24 % faster than ComfyUI in 45 % of the
-memory. Its attention and its fused kernels are ahead; ComfyUI's products (cuBLAS) are still 18 % faster than its
-own. The other rows are against the makers' own code, which ComfyUI usually beats: they are not claims against
-ComfyUI.
+memory; on an RTX PRO 6000 Blackwell the two are even (the engine 3 % behind). On both cards the engine's attention
+and fused kernels are ahead and ComfyUI's products (cuBLAS, CUTLASS) are faster than the engine's Vulkan ones, by
+the same 12 to 15 % measured alone. The engine's own products in PTX, through the driver's CUDA interface, match
+or beat cuBLAS on Blackwell (below); they are not in the models yet. The other rows are against the makers' own
+code, which ComfyUI usually beats: they are not claims against ComfyUI.
 
 | FLUX.2 Klein 4B distilled, 4 steps at 1024 x 1024, Quadro RTX 6000 | diffuse-rs | ComfyUI 0.45.3 (fp16) |
 |---|---:|---:|
@@ -26,6 +28,19 @@ ComfyUI.
 | A picture with the models loaded (sampling, decoding, the PNG) | **3.1 s** | 3.64 s |
 | The first picture, from the disk | **6.6 s** from the command's start | 6.69 s once started (16.7 s) |
 | The card's memory | **8.3 GB** | 18.6 GB |
+
+| FLUX.2 Klein 4B distilled, 4 steps at 1024 x 1024, RTX PRO 6000 Blackwell Max-Q | diffuse-rs | ComfyUI 0.45.3 (bf16) |
+|---|---:|---:|
+| The sampling | 0.68 to 0.70 s | **0.66 s** |
+| One pass (4096 image and 512 text tokens) | 162 ms | **155 ms** |
+| its products; attention; the rest | 125; 29; **7 ms** | **95**; **26**; 20 ms |
+
+| A product of Klein's (4608 rows), RTX PRO 6000 Blackwell Max-Q, TFLOPS settled | diffuse-rs, PTX | cuBLAS (PyTorch 2.10) | diffuse-rs, Vulkan |
+|---|---:|---:|---:|
+| 9216 outputs of 3072 (queries, keys, values) | **278.8** | 271.0 | 236.5 |
+| 18432 of 3072 (the MLP's two halves) | **275.6** | 267.6 | 241.2 |
+| 27648 of 3072 (the single block's first layer) | **275.1** | 270.0 | not measured |
+| 3072 of 12288 (the single block's second layer) | **257.5** | 255.4 | 222.8 |
 
 Against the makers' code:
 

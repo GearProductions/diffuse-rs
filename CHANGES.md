@@ -3,6 +3,11 @@
 ## Unreleased
 
 ### Features
+- `diffuse-cuda`: the engine's products in PTX through the display driver's CUDA interface, no toolkit; on an RTX PRO
+  6000 Blackwell they run at 1.01 to 1.03 times cuBLAS on FLUX.2 Klein's products (not used by the models yet).
+- Benchmarks: FLUX.2 Klein against ComfyUI on Blackwell (even; the products are the gap), 8-bit float products with
+  a scale a row (`pack_fp8`, `gemm_bench --f8`: 1.7 times bf16), and what was tried on the Vulkan products.
+
 - Design: backends behind one description of the operations (NVIDIA through Vulkan and CUDA first, then AMD and
   Intel through standard Vulkan, Apple through Metal), in `docs/ARCHITECTURE.md`.
 

@@ -1,13 +1,33 @@
 # diffuse-rs
 
-**Diffusion models in pure Rust, faster than ComfyUI, in less memory.**
+**Diffusion models in pure Rust, 2 to 9 times faster than their official PyTorch code, and ahead of ComfyUI.**
 
 No Python, no PyTorch, no CUDA toolkit: one binary and the display driver. The engine writes its own GPU kernels
 in Rust and runs them on the tensor cores through Vulkan. It works as a command and as a library.
 
-## Faster than ComfyUI
+## Against the official code
 
-FLUX.2 Klein 4B distilled, 4 steps at 1024 x 1024, on the same machine on the same day as ComfyUI 0.45.3:
+| Model | Command | diffuse-rs | Official PyTorch code | Faster | Licence of the weights |
+|---|---|---:|---:|---:|---|
+| FLUX.2 Klein 4B, 4 steps (Blackwell) | `diffuse image` | 0.69 s | 1.22 to 1.31 s | **1.8x** | Apache-2.0 |
+| Z-Image | `diffuse image --model z-image` | 28 s | 192 s | **6.9x** | Apache-2.0 |
+| Ideogram 4.6 dev | `diffuse image --model ideogram` | 28 s | 264 s | **9.4x** | Non-commercial; commercial use under US$1M revenue only |
+| Kandinsky ImageSR 2.0 | `diffuse upscale` | 11.1 s | 79 s | **7.1x** | MIT |
+| ACE Music V1 Flash, by [ACE Music](https://acemusic.ai) | `diffuse music` | 21 to 26 s, 3.0 GB | 68 to 74 s, 9.6 GB | **2.6x** | ACE Music community licence |
+| LTX-2.5: video with sound, IC-LoRAs, SDR to HDR, tiled | `diffuse video`, `diffuse hdr` | 98 s | 203 s\* | **2.1x** | LTX-2.x Community (free under US$10M revenue) |
+| Qwen-Image-Edit 2511 and 2509 | `diffuse edit` | 76 s | 1041 s\* | **13.7x** | Apache-2.0 |
+| FLUX 3 Image Klein (one pass) | transformer only (examples) | 714 ms | 6341 ms | **8.9x** | FLUX Kommunity (free under US$5M revenue) |
+
+Times are on a Quadro RTX 6000 (Turing) unless noted, on the same machine and day as the reference, from the
+code each model's makers publish (diffusers where that is what they publish), in bf16. Turing has no bf16 tensor
+cores, which slows a bf16 reference. \*The bf16 weights do not fit the card, so the reference streams them from the
+CPU while the engine holds them in 8 bits. Every model's parts match its makers' code number for number;
+[`docs/BENCH.md`](docs/BENCH.md) has every measurement and how it was taken.
+
+## Ahead of ComfyUI too
+
+ComfyUI is usually the fastest way to run these models under PyTorch. FLUX.2 Klein 4B distilled, 4 steps at
+1024 x 1024, ComfyUI 0.45.3 on the same machine on the same day:
 
 | Card | diffuse-rs | ComfyUI |
 |---|---:|---:|
@@ -15,28 +35,8 @@ FLUX.2 Klein 4B distilled, 4 steps at 1024 x 1024, on the same machine on the sa
 | RTX PRO 6000 Blackwell, 8-bit floats | **0.41 s** | 0.49 s (`fp8_e4m3fn_fast`) |
 | Quadro RTX 6000 (Turing) | **2.16 s, 8.3 GB** | 2.68 s, 18.6 GB (fp16) |
 
-- On Blackwell, the engine's own matrix products beat cuBLAS on every Klein layer: 257 to 279 TFLOPS against
-  255 to 271. On Turing they are still 12 % behind; its attention and fused kernels lead on both cards.
-- Every result is checked against the reference implementation before it is timed. [`docs/BENCH.md`](docs/BENCH.md)
-  has every measurement and how it was taken.
-
-## Models
-
-| Model | Command | Against its makers' PyTorch code | Licence of the weights |
-|---|---|---|---|
-| FLUX.2 Klein 4B, base and distilled | `diffuse image` | 0.69 s against 1.22 to 1.31 s (4 steps, Blackwell) | Apache-2.0 |
-| Z-Image | `diffuse image --model z-image` | 28 s against 192 s | Apache-2.0 |
-| Ideogram 4.6 dev | `diffuse image --model ideogram` | 28 s against 264 s | Non-commercial; commercial use under US$1M revenue only |
-| Qwen-Image-Edit 2511 and 2509 | `diffuse edit` | 76 s against 1041 s | Apache-2.0 |
-| Kandinsky ImageSR 2.0 | `diffuse upscale` | 11.1 s against 79 s | MIT |
-| LTX-2.5: video with sound, IC-LoRAs, SDR to HDR, tiled | `diffuse video`, `diffuse hdr` | 98 s against 203 s | LTX-2.x Community (free under US$10M revenue) |
-| ACE Music V1 Flash, by [ACE Music](https://acemusic.ai) | `diffuse music` | a 40 s song in 21 to 26 s and 3.0 GB, against 68 to 74 s and 9.6 GB | ACE Music community licence |
-| FLUX 3 Image Klein | transformer only (examples) | a pass in 714 ms against 6341 ms | FLUX Kommunity (free under US$5M revenue) |
-
-Times are on a Quadro RTX 6000 unless noted. These rows compare against each model's own published code, not
-against ComfyUI, and that card has no bf16 tensor cores, which slows a bf16 reference. Qwen-Image-Edit and LTX-2.5
-hold their weights in 8 bits here, while their references stream the bf16 weights from the CPU. Every model's
-parts match its makers' code number for number.
+On Blackwell the engine's own matrix products beat cuBLAS on every Klein layer (257 to 279 TFLOPS against 255 to
+271); on Turing they are still 12 % behind. The other models are not yet measured against ComfyUI.
 
 ## Quick start
 

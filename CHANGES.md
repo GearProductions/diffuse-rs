@@ -4,6 +4,8 @@
 
 ### Features
 
+- README: short, with the speed against ComfyUI, the models and a quick start; every command's options moved to
+  `docs/USAGE.md`, the detailed measurements are in `docs/BENCH.md`.
 - A regression suite (`scripts/regress.py`): 32 checks on an NVIDIA Blackwell card and a Turing one, every model
   against its reference in f32, its speed and the command's pictures, against the numbers recorded there.
 - `diffuse-cuda`: the engine's products in PTX through the display driver's CUDA interface, no toolkit; on an RTX PRO

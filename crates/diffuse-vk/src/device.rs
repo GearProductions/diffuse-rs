@@ -193,6 +193,20 @@ const COOP2_STYPE: i32 = 1000593000;
 const FLEX_STYPE: i32 = 1000593001;
 const COOP2_PROPS_STYPE: i32 = 1000593002;
 const EXT_COOP2: &CStr = c"VK_NV_cooperative_matrix2";
+
+/// A loader manifest naming NVIDIA's Vulkan driver by its EGL library, written to the temporary folder, if that
+/// library is on this machine: what a Linux machine without a display needs (see `Gpu::open`).
+fn nvidia_egl_icd() -> Option<PathBuf> {
+    const DIRS: [&str; 5] = ["/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu", "/usr/lib64", "/usr/lib", "/usr/local/nvidia/lib64"];
+    let lib = DIRS.iter().map(|d| PathBuf::from(d).join("libEGL_nvidia.so.0")).find(|p| p.exists())?;
+    let json = format!("{{\"file_format_version\":\"1.0.1\",\"ICD\":{{\"library_path\":{:?},\"api_version\":\"1.3.0\"}}}}\n", lib.to_str()?);
+    let file = std::env::temp_dir().join("diffuse-rs-nvidia-egl-icd.json");
+    // Written beside and renamed, so a second process never reads half a file.
+    let part = file.with_extension(format!("{}.part", std::process::id()));
+    std::fs::write(&part, json).ok()?;
+    std::fs::rename(&part, &file).ok()?;
+    Some(file)
+}
 const BF16_STYPE: i32 = 1000141000;
 const F8_STYPE: i32 = 1000567000;
 const EXT_BF16: &CStr = c"VK_KHR_shader_bfloat16";
@@ -253,10 +267,33 @@ impl Gpu {
 
     unsafe fn open_inner() -> Result<Gpu> {
         unsafe {
-            let entry = ash::Entry::load().context("no Vulkan on this machine (vulkan-1.dll comes with the display driver)")?;
+            let entry = ash::Entry::load().context(if cfg!(windows) {
+                "no Vulkan on this machine (vulkan-1.dll comes with the display driver)"
+            } else {
+                "no Vulkan loader on this machine (libvulkan.so.1: the libvulkan1 package)"
+            })?;
             let app = vk::ApplicationInfo::default().application_name(c"diffuse-rs").api_version(vk::API_VERSION_1_3);
-            let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)?;
-            let pdevs = instance.enumerate_physical_devices()?;
+            let mut instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)?;
+            let mut pdevs = instance.enumerate_physical_devices()?;
+            let on_cpu = |instance: &ash::Instance, p: vk::PhysicalDevice| {
+                instance.get_physical_device_properties(p).device_type == vk::PhysicalDeviceType::CPU
+            };
+            // On Linux without a display (a container, a rented GPU), NVIDIA's Vulkan driver as installed
+            // (libGLX_nvidia) gives the loader no instance, so only Mesa's CPU device is left. The same driver
+            // answers through its EGL library: point the loader at it and ask again. The loader reads the
+            // variable when an instance is made; this runs as the device opens, before the engine's threads.
+            if cfg!(target_os = "linux")
+                && pdevs.iter().all(|&p| on_cpu(&instance, p))
+                && std::env::var_os("VK_ICD_FILENAMES").is_none()
+                && std::env::var_os("VK_DRIVER_FILES").is_none()
+                && let Some(icd) = nvidia_egl_icd()
+            {
+                instance.destroy_instance(None);
+                std::env::set_var("VK_DRIVER_FILES", &icd);
+                std::env::set_var("VK_ICD_FILENAMES", &icd);
+                instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)?;
+                pdevs = instance.enumerate_physical_devices()?;
+            }
             let own_memory = |p: vk::PhysicalDevice| {
                 let m = instance.get_physical_device_memory_properties(p);
                 m.memory_heaps[..m.memory_heap_count as usize]
@@ -277,6 +314,14 @@ impl Gpu {
                     .ok_or_else(|| anyhow!("the driver lists no device"))?,
             };
             let props = instance.get_physical_device_properties(pdev);
+            if props.device_type == vk::PhysicalDeviceType::CPU && std::env::var_os("DIFFUSE_GPU").is_none() {
+                let name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy();
+                bail!(
+                    "the only Vulkan device is {name}, which runs on the CPU. On Linux, NVIDIA's Vulkan driver needs its \
+                     graphics libraries (libGLX_nvidia or libEGL_nvidia; in a container, NVIDIA_DRIVER_CAPABILITIES=all). \
+                     DIFFUSE_GPU=0 runs on that device anyway."
+                );
+            }
             if vk::api_version_minor(props.api_version) < 3 && vk::api_version_major(props.api_version) == 1 {
                 bail!("the device speaks Vulkan 1.{}, the engine needs 1.3: update the display driver", vk::api_version_minor(props.api_version));
             }

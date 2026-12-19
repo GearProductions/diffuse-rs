@@ -4,6 +4,14 @@
 
 ### Features
 
+- Linux: checked on five more NVIDIA cards (RTX 3090, A100, RTX 4090, H100, RTX 5090). Without a display, the engine
+  reaches NVIDIA's Vulkan driver through its EGL library, and it never runs on a CPU device unless `DIFFUSE_GPU`
+  names one (it said nothing and failed on llvmpipe).
+- FLUX.2's autoencoder is read in Black Forest Labs' tensor names too (ComfyUI's download, Comfy-Org's), not only
+  in `diffusers`' ones.
+- `diffuse image`, `upscale` and `edit` write each picture beside its path and rename it when whole: a failed run
+  no longer leaves empty files, or empties an older picture of the same name; `music` and `video` no longer empty
+  theirs either.
 - README: short, with the speed against ComfyUI, the models and a quick start; every command's options moved to
   `docs/USAGE.md`, the detailed measurements are in `docs/BENCH.md`.
 - A regression suite (`scripts/regress.py`): 32 checks on an NVIDIA Blackwell card and a Turing one, every model

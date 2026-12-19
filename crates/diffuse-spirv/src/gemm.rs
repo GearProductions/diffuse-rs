@@ -137,7 +137,14 @@ impl PackF8 {
     pub fn kernel(&self) -> Kernel {
         let p = diffuse_cuda::pack::Pack { rows: self.rows, k: self.k };
         let ptx = crate::Ptx { text: p.ptx(), entry: "pack".into(), groups: p.groups(), threads: p.threads(), shared: 0 };
-        Kernel { words: Vec::new(), buffers: 3, needs: crate::Needs::default(), ptx: Some(ptx) }
+        Kernel {
+            words: Vec::new(),
+            buffers: 3,
+            needs: crate::Needs::default(),
+            ptx: Some(ptx),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            matrix: None,
+        }
     }
 
     /// (A device that runs it takes the PTX's blocks; these are for the plan's count.)
@@ -479,9 +486,21 @@ impl Gemm {
                 } + u32::from(self.bias)
                     + u32::from(self.scales)
                     + 1;
-            return Kernel { words: Vec::new(), buffers, needs: crate::Needs::default(), ptx: Some(ptx) };
+            return Kernel {
+                words: Vec::new(),
+                buffers,
+                needs: crate::Needs::default(),
+                ptx: Some(ptx),
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                matrix: None,
+            };
         }
-        Kernel { ptx: self.ptx(), ..self.spirv() }
+        Kernel {
+            ptx: self.ptx(),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            matrix: Some(Box::new(crate::Matrix::Product(*self))),
+            ..self.spirv()
+        }
     }
 
     /// The same product in PTX (`diffuse_cuda::gemm`), for NVIDIA's cards from Ampere on: bf16 numbers (weights

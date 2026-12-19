@@ -537,6 +537,13 @@ impl Kb {
         module.functions.rotate_left(1);
         debug_assert_eq!(module.functions.len(), count + 1);
         use rspirv::binary::Assemble;
-        Kernel { words: module.assemble(), buffers, needs, ptx: None }
+        Kernel {
+            words: module.assemble(),
+            buffers,
+            needs,
+            ptx: None,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            matrix: None,
+        }
     }
 }

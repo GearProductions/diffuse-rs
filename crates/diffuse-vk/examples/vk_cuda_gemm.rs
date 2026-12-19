@@ -11,14 +11,18 @@
 //! GPU fully for a few seconds: not for a machine whose GPU drives a display that must stay up.
 
 use anyhow::Result;
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 use diffuse_cuda::gemm::Product;
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 use diffuse_vk::{CudaLaunch, Gpu};
 
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 fn arg(name: &str, default: u32) -> u32 {
     let args: Vec<String> = std::env::args().collect();
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 fn main() -> Result<()> {
     let (m, n, k, reps) = (arg("--m", 4608), arg("--n", 9216), arg("--k", 3072), arg("--reps", 20));
     let args: Vec<String> = std::env::args().collect();
@@ -189,6 +193,7 @@ fn main() -> Result<()> {
 
 /// The error function in doubles, for the check: its Taylor series below 3, its complementary function's
 /// continued fraction from there.
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 fn erf(x: f64) -> f64 {
     let a = x.abs();
     let v = if a < 3.0 {
@@ -209,4 +214,9 @@ fn erf(x: f64) -> f64 {
         1.0 - (-a * a).exp() / std::f64::consts::PI.sqrt() / f
     };
     v.copysign(x)
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn main() -> Result<()> {
+    anyhow::bail!("this example requires NVIDIA Vulkan and CUDA")
 }

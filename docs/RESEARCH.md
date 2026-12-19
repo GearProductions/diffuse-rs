@@ -5,6 +5,31 @@ specifications and measurements about running them fast. Gathered from the web o
 line says "measured here" (then it is in `BENCH.md`). A fact from the web is a pointer, checked again before
 anything is built on it; "not verified" marks what no primary source confirmed.
 
+## Metal 4 on 19 December 2026
+
+[Apple's M5 measurements](https://machinelearning.apple.com/research/exploring-llms-mlx-m5)
+describe the GPU's matrix accelerators. The
+[Metal Performance Primitives guide](https://developer.apple.com/download/files/Metal-Performance-Primitives-Programming-Guide.pdf)
+covers tile sizes, synchronization and fused operations. The
+[Metal Shading Language specification](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf)
+defines cooperative tensors and row reductions. We used these for the two matrix
+products and online softmax in attention. [Measurements](BENCH.md#apple-m5)
+compare the native path with MLX on the same M5.
+
+We consulted the [MLX matrix product dispatch](https://github.com/ml-explore/mlx/blob/v0.32.5/mlx/backend/metal/matmul.cpp)
+([MIT licence](https://github.com/ml-explore/mlx/blob/main/LICENSE)) for tile
+selection. Our Rust generator uses 128 × 256 groups for aligned large
+products. Adjacent groups visit neighbouring rows to reuse weights.
+For 128 rows, four SIMD groups share a 32 × 128 tile of unpacked Q4
+weights. Extending that approach to taller matrices repeated the unpacking
+and lost time on the M5, so those products still expand the weights once.
+
+[The tested revisions](METAL.md#import-tested-snapshots) include
+[Reverie's LTX-2.5 Q4 pack](https://huggingface.co/reverie-studio/ltx-2.5-mlx-q4-distilled)
+and [Alibaba PAI's Z-Image distillation adapters](https://huggingface.co/alibaba-pai/Z-Image-Fun-Lora-Distill).
+The former reduces resident weight memory. The latter reduce the number of predictions.
+Both can change the output.
+
 ## Models
 
 The rule: released less than 12 months before being chosen, weights and code licensed for a closed-source

@@ -28,7 +28,6 @@
 //! for the padding in time), so a convolution is a product on the matrix units.
 
 use crate::flux2::from_bf16;
-use crate::flux2_vae::window_first;
 use anyhow::{Context, Result, ensure};
 use diffuse_spirv::Elem;
 use diffuse_spirv::gemm::{Conv, Gemm, Plus, Tiling, Window};
@@ -46,7 +45,10 @@ const LATENT: u32 = 128;
 const STATS: [&str; 2] = ["per_channel_statistics.std-of-means", "per_channel_statistics.mean-of-means"];
 
 /// The tiles of a convolution's product: workgroups of 128 x 128 where the channels allow it.
-fn tiling(outs: u32, ins: u32) -> Tiling {
+fn tiling(rows: u32, outs: u32, ins: u32) -> Tiling {
+    if rows < 128 {
+        return Tiling::subgroup((rows / 16).clamp(1, 4), (outs / 16).min(4), 16);
+    }
     if outs >= 128 && ins.is_multiple_of(64) { Tiling::workgroup(128, 128, 128, 64) } else { Tiling::subgroup(4, (outs / 16).min(4), 16) }
 }
 
@@ -78,7 +80,7 @@ impl Build {
             plus: start.map(|_| Plus::Start),
             panel: 0,
             out,
-            ..Gemm::new(video.image.pixels() * video.frames, outs, ins, BF, tiling(outs, ins))
+            ..Gemm::new(video.image.pixels() * video.frames, outs, ins, BF, tiling(video.image.pixels() * video.frames, outs, ins))
         };
         let weights = self.p.buffer(&format!("{name}.weight"), (depth * 9 * outs * ins) as u64 * 2, Kind::Weight);
         // (A bias of floats is made floats as it loads: `weights`.)
@@ -375,7 +377,7 @@ impl VideoEncoder {
                 bias: true,
                 plus: start.map(|_| Plus::Start),
                 panel: 0,
-                ..Gemm::new(video.image.pixels() * video.frames, outs, ins, BF, tiling(outs, ins))
+                ..Gemm::new(video.image.pixels() * video.frames, outs, ins, BF, tiling(video.image.pixels() * video.frames, outs, ins))
             };
             let weights = b.p.buffer(&format!("{name}.weight"), (27 * outs * ins) as u64 * 2, Kind::Weight);
             let bias = b.p.buffer(&format!("{name}.bias"), outs as u64 * 2, Kind::Weight);
@@ -485,6 +487,29 @@ impl VideoEncoder {
     }
 }
 
+// The files already hold BF16. Transpose each output channel's input x tap
+// matrix directly, keeping the destinations for all taps hot in cache.
+fn window_first(numbers: &[[u8; 2]], shape: &[u64], held: usize, bytes: &mut Vec<u8>) {
+    let ins = shape.get(1).copied().unwrap_or(1) as usize;
+    let taps = shape.iter().skip(2).product::<u64>() as usize;
+    let start = bytes.len();
+    bytes.resize(start + 2 * held * ins * taps, 0);
+    let dst = bytes[start..].as_chunks_mut::<2>().0;
+    if taps == 1 {
+        dst.copy_from_slice(&numbers[..dst.len()]);
+        return;
+    }
+    for (out, row) in numbers.chunks_exact(ins * taps).take(held).enumerate() {
+        for (input, window) in row.chunks_exact(taps).enumerate() {
+            let mut at = out * ins + input;
+            for &v in window {
+                dst[at] = v;
+                at += held * ins;
+            }
+        }
+    }
+}
+
 /// Fills a decoder's or an upsampler's weights: from its own file, the statistics from the video autoencoder's
 /// (`stats`, the same file for the decoder). A convolution's weights go to the card with their window first
 /// (`flux2_vae::window_first`), a group norm's weights and biases as floats, the rest as they are.
@@ -496,21 +521,21 @@ pub fn weights(gpu: &Gpu, loaded: &Loaded, file: &WeightFile, stats: &WeightFile
         for name in space.tensors() {
             let tensor = from.get(name).with_context(|| format!("{}: the file has no tensor named {name}", from.path().display()))?;
             ensure!(tensor.dtype == Dtype::BF16, "{name} is {}, LTX's files hold bf16", tensor.dtype.name());
-            let numbers: Vec<f32> = from.bytes(name)?.as_chunks::<2>().0.iter().map(|b| from_bf16(u16::from_le_bytes(*b))).collect();
-            parts.push((numbers, tensor.shape.clone()));
+            let numbers = from.bytes(name)?.as_chunks::<2>().0;
+            parts.push((numbers, &tensor.shape));
         }
         let count: u64 = parts.iter().map(|(n, _)| n.len() as u64).sum();
-        let bytes: Vec<u8> = if count * 4 == space.bytes {
-            parts.iter().flat_map(|(n, _)| n.iter().flat_map(|v| v.to_le_bytes())).collect()
-        } else {
-            // (A buffer of fewer rows than its one tensor holds its first: the encoder's last convolution makes
-            // the means, not the log variance.)
-            let held = |n: &Vec<f32>, shape: &Vec<u64>| match parts.len() {
-                1 => (space.bytes as usize / 2 / (n.len() / shape[0] as usize)).min(shape[0] as usize),
-                _ => shape[0] as usize,
-            };
-            parts.iter().flat_map(|(n, shape)| window_first(n, shape, held(n, shape))).collect()
-        };
+        let mut bytes = Vec::with_capacity(space.bytes as usize);
+        for &(numbers, shape) in &parts {
+            if count * 4 == space.bytes {
+                bytes.extend(numbers.iter().flat_map(|b| from_bf16(u16::from_le_bytes(*b)).to_le_bytes()));
+            } else {
+                // The encoder's last convolution keeps only the mean rows.
+                let outs = shape[0] as usize;
+                let held = if parts.len() == 1 { (space.bytes as usize / 2 / (numbers.len() / outs)).min(outs) } else { outs };
+                window_first(numbers, shape, held, &mut bytes);
+            }
+        }
         ensure!(bytes.len() as u64 == space.bytes, "{} holds {} bytes once converted, the model expects {}", space.name, bytes.len(), space.bytes);
         gpu.fill(loaded, &space.name, &bytes)?;
     }
@@ -520,6 +545,19 @@ pub fn weights(gpu: &Gpu, loaded: &Loaded, file: &WeightFile, stats: &WeightFile
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bf16_windows_match_float_layout_including_partial_rows() {
+        for shape in [vec![8], vec![8, 5], vec![8, 5, 3, 3], vec![8, 5, 3, 3, 3]] {
+            let floats: Vec<_> = (0..shape.iter().product::<u64>()).map(|i| i as f32 - 50.).collect();
+            let bf: Vec<_> = floats.iter().map(|&v| crate::flux2::to_bf16(v).to_le_bytes()).collect();
+            for held in [4, 8] {
+                let mut bytes = vec![7, 9];
+                window_first(&bf, &shape, held, &mut bytes);
+                assert_eq!(&bytes[2..], crate::flux2_vae::window_first(&floats, &shape, held));
+            }
+        }
+    }
 
     #[test]
     fn a_large_tile_s_calls_dispatch_within_the_device_s_reach() {

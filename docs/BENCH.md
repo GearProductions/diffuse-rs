@@ -10,6 +10,90 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## Apple M5
+
+19 December 2026, 10 GPU cores, 32 GB unified memory, macOS 26.3 system
+Metal 4 driver, Rust 1.100 release. [Commands, prompts and weight revisions](METAL.md).
+The reference is the [MLX experiment](https://github.com/GearProductions/diffuse-rs/pull/39)
+on the same Mac that day (MLX 0.32.5, MFLUX or ltx-2-mlx).
+
+Each row starts a fresh process. Times are single observations during normal
+desktop use. We timed MLX and Rust separately with `/usr/bin/time -p` on battery.
+Each image pair uses seeds 1 and 2, sharing the weights and text encoding.
+Sampling times are per seed. Wall time includes loading, prompt encoding,
+decoding and writing both PNGs. Metal merges each adapter once. MLX applies
+the adapter while sampling.
+
+| Image | Metal sampling, seconds | MLX sampling, seconds | Metal wall, seconds | MLX wall, seconds |
+|---|---:|---:|---:|---:|
+| Klein 4B, 1024 × 1024, 4 steps | 14.33 / 14.45 | 14.013 / 13.939 | 35.22 | 35.98 |
+| Klein approximate preview, 512 × 512, 2 steps | 1.89 / 1.84 | 1.978 / 1.893 | 7.26 | 8.76 |
+| Z-Image, 512 × 512, approximate 2-step adapter | 2.51 / 2.40 | 3.128 / 2.907 | 12.04 | 15.40 |
+| Z-Image, 512 × 512, approximate 4-step adapter | 4.87 / 4.71 | 5.993 / 5.806 | 14.72 | 20.49 |
+
+The earlier native build (`b71b86d`) took 43.01, 9.89, 13.19 and 17.26 s
+respectively. All eight PNGs matched that build byte for byte. An earlier
+MLX run took 30.99 s for the full Klein pair, including 11.332 and 11.269 s
+of sampling. The variation exceeds the margin in the table for Klein.
+
+At 512 × 512 without an adapter, 50 guided Z-Image steps for seed 1 took
+122.08 s (126.48 s wall), down from 151.53 s (156.60 s wall). The PNG
+matched the earlier Rust output byte for byte. The earlier MLX run took
+127.499 s (133.684 s wall). This reference predates the battery repeats.
+Some early MLX runs overlapped with weight downloads.
+
+Against the earlier MLX outputs the full Klein PNGs measured 26.10 and
+31.39 dB PSNR (8-bit RGB). Seed 1 measured 31.92 dB for the Klein preview,
+26.67 and 27.88 dB for the two Z-Image adapters and 31.72 dB for guided
+Z-Image. The earlier Quadro RTX 6000 results were 2.15–2.18 s for Klein
+sampling at 1024 and 22.2 s for the 50 guided Z-Image steps. The RTX PRO
+6000 Blackwell took 0.60–0.61 s for Klein sampling in BF16. The short
+schedules change the image and do not match those NVIDIA workloads.
+
+**LTX-2.5 distilled with sound**, 768 × 512, 49 frames at 24 fps, seed 10.
+Launch to MP4, with prepacked affine Q4 weights on both backends.
+
+| Schedule | Metal, seconds | MLX, seconds | Earlier Metal, seconds | Earlier MLX, seconds |
+|---|---:|---:|---:|---:|
+| 8 coarse + 3 refinement steps | 65.34 | 68.74 | 82.43 | 62.52 |
+| Approximate preview, 5 + 1 | 39.32 | 39.79 | 51.76 | 39.28 |
+
+The full Metal run spent 4.5 s on the prompt, 2.0 s loading the transformer,
+54.6 s sampling with upsampling and 5.7 s decoding. The 8 coarse passes
+took about 2.90 s each, the 3 refinement passes 8.73–8.77 s each.
+The loader transposes BF16 weights directly and prepares the upsampler
+during coarse sampling. It prepares the audio decoder during video decoding.
+
+Both Rust MP4s matched the earlier native files byte for byte. The Rust and
+MLX implementations differ in noise, prompt tokenization and residual
+precision. Both full clips show a fox moving through snow. FFmpeg decoded
+49 frames and a 48 kHz stereo track. Audio was very quiet (Metal peak
+−54.3 dBFS, MLX −42.6 dBFS).
+
+The historical Quadro run took 97.5 s including 43.0 s to read and pack the
+transformer into 8 bits, and 22.5 s to sample with upsampling. The M5's lower
+wall time depends on using prepacked weights and excludes the one-time
+[import](METAL.md#import-tested-snapshots). The GPU passes were slower on the
+M5. Precision, prompts and hardware differ across the two runs.
+
+**Metal kernels.** Run the hardware checks with
+`CARGO_TARGET_DIR=target/metal cargo test --release -p diffuse-vk --lib metal::tests -- --ignored --nocapture --test-threads=1`.
+The timings use the median of nine submissions after 1.5 s of warm-up.
+The BF16 projection (4608 × 3072 input, 9216 × 3072 weights) took 19.80 ms,
+13.18 TFLOPS on the GPU. MLX 0.32.5 took 20.60 ms (12.67 TFLOPS)
+timing a synchronous `mlx.core.eval(a @ b.T)` on resident BF16 tensors.
+This includes host overhead, while Rust reads GPU command timestamps.
+Earlier results on the same shape were 24.27 ms (10.75 TFLOPS) in Rust
+and 15.73 TFLOPS in MLX. At 1536 tokens, 24 heads of 128 channels,
+attention took 5.11 ms against 4.42 ms in the earlier run.
+
+The timing tests check constant
+inputs analytically. With random inputs and a CPU reference, maximum
+absolute error at 128 tokens and 101 valid keys was 0.00075 or less for
+full attention and 0.0026 or less under the causal mask. A separate
+188160-wide test checks the connector's addressing. The first implementation
+passed short-row tests but corrupted the prompt at that width.
+
 ## 19 December 2026, Linux (five more cards, rented: every kernel right, FLUX.2 Klein in 0.48 to 2.6 s)
 
 Linux binaries built on Ubuntu 22.04 (WSL, the same commit for all), run in an `nvidia/cuda:12.8.1-base-ubuntu22.04`

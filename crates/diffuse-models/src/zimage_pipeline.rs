@@ -39,6 +39,20 @@ impl<'a> Transformer<'a> {
     /// From the transformer's files (its shards), for a picture of `rows` x `cols` tokens (16 pixels a side each)
     /// and prompts of so many tokens (`TextEncoder::z_image`'s rows).
     pub fn load(gpu: &'a Gpu, files: &[WeightFile], rows: u32, cols: u32, prompts: [u32; 2], steps: u32, threads: usize) -> Result<Self> {
+        Self::with_adapter(gpu, files, rows, cols, prompts, steps, threads, None)
+    }
+
+    /// The optional distillation adapter takes one positive prompt, without CFG.
+    pub fn with_adapter(
+        gpu: &'a Gpu,
+        files: &[WeightFile],
+        rows: u32,
+        cols: u32,
+        prompts: [u32; 2],
+        steps: u32,
+        threads: usize,
+        adapter: Option<&WeightFile>,
+    ) -> Result<Self> {
         ensure!(steps >= 1, "a sampling is at least one step");
         let img = rows * cols;
         ensure!(img >= 128 && img.is_multiple_of(ZImage::PAD), "Z-Image's pictures are a multiple of 32 squares of 16 pixels, 128 at least");
@@ -53,13 +67,17 @@ impl<'a> Transformer<'a> {
             };
             bound = bound.max(SingleBlock::klein(128, false).score_bound(&numbers("attention.norm_q.weight")?, &numbers("attention.norm_k.weight")?));
         }
-        let model = ZImage { prompts, img, batch: 2, bounded: bound < SingleBlock::BOUNDED_UNDER, sampling: Some(steps) };
+        let (prompts, batch) = if adapter.is_some() { ([prompts[1], 0], 1) } else { (prompts, 2) };
+        let model = ZImage { prompts, img, batch, bounded: bound < SingleBlock::BOUNDED_UNDER, sampling: Some(steps) };
         let plan = model.plan();
         let prompt_calls = ZImage::prompt_calls(&plan);
         let step_flops = plan.calls[prompt_calls..].iter().map(|c| c.flops).sum();
         let (weights, written) = (plan.bytes(Kind::Weight), plan.bytes(Kind::Scratch) + plan.bytes(Kind::Output));
         let held = Held::new(gpu, plan)?;
         let filled = load::weights_from(gpu, &held, files, threads)?;
+        if let Some(adapter) = adapter {
+            merge(gpu, &held, adapter)?;
+        }
         let time = TimeEmbed::new(
             [tensor("t_embedder.mlp.0.weight")?, tensor("t_embedder.mlp.0.bias")?],
             [tensor("t_embedder.mlp.2.weight")?, tensor("t_embedder.mlp.2.bias")?],
@@ -81,7 +99,9 @@ impl<'a> Transformer<'a> {
         let (gpu, loaded, start) = (self.held.gpu, &*self.held, Instant::now());
         let (height, width) = (2 * self.rows, 2 * self.cols);
         ensure!(noise.len() == (ZImage::CHANNELS * height * width) as usize, "the noise is not 16 channels of {height} x {width}");
-        let sigmas = ZImage::schedule(self.steps, SHIFT);
+        let single = self.model.batch == 1;
+        let sigmas = ZImage::schedule(self.steps, if single { 3.0 } else { SHIFT });
+        let states = if single { [states[1], &[][..]] } else { states };
         gpu.fill(loaded, "context", &self.model.context(&states))?;
         let vecs: Vec<u8> = std::thread::scope(|threads| {
             let started: Vec<_> = sigmas[..self.steps as usize].iter().map(|s| threads.spawn(|| self.time.vec(*s as f32))).collect();
@@ -138,4 +158,75 @@ impl<'a> Decoder<'a> {
         let image = layout.picture();
         Ok(Decoded { width: image.width, height: image.height, rgb: layout.rgb(&picture), numbers: layout.numbers(&picture), took: start.elapsed() })
     }
+}
+
+/// Merge the rank-128 Z-Image distillation adapter into the resident weights.
+/// The q,k,v and gate,up matrices occupy consecutive regions of one buffer.
+fn merge(gpu: &Gpu, held: &Held<'_>, adapter: &WeightFile) -> Result<()> {
+    use diffuse_spirv::{
+        Elem,
+        gemm::{Gemm, Plus, Tiling},
+    };
+    use diffuse_weights::Dtype;
+    const R: u32 = 128;
+    let (a, b) = (gpu.buffer(2 * 10240 * R as u64)?, gpu.buffer(2 * 10240 * R as u64)?);
+    let mut kernels = std::collections::HashMap::new();
+    let mut matched = 0;
+    for space in held.plan.buffers.iter().filter(|s| s.kind == Kind::Weight) {
+        let mut offset = 0;
+        for name in space.tensors() {
+            let Some(base) = name.strip_suffix(".weight") else { continue };
+            let prefix = format!("diffusion_model.{base}");
+            let (n, k) = if base.ends_with("feed_forward.w2") {
+                (3840, 10240)
+            } else if base.ends_with("feed_forward.w1") || base.ends_with("feed_forward.w3") {
+                (10240, 3840)
+            } else if ["attention.to_q", "attention.to_k", "attention.to_v"].iter().any(|s| base.ends_with(s)) {
+                (3840, 3840)
+            } else {
+                continue;
+            };
+            let read = |field: &str, shape: &[u64]| -> Result<&[u8]> {
+                let key = format!("{prefix}.{field}");
+                ensure!(adapter.get(&key).is_some_and(|t| t.dtype == Dtype::BF16 && t.shape == shape), "invalid Z-Image adapter tensor {key}");
+                adapter.bytes(&key)
+            };
+            let alpha = read("alpha", &[])?;
+            ensure!(from_bf16(u16::from_le_bytes([alpha[0], alpha[1]])) == R as f32, "expected rank-128 adapter with alpha 128");
+            let up = read("lora_up.weight", &[n as u64, R as u64])?;
+            let down = read("lora_down.weight", &[R as u64, k as u64])?;
+            let mut transposed = vec![0; down.len()];
+            for (j, pair) in transposed.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let at = 2 * ((j % R as usize) * k as usize + j / R as usize);
+                pair.copy_from_slice(&down[at..at + 2]);
+            }
+            gpu.upload(&a, 0, up)?;
+            gpu.upload(&b, 0, &transposed)?;
+            let g = Gemm { plus: Some(Plus::Start), ..Gemm::new(n, k, R, Elem::Bf16, Tiling::workgroup(128, 128, 128, 64)) };
+            if let std::collections::hash_map::Entry::Vacant(slot) = kernels.entry((n, k)) {
+                slot.insert(gpu.pipeline(&g.kernel())?);
+            }
+            let target = held.buffer(&space.name)?;
+            let len = 2 * n as u64 * k as u64;
+            ensure!(offset + len <= space.bytes, "bad adapter range");
+            gpu.run(
+                &[diffuse_vk::Step {
+                    pipeline: &kernels[&(n, k)],
+                    buffers: &[&a, &b, target, target],
+                    groups: g.groups(),
+                    offsets: &[0, 0, offset, offset],
+                }],
+                1,
+            )?;
+            matched += 1;
+            offset += len;
+        }
+    }
+    ensure!(matched == 204 && adapter.tensors().len() == matched * 3, "incomplete Z-Image adapter");
+    gpu.free(a);
+    gpu.free(b);
+    for (_, kernel) in kernels {
+        gpu.free_pipeline(kernel)
+    }
+    Ok(())
 }

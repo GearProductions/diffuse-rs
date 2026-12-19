@@ -34,7 +34,7 @@ impl<'a> TextEncoder<'a> {
     pub fn load(gpu: &'a Gpu, file: &'a WeightFile, tokens: u32, threads: usize) -> Result<Self> {
         let start = Instant::now();
         let model = Gemma4 { tokens: Gemma4::rows(tokens) };
-        let held = Held::new(gpu, model.plan())?;
+        let held = Held::new(gpu, crate::affine::Affine::from_file(file)?.plan(model.plan())?)?;
         let weights = load::weights(gpu, &held, file, threads)?;
         gpu.fill(&held, "ones", &Gemma4::ones())?;
         let loading = Loading { ready: start.elapsed(), compiling: held.compiling, weights: weights.took };
@@ -59,6 +59,7 @@ impl<'a> TextEncoder<'a> {
         gpu.run_plan(loaded, 0..loaded.plan.calls.len(), 1)?;
         let mut states = gpu.read(loaded, "states")?;
         states.truncate(ids.len() * (Gemma4::STATES * Gemma4::WIDTH) as usize * 2);
+        ensure!(floats(&states).all(f32::is_finite), "non-finite Gemma 4 prompt states");
         Ok(states)
     }
 }
@@ -154,6 +155,7 @@ pub struct Transformer<'a> {
     fps: f32,
     /// Where the 8-bit weights' load went.
     pub packed: Packed,
+    affine: crate::affine::Affine,
     /// The latent frame of the video the turns and `start.video` on the card are for (the first of a tile).
     first: std::cell::Cell<u32>,
     /// With a reference video, how strongly it holds (`VideoConditionByReferenceLatent`'s strength): its tokens'
@@ -209,7 +211,10 @@ impl<'a> Transformer<'a> {
     /// context, for video at `fps` frames a second.
     pub fn load(gpu: &'a Gpu, file: &WeightFile, model: Layout, context: &Context, fps: f32, threads: usize) -> Result<Self> {
         let start = Instant::now();
-        let held = Held::new(gpu, model.plan())?;
+        let affine = crate::affine::Affine::from_file(file)?;
+        ensure!(!affine.used() || model.lora.rank == 0, "Q4 does not support LoRA merging");
+        let layout = if affine.used() { Layout { group: 0, ..model } } else { model };
+        let held = Held::new(gpu, affine.plan(layout.plan())?)?;
         let filled = load::weights(gpu, &held, file, threads)?;
         let mut weights = filled.bytes;
         // The 8-bit products: each buffer's tensors packed one after another, rows by rows.
@@ -230,7 +235,7 @@ impl<'a> Transformer<'a> {
             gpu.fill(&held, "context.audio", &context.audio)?;
         }
         let loading = Loading { ready: start.elapsed(), compiling: held.compiling, weights: filled.took };
-        Ok(Transformer { held, model, loading, weights, keyframe, fps, packed, first: std::cell::Cell::new(0), guide_strength: 1.0 })
+        Ok(Transformer { held, model, loading, weights, keyframe, fps, packed, affine, first: std::cell::Cell::new(0), guide_strength: 1.0 })
     }
 
     /// A LoRA's factors onto the card, the strength folded into `B` and `A` transposed (the plan's `{layer}.lora_b`
@@ -271,7 +276,8 @@ impl<'a> Transformer<'a> {
                 || space.name.starts_with("context.")
         };
         ensure!(model.lora.rank == 0 || model.lora.layers == self.model.lora.layers, "a stage with a LoRA follows one with the same LoRA");
-        self.held.replan(model.plan(), keep)?;
+        let layout = if self.affine.used() { Layout { group: 0, ..model } } else { model };
+        self.held.replan(self.affine.plan(layout.plan())?, keep)?;
         let (gpu, held) = (self.held.gpu, &*self.held);
         let to_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
         let [video, cross, audio] = model.turns(self.fps);
@@ -520,6 +526,7 @@ impl<'a> Transformer<'a> {
             a.truncate(audio.len());
             a
         };
+        ensure!(floats(&v).chain(floats(&a)).all(f32::is_finite), "non-finite LTX velocity at step {}", step + 1);
         Ok((v, a, took))
     }
 }
@@ -1323,7 +1330,53 @@ pub struct Clip {
 /// The noise is this engine's (`Gaussian`), so a seed's video is not the makers' for that seed. With a LoRA and a
 /// guide, the makers' IC-LoRA pipeline (`ICLoraPipeline`, `Request::stages`); `one_stage` samples once at the size.
 pub fn make(gpu: &Gpu, files: &[WeightFile; 5], request: &Request, threads: usize, log: &mut dyn FnMut(String)) -> Result<Clip> {
+    make_with_steps(gpu, files, request, threads, [8, 3], log)
+}
+
+fn schedule(steps: [usize; 2]) -> Result<(Vec<f32>, &'static [f32])> {
+    let [first, second] = steps;
+    ensure!((1..=8).contains(&first) && (1..=3).contains(&second), "use 1–8 steps for stage one and 1–3 for stage two");
+    let mut coarse = vec![STAGE1[0]];
+    coarse.extend_from_slice(&STAGE1[STAGE1.len() - first..]);
+    let refine = &STAGE2[STAGE2.len() - second - 1..];
+    Ok((coarse, refine))
+}
+
+// On unified memory the CPU can prepare an independent plan while the
+// GPU runs the preceding one. Both plans own their buffers until the join.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn prepare_during<A, B: Send>(run: impl FnOnce() -> Result<A>, prepare: impl FnOnce() -> Result<B> + Send) -> Result<(A, B)> {
+    std::thread::scope(|scope| {
+        let pending = scope.spawn(prepare);
+        let result = run();
+        let ready = pending.join().map_err(|_| anyhow::anyhow!("LTX loader panicked"))?;
+        Ok((result?, ready?))
+    })
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn prepare_during<A, B>(run: impl FnOnce() -> Result<A>, prepare: impl FnOnce() -> Result<B>) -> Result<(A, B)> {
+    Ok((run()?, prepare()?))
+}
+
+/// An optional shorter distilled schedule changes the generated motion and sound.
+/// The first stage starts at pure noise. The refinement stage starts at the
+/// first retained noise level and adds correspondingly less noise.
+pub fn make_with_steps(
+    gpu: &Gpu,
+    files: &[WeightFile; 5],
+    request: &Request,
+    threads: usize,
+    steps: [usize; 2],
+    log: &mut dyn FnMut(String),
+) -> Result<Clip> {
     request.check()?;
+    let [first, second] = steps;
+    let (coarse, refine) = schedule(steps)?;
+    ensure!(!request.one_stage || second == 3, "stage two steps require two stages");
+    if steps != [8, 3] {
+        log(format!("Approximate LTX-2.5 with {} coarse and {} refinement steps", first, if request.one_stage { 0 } else { second }));
+    }
     let start = Instant::now();
     let ids = Gemma4::ids(&tokenizer(&files[0])?, &request.prompt);
     let states = TextEncoder::load(gpu, &files[0], ids.len() as u32, threads)?.states(&ids)?;
@@ -1332,7 +1385,11 @@ pub fn make(gpu: &Gpu, files: &[WeightFile; 5], request: &Request, threads: usiz
     log(format!("the prompt ({} tokens) read in {:.1} s", ids.len(), start.elapsed().as_secs_f64()));
 
     // The guide's latents, before the transformer is on the card: at each size a stage that sees it runs at.
-    let stages = request.stages();
+    let mut stages: Vec<(bool, &[f32], bool)> = request.stages();
+    stages[0].1 = &coarse;
+    if stages.len() == 2 {
+        stages[1].1 = refine;
+    }
     let whole = request.first();
     let half_shape = [whole.frames, whole.rows, whole.cols];
     let full_shape = [whole.frames, 2 * whole.rows, 2 * whole.cols];
@@ -1388,16 +1445,24 @@ pub fn make(gpu: &Gpu, files: &[WeightFile; 5], request: &Request, threads: usiz
         transformer.lora(lora)?;
     }
     transformer.guide_strength = request.guide.as_ref().map_or(1.0, |g| g.strength);
-    let p = transformer.packed;
-    log(format!(
-        "the transformer ready in {:.1} s ({:.1} GB on the card; its bf16 weights {:.1} s, the 8-bit ones read in {:.1} s beside packing {:.1} s and sending {:.1} s)",
-        start.elapsed().as_secs_f64(),
-        transformer.weights as f64 / 1e9,
-        transformer.loading.weights.as_secs_f64(),
-        p.reading.as_secs_f64(),
-        p.packing.as_secs_f64(),
-        p.sending.as_secs_f64()
-    ));
+    if transformer.affine.used() {
+        log(format!(
+            "the transformer ready in {:.1} s ({:.1} GB of weights, affine Q4)",
+            start.elapsed().as_secs_f64(),
+            transformer.weights as f64 / 1e9
+        ));
+    } else {
+        let p = transformer.packed;
+        log(format!(
+            "the transformer ready in {:.1} s ({:.1} GB on the card; its bf16 weights {:.1} s, the 8-bit ones read in {:.1} s beside packing {:.1} s and sending {:.1} s)",
+            start.elapsed().as_secs_f64(),
+            transformer.weights as f64 / 1e9,
+            transformer.loading.weights.as_secs_f64(),
+            p.reading.as_secs_f64(),
+            p.packing.as_secs_f64(),
+            p.sending.as_secs_f64()
+        ));
+    }
     // The makers' two generators: the first stage's, then the second's.
     let mut noise = Gaussian::new(request.seed.wrapping_add(10_000));
     let first_shape = if stages[0].0 { half_shape } else { full_shape };
@@ -1405,17 +1470,26 @@ pub fn make(gpu: &Gpu, files: &[WeightFile; 5], request: &Request, threads: usiz
     // (Noised to level 1 from nothing: the noise itself.)
     let (video, audio) = (noise.draw(tokens), noise.draw(audio_numbers));
     let guide = |i: usize| if stages[i].2 { guides[usize::from(!stages[i].0)].as_deref() } else { None };
-    let (mut video, mut audio) = stage(&transformer, &tiles[0], stages[0].1, video, audio, guide(0), &mut noise, log)?;
-    if stages.len() == 2 {
-        let upsampled = {
-            let model = UpsamplerPlan { frames: whole.frames, rows: whole.rows, cols: whole.cols };
-            Upsampler::load(gpu, &files[2], &files[3], model)?.upsample(&video)?.0
-        };
+    let ((mut video, mut audio), up) = prepare_during(
+        || stage(&transformer, &tiles[0], stages[0].1, video, audio, guide(0), &mut noise, log),
+        || {
+            stages
+                .get(1)
+                .map(|_| {
+                    let model = UpsamplerPlan { frames: whole.frames, rows: whole.rows, cols: whole.cols };
+                    Upsampler::load(gpu, &files[2], &files[3], model)
+                })
+                .transpose()
+        },
+    )?;
+    if let Some(up) = up {
+        let upsampled = up.upsample(&video)?.0;
+        drop(up);
         transformer.restage(layout(1))?;
         let mut noise = Gaussian::new(request.seed.wrapping_add(20_000));
         let (nv, na) = (noise.draw(upsampled.len() / 2), noise.draw(audio.len() / 2));
-        let (v, a) = (renoised(&upsampled, &nv, STAGE2[0]), renoised(&audio, &na, STAGE2[0]));
-        (video, audio) = stage(&transformer, &tiles[1], &STAGE2, v, a, guide(1), &mut noise, log)?;
+        let (v, a) = (renoised(&upsampled, &nv, refine[0]), renoised(&audio, &na, refine[0]));
+        (video, audio) = stage(&transformer, &tiles[1], refine, v, a, guide(1), &mut noise, log)?;
     }
     drop(transformer);
     log(format!("sampled in {:.1} s", start.elapsed().as_secs_f64()));
@@ -1424,8 +1498,11 @@ pub fn make(gpu: &Gpu, files: &[WeightFile; 5], request: &Request, threads: usiz
     let shape = full_shape;
     let tiles = Grid::new(shape, DECODE_TILE, DECODE_OVERLAP)?;
     let [frames, rows, cols] = tiles.tile();
-    let (frames, _) = Decoder::load(gpu, &files[3], VideoDecoder { frames, rows, cols })?.decode_tiled(&video, &tiles)?;
-    let sound = SoundDecoder::load(gpu, &files[4], crate::ltx_audio::AudioDecoder::new(whole.audio), threads)?.decode(&audio)?;
+    let ((frames, _), decoder) = prepare_during(
+        || Decoder::load(gpu, &files[3], VideoDecoder { frames, rows, cols })?.decode_tiled(&video, &tiles),
+        || SoundDecoder::load(gpu, &files[4], crate::ltx_audio::AudioDecoder::new(whole.audio), threads),
+    )?;
+    let sound = decoder.decode(&audio)?;
     let n = tiles.tiles().len();
     log(format!("decoded in {:.1} s{}", start.elapsed().as_secs_f64(), if n > 1 { format!(" ({n} tiles)") } else { String::new() }));
     let (count, height, width) = VideoDecoder { frames: shape[0], rows: shape[1], cols: shape[2] }.pixels();
@@ -1533,6 +1610,20 @@ pub fn make_hdr(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortened_schedules_keep_both_endpoints() -> Result<()> {
+        let (one, two) = schedule([8, 3])?;
+        assert_eq!(one, STAGE1);
+        assert_eq!(two, STAGE2);
+        let (one, two) = schedule([5, 1])?;
+        assert_eq!(one, [1., 0.975, 0.909375, 0.725, 0.421875, 0.]);
+        assert_eq!(two, [0.421875, 0.]);
+        for invalid in [[0, 1], [9, 1], [1, 0], [1, 4]] {
+            assert!(schedule(invalid).is_err());
+        }
+        Ok(())
+    }
 
     fn request(width: u32, height: u32, frames: u32) -> Request {
         Request {

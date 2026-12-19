@@ -4,6 +4,11 @@ Every command is one binary, `diffuse`, built by `cargo build --release`. `--mod
 variable) names a folder, or several, holding the models' published files under their published names, in them or
 in folders inside them; a ComfyUI `models` folder is laid out right.
 
+On Apple Silicon, see [Metal 4 setup and tested models](METAL.md). Z-Image accepts
+`--distill 2` or `--distill 4` with the matching adapter, in place of `--steps` and `--guidance`.
+For video, `--stage1-steps` accepts 1 through 8 and `--stage2-steps` accepts 1 through 3.
+The adapters, shorter schedules and prepacked Q4 weights are approximate.
+
 ## A picture from a prompt
 
 ```
@@ -21,6 +26,11 @@ first whose files are there is run, or the one `--model` names. `--size 1024x768
 (the base model's), `--seed` and `--count` (several seeds' pictures for one load of the models) are the
 options. The same steps are a library (`diffuse_models::klein`: `TextEncoder`, `Transformer`, `Decoder`, each
 loaded once, run as often as wanted and freed when dropped).
+
+`--model z-image` uses the base model with 50 steps and guidance 5. Place its
+`Z-Image/transformer` shards and `Z-Image/vae/diffusion_pytorch_model.safetensors`
+under a models directory alongside the shared `qwen_3_4b.safetensors` text encoder.
+The optional [distillation adapters](METAL.md#import-tested-snapshots) are separate files.
 
 `--model ideogram` runs Ideogram 4.6 dev from its published folder (`Ideogram-4.6-dev`, with `text_encoder`,
 `transformer` and `vae`) under `--models`: 12 steps, no guidance, sides multiples of 16 from 256 to 8192 (at most

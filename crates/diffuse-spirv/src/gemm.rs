@@ -123,6 +123,9 @@ pub struct Gemm {
     /// One more buffer, the last: a float a row of `A` its sums are multiplied by (8-bit float rows packed on the
     /// card, `PackF8`). In PTX only: such a product runs on NVIDIA's cards from Ada on.
     pub row_scales: bool,
+    /// The PTX product of 8-bit floats keeps its sums in 16-bit floats (`diffuse_cuda::gemm::Product::half`), twice as
+    /// fast on GeForce cards; its inputs must be packed small enough for that (`PackF8::target`). Approximate.
+    pub half_sums: bool,
 }
 
 /// Rows of bf16 packed to 8-bit floats with a scale a row, for a product of 8-bit floats with `row_scales`
@@ -131,11 +134,16 @@ pub struct Gemm {
 pub struct PackF8 {
     pub rows: u32,
     pub k: u32,
+    /// What a row's largest magnitude becomes (`diffuse_cuda::pack::Pack::target`).
+    pub target: f32,
 }
 
 impl PackF8 {
+    /// The largest 8-bit float, what a row's largest number becomes for a product with float sums.
+    pub const FULL: f32 = diffuse_cuda::pack::Pack::FULL;
+
     pub fn kernel(&self) -> Kernel {
-        let p = diffuse_cuda::pack::Pack { rows: self.rows, k: self.k };
+        let p = diffuse_cuda::pack::Pack { rows: self.rows, k: self.k, target: self.target };
         let ptx = crate::Ptx { text: p.ptx(), entry: "pack".into(), groups: p.groups(), threads: p.threads(), shared: 0 };
         Kernel {
             words: Vec::new(),
@@ -433,6 +441,7 @@ impl Gemm {
             tanh: false,
             silu: false,
             row_scales: false,
+            half_sums: false,
         };
         plain.cached()
     }
@@ -534,6 +543,7 @@ impl Gemm {
             silu: g.silu,
             f8: eight,
             row_scales: g.row_scales,
+            half: eight && g.half_sums,
             ..diffuse_cuda::gemm::Product::new(g.m, g.n, g.k)
         };
         // Narrow layers in blocks of 128 x 128: more blocks fill the card's last wave (3072 outputs: 257.5 TFLOPS

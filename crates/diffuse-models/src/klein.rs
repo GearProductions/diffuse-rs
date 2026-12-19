@@ -4,7 +4,7 @@
 //!
 //! The examples that compare the engine with the reference implementations run these same models.
 
-use crate::flux2::{Klein, SingleBlock, TimeIn, to_bf16};
+use crate::flux2::{Klein, Products, SingleBlock, TimeIn, to_bf16};
 use crate::flux2_vae;
 use crate::load;
 use crate::qwen3::{Qwen3, Size};
@@ -185,10 +185,11 @@ pub struct Transformer<'a> {
 }
 
 impl<'a> Transformer<'a> {
-    /// With `f8` the blocks' large products are in 8-bit floats (`Klein::f8`), their weights packed on the card as
-    /// they load.
+    /// With 8-bit `products` the blocks' large products are in 8-bit floats (`Klein::f8`, `Klein::sums16`), their
+    /// weights packed on the card as they load.
     #[allow(clippy::too_many_arguments)]
-    pub fn load(gpu: &'a Gpu, file: &WeightFile, rows: u32, cols: u32, steps: u32, guided: bool, f8: bool, threads: usize) -> Result<Self> {
+    pub fn load(gpu: &'a Gpu, file: &WeightFile, rows: u32, cols: u32, steps: u32, guided: bool, products: Products, threads: usize) -> Result<Self> {
+        let (f8, sums16) = (products.f8(), products.sums16());
         ensure!(steps >= 1, "a sampling is at least one step");
         let (start, img, passes) = (Instant::now(), rows * cols, if guided { 2 } else { 1 });
         let mut bound = 0f32;
@@ -198,14 +199,14 @@ impl<'a> Transformer<'a> {
             };
             bound = bound.max(SingleBlock::klein(128, false).score_bound(&all(&queries)?, &all(&keys)?));
         }
-        let plan = Klein { txt: TEXT, img, batch: passes, bounded: bound < SingleBlock::BOUNDED_UNDER, sampling: Some(steps), f8 }.plan();
+        let plan = Klein { txt: TEXT, img, batch: passes, bounded: bound < SingleBlock::BOUNDED_UNDER, sampling: Some(steps), f8, sums16 }.plan();
         let (step_flops, written) = (plan.flops(), plan.bytes(Kind::Scratch) + plan.bytes(Kind::Output));
         let weights = plan.bytes(Kind::Weight) + if f8 { plan.bytes(Kind::Input) } else { 0 };
         let held = Held::new(gpu, plan)?;
         let mut filled = load::weights(gpu, &held, file, threads)?;
         if f8 {
             let begun = Instant::now();
-            load::packed_f8(gpu, &held, std::slice::from_ref(file), threads)?;
+            load::packed_f8(gpu, &held, std::slice::from_ref(file), crate::flux2::weights_target(sums16), threads)?;
             filled.took += begun.elapsed();
         }
         let time_in = TimeIn::new(file.bytes("time_in.in_layer.weight")?, file.bytes("time_in.out_layer.weight")?);
@@ -335,9 +336,9 @@ mod tests {
     fn the_sizes_the_command_names_are_laid_out() {
         // 1024 x 768, 768 x 768, 512 x 512: the transformer's plan and its places for each.
         for (rows, cols) in [(48u32, 64u32), (64, 48), (48, 48), (32, 32)] {
-            let plan = Klein { txt: TEXT, img: rows * cols, batch: 2, bounded: true, sampling: Some(4), f8: false }.plan();
+            let plan = Klein { txt: TEXT, img: rows * cols, batch: 2, bounded: true, sampling: Some(4), f8: false, sums16: false }.plan();
             assert_eq!(plan.calls.len(), 323, "{rows} x {cols}");
-            let distilled = Klein { txt: TEXT, img: rows * cols, batch: 1, bounded: true, sampling: Some(4), f8: false }.plan();
+            let distilled = Klein { txt: TEXT, img: rows * cols, batch: 1, bounded: true, sampling: Some(4), f8: false, sums16: false }.plan();
             assert!(distilled.bytes(Kind::Scratch) < plan.bytes(Kind::Scratch), "{rows} x {cols}");
             assert_eq!(Klein::places(TEXT, rows, cols).len(), (TEXT + rows * cols) as usize, "{rows} x {cols}");
             assert_eq!(Klein::schedule(4, rows * cols).len(), 5);

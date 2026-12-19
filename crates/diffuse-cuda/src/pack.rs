@@ -1,18 +1,25 @@
 //! Rows of bf16 numbers packed to 8-bit floats (e4m3) on the card, with a scale a row: the input of a product of
-//! 8-bit floats (`gemm::Product::f8` with `row_scales`). A row's numbers over its largest magnitude times 448, the
-//! nearest e4m3 (ties to even, saturating), and the scale that largest magnitude over 448 (1 for a row of zeros), as
-//! `diffuse_spirv::gemm::pack_fp8` packs weights on the CPU.
+//! 8-bit floats (`gemm::Product::f8` with `row_scales`). A row's numbers over its largest magnitude times the target
+//! (448, the largest e4m3, as `diffuse_spirv::gemm::pack_fp8` packs weights on the CPU), the nearest e4m3 (ties to
+//! even, saturating), and the scale that largest magnitude over the target (1 for a row of zeros). A smaller target
+//! keeps a product's sums small enough for 16-bit floats (`gemm::Product::half`); an 8-bit float's precision is the
+//! same over its range, so only numbers under a 512th of the row's largest lose any.
 
 /// The packing of `rows` rows of `k` numbers.
 #[derive(Clone, Copy, Debug)]
 pub struct Pack {
     pub rows: u32,
     pub k: u32,
+    /// What the row's largest magnitude becomes: `Pack::FULL`, or less for 16-bit sums.
+    pub target: f32,
 }
 
 const THREADS: u32 = 256;
 
 impl Pack {
+    /// The largest e4m3.
+    pub const FULL: f32 = 448.0;
+
     pub fn threads(&self) -> u32 {
         THREADS
     }
@@ -74,9 +81,10 @@ impl Pack {
         for i in 1..THREADS / 32 {
             w(&format!("ld.shared.f32 %f21, [%r12+{}];\nmax.f32 %f20, %f20, %f21;", i * 4));
         }
-        // The scale, and what a number is multiplied by: 448 over the largest (1 and 1 for a row of zeros).
+        // The scale, and what a number is multiplied by: the target over the largest (1 and 1 for a row of zeros).
+        let target = format!("0f{:08X}", p.target.to_bits());
         w("setp.gt.f32 %p2, %f20, 0f00000000;\nmov.f32 %f22, 0f3F800000;\nmov.f32 %f23, 0f3F800000;");
-        w("@%p2 div.rn.f32 %f22, %f20, 0f43E00000;\n@%p2 div.rn.f32 %f23, 0f43E00000, %f20;");
+        w(&format!("@%p2 div.rn.f32 %f22, %f20, {target};\n@%p2 div.rn.f32 %f23, {target}, %f20;"));
         w("setp.eq.u32 %p3, %r0, 0;\nmul.wide.u32 %rd6, %r1, 4;\nadd.u64 %rd6, %rd6, %rd2;\n@%p3 st.global.f32 [%rd6], %f22;");
         // The codes, two numbers a `cvt` (the first in the low byte).
         w("mov.u32 %r2, %r0;");
@@ -101,10 +109,13 @@ mod tests {
 
     #[test]
     fn a_row_is_a_block_and_its_numbers_go_eight_at_a_time() {
-        let p = Pack { rows: 4608, k: 3072 };
+        let p = Pack { rows: 4608, k: 3072, target: Pack::FULL };
         let text = p.ptx();
         assert_eq!(p.groups(), [4608, 1, 1]);
         assert!(text.contains(".visible .entry pack(") && text.contains("setp.ge.u32 %p0, %r2, 384;"));
+        // 448 is 0x43E00000, 8 is 0x41000000.
+        assert!(text.contains("div.rn.f32 %f23, 0f43E00000, %f20;"));
+        assert!(Pack { target: 8.0, ..p }.ptx().contains("div.rn.f32 %f23, 0f41000000, %f20;"));
         assert_eq!(text.matches("cvt.rn.satfinite.e4m3x2.f32").count(), 4);
     }
 }

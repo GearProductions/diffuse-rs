@@ -73,12 +73,52 @@ pub struct SingleBlock {
     /// a scale a token by a kernel before each (NVIDIA's cards from Ada on). Approximate: each product's results are
     /// a few percent from bf16's.
     pub f8: bool,
+    /// With `f8`: the products keep their sums in 16-bit floats, twice as fast on GeForce cards (`Gemm::half_sums`),
+    /// their inputs packed small enough for that (`SUMS16_INPUT`, `SUMS16_WEIGHTS`). Approximate.
+    pub sums16: bool,
+}
+
+/// How a model's large products multiply: in bf16 with float sums; in 8-bit floats with float sums (`SingleBlock::f8`);
+/// or in 8-bit floats with 16-bit sums (`SingleBlock::sums16`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Products {
+    Bf16,
+    F8,
+    F8Sums16,
+}
+
+impl Products {
+    pub fn f8(self) -> bool {
+        self != Products::Bf16
+    }
+
+    pub fn sums16(self) -> bool {
+        self == Products::F8Sums16
+    }
+}
+
+/// With 16-bit sums: what a token's largest number, and a weight row's, become in 8 bits (448 each with float sums),
+/// so that a layer's sums stay under 65504, the largest 16-bit float. Measured on Klein's pass against the reference
+/// (docs/BENCH.md, 19 December): a token's numbers need most of the 8-bit range, as a few channels are far larger
+/// than the rest, and the weights much less (448 and 2 overflow; 448 and 1 do not, so these keep 7 to 14 times
+/// under it). The pass is 6.2 times bf16's error so, against 5.4 with float sums.
+pub const SUMS16_INPUT: f32 = 256.0;
+pub const SUMS16_WEIGHTS: f32 = 0.25;
+
+/// What a layer's input is packed to (`PackF8::target`).
+fn input_target(sums16: bool) -> f32 {
+    if sums16 { SUMS16_INPUT } else { PackF8::FULL }
+}
+
+/// What a layer's weights are packed to (`load::packed_f8`).
+pub fn weights_target(sums16: bool) -> f32 {
+    if sums16 { SUMS16_WEIGHTS } else { PackF8::FULL }
 }
 
 impl SingleBlock {
     /// FLUX.2 Klein 4B's: 3072 wide, 24 heads of 128.
     pub fn klein(tokens: u32, bounded: bool) -> SingleBlock {
-        SingleBlock { tokens, width: 3072, heads: 24, bounded, f8: false }
+        SingleBlock { tokens, width: 3072, heads: 24, bounded, f8: false, sums16: false }
     }
 
     /// The numbers of a head.
@@ -209,9 +249,11 @@ impl SingleBlock {
         let (t, w) = (tokens as f64, width as f64);
         if self.f8 {
             // The same block with its two layers in 8-bit floats: each layer's input packed first.
-            let eight = |g: Gemm| Gemm { a: Elem::F8E4M3, w: Elem::F8E4M3, scales: true, row_scales: true, ..g };
+            let half_sums = self.sums16;
+            let eight = |g: Gemm| Gemm { a: Elem::F8E4M3, w: Elem::F8E4M3, scales: true, row_scales: true, half_sums, ..g };
             let (first, pairs, second) = (eight(first), eight(pairs), eight(second));
-            let (pack_normed, pack_joined) = (PackF8 { rows: tokens, k: width }, PackF8 { rows: tokens, k: joined });
+            let target = input_target(half_sums);
+            let (pack_normed, pack_joined) = (PackF8 { rows: tokens, k: width, target }, PackF8 { rows: tokens, k: joined, target });
             use Slot::*;
             return vec![
                 part("norm, shift and scale", norm.kernel(), norm.groups(), &[Input, Mods, Normed], 0.0),
@@ -285,6 +327,8 @@ pub struct Klein {
     /// The blocks' large products in 8-bit floats (`SingleBlock::f8`, and the two-stream blocks' likewise); their
     /// weights are then inputs named `{name}.codes` and `{name}.scales`, packed as they load (`load::packed_f8`).
     pub f8: bool,
+    /// With `f8`, their sums in 16-bit floats (`SingleBlock::sums16`); the weights then packed to `SUMS16_WEIGHTS`.
+    pub sums16: bool,
 }
 
 impl Klein {
@@ -339,7 +383,7 @@ impl Klein {
         // In 8 bits, a block's layer: its input packed with a scale a token into `codes`, its weights packed as they
         // load (`{name}.codes`, `{name}.scales`), its sums multiplied by both scales. Else the layer in bf16. `a`
         // is the input's binding, `rest` what the product binds after its weights.
-        let f8 = self.f8;
+        let (f8, sums16) = (self.f8, self.sums16);
         let (codes, code_scales) = if f8 {
             (p.buffer("f8.codes", all as u64 * 4 * w as u64, Kind::Scratch), p.buffer("f8.scales", all as u64 * 4, Kind::Scratch))
         } else {
@@ -355,9 +399,9 @@ impl Klein {
             let wcodes = p.buffer(&format!("{name}.codes"), outs as u64 * g.k as u64, Kind::Input);
             p.buffers[wcodes].parts = vec![name.to_string()];
             let wscales = p.buffer(&format!("{name}.scales"), outs as u64 * 4, Kind::Input);
-            let pack = PackF8 { rows: g.m, k: g.k };
+            let pack = PackF8 { rows: g.m, k: g.k, target: input_target(sums16) };
             p.call(format!("{label}: its input in 8 bits"), pack.kernel(), pack.groups(), &[a, (codes, 0), (code_scales, 0)], 0.0);
-            let g = Gemm { a: Elem::F8E4M3, w: Elem::F8E4M3, scales: true, row_scales: true, ..g };
+            let g = Gemm { a: Elem::F8E4M3, w: Elem::F8E4M3, scales: true, row_scales: true, half_sums: sums16, ..g };
             let binds: Vec<_> = [(codes, 0), (wcodes, 0)].into_iter().chain(rest.iter().copied()).chain([(wscales, 0), (code_scales, 0)]).collect();
             p.call(label, g.kernel(), g.groups(), &binds, flops(&g));
         };
@@ -479,7 +523,7 @@ impl Klein {
 
         // Single-stream blocks over text and image together, each reading one of the two buffers of tokens and
         // writing the other.
-        let block = SingleBlock { tokens: all, width: w, heads, bounded: self.bounded, f8 };
+        let block = SingleBlock { tokens: all, width: w, heads, bounded: self.bounded, f8, sums16 };
         let (parts, by_pass) = (block.parts(), SingleBlock { tokens: t, ..block }.parts());
         let (mut from, mut to) = (a, b);
         for n in 0..Self::SINGLE {
@@ -765,8 +809,8 @@ mod tests {
 
     #[test]
     fn klein_in_8_bits_packs_the_blocks_large_layers_and_their_inputs() {
-        let bf16 = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: None, f8: false }.plan();
-        let plan = Klein { f8: true, ..Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: None, f8: false } }.plan();
+        let bf16 = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: None, f8: false, sums16: false }.plan();
+        let plan = Klein { f8: true, ..Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: None, f8: false, sums16: false } }.plan();
         // Each single-stream block's two layers, each two-stream block's four for each stream: packed as they load.
         let codes: Vec<_> = plan.buffers.iter().filter(|b| b.name.ends_with(".codes") && b.kind == Kind::Input).collect();
         assert_eq!(codes.len(), 20 * 2 + 5 * 2 * 4);
@@ -783,8 +827,21 @@ mod tests {
     }
 
     #[test]
+    fn klein_with_16_bit_sums_packs_its_inputs_small_and_sums_in_halves() {
+        let base = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: None, f8: true, sums16: false };
+        let (floats, halves) = (base.plan(), Klein { sums16: true, ..base }.plan());
+        let ptx = |plan: &Plan, what: &str| plan.kernels.iter().filter(|k| k.ptx.as_ref().is_some_and(|p| p.text.contains(what))).count();
+        // Every product of 8-bit floats sums in halves, every input packing scales to 256 (0x43800000), not 448.
+        let (sums16, sums32) = ("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16", "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32");
+        assert!(ptx(&halves, sums16) > 0 && ptx(&halves, sums32) == 0);
+        assert_eq!(ptx(&halves, sums16), ptx(&floats, sums32));
+        assert!(ptx(&halves, "0f43800000, %f20") > 0 && ptx(&halves, "0f43E00000, %f20") == 0);
+        assert_eq!(halves.calls.len(), floats.calls.len());
+    }
+
+    #[test]
     fn klein_s_transformer_is_laid_out_whole() {
-        let plan = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: None, f8: false }.plan();
+        let plan = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: None, f8: false, sums16: false }.plan();
         // The 149 tensors of the model's file but the two of the timestep's embedding, which the CPU computes.
         let weights = plan.buffers.iter().filter(|b| b.kind == Kind::Weight).count();
         assert_eq!(weights, 147);
@@ -810,23 +867,23 @@ mod tests {
         assert!(vec.len() == 128 * 3072 * 2 && vec.iter().all(|b| *b == 0));
         // A guided step's pair of passes: the same weights, twice the rows written, 5 two-stream blocks of 30
         // runs, 20 single-stream blocks of 8.
-        let pair = Klein { txt: 512, img: 4096, batch: 2, bounded: true, sampling: None, f8: false }.plan();
+        let pair = Klein { txt: 512, img: 4096, batch: 2, bounded: true, sampling: None, f8: false, sums16: false }.plan();
         assert_eq!(pair.bytes(Kind::Weight), plan.bytes(Kind::Weight));
         assert_eq!(pair.calls.len(), 4 + 4 + 5 * 30 + 20 * 8 + 4);
         assert_eq!(pair.bytes(Kind::Scratch), 2 * 4608 * 3072 * 2 * 10 + 128 * 3072 * 2 * 17);
         // A sampling's plan: one more run a step, a timestep vector and a row of two floats for every step.
-        let sampling = Klein { txt: 512, img: 4096, batch: 2, bounded: true, sampling: Some(50), f8: false }.plan();
+        let sampling = Klein { txt: 512, img: 4096, batch: 2, bounded: true, sampling: Some(50), f8: false, sums16: false }.plan();
         assert_eq!(sampling.calls.len(), pair.calls.len() + 1);
         let bytes = |name: &str| sampling.buffers[sampling.find(name).unwrap()].bytes;
         assert_eq!((bytes("vec"), bytes("steps"), bytes("state")), (50 * Klein::VEC_STEP, 50 * 256, 4096 * 128 * 4));
         // A picture whose tokens are no multiple of a block (1280 x 720 is 80 x 45): the same runs, and the keys'
         // buffer goes on to the end of the last eight blocks of 64 keys (4112 tokens: 496 rows more).
-        let odd = Klein { txt: 512, img: 3600, batch: 2, bounded: true, sampling: Some(4), f8: false }.plan();
+        let odd = Klein { txt: 512, img: 3600, batch: 2, bounded: true, sampling: Some(4), f8: false, sums16: false }.plan();
         assert_eq!(odd.calls.len(), sampling.calls.len());
         assert_eq!(odd.buffers[odd.find("qkv").unwrap()].bytes, (2 * 4112 + 496) * 9216 * 2);
         assert_eq!((SingleBlock::key_slack(4608), SingleBlock::key_slack(4112), SingleBlock::key_slack(129)), (0, 496, 383));
         // A distilled model's: one pass and a plain step, four times.
-        let distilled = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: Some(4), f8: false }.plan();
+        let distilled = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: Some(4), f8: false, sums16: false }.plan();
         assert_eq!((distilled.calls.len(), distilled.bytes(Kind::Scratch)), (plan.calls.len() + 1, plan.bytes(Kind::Scratch)));
         assert_eq!(distilled.calls.last().unwrap().label, "step");
         let rows = Klein::steps(&[1.0, 0.75, 0.0], 4.0);

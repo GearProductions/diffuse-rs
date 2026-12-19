@@ -106,8 +106,9 @@ pub fn packed(gpu: &Gpu, loaded: &Loaded, files: &[WeightFile], group: u32, thre
 
 /// The same with each row packed to 8-bit floats and a scale, for products of 8-bit floats: on the card, by the
 /// kernel that packs a product's input (`gemm::PackF8`, as `gemm::pack_fp8` packs on the CPU, 10 times slower).
-/// Each tensor's bf16 rows are sent to a buffer of their own and packed from there into the plan's.
-pub fn packed_f8(gpu: &Gpu, loaded: &Loaded, files: &[WeightFile], threads: usize) -> Result<(u64, Packed)> {
+/// Each tensor's bf16 rows are sent to a buffer of their own and packed from there into the plan's, a row's largest
+/// number to `target` (`PackF8::target`).
+pub fn packed_f8(gpu: &Gpu, loaded: &Loaded, files: &[WeightFile], target: f32, threads: usize) -> Result<(u64, Packed)> {
     use diffuse_spirv::gemm::PackF8;
     let quantized: Vec<(String, Vec<String>)> = loaded
         .plan
@@ -155,10 +156,10 @@ pub fn packed_f8(gpu: &Gpu, loaded: &Loaded, files: &[WeightFile], threads: usiz
             let (name, _, _, n, k, code_at, scale_at) = parts_at[i];
             let (codes, scales) = (loaded.buffer(&format!("{name}.codes"))?, loaded.buffer(&format!("{name}.scales"))?);
             if !kernels.iter().any(|(at, _)| *at == (n, k)) {
-                kernels.push(((n, k), gpu.pipeline(&PackF8 { rows: n, k }.kernel())?));
+                kernels.push(((n, k), gpu.pipeline(&PackF8 { rows: n, k, target }.kernel())?));
             }
             let pipeline = &kernels.iter().find(|(at, _)| *at == (n, k)).expect("made above").1;
-            let groups = PackF8 { rows: n, k }.groups();
+            let groups = PackF8 { rows: n, k, target }.groups();
             gpu.run(&[diffuse_vk::Step { pipeline, buffers: &[&rows, codes, scales], groups, offsets: &[0, code_at, scale_at] }], 1)?;
             packed.packing += started.elapsed();
             bytes += n as u64 * (k as u64 + 4);

@@ -11,8 +11,8 @@ fn main() -> Result<()> {
     println!("{} (sm_{})", cuda.name, cuda.sm);
     let eight = |p: Product| Product { f8: true, scales: true, row_scales: true, ..p };
     let modules: Vec<(&str, String, &str, u32)> = vec![
-        ("pack 3072", Pack { rows: 4608, k: 3072 }.ptx(), "pack", 0),
-        ("pack 12288", Pack { rows: 4608, k: 12288 }.ptx(), "pack", 0),
+        ("pack 3072", Pack { rows: 4608, k: 3072, target: Pack::FULL }.ptx(), "pack", 0),
+        ("pack 12288", Pack { rows: 4608, k: 12288, target: 8.0 }.ptx(), "pack", 0),
         ("f8 plain", eight(Product::new(4608, 9216, 3072)).ptx(), "product", 0),
         ("f8 pair", eight(Product { pair: 9216, w_at: 9216, out_stride: 12288, out_at: 3072, ..Product::new(4608, 9216, 3072) }).ptx(), "product", 0),
         ("f8 gated", eight(Product { gated: Some(6144), bn: 128, warps_n: 2, ..Product::new(4608, 3072, 12288) }).ptx(), "product", 0),

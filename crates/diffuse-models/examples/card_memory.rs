@@ -59,7 +59,7 @@ fn main() -> Result<()> {
         wait(&format!("after {runs} prompts in {text} s"));
     } else {
         let side = 64;
-        let model = klein::Transformer::load(&gpu, &file, side, side, steps, guided, false, threads)?;
+        let model = klein::Transformer::load(&gpu, &file, side, side, steps, guided, diffuse_models::flux2::Products::Bf16, threads)?;
         wait("the transformer loaded");
         let passes = if guided { 2 } else { 1 };
         let context = vec![0u8; (passes * klein::TEXT * Klein::CONTEXT * 2) as usize];

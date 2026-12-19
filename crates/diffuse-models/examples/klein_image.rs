@@ -53,7 +53,7 @@ fn main() -> Result<()> {
     };
     let noise = klein::noise(seed, (rows * cols * Klein::LATENT) as usize);
     let sampled = {
-        let model = klein::Transformer::load(&gpu, &transformer, rows, cols, steps, guidance.is_some(), threads)?;
+        let model = klein::Transformer::load(&gpu, &transformer, rows, cols, steps, guidance.is_some(), false, threads)?;
         let sampled = model.sample(&context, &noise, &Klein::schedule(steps, rows * cols), guidance)?;
         let took = sampled.took.as_secs_f64();
         println!(

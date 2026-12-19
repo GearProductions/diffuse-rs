@@ -185,7 +185,10 @@ pub struct Transformer<'a> {
 }
 
 impl<'a> Transformer<'a> {
-    pub fn load(gpu: &'a Gpu, file: &WeightFile, rows: u32, cols: u32, steps: u32, guided: bool, threads: usize) -> Result<Self> {
+    /// With `f8` the blocks' large products are in 8-bit floats (`Klein::f8`), their weights packed on the card as
+    /// they load.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load(gpu: &'a Gpu, file: &WeightFile, rows: u32, cols: u32, steps: u32, guided: bool, f8: bool, threads: usize) -> Result<Self> {
         ensure!(steps >= 1, "a sampling is at least one step");
         let (start, img, passes) = (Instant::now(), rows * cols, if guided { 2 } else { 1 });
         let mut bound = 0f32;
@@ -195,10 +198,16 @@ impl<'a> Transformer<'a> {
             };
             bound = bound.max(SingleBlock::klein(128, false).score_bound(&all(&queries)?, &all(&keys)?));
         }
-        let plan = Klein { txt: TEXT, img, batch: passes, bounded: bound < SingleBlock::BOUNDED_UNDER, sampling: Some(steps) }.plan();
-        let (step_flops, weights, written) = (plan.flops(), plan.bytes(Kind::Weight), plan.bytes(Kind::Scratch) + plan.bytes(Kind::Output));
+        let plan = Klein { txt: TEXT, img, batch: passes, bounded: bound < SingleBlock::BOUNDED_UNDER, sampling: Some(steps), f8 }.plan();
+        let (step_flops, written) = (plan.flops(), plan.bytes(Kind::Scratch) + plan.bytes(Kind::Output));
+        let weights = plan.bytes(Kind::Weight) + if f8 { plan.bytes(Kind::Input) } else { 0 };
         let held = Held::new(gpu, plan)?;
-        let filled = load::weights(gpu, &held, file, threads)?;
+        let mut filled = load::weights(gpu, &held, file, threads)?;
+        if f8 {
+            let begun = Instant::now();
+            load::packed_f8(gpu, &held, std::slice::from_ref(file), threads)?;
+            filled.took += begun.elapsed();
+        }
         let time_in = TimeIn::new(file.bytes("time_in.in_layer.weight")?, file.bytes("time_in.out_layer.weight")?);
         let turns: Vec<u8> = Klein::turns(&Klein::places(TEXT, rows, cols)).iter().flat_map(|v| v.to_le_bytes()).collect();
         gpu.fill(&held, "turns", &turns)?;
@@ -326,9 +335,9 @@ mod tests {
     fn the_sizes_the_command_names_are_laid_out() {
         // 1024 x 768, 768 x 768, 512 x 512: the transformer's plan and its places for each.
         for (rows, cols) in [(48u32, 64u32), (64, 48), (48, 48), (32, 32)] {
-            let plan = Klein { txt: TEXT, img: rows * cols, batch: 2, bounded: true, sampling: Some(4) }.plan();
+            let plan = Klein { txt: TEXT, img: rows * cols, batch: 2, bounded: true, sampling: Some(4), f8: false }.plan();
             assert_eq!(plan.calls.len(), 323, "{rows} x {cols}");
-            let distilled = Klein { txt: TEXT, img: rows * cols, batch: 1, bounded: true, sampling: Some(4) }.plan();
+            let distilled = Klein { txt: TEXT, img: rows * cols, batch: 1, bounded: true, sampling: Some(4), f8: false }.plan();
             assert!(distilled.bytes(Kind::Scratch) < plan.bytes(Kind::Scratch), "{rows} x {cols}");
             assert_eq!(Klein::places(TEXT, rows, cols).len(), (TEXT + rows * cols) as usize, "{rows} x {cols}");
             assert_eq!(Klein::schedule(4, rows * cols).len(), 5);

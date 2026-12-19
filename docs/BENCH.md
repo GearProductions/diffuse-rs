@@ -111,6 +111,28 @@ result rounded to bf16 first as the Vulkan product rounds it. Each checked by `v
 encoder (Qwen3-4B, a start added in place), its decoder and its pass give the same errors to the last digit with the
 PTX products and without.
 
+**FLUX.2 Klein in 8-bit floats** (`--products f8`, an approximate mode). The blocks' large products (each
+single-stream block's two layers, each stream's four in the two-stream blocks) multiply e4m3 numbers: the weights
+packed with a scale a row as they load (on the card, by the same kernel), each layer's input packed with a scale a
+token by a kernel before it (0.04 to 0.12 ms), the sums multiplied by both scales. The PTX product of 8-bit floats
+(`mma` of 16 x 8 x 32, the same fragments as bf16's) runs at 487 to 521 TFLOPS on Klein's shapes, 1.85 times its
+bf16 product, against the Vulkan products' 393 to 416 of 8-bit floats. The weights take half the memory (3.5 GB).
+
+| FLUX.2 Klein 4B distilled, RTX PRO 6000 Blackwell | diffuse-rs bf16 | diffuse-rs 8-bit | ComfyUI bf16 | ComfyUI `fp8_e4m3fn_fast` |
+|---|---:|---:|---:|---:|
+| A pass (4096 + 512 tokens) | 142.3 ms | **92.5 ms** | 155.5 ms | |
+| 4 steps at 1024 x 1024 | 0.60 to 0.61 s | **0.41 s** | 0.66 s | 0.49 s (12 steps 2.00 to 2.03 s, 4 steps 1.01 to 1.05 a picture) |
+| A pass's velocity from the f32 pass (rms 0.616) | 0.0149 | 0.0807 | 0.0148 (PyTorch bf16) | |
+| Its pictures against the same mode's bf16 ones, 4 seeds | | 23.0 to 27.3 dB (mean 5.0 to 9.2 of 255) | | 21.8 to 24.6 dB (mean 8.0 to 10.7) |
+
+The 8-bit pictures are the same scenes, clean, with small changes of pose and detail (the fox's tail falls
+otherwise); ComfyUI's move further from its bf16 ones than the engine's do from its own, as its fast mode casts
+both operands to e4m3 with no scale (activations clamped to 448). The 8-bit weights are read in bf16 and packed on
+the card: 0.04 to 0.11 s of packing, against 18.9 s for `pack_fp8` on 8 threads of the CPU. Read from the file
+straight into one staging area mapped once (`Gpu::refill`), the 7 GB of bf16 rows take 1.8 s to read and 1.1 s to
+send (4.3 s with a staging area made for each tensor); four pictures from the command's start take 11.6 s, against
+11.4 in bf16.
+
 ## 18 December 2026, ComfyUI (FLUX.2 Klein 4B distilled: the engine samples 24 % faster than ComfyUI on the Quadro RTX 6000, in 45 % of the memory; ComfyUI's products are 18 % faster than the engine's)
 
 ComfyUI is the reference to beat: its own model code under PyTorch, the weights in the type it picks for the card.

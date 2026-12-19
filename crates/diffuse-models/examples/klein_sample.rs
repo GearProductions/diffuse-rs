@@ -82,7 +82,7 @@ fn main() -> Result<()> {
         println!("on the card {when}: {} MB in the engine's buffers (the most at once so far: {} MB){driver}", now >> 20, most >> 20);
     };
     card("with the text encoder freed");
-    let transformer = klein::Transformer::load(&gpu, &weights, side, side, steps, guided, threads)?;
+    let transformer = klein::Transformer::load(&gpu, &weights, side, side, steps, guided, false, threads)?;
     card("with the transformer loaded");
     let loading = transformer.loading;
     println!(

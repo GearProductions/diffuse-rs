@@ -33,11 +33,14 @@ pub struct Kernel {
     pub ptx: Option<Ptx>,
 }
 
-/// A kernel in PTX, the form NVIDIA's driver compiles for its cards. Its entry is `product`; it takes the card's
-/// address of each buffer the SPIR-V binds, in the same order, from where the binding starts.
+/// A kernel in PTX, the form NVIDIA's driver compiles for its cards. It takes the card's address of each buffer the
+/// SPIR-V binds, in the same order, from where the binding starts. A kernel with no SPIR-V (`words` empty) runs only
+/// where its PTX does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ptx {
     pub text: String,
+    /// The kernel's name in the module.
+    pub entry: String,
     /// Its blocks, threads a block, and bytes of shared memory a block.
     pub groups: [u32; 3],
     pub threads: u32,

@@ -107,7 +107,7 @@ impl Plan {
         for (b, at) in binds {
             assert!(*at < self.buffers[*b].bytes, "a binding starts past the end of {}", self.buffers[*b].name);
         }
-        let kernel = match self.kernels.iter().position(|k| k.words == kernel.words) {
+        let kernel = match self.kernels.iter().position(|k| k.words == kernel.words && k.ptx == kernel.ptx) {
             Some(i) => i,
             None => {
                 self.kernels.push(kernel);

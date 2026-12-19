@@ -1,7 +1,12 @@
 //! `diffuse`, the command.
 //!
 //!   diffuse image "a prompt" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram]
-//!                 [--size 1024x1024] [--steps 4] [--guidance 4] [--seed 1] [--count 1] [--threads 8]
+//!                 [--size 1024x1024] [--steps 4] [--guidance 4] [--seed 1] [--count 1] [--products bf16|f8]
+//!                 [--threads 8]
+//!
+//! `--products f8` (FLUX.2 Klein, on NVIDIA's cards from Ada on) runs the transformer's large products in 8-bit floats,
+//! a scale for each row of weights and each token: faster and half the weights' memory, and approximate (a pass is
+//! some times further from the reference than in bf16; docs/BENCH.md says how far).
 //!
 //! Ideogram 4.6 dev (`--model ideogram`) is its makers' folder, `Ideogram-4.6-dev`, as published; its weights are
 //! under the Ideogram Non-Commercial Model Agreement (NOTICE). The prompt is read as written: the makers' "magic
@@ -163,7 +168,7 @@ const UPSCALER: [(&str, &str); 2] = [
     ("autoencoder", "Kandinsky-ImageSR-2.0/vae/diffusion_pytorch_model.safetensors"),
 ];
 
-const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram] [--size 1024x1024] [--steps 4] [--guidance 4] [--seed 1] [--count 1]
+const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram] [--size 1024x1024] [--steps 4] [--guidance 4] [--seed 1] [--count 1] [--products bf16|f8]
 diffuse upscale picture.png -o larger.png [--scale 4] [--creativity 4] [--models <folder>]
 diffuse edit picture.png \"an instruction\" -o edited.png [--model 2511|2509] [--negative \" \"] [--steps 40] [--cfg 4] [--size 1024x1024] [--seed 1]
              [--group 128|32] [--models <folder>]
@@ -304,7 +309,7 @@ fn numbered(out: &str, count: u32) -> Vec<PathBuf> {
 }
 
 fn image(words: &Words) -> Result<()> {
-    words.only(&["-o", "--out", "--models", "--model", "--size", "--steps", "--guidance", "--seed", "--count", "--threads"])?;
+    words.only(&["-o", "--out", "--models", "--model", "--size", "--steps", "--guidance", "--seed", "--count", "--products", "--threads"])?;
     ensure!(words.plain.len() == 2, "one prompt, in quotes\n{USAGE}");
     let (prompt, out) = (&words.plain[1], words.option(&["-o", "--out"]).context("say where to write the picture: -o picture.png")?);
     let (width, height) = size(words.option(&["--size"]).unwrap_or("1024x1024"))?;
@@ -313,6 +318,12 @@ fn image(words: &Words) -> Result<()> {
         (words.number("--steps", model.steps)?, words.number("--threads", 8)?, words.number("--seed", 1)?);
     let count: u32 = words.number("--count", 1)?;
     ensure!(steps >= 1 && count >= 1, "at least one step and one picture");
+    let f8 = match words.option(&["--products"]).unwrap_or("bf16") {
+        "bf16" => false,
+        "f8" => true,
+        other => bail!("--products is bf16 or f8, not {other}"),
+    };
+    ensure!(!f8 || model.name.starts_with("klein"), "--products f8 is for FLUX.2 Klein (klein, klein-base)");
     let guidance = match model.guidance {
         Some(theirs) => Some(words.number("--guidance", theirs)?),
         None => {
@@ -350,7 +361,7 @@ fn image(words: &Words) -> Result<()> {
     eprintln!("the prompt read: {:.1} s", start.elapsed().as_secs_f64());
     let mut latents = Vec::new();
     {
-        let transformer = klein::Transformer::load(&gpu, &files[1][0], rows, cols, steps, guidance.is_some(), threads)?;
+        let transformer = klein::Transformer::load(&gpu, &files[1][0], rows, cols, steps, guidance.is_some(), f8, threads)?;
         let schedule = Klein::schedule(steps, rows * cols);
         for picture in 0..count as u64 {
             let noise = klein::noise(seed + picture, (rows * cols * Klein::LATENT) as usize);

@@ -10,7 +10,7 @@
 //! second layer's input, beside the attention's result. The second layer ends with the gate and the sum.
 
 use diffuse_spirv::attention::Attention;
-use diffuse_spirv::gemm::{Gemm, Plus, Tiling};
+use diffuse_spirv::gemm::{Gemm, PackF8, Plus, Tiling};
 use diffuse_spirv::plan::{Kind, Plan};
 use diffuse_spirv::rows::{Guided, Norm, QkRope, Side};
 use diffuse_spirv::{Elem, Kernel};
@@ -39,6 +39,12 @@ pub enum Slot {
     Joined,
     /// Written: the block's result. Not the input's buffer: a block of results is read again where blocks overlap.
     Output,
+    /// In 8 bits (`SingleBlock::f8`): each layer's weights' scales, a float a row.
+    FirstScales,
+    SecondScales,
+    /// Written, in 8 bits: a product's input packed to 8-bit floats (tokens x up to 4 x width), and a scale a token.
+    Codes,
+    CodeScales,
 }
 
 /// One kernel of a block, and the buffers it binds in order.
@@ -63,12 +69,16 @@ pub struct SingleBlock {
     pub heads: u32,
     /// The scores cannot pass what `exp` holds in a float (see `score_bound`): the softmax needs no largest score.
     pub bounded: bool,
+    /// The two layers in 8-bit floats: their weights packed with a scale a row as they load, their inputs packed with
+    /// a scale a token by a kernel before each (NVIDIA's cards from Ada on). Approximate: each product's results are
+    /// a few percent from bf16's.
+    pub f8: bool,
 }
 
 impl SingleBlock {
     /// FLUX.2 Klein 4B's: 3072 wide, 24 heads of 128.
     pub fn klein(tokens: u32, bounded: bool) -> SingleBlock {
-        SingleBlock { tokens, width: 3072, heads: 24, bounded }
+        SingleBlock { tokens, width: 3072, heads: 24, bounded, f8: false }
     }
 
     /// The numbers of a head.
@@ -112,11 +122,16 @@ impl SingleBlock {
     /// A buffer's size in bytes.
     pub fn bytes(&self, slot: Slot) -> u64 {
         let (t, w, d) = (self.tokens as u64, self.width as u64, self.dim() as u64);
+        let number = if self.f8 { 1 } else { 2 };
         match slot {
             Slot::Input | Slot::Normed | Slot::Output => t * w * 2,
             Slot::Mods => 3 * w * 2,
-            Slot::First => 9 * w * w * 2,
-            Slot::Second => w * 4 * w * 2,
+            Slot::First => 9 * w * w * number,
+            Slot::Second => w * 4 * w * number,
+            Slot::FirstScales => 9 * w * 4,
+            Slot::SecondScales => w * 4,
+            Slot::Codes => t * 4 * w,
+            Slot::CodeScales => t * 4,
             Slot::QueryScale | Slot::KeyScale => d * 2,
             Slot::Turns => t * d * 4,
             Slot::Qkv => (t + Self::key_slack(self.tokens) as u64) * 3 * w * 2,
@@ -192,6 +207,41 @@ impl SingleBlock {
 
         let part = |name, kernel, groups, buffers: &[Slot], flops: f64| Part { name, kernel, groups, buffers: buffers.to_vec(), flops };
         let (t, w) = (tokens as f64, width as f64);
+        if self.f8 {
+            // The same block with its two layers in 8-bit floats: each layer's input packed first.
+            let eight = |g: Gemm| Gemm { a: Elem::F8E4M3, w: Elem::F8E4M3, scales: true, row_scales: true, ..g };
+            let (first, pairs, second) = (eight(first), eight(pairs), eight(second));
+            let (pack_normed, pack_joined) = (PackF8 { rows: tokens, k: width }, PackF8 { rows: tokens, k: joined });
+            use Slot::*;
+            return vec![
+                part("norm, shift and scale", norm.kernel(), norm.groups(), &[Input, Mods, Normed], 0.0),
+                part("first layer's input, in 8 bits", pack_normed.kernel(), pack_normed.groups(), &[Normed, Codes, CodeScales], 0.0),
+                part(
+                    "first layer: queries, keys, values",
+                    first.kernel(),
+                    first.groups(),
+                    &[Codes, First, Qkv, FirstScales, CodeScales],
+                    2.0 * t * w * 3.0 * w,
+                ),
+                part("queries and keys, norm and RoPE", qk.kernel(), qk.groups(), &[Qkv, QueryScale, KeyScale, Turns], 0.0),
+                part("attention", attention.kernel(), attention.groups(), &[Qkv, Qkv, Qkv, Joined], 4.0 * t * t * w),
+                part(
+                    "first layer: the MLP, gated",
+                    pairs.kernel(),
+                    pairs.groups(),
+                    &[Codes, First, Joined, FirstScales, CodeScales],
+                    2.0 * t * w * 6.0 * w,
+                ),
+                part("second layer's input, in 8 bits", pack_joined.kernel(), pack_joined.groups(), &[Joined, Codes, CodeScales], 0.0),
+                part(
+                    "second layer, gate and sum",
+                    second.kernel(),
+                    second.groups(),
+                    &[Codes, Second, Output, Input, Mods, SecondScales, CodeScales],
+                    2.0 * t * w * 4.0 * w,
+                ),
+            ];
+        }
         vec![
             part("norm, shift and scale", norm.kernel(), norm.groups(), &[Slot::Input, Slot::Mods, Slot::Normed], 0.0),
             part(
@@ -232,6 +282,9 @@ pub struct Klein {
     /// batch of 2 the step is guided (the empty prompt's pass, then the prompt's); with 1 it is plain, as a
     /// model distilled to sample without guidance wants it. `None` for a bare pass.
     pub sampling: Option<u32>,
+    /// The blocks' large products in 8-bit floats (`SingleBlock::f8`, and the two-stream blocks' likewise); their
+    /// weights are then inputs named `{name}.codes` and `{name}.scales`, packed as they load (`load::packed_f8`).
+    pub f8: bool,
 }
 
 impl Klein {
@@ -283,6 +336,31 @@ impl Klein {
         let joined = p.buffer("joined", rows_of(all, 4 * w), Kind::Scratch);
         let prediction = p.buffer("prediction", rows_of(batch * img, Self::LATENT), Kind::Output);
         let weight = |p: &mut Plan, name: &str, outs: u32, ins: u32| p.buffer(name, rows_of(outs, ins), Kind::Weight);
+        // In 8 bits, a block's layer: its input packed with a scale a token into `codes`, its weights packed as they
+        // load (`{name}.codes`, `{name}.scales`), its sums multiplied by both scales. Else the layer in bf16. `a`
+        // is the input's binding, `rest` what the product binds after its weights.
+        let f8 = self.f8;
+        let (codes, code_scales) = if f8 {
+            (p.buffer("f8.codes", all as u64 * 4 * w as u64, Kind::Scratch), p.buffer("f8.scales", all as u64 * 4, Kind::Scratch))
+        } else {
+            (0, 0)
+        };
+        let layer = |p: &mut Plan, label: String, g: Gemm, name: &str, outs: u32, a: (usize, u64), rest: &[(usize, u64)]| {
+            if !f8 {
+                let weights = p.buffer(name, rows_of(outs, g.k), Kind::Weight);
+                let binds: Vec<_> = [a, (weights, 0)].into_iter().chain(rest.iter().copied()).collect();
+                p.call(label, g.kernel(), g.groups(), &binds, flops(&g));
+                return;
+            }
+            let wcodes = p.buffer(&format!("{name}.codes"), outs as u64 * g.k as u64, Kind::Input);
+            p.buffers[wcodes].parts = vec![name.to_string()];
+            let wscales = p.buffer(&format!("{name}.scales"), outs as u64 * 4, Kind::Input);
+            let pack = PackF8 { rows: g.m, k: g.k };
+            p.call(format!("{label}: its input in 8 bits"), pack.kernel(), pack.groups(), &[a, (codes, 0), (code_scales, 0)], 0.0);
+            let g = Gemm { a: Elem::F8E4M3, w: Elem::F8E4M3, scales: true, row_scales: true, ..g };
+            let binds: Vec<_> = [(codes, 0), (wcodes, 0)].into_iter().chain(rest.iter().copied()).chain([(wscales, 0), (code_scales, 0)]).collect();
+            p.call(label, g.kernel(), g.groups(), &binds, flops(&g));
+        };
 
         // The timestep's modulations, each a layer over the vector: shifts, scales and gates for every block.
         let mut mods = [0usize; 4];
@@ -347,9 +425,8 @@ impl Klein {
                 let binds = [(a, rows_of(first, w)), (mods, 0), (normed, rows_of(first, w))];
                 p.call(format!("{n} {name} {s}: norm, shift and scale"), norm.kernel(), norm.groups(), &binds, 0.0);
                 let g = Gemm::new(rows, 3 * w, w, bf, tile);
-                let weights = weight(&mut p, &format!("{at}.qkv.weight"), 3 * w, w);
-                let binds = [(normed, rows_of(first, w)), (weights, 0), (qkv, rows_of(first, 3 * w))];
-                p.call(format!("{n} {name} {s}: queries, keys, values"), g.kernel(), g.groups(), &binds, flops(&g));
+                let (label, input) = (format!("{n} {name} {s}: queries, keys, values"), (normed, rows_of(first, w)));
+                layer(&mut p, label, g, &format!("{at}.qkv.weight"), 3 * w, input, &[(qkv, rows_of(first, 3 * w))]);
                 let qk = QkRope {
                     tokens: rows,
                     heads,
@@ -380,9 +457,10 @@ impl Klein {
                 let first = s * t + first;
                 // tokens + gate * proj(attention), into `b`.
                 let g = Gemm { plus: Some(Plus::Gated(2 * w)), ..Gemm::new(rows, w, w, bf, tile) };
-                let weights = weight(&mut p, &format!("double_blocks.{n}.{name}_attn.proj.weight"), w, w);
-                let binds = [(joined, rows_of(first, w)), (weights, 0), (b, rows_of(first, w)), (a, rows_of(first, w)), (mods, 0)];
-                p.call(format!("{n} {name} {s}: attention's layer, gate and sum"), g.kernel(), g.groups(), &binds, flops(&g));
+                let (label, weights) =
+                    (format!("{n} {name} {s}: attention's layer, gate and sum"), format!("double_blocks.{n}.{name}_attn.proj.weight"));
+                let rest = [(b, rows_of(first, w)), (a, rows_of(first, w)), (mods, 0)];
+                layer(&mut p, label, g, &weights, w, (joined, rows_of(first, w)), &rest);
                 // The MLP on that, normed with the second shift and scale; its result gated and summed, into `a`.
                 let norm = Norm { tokens: rows, width: w, elem: bf, mods: bf, shift_at: 3 * w, scale_at: 4 * w, eps: 1e-6 };
                 let binds = [(b, rows_of(first, w)), (mods, 0), (normed, rows_of(first, w))];
@@ -390,19 +468,18 @@ impl Klein {
                 // (The MLP's hidden numbers follow all the passes' attention results in `joined`.)
                 let hidden = rows_of(all, w) + rows_of(first, 3 * w);
                 let g = Gemm { pair: 3 * w, ..Gemm::new(rows, 3 * w, w, bf, half_tiles) }.cached();
-                let weights = weight(&mut p, &format!("double_blocks.{n}.{name}_mlp.0.weight"), 6 * w, w);
-                let binds = [(normed, rows_of(first, w)), (weights, 0), (joined, hidden)];
-                p.call(format!("{n} {name} {s}: the MLP, gated"), g.kernel(), g.groups(), &binds, flops(&g));
+                let (label, weights) = (format!("{n} {name} {s}: the MLP, gated"), format!("double_blocks.{n}.{name}_mlp.0.weight"));
+                layer(&mut p, label, g, &weights, 6 * w, (normed, rows_of(first, w)), &[(joined, hidden)]);
                 let g = Gemm { plus: Some(Plus::Gated(5 * w)), ..Gemm::new(rows, w, 3 * w, bf, tile) };
-                let weights = weight(&mut p, &format!("double_blocks.{n}.{name}_mlp.2.weight"), w, 3 * w);
-                let binds = [(joined, hidden), (weights, 0), (a, rows_of(first, w)), (b, rows_of(first, w)), (mods, 0)];
-                p.call(format!("{n} {name} {s}: second layer, gate and sum"), g.kernel(), g.groups(), &binds, flops(&g));
+                let (label, weights) = (format!("{n} {name} {s}: second layer, gate and sum"), format!("double_blocks.{n}.{name}_mlp.2.weight"));
+                let rest = [(a, rows_of(first, w)), (b, rows_of(first, w)), (mods, 0)];
+                layer(&mut p, label, g, &weights, w, (joined, hidden), &rest);
             }
         }
 
         // Single-stream blocks over text and image together, each reading one of the two buffers of tokens and
         // writing the other.
-        let block = SingleBlock { tokens: all, width: w, heads, bounded: self.bounded };
+        let block = SingleBlock { tokens: all, width: w, heads, bounded: self.bounded, f8 };
         let (parts, by_pass) = (block.parts(), SingleBlock { tokens: t, ..block }.parts());
         let (mut from, mut to) = (a, b);
         for n in 0..Self::SINGLE {
@@ -422,6 +499,19 @@ impl Klein {
                             Slot::Normed => (normed, 0),
                             Slot::Qkv => (qkv, if alone { rows_of(s * t, 3 * w) } else { 0 }),
                             Slot::Joined => (joined, if alone { rows_of(s * t, 4 * w) } else { 0 }),
+                            Slot::Codes => (codes, 0),
+                            Slot::CodeScales => (code_scales, 0),
+                            Slot::First | Slot::Second if f8 => {
+                                let name = &names.iter().find(|(s, _)| s == slot).expect("a block's weights are named").1;
+                                let i = p.buffer(&format!("{name}.codes"), block.bytes(*slot), Kind::Input);
+                                p.buffers[i].parts = vec![name.clone()];
+                                (i, 0)
+                            }
+                            Slot::FirstScales | Slot::SecondScales => {
+                                let of = if *slot == Slot::FirstScales { Slot::First } else { Slot::Second };
+                                let name = &names.iter().find(|(s, _)| *s == of).expect("a block's weights are named").1;
+                                (p.buffer(&format!("{name}.scales"), block.bytes(*slot), Kind::Input), 0)
+                            }
                             Slot::First | Slot::Second | Slot::QueryScale | Slot::KeyScale => {
                                 let name = &names.iter().find(|(s, _)| s == slot).expect("a block's weights are named").1;
                                 (p.buffer(name, block.bytes(*slot), Kind::Weight), 0)
@@ -674,8 +764,27 @@ mod tests {
     }
 
     #[test]
+    fn klein_in_8_bits_packs_the_blocks_large_layers_and_their_inputs() {
+        let bf16 = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: None, f8: false }.plan();
+        let plan = Klein { f8: true, ..Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: None, f8: false } }.plan();
+        // Each single-stream block's two layers, each two-stream block's four for each stream: packed as they load.
+        let codes: Vec<_> = plan.buffers.iter().filter(|b| b.name.ends_with(".codes") && b.kind == Kind::Input).collect();
+        assert_eq!(codes.len(), 20 * 2 + 5 * 2 * 4);
+        assert!(codes.iter().all(|b| b.parts.len() == 1 && plan.find(&format!("{}.scales", b.parts[0])).is_some()));
+        // Their weights a byte a number, and a float a row.
+        let w = 3072u64;
+        let rows = 20 * (9 * w + w) + 5 * 2 * (3 * w + w + 6 * w + w);
+        let numbers = 20 * (9 * w * w + 4 * w * w) + 5 * 2 * (3 * w * w + w * w + 6 * w * w + 3 * w * w);
+        assert_eq!(plan.bytes(Kind::Input) - bf16.bytes(Kind::Input), numbers + 4 * rows);
+        assert_eq!(bf16.bytes(Kind::Weight) - plan.bytes(Kind::Weight), 2 * numbers);
+        // A packing before each layer's input: 2 a single-stream block, 4 a stream of a two-stream block.
+        assert_eq!(plan.calls.len(), bf16.calls.len() + 20 * 2 + 5 * 2 * 4);
+        assert!(plan.kernels.iter().filter(|k| k.words.is_empty()).all(|k| k.ptx.is_some()));
+    }
+
+    #[test]
     fn klein_s_transformer_is_laid_out_whole() {
-        let plan = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: None }.plan();
+        let plan = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: None, f8: false }.plan();
         // The 149 tensors of the model's file but the two of the timestep's embedding, which the CPU computes.
         let weights = plan.buffers.iter().filter(|b| b.kind == Kind::Weight).count();
         assert_eq!(weights, 147);
@@ -701,23 +810,23 @@ mod tests {
         assert!(vec.len() == 128 * 3072 * 2 && vec.iter().all(|b| *b == 0));
         // A guided step's pair of passes: the same weights, twice the rows written, 5 two-stream blocks of 30
         // runs, 20 single-stream blocks of 8.
-        let pair = Klein { txt: 512, img: 4096, batch: 2, bounded: true, sampling: None }.plan();
+        let pair = Klein { txt: 512, img: 4096, batch: 2, bounded: true, sampling: None, f8: false }.plan();
         assert_eq!(pair.bytes(Kind::Weight), plan.bytes(Kind::Weight));
         assert_eq!(pair.calls.len(), 4 + 4 + 5 * 30 + 20 * 8 + 4);
         assert_eq!(pair.bytes(Kind::Scratch), 2 * 4608 * 3072 * 2 * 10 + 128 * 3072 * 2 * 17);
         // A sampling's plan: one more run a step, a timestep vector and a row of two floats for every step.
-        let sampling = Klein { txt: 512, img: 4096, batch: 2, bounded: true, sampling: Some(50) }.plan();
+        let sampling = Klein { txt: 512, img: 4096, batch: 2, bounded: true, sampling: Some(50), f8: false }.plan();
         assert_eq!(sampling.calls.len(), pair.calls.len() + 1);
         let bytes = |name: &str| sampling.buffers[sampling.find(name).unwrap()].bytes;
         assert_eq!((bytes("vec"), bytes("steps"), bytes("state")), (50 * Klein::VEC_STEP, 50 * 256, 4096 * 128 * 4));
         // A picture whose tokens are no multiple of a block (1280 x 720 is 80 x 45): the same runs, and the keys'
         // buffer goes on to the end of the last eight blocks of 64 keys (4112 tokens: 496 rows more).
-        let odd = Klein { txt: 512, img: 3600, batch: 2, bounded: true, sampling: Some(4) }.plan();
+        let odd = Klein { txt: 512, img: 3600, batch: 2, bounded: true, sampling: Some(4), f8: false }.plan();
         assert_eq!(odd.calls.len(), sampling.calls.len());
         assert_eq!(odd.buffers[odd.find("qkv").unwrap()].bytes, (2 * 4112 + 496) * 9216 * 2);
         assert_eq!((SingleBlock::key_slack(4608), SingleBlock::key_slack(4112), SingleBlock::key_slack(129)), (0, 496, 383));
         // A distilled model's: one pass and a plain step, four times.
-        let distilled = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: Some(4) }.plan();
+        let distilled = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: Some(4), f8: false }.plan();
         assert_eq!((distilled.calls.len(), distilled.bytes(Kind::Scratch)), (plan.calls.len() + 1, plan.bytes(Kind::Scratch)));
         assert_eq!(distilled.calls.last().unwrap().label, "step");
         let rows = Klein::steps(&[1.0, 0.75, 0.0], 4.0);

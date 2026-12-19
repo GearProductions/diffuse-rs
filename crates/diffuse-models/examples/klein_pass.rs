@@ -1,6 +1,7 @@
 //! One whole pass of FLUX.2 Klein 4B's transformer, from the model's own weight file, against the reference
 //! implementation: `cargo run --release -p diffuse-models --example klein_pass -- <weights.safetensors>
-//! <reference.safetensors> [--reps 3] [--threads 8] [--direct] [--kinds]` (`--kinds`: every call timed alone, by kind).
+//! <reference.safetensors> [--reps 3] [--threads 8] [--direct] [--kinds] [--f8]` (`--kinds`: every call timed alone,
+//! by kind; `--f8`: the blocks' large products in 8-bit floats, on NVIDIA's cards from Ada on).
 //!
 //! The reference file is written by the published model's code under PyTorch (`scripts/reference/klein_pass.py`):
 //! seeded latents and prompt states, the tokens' places, a timestep, the predicted velocity in bf16 as the
@@ -43,7 +44,7 @@ fn main() -> Result<()> {
     let reps = number("--reps", 3);
     // `--direct` reads the weights past the system's file cache (for a file read for the first time).
     let weights = if args.iter().any(|a| a == "--direct") { WeightFile::open_unbuffered(paths[0])? } else { WeightFile::open(paths[0])? };
-    let kinds = args.iter().any(|a| a == "--kinds");
+    let (kinds, f8) = (args.iter().any(|a| a == "--kinds"), args.iter().any(|a| a == "--f8"));
     let threads = number("--threads", 8) as usize;
     let reference = WeightFile::open(paths[1])?;
 
@@ -63,7 +64,7 @@ fn main() -> Result<()> {
             |names: &[String]| -> Result<Vec<f32>> { Ok(names.iter().map(|n| weights.bytes(n).map(bf16s)).collect::<Result<Vec<_>>>()?.concat()) };
         bound = bound.max(SingleBlock::klein(128, false).score_bound(&all(&queries)?, &all(&keys)?));
     }
-    let model = Klein { txt, img, batch: 1, bounded: bound < SingleBlock::BOUNDED_UNDER, sampling: None };
+    let model = Klein { txt, img, batch: 1, bounded: bound < SingleBlock::BOUNDED_UNDER, sampling: None, f8 };
     // Opened first: the products' walks are written for this card as the plan is made (`Gpu::rolled_walks`).
     let gpu = Gpu::open()?;
     println!("{} (driver {})", gpu.caps.name, gpu.caps.driver);
@@ -79,6 +80,16 @@ fn main() -> Result<()> {
 
     let result = (|| -> Result<()> {
         println!("weights to the card: {}", load::weights(&gpu, &loaded, &weights, threads)?);
+        if f8 {
+            let (bytes, packed) = load::packed_f8(&gpu, &loaded, std::slice::from_ref(&weights), threads)?;
+            println!(
+                "8-bit weights: {} MB, read {:.2} s, packed {:.2} s, sent {:.2} s",
+                bytes >> 20,
+                packed.reading.as_secs_f64(),
+                packed.packing.as_secs_f64(),
+                packed.sending.as_secs_f64()
+            );
+        }
         let timestep = f32s(reference.bytes("timestep")?)[0];
         let vec = Klein::vec(timestep, weights.bytes("time_in.in_layer.weight")?, weights.bytes("time_in.out_layer.weight")?);
         let places: Vec<[f32; 4]> = f32s(reference.bytes("places")?).as_chunks::<4>().0.to_vec();
@@ -105,7 +116,12 @@ fn main() -> Result<()> {
         println!("  diffuse-rs      error {us:.5} (worst {us_worst:.4})");
         println!("  PyTorch, bf16   error {them:.5} (worst {them_worst:.4})");
         println!("  diffuse-rs against PyTorch: {between:.5}");
-        println!("{}", if us.is_finite() && us < 0.05 * size && us <= 1.5 * them { "right" } else { "WRONG" });
+        // (8-bit floats are approximate: their error is said, not judged against bf16's.)
+        if f8 {
+            println!("8-bit floats: {:.1} times bf16's error", us / them);
+        } else {
+            println!("{}", if us.is_finite() && us < 0.05 * size && us <= 1.5 * them { "right" } else { "WRONG" });
+        }
 
         // Settled: the median of five runs after two seconds of the same work.
         let run = |calls: std::ops::Range<usize>| -> Result<f64> { Ok(gpu.run_plan(&loaded, calls, reps)?.as_secs_f64() * 1e3 / reps as f64) };

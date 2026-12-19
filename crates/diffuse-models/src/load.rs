@@ -101,7 +101,86 @@ pub struct Packed {
 /// numbers (`gemm::pack_int8`). A thread reads the next product's rows while this one is packed and sent. Returns
 /// the bytes sent and the time each part took.
 pub fn packed(gpu: &Gpu, loaded: &Loaded, files: &[WeightFile], group: u32, threads: usize) -> Result<(u64, Packed)> {
-    use diffuse_spirv::gemm::pack_int8;
+    packed_by(gpu, loaded, files, threads, |rows, k| diffuse_spirv::gemm::pack_int8(rows, k, group as usize, threads))
+}
+
+/// The same with each row packed to 8-bit floats and a scale, for products of 8-bit floats: on the card, by the
+/// kernel that packs a product's input (`gemm::PackF8`, as `gemm::pack_fp8` packs on the CPU, 10 times slower).
+/// Each tensor's bf16 rows are sent to a buffer of their own and packed from there into the plan's.
+pub fn packed_f8(gpu: &Gpu, loaded: &Loaded, files: &[WeightFile], threads: usize) -> Result<(u64, Packed)> {
+    use diffuse_spirv::gemm::PackF8;
+    let quantized: Vec<(String, Vec<String>)> = loaded
+        .plan
+        .buffers
+        .iter()
+        .filter(|b| b.kind == Kind::Input && b.name.ends_with(".codes"))
+        .map(|b| (b.name.trim_end_matches(".codes").to_string(), b.parts.clone()))
+        .collect();
+    let find = |name: &str| -> Result<&diffuse_weights::TensorInfo> {
+        files.iter().find_map(|f| f.get(name)).with_context(|| format!("the model has no tensor named {name}"))
+    };
+    let largest = quantized.iter().flat_map(|(_, parts)| parts.iter().map(|p| find(p).map(|t| t.len))).collect::<Result<Vec<_>>>()?;
+    let Some(&largest) = largest.iter().max() else { return Ok((0, Packed::default())) };
+    // Every tensor's place: its buffer's name, the tensor, its rows and their width, where its codes and scales go.
+    let mut parts_at = Vec::new();
+    for (name, parts) in &quantized {
+        let (mut code_at, mut scale_at) = (0u64, 0u64);
+        for part in parts {
+            let t = find(part)?;
+            let k = t.shape.last().copied().unwrap_or(0) as u32;
+            ensure!(k > 0 && t.len % (2 * k as u64) == 0, "{part} is not rows of bf16");
+            let n = (t.len / (2 * k as u64)) as u32;
+            let file = files.iter().find(|f| f.get(part).is_some()).expect("found above");
+            parts_at.push((name.as_str(), file, t, n, k, code_at, scale_at));
+            (code_at, scale_at) = (code_at + n as u64 * k as u64, scale_at + n as u64 * 4);
+        }
+    }
+    let rows = gpu.buffer(largest)?;
+    let mut kernels: Vec<((u32, u32), diffuse_vk::Pipeline)> = Vec::new();
+    let (mut packed, mut bytes) = (Packed::default(), 0u64);
+    let begun = Instant::now();
+    // Each tensor's rows read from the file straight into the memory the card copies from, then packed on the card.
+    let done = gpu.refill(
+        &rows,
+        parts_at.len(),
+        |i, to| {
+            let (_, file, t, ..) = parts_at[i];
+            let started = Instant::now();
+            file.read_many(vec![(t.offset, &mut to[..t.len as usize])], &ReadOptions { threads, ..ReadOptions::default() })?;
+            packed.reading += started.elapsed();
+            Ok(())
+        },
+        |i| {
+            let started = Instant::now();
+            let (name, _, _, n, k, code_at, scale_at) = parts_at[i];
+            let (codes, scales) = (loaded.buffer(&format!("{name}.codes"))?, loaded.buffer(&format!("{name}.scales"))?);
+            if !kernels.iter().any(|(at, _)| *at == (n, k)) {
+                kernels.push(((n, k), gpu.pipeline(&PackF8 { rows: n, k }.kernel())?));
+            }
+            let pipeline = &kernels.iter().find(|(at, _)| *at == (n, k)).expect("made above").1;
+            let groups = PackF8 { rows: n, k }.groups();
+            gpu.run(&[diffuse_vk::Step { pipeline, buffers: &[&rows, codes, scales], groups, offsets: &[0, code_at, scale_at] }], 1)?;
+            packed.packing += started.elapsed();
+            bytes += n as u64 * (k as u64 + 4);
+            Ok(())
+        },
+    );
+    packed.sending = begun.elapsed().saturating_sub(packed.reading + packed.packing);
+    for (_, p) in kernels {
+        gpu.free_pipeline(p);
+    }
+    gpu.free(rows);
+    done.map(|_| (bytes, packed))
+}
+
+/// The same, each tensor's bf16 rows of `k` numbers packed by `pack` into codes and scales.
+fn packed_by(
+    gpu: &Gpu,
+    loaded: &Loaded,
+    files: &[WeightFile],
+    threads: usize,
+    pack: impl Fn(&[u8], usize) -> (Vec<u8>, Vec<f32>),
+) -> Result<(u64, Packed)> {
     let quantized: Vec<(String, Vec<String>)> = loaded
         .plan
         .buffers
@@ -155,7 +234,7 @@ pub fn packed(gpu: &Gpu, loaded: &Loaded, files: &[WeightFile], group: u32, thre
             let mut at = 0;
             for (part, (len, k)) in parts.iter().zip(widths) {
                 ensure!(k > 0, "{part} has no rows");
-                let (c, s) = pack_int8(&rows[at..at + len], k, group as usize, threads);
+                let (c, s) = pack(&rows[at..at + len], k);
                 at += len;
                 codes.extend(c);
                 scales.extend(s);

@@ -34,6 +34,7 @@ own code, which ComfyUI usually beats: they are not claims against ComfyUI.
 | The sampling | **0.60 to 0.61 s** | 0.66 s |
 | One pass (4096 image and 512 text tokens) | **142 ms** | 155 ms |
 | its products; attention; the rest | 108; 29; **7 ms** | **95**; **26**; 20 ms |
+| In 8-bit floats (`--products f8`; ComfyUI's `fp8_e4m3fn_fast`), 4 steps | **0.41 s** | 0.49 s |
 
 | A product of Klein's (4608 rows), RTX PRO 6000 Blackwell Max-Q, TFLOPS settled | diffuse-rs, PTX | cuBLAS (PyTorch 2.10) | diffuse-rs, Vulkan |
 |---|---:|---:|---:|

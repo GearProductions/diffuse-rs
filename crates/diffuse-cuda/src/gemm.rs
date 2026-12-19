@@ -58,10 +58,16 @@ pub struct Product {
     pub tanh: bool,
     /// SiLU of the sums and the bias (with a bias only).
     pub silu: bool,
+    /// `A` and `W` in 8-bit floats (e4m3), multiplied by `mma` of 16 x 8 x 32 (cards from Ada on): a step is then 64
+    /// numbers, the same 64 bytes of a row.
+    pub f8: bool,
+    /// A float a row of `A` the sums are multiplied by (its scale, for 8-bit numbers), in the buffer after the
+    /// weights' scales.
+    pub row_scales: bool,
 }
 
-/// Inner numbers a step.
-const BK: u32 = 32;
+/// Bytes of a row a step: 32 bf16 numbers, or 64 8-bit ones.
+const STEP_BYTES: u32 = 64;
 
 impl Product {
     /// The cut cuBLAS's fastest bf16 products use on these cards: blocks of 128 x 256, eight warps of 64 x 64, three
@@ -88,6 +94,8 @@ impl Product {
             gelu: false,
             tanh: false,
             silu: false,
+            f8: false,
+            row_scales: false,
         }
     }
 
@@ -102,8 +110,8 @@ impl Product {
         let (wtm, wtn) = (self.bm / self.warps_m, self.bn / self.warps_n);
         let stride = if self.out_stride == 0 { self.n } else { self.out_stride };
         self.n.is_multiple_of(self.outputs())
-            && self.k.is_multiple_of(BK)
-            && self.k / BK >= self.stages - 1
+            && self.k.is_multiple_of(self.step())
+            && self.k / self.step() >= self.stages - 1
             && self.stages >= 2
             && wtm.is_multiple_of(16)
             && wtn.is_multiple_of(if self.pair == 0 { 16 } else { 32 })
@@ -140,7 +148,16 @@ impl Product {
     }
 
     fn stage(&self) -> u32 {
-        (self.bm + self.bn) * BK * 2
+        (self.bm + self.bn) * STEP_BYTES
+    }
+
+    /// Inner numbers a step, and bytes a number.
+    fn step(&self) -> u32 {
+        STEP_BYTES / self.size()
+    }
+
+    fn size(&self) -> u32 {
+        if self.f8 { 1 } else { 2 }
     }
 
     pub fn groups(&self) -> [u32; 3] {
@@ -149,7 +166,7 @@ impl Product {
 
     /// The buffers the kernel takes: `A`, `W`, `C`, the start (and the gates when gated), the bias, the scales.
     pub fn buffers(&self) -> u32 {
-        3 + u32::from(self.start) + 2 * u32::from(self.gated.is_some()) + u32::from(self.bias) + u32::from(self.scales)
+        3 + u32::from(self.start) + 2 * u32::from(self.gated.is_some()) + u32::from(self.bias) + u32::from(self.scales) + u32::from(self.row_scales)
     }
 
     /// The PTX module; its kernel is `product(A, W, C[, start[, gates]][, bias][, scales])`, each the card's address of
@@ -159,7 +176,7 @@ impl Product {
         let threads = p.threads();
         let (wtm, wtn) = (p.bm / p.warps_m, p.bn / p.warps_n);
         assert!(p.fits(), "the cut does not compute this product: {p:?}");
-        let steps = p.k / BK;
+        let steps = p.k / p.step();
         let stride = if p.out_stride == 0 { p.n } else { p.out_stride };
         // Rows not whole blocks: the last block's rows past the end read the last row and write nothing.
         let ragged = !p.m.is_multiple_of(p.bm);
@@ -176,20 +193,23 @@ impl Product {
             s.push_str(line);
             s.push('\n');
         };
-        w(".version 7.0\n.target sm_80\n.address_size 64\n.extern .shared .align 128 .b8 smem[];");
+        // (8-bit floats in `mma` from Ada on, PTX 8.4.)
+        let (version, target) = if p.f8 { ("8.4", "sm_89") } else { ("7.0", "sm_80") };
+        w(&format!(".version {version}\n.target {target}\n.address_size 64\n.extern .shared .align 128 .b8 smem[];"));
         let params: Vec<String> = (0..p.buffers()).map(|i| format!(".param .u64 p{i}")).collect();
         w(&format!(".visible .entry product({})\n.maxntid {threads}, 1, 1\n{{", params.join(", ")));
         w(&format!(
             ".reg .pred %p<4>;\n.reg .pred %q<{}>;\n.reg .b32 %r<48>;\n.reg .b64 %rd<24>;\n.reg .f32 %acc<{acc}>;\n.reg .b32 %fa<{}>;\n.reg .b32 %fb<{}>;\n\
              .reg .b64 %ga<{ca}>;\n.reg .b64 %gb<{cb}>;\n.reg .b32 %sa<{ca}>;\n.reg .b32 %sb<{cb}>;\n.reg .b32 %oa<2>;\n.reg .b32 %ob<2>;\n\
-             .reg .f32 %t<16>;\n.reg .b32 %h<4>;\n.reg .b32 %gt<{}>;\n.reg .b32 %cb<{}>;\n.reg .f32 %cs<{}>;\n.reg .f32 %cz<{}>;",
+             .reg .f32 %t<16>;\n.reg .b32 %h<4>;\n.reg .b32 %gt<{}>;\n.reg .b32 %cb<{}>;\n.reg .f32 %cs<{}>;\n.reg .f32 %cz<{}>;\n.reg .f32 %rs<{}>;",
             2 * mi,
             2 * mi * 4,
             2 * nb * 4,
             nout.max(1),
             nout.max(1),
             2 * nout.max(1),
-            2 * nout.max(1)
+            2 * nout.max(1),
+            2 * mi
         ));
         // %rd0 A, %rd1 W, %rd2 C, %rd5 the start, %rd6 the gates, %rd7 the bias, %rd8 the scales.
         let mut regs = vec!["%rd0", "%rd1", "%rd2"];
@@ -204,6 +224,9 @@ impl Product {
         }
         if p.scales {
             regs.push("%rd8");
+        }
+        if p.row_scales {
+            regs.push("%rd9");
         }
         for (i, r) in regs.iter().enumerate() {
             w(&format!("ld.param.u64 {r}, [p{i}];\ncvta.to.global.u64 {r}, {r};"));
@@ -241,7 +264,7 @@ impl Product {
                     w(&format!("rem.u32 %r38, %r39, {half};\nadd.u32 %r11, %r11, %r38;\ndiv.u32 %r38, %r39, {half};"));
                     w(&format!("mad.lo.u32 %r11, %r38, {}, %r11;\nadd.u32 %r11, %r11, %r7;\nadd.u32 %r11, %r11, {};", p.pair, p.w_at));
                 }
-                w(&format!("mul.wide.u32 %rd3, %r11, {};\nshl.b32 %r12, %r10, 4;", p.k * 2));
+                w(&format!("mul.wide.u32 %rd3, %r11, {};\nshl.b32 %r12, %r10, 4;", p.k * p.size()));
                 w(&format!("cvt.u64.u32 %rd4, %r12;\nadd.u64 %rd3, %rd3, %rd4;\nadd.u64 {global}{i}, {base}, %rd3;"));
                 w("shr.u32 %r13, %r9, 1;\nand.b32 %r13, %r13, 3;\nxor.b32 %r13, %r13, %r10;\nshl.b32 %r13, %r13, 4;");
                 w(&format!("mad.lo.u32 {shared}{i}, %r9, 64, %r13;\nadd.u32 {shared}{i}, {shared}{i}, {offset};"));
@@ -311,6 +334,9 @@ impl Product {
                 ));
             }
         };
+        // (An 8-bit float `mma` of 16 x 8 x 32 takes its operands' bytes as a bf16 one of 16 x 8 x 16 does: the same
+        // fragments, the same `ldmatrix`.)
+        let mma = if p.f8 { "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32" } else { "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32" };
         let products = |w: &mut dyn FnMut(&str), kk: u32| {
             for i in 0..mi {
                 for j in 0..ni {
@@ -318,7 +344,7 @@ impl Product {
                     let b = (kk * nb + j / 2) * 4 + (j % 2) * 2;
                     let a = (kk * mi + i) * 4;
                     w(&format!(
-                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {{%acc{c}, %acc{}, %acc{}, %acc{}}}, {{%fa{}, %fa{}, %fa{}, %fa{}}}, {{%fb{b}, %fb{}}}, {{%acc{c}, %acc{}, %acc{}, %acc{}}};",
+                        "{mma} {{%acc{c}, %acc{}, %acc{}, %acc{}}}, {{%fa{}, %fa{}, %fa{}, %fa{}}}, {{%fb{b}, %fb{}}}, {{%acc{c}, %acc{}, %acc{}, %acc{}}};",
                         c + 1,
                         c + 2,
                         c + 3,
@@ -389,6 +415,17 @@ impl Product {
             // Which of the thread's rows are rows of the product.
             for i in 0..2 * mi {
                 w(&format!("add.u32 %r36, %r34, {};\nsetp.lt.u32 %q{i}, %r36, {};", i * 8, p.m));
+            }
+        }
+        if p.row_scales {
+            // The thread's rows' scales (the last row's for rows past the end).
+            for i in 0..2 * mi {
+                w(&format!(
+                    "add.u32 %r36, %r34, {};\nmin.u32 %r36, %r36, {};\nmul.wide.u32 %rd18, %r36, 4;\nadd.u64 %rd18, %rd18, %rd9;",
+                    i * 8,
+                    p.m - 1
+                ));
+                w(&format!("ld.global.f32 %rs{i}, [%rd18];"));
             }
         }
         // bf16 pairs as floats: the low number shifted up, the high one with the low bits cleared.
@@ -481,11 +518,17 @@ impl Product {
                     // The two neighbours' values, each through the layer's ends, into %t0 and %t1.
                     for (e, out) in [(0u32, "%t0"), (1, "%t1")] {
                         w(&format!("mov.f32 {out}, %acc{};", c + e));
+                        if p.row_scales {
+                            w(&format!("mul.f32 {out}, {out}, %rs{};", 2 * i + half));
+                        }
                         if p.scales {
                             w(&format!("mul.f32 {out}, {out}, %cs{};", 2 * j + e));
                         }
                         if p.pair != 0 {
                             w(&format!("mov.f32 %t15, %acc{};", second + e));
+                            if p.row_scales {
+                                w(&format!("mul.f32 %t15, %t15, %rs{};", 2 * i + half));
+                            }
                             if p.scales {
                                 w(&format!("mul.f32 %t15, %t15, %cz{};", 2 * j + e));
                             }

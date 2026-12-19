@@ -1,0 +1,110 @@
+//! Rows of bf16 numbers packed to 8-bit floats (e4m3) on the card, with a scale a row: the input of a product of
+//! 8-bit floats (`gemm::Product::f8` with `row_scales`). A row's numbers over its largest magnitude times 448, the
+//! nearest e4m3 (ties to even, saturating), and the scale that largest magnitude over 448 (1 for a row of zeros), as
+//! `diffuse_spirv::gemm::pack_fp8` packs weights on the CPU.
+
+/// The packing of `rows` rows of `k` numbers.
+#[derive(Clone, Copy, Debug)]
+pub struct Pack {
+    pub rows: u32,
+    pub k: u32,
+}
+
+const THREADS: u32 = 256;
+
+impl Pack {
+    pub fn threads(&self) -> u32 {
+        THREADS
+    }
+
+    /// A block a row.
+    pub fn groups(&self) -> [u32; 3] {
+        [self.rows, 1, 1]
+    }
+
+    /// The PTX module; its kernel is `pack(rows, codes, scales)`: the bf16 rows, `rows` x `k` bytes of codes,
+    /// `rows` floats.
+    pub fn ptx(&self) -> String {
+        let p = *self;
+        assert!(p.k.is_multiple_of(8), "a row is read 8 numbers at a time");
+        let chunks = p.k / 8;
+        let mut s = String::new();
+        let mut w = |line: &str| {
+            s.push_str(line);
+            s.push('\n');
+        };
+        // (`cvt` to e4m3 pairs from Ada on, in PTX 8.1 and later: 8.4, as the products of 8-bit floats.)
+        w(".version 8.4\n.target sm_89\n.address_size 64\n.shared .align 4 .f32 most[8];");
+        w(&format!(".visible .entry pack(.param .u64 p0, .param .u64 p1, .param .u64 p2)\n.maxntid {THREADS}, 1, 1\n{{"));
+        w(".reg .pred %p<4>;\n.reg .b32 %r<32>;\n.reg .b64 %rd<16>;\n.reg .f32 %f<24>;\n.reg .b16 %c<4>;");
+        w("ld.param.u64 %rd0, [p0];\nld.param.u64 %rd1, [p1];\nld.param.u64 %rd2, [p2];");
+        w("cvta.to.global.u64 %rd0, %rd0;\ncvta.to.global.u64 %rd1, %rd1;\ncvta.to.global.u64 %rd2, %rd2;");
+        // %r0 the thread, %r1 the row; %rd3 the row's numbers, %rd4 its codes.
+        w("mov.u32 %r0, %tid.x;\nmov.u32 %r1, %ctaid.x;");
+        w(&format!("mul.wide.u32 %rd3, %r1, {};\nadd.u64 %rd3, %rd3, %rd0;\nmul.wide.u32 %rd4, %r1, {};\nadd.u64 %rd4, %rd4, %rd1;", p.k * 2, p.k));
+        // Eight bf16 at chunk %r2 into %f0 to %f7.
+        let load = |w: &mut dyn FnMut(&str)| {
+            w("mul.wide.u32 %rd5, %r2, 16;\nadd.u64 %rd5, %rd5, %rd3;\nld.global.v4.b32 {%r4, %r5, %r6, %r7}, [%rd5];");
+            for i in 0..4 {
+                w(&format!(
+                    "shl.b32 %r8, %r{}, 16;\nmov.b32 %f{}, %r8;\nand.b32 %r8, %r{}, 0xffff0000;\nmov.b32 %f{}, %r8;",
+                    4 + i,
+                    2 * i,
+                    4 + i,
+                    2 * i + 1
+                ));
+            }
+        };
+        // The largest magnitude: each thread's chunks, then the warp's, then the block's.
+        w("mov.f32 %f20, 0f00000000;\nmov.u32 %r2, %r0;");
+        w(&format!("MOST:\nsetp.ge.u32 %p0, %r2, {chunks};\n@%p0 bra MOSTED;"));
+        load(&mut w);
+        for i in 0..8 {
+            w(&format!("abs.f32 %f{i}, %f{i};\nmax.f32 %f20, %f20, %f{i};"));
+        }
+        w(&format!("add.u32 %r2, %r2, {THREADS};\nbra MOST;\nMOSTED:"));
+        for d in [16, 8, 4, 2, 1] {
+            w(&format!("shfl.sync.bfly.b32 %f21, %f20, {d}, 31, 0xffffffff;\nmax.f32 %f20, %f20, %f21;"));
+        }
+        w(
+            "shr.u32 %r9, %r0, 5;\nand.b32 %r10, %r0, 31;\nsetp.eq.u32 %p1, %r10, 0;\nshl.b32 %r11, %r9, 2;\nmov.u32 %r12, most;\nadd.u32 %r11, %r11, %r12;",
+        );
+        w("@%p1 st.shared.f32 [%r11], %f20;\nbar.sync 0;");
+        w("ld.shared.f32 %f20, [%r12];");
+        for i in 1..THREADS / 32 {
+            w(&format!("ld.shared.f32 %f21, [%r12+{}];\nmax.f32 %f20, %f20, %f21;", i * 4));
+        }
+        // The scale, and what a number is multiplied by: 448 over the largest (1 and 1 for a row of zeros).
+        w("setp.gt.f32 %p2, %f20, 0f00000000;\nmov.f32 %f22, 0f3F800000;\nmov.f32 %f23, 0f3F800000;");
+        w("@%p2 div.rn.f32 %f22, %f20, 0f43E00000;\n@%p2 div.rn.f32 %f23, 0f43E00000, %f20;");
+        w("setp.eq.u32 %p3, %r0, 0;\nmul.wide.u32 %rd6, %r1, 4;\nadd.u64 %rd6, %rd6, %rd2;\n@%p3 st.global.f32 [%rd6], %f22;");
+        // The codes, two numbers a `cvt` (the first in the low byte).
+        w("mov.u32 %r2, %r0;");
+        w(&format!("CODES:\nsetp.ge.u32 %p0, %r2, {chunks};\n@%p0 bra DONE;"));
+        load(&mut w);
+        for i in 0..8 {
+            w(&format!("mul.f32 %f{i}, %f{i}, %f23;"));
+        }
+        for i in 0..4 {
+            w(&format!("cvt.rn.satfinite.e4m3x2.f32 %c{i}, %f{}, %f{};", 2 * i + 1, 2 * i));
+        }
+        w("mov.b32 %r13, {%c0, %c1};\nmov.b32 %r14, {%c2, %c3};");
+        w("mul.wide.u32 %rd7, %r2, 8;\nadd.u64 %rd7, %rd7, %rd4;\nst.global.v2.b32 [%rd7], {%r13, %r14};");
+        w(&format!("add.u32 %r2, %r2, {THREADS};\nbra CODES;\nDONE:\nret;\n}}"));
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_is_a_block_and_its_numbers_go_eight_at_a_time() {
+        let p = Pack { rows: 4608, k: 3072 };
+        let text = p.ptx();
+        assert_eq!(p.groups(), [4608, 1, 1]);
+        assert!(text.contains(".visible .entry pack(") && text.contains("setp.ge.u32 %p0, %r2, 384;"));
+        assert_eq!(text.matches("cvt.rn.satfinite.e4m3x2.f32").count(), 4);
+    }
+}

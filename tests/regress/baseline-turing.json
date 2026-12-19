@@ -1,0 +1,117 @@
+{
+ "ace-decode": {
+  "error f32": 0.008229,
+  "error f32 2": 0.00019,
+  "time network ms": 105.5
+ },
+ "ace-dit": {
+  "error f32": 0.037323,
+  "error f32 2": 0.001238,
+  "error f32 3": 0.011579,
+  "time pass ms": 57.3
+ },
+ "ace-lm": {
+  "error f32": 0.02852,
+  "time step ms": 7.79
+ },
+ "flux3-pass": {
+  "error 1": 0.01887,
+  "time pass ms": 729.42
+ },
+ "ideogram-pass": {
+  "error velocity": 0.01736,
+  "time pass ms": 340.0
+ },
+ "ideogram-states": {
+  "error state": 0.00051,
+  "error state 10": 0.52763,
+  "error state 11": 0.51852,
+  "error state 12": 0.44871,
+  "error state 13": 0.27207,
+  "error state 2": 0.00225,
+  "error state 3": 0.48372,
+  "error state 4": 0.4766,
+  "error state 5": 0.47191,
+  "error state 6": 0.4484,
+  "error state 7": 0.5094,
+  "error state 8": 0.51964,
+  "error state 9": 0.53079,
+  "time prompt ms": 75.0
+ },
+ "kernels": {
+  "error kernel": 0.00104,
+  "error kernel 10": 0.0057,
+  "error kernel 11": 0.0,
+  "error kernel 12": 0.00231,
+  "error kernel 13": 7e-05,
+  "error kernel 2": 0.00141,
+  "error kernel 3": 0.00067,
+  "error kernel 4": 0.00066,
+  "error kernel 5": 0.00047,
+  "error kernel 6": 0.00044,
+  "error kernel 7": 0.00057,
+  "error kernel 8": 0.00102,
+  "error kernel 9": 0.00174
+ },
+ "klein-decode": {
+  "error 1": 0.00153,
+  "time decode ms": 262.8
+ },
+ "klein-image": {
+  "sha256 klein-1.png": "ff4acc12302c264bbef0a3239fce755175ac44ab6a05f5417d1be2195c375ff5",
+  "sha256 klein-2.png": "126646a7802786625e9c04c3fcf551bb6c88569bf6637a1041446b294af329c2",
+  "sha256 klein-3.png": "913e09a3fe9baf9349c11163dadf61799ddf97f801132cf1bec973d4ee136ef1",
+  "time 4 steps s": 2.15
+ },
+ "klein-sample-distilled": {
+  "error 1": 0.24338,
+  "time step ms": 532.5
+ },
+ "ksr-tile": {
+  "error f32": 0.58177,
+  "error f32 2": 0.07946,
+  "error f32 3": 0.0006,
+  "error f32 4": 0.00557,
+  "time tile ms": 1242.0
+ },
+ "ltx-pass": {
+  "error audio": 0.01438,
+  "error video": 0.03861,
+  "time pass ms": 686.0
+ },
+ "ltx-sound": {
+  "score SNR dB": 16.1,
+  "time card ms": 68.7
+ },
+ "qwen-edit-pass": {
+  "error vectors": 0.0002,
+  "error velocity": 0.0183,
+  "time pass ms": 717.0
+ },
+ "qwen-edit-vae": {
+  "error latents": 0.0031,
+  "score decoded dB": 44.2
+ },
+ "qwen3-states": {
+  "error 1": 0.22815,
+  "error 2": 0.19916,
+  "time encoder ms": 51.09
+ },
+ "zimage-decode": {
+  "error 1": 0.00222,
+  "time decode ms": 65.8
+ },
+ "zimage-pass": {
+  "error 1": 0.02409,
+  "time pass ms": 440.81
+ },
+ "zimage-sample": {
+  "error 1": 0.70759,
+  "time step ms": 444.7
+ },
+ "zimage-states": {
+  "error 1": 0.91939,
+  "error 2": 0.4753,
+  "time encoder ms": 67.36
+ }
+}

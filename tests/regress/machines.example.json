@@ -1,0 +1,24 @@
+{
+ "blackwell": {
+  "ssh": "<ssh host>",
+  "shell": "bash",
+  "root": "C:/diffuse-rs-dev",
+  "run": "bash C:/diffuse-rs-dev/one.sh {name} bash {script}",
+  "vars": {
+   "BIN": "C:/diffuse-rs-dev/target/release",
+   "REFS": "<folder of reference files>",
+   "KLEIN_BASE": "<.../flux-2-klein-base-4b.safetensors>",
+   "QWEN3": "<.../qwen_3_4b.safetensors>",
+   "VAE": "<.../flux2-vae.safetensors>",
+   "MODELS": "<folders, as DIFFUSE_MODELS>"
+  }
+ },
+ "turing": {
+  "ssh": "<ssh host>",
+  "shell": "powershell",
+  "bash": "C:/Program Files/Git/bin/bash.exe",
+  "root": "C:/diffuse-rs-dev",
+  "run": "pwsh -NoProfile -File C:/diffuse-rs-dev/one.ps1 {name} 'C:/Program Files/Git/bin/bash.exe' {script}",
+  "vars": {}
+ }
+}

@@ -1,0 +1,171 @@
+# Using diffuse-rs
+
+Every command is one binary, `diffuse`, built by `cargo build --release`. `--models` (or the `DIFFUSE_MODELS`
+variable) names a folder, or several, holding the models' published files under their published names, in them or
+in folders inside them; a ComfyUI `models` folder is laid out right.
+
+## A picture from a prompt
+
+```
+diffuse image "A red fox asleep on a mossy stone wall at dawn" -o fox.png --models <folder>
+diffuse models --models <folder>     # which of the model's files are in the folder
+diffuse gpu                          # the card the engine would run on
+```
+
+One binary, `diffuse`, built by `cargo build --release`: no Python, no PyTorch, no CUDA toolkit, the GPU's
+driver only. `--models` (or the `DIFFUSE_MODELS` variable) names a folder, or several, that hold FLUX.2 Klein 4B's three
+files under their published names, in them or in folders inside them; a ComfyUI `models` folder is laid out
+right. Two models are known: `klein`, distilled by its makers to sample in 4 steps without guidance
+(`flux-2-klein-4b.safetensors`), and `klein-base`, 50 guided steps (`flux-2-klein-base-4b.safetensors`); the
+first whose files are there is run, or the one `--model` names. `--size 1024x768`, `--steps`, `--guidance`
+(the base model's), `--seed` and `--count` (several seeds' pictures for one load of the models) are the
+options. The same steps are a library (`diffuse_models::klein`: `TextEncoder`, `Transformer`, `Decoder`, each
+loaded once, run as often as wanted and freed when dropped).
+
+`--model ideogram` runs Ideogram 4.6 dev from its published folder (`Ideogram-4.6-dev`, with `text_encoder`,
+`transformer` and `vae`) under `--models`: 12 steps, no guidance, sides multiples of 16 from 256 to 8192 (at most
+4096 x 4096 pixels). Its makers recommend JSON captions (their `docs/prompting.md`); the prompt is read as given,
+without their magic prompt. Its weights are under the Ideogram Non-Commercial Model Agreement: non-commercial use
+(research and evaluation by a company included), commercial use only by those whose yearly revenue, with their
+affiliates', is under US$1M, and no hosted model service without Ideogram's own agreement; `NOTICE` says what a
+distribution carries. Their safety notes expect a filter on what is served to others; the engine adds none.
+
+## A picture made larger
+
+```
+diffuse upscale photo.png -o larger.png --scale 4 --creativity 4 --models <folder>
+```
+
+Kandinsky ImageSR 2.0 (its published folder, `Kandinsky-ImageSR-2.0/transformer` and `vae`, under `--models`)
+makes a picture 2 or 4 times larger, or corrects it at its size (`--scale 1`), in tiles of 1024 pixels blended as
+its makers' pipeline blends them. `--creativity` (0 to 8) is how much the model may invent; 4 is its makers'
+default. PNG in and out; a picture's colour profile, if it has one, is not applied. The same is a library
+(`diffuse_models::kandinsky_sr_pipeline::Upscaler`).
+
+## A picture edited
+
+```
+diffuse edit photo.png "Make it a watercolor painting, keep the composition" -o edited.png --models <folder>
+```
+
+Qwen-Image-Edit-2511 (its published folder, `Qwen-Image-Edit-2511` with `text_encoder`, `tokenizer`, `transformer`
+and `vae`, under `--models`) edits a picture as an instruction says; `--model 2509` runs Qwen-Image-Edit-2509, of
+which only the `transformer` folder is needed beside 2511's. 40 steps by default (`--steps`), true CFG 4 (`--cfg`)
+away from `--negative` (a space), the result the picture's shape at about 1024 x 1024 or `--size`. The
+transformer's products are held in 8 bits (`--group 128`, or 32), so the 20B model takes 14.7 GB. The same is a
+library (`diffuse_models::qwen_image_pipeline::edit`). Both models are under the Apache License 2.0.
+
+## A song
+
+```
+diffuse music "An upbeat synth-pop song with bright female vocals" -o song.wav --lyrics lyrics.txt --seconds 60 --models <folder>
+```
+
+ACE Music V1 Flash, by ACE Music (https://acemusic.ai), under the ACE Music v1 Flash Community License Agreement,
+from its published folder (`ACE-Music-V1-Flash`, with `lm`, `dit` and `decoder`) under `--models`. Its language
+model writes a plan (tempo, key, metre, length, a fuller caption) and the song's music tokens; the DiT renders them
+window by window and the decoder makes 48 kHz stereo, which is mastered to -16 LUFS and written as a 24-bit WAV.
+`--lyrics` is a file or the lyrics themselves (`\n` between lines; none for an instrumental); `--seconds`,
+`--bpm`, `--key`, `--time-signature` and `--language` fix what the plan would otherwise choose; `--seed` makes
+the same song again (without it, one is drawn and printed). `--lm-bits 16` runs the language model as published
+instead of packed to 4 bits as its makers' runtime runs it by default. The licence lets the model be used in a
+product, with its name shown, but not a service whose main purpose is making music for others without ACE's own
+agreement, and not to train other models on its output; `NOTICE` says what a distribution carries.
+
+## A clip
+
+```
+diffuse video "A red vintage convertible drives along a coastal road at sunset" -o clip.mp4 --size 768x512 --frames 121 --models <folder>
+```
+
+LTX-2.5 by Lightricks, its distilled pipeline from its published files (`Lightricks/LTX-2.5`: the transformer, the
+Gemma 4 text encoder with its projections, the latent upsampler and both autoencoders, found by name under
+`--models`). The video and its 48 kHz stereo sound are sampled together: 8 steps at half the size, the latent
+upsampled, 3 steps at the size. The sides are multiples of 64, the frames one more than a multiple of 8 (121 is
+5 s at the default 24 a second). A `.avi` is written here, uncompressed; `.mp4`, `.mov`, `.mkv` and `.webm` are
+encoded by ffmpeg when it is on the PATH. The transformer is held in 8 bits (a scale for every 128 numbers;
+`--group 32` is a little closer to the bf16 model for 1.7 GB more). The noise is this engine's, so a seed does
+not give the makers' clip for that seed. The weights are under the LTX-2.x Community License: free under US$10M
+of yearly revenue, with its use restrictions; `NOTICE` says what a distribution carries. The makers' pipeline can
+mark its outputs (VideoSeal, AudioSeal) when given their marking pack; it does not by default, nor does this.
+
+A clip larger or longer than one pass holds is sampled in tiles, as the makers' tiled pipeline does
+(`TiledDiffusionModel`): each step the transformer runs tile by tile over one latent, the tiles' denoised latents
+blended with their ramps, one noise field for all.
+
+```
+diffuse video "..." -o big.mp4 --size 1536x1024 --frames 121 --tile 768x512 --models <folder>
+diffuse video "..." -o long.mp4 --size 768x512 --frames 241 --tile-frames 97 --models <folder>
+```
+
+`--tile WxH` tiles the second stage across (`--tile-overlap XxY`, half a tile by default); `--tile-frames N`
+tiles both stages in time (`--frame-overlap F`, 24 frames by default). The first stage is tiled in time only, so the
+whole frame is planned at once. Tile sides are multiples of 32 pixels; tile lengths are one more than a multiple of
+8 frames. The decoder works in tiles of at most 768 x 768 pixels and 121 frames. A 1536 x 1024 clip of 121 frames
+takes 288 s and 21.9 GB on a Quadro RTX 6000.
+
+### From a video: IC-LoRAs
+
+```
+diffuse video "sharp photographic detail, crisp natural texture, fine surface detail, clean edges, natural film grain, high resolution footage" \
+    -o refined.mp4 --guide source.mp4 --lora ltx-2.5-22b-ic-lora-refine-details-1.0.safetensors \
+    --stages 1 --size 1536x1024 --frames 97 --tile 1024x576 --models <folder>
+```
+
+An IC-LoRA makes a clip from another one, the guide: Lightricks publishes them for LTX-2.5 (`Lightricks/LTX-2.5-22b-
+IC-LoRA-*`: Refine-Details, Restore, Deblur, Colorization, Day-To-Night...), under the same Community License. The
+guide is read by ffmpeg, scaled to cover the size (lanczos) and cropped to it, and encoded by the video autoencoder's
+encoder; its tokens follow the clip's in every pass, clean and at the clip's places, with a timestep of their own
+(`--guide-strength`, 1 by default: they never change). `--lora` adds any LoRA of the transformer (`--lora-strength`,
+1 by default), merged into the weights just before each product, so the model's own stay as they are. By default
+the makers' two stages run: the first at half the size with the LoRA and the guide, the second without, or with
+both when `--tile` splits the picture (a window would otherwise make its own picture). `--stages 1` samples once at
+the size from noise, as Refine-Details is run. A guide whose LoRA asks for a smaller or slower reference
+(`reference_downscale_factor`) is not supported yet. 1536 x 1024, 49 frames refined in 1024 x 576 windows in 320 s
+on a Quadro RTX 6000.
+
+### SDR to HDR
+
+```
+diffuse hdr source.mp4 -o source_hdr.mp4 [--exr-colorspace acescg|acescct|srgb_linear] [--exr-depth 16|32] \
+    [--tile-frames 49 --frame-overlap 24] --models <folder>
+```
+
+Lightricks' SDR-to-HDR IC-LoRA (`Lightricks/LTX-2.5-22b-IC-LoRA-SDR-To-HDR`, revision d634dfb6, the same Community
+License) as their HDR pipeline runs it, without its seam keyframes (their `--no-keyframes`): the source is read by
+ffmpeg at its own size, padded as they pad it (by reflection to multiples of 32, by its last frame to 8k + 1 frames)
+and taken to ACEScct (`--input-colorspace srgb_gamma`, display-referred sRGB, by default; `srgb` for linear
+Rec.709), encoded as the IC-LoRA's reference; one stage of the 8 distilled steps from noise, video alone, the
+context the LoRA's file of it gives (no text encoder); the convolutional decoder ends in floats (a bf16 step at
+code 1 is about 10 units of light). Out come a BT.2020 HLG master (10-bit HEVC by ffmpeg's libx265, their settings)
+and its EXR frames beside it (`source_hdr_acescg_exr/frame_00000.exr`, half floats with ZIP, ACEScg by default).
+A long clip goes through windows of frames fused at every step (`--tile-frames`); `--tile` splits the picture too.
+768 x 512, 49 frames in 72 s on a Quadro RTX 6000 against their pipeline's 274 s; 241 frames in fused windows hold
+their exposure as the whole clip does (docs/BENCH.md). The seam keyframes of their default recipe, and the diffusion
+decoder that reads them, are not done yet.
+
+## Checks and benchmarks
+
+```
+cargo build --release
+cargo run --release -p diffuse-vk --example probe        # what this machine's GPU offers; computes nothing
+cargo run --release -p diffuse-vk --example gemm_bench   # loads the GPU fully for a few seconds
+cargo run --release -p diffuse-vk --example attn_bench   # the same
+cargo run --release -p diffuse-models --example block_bench   # the same: a whole transformer block
+cargo run --release -p diffuse-models --example klein_block -- <weights> <reference>   # a real block of FLUX.2 Klein
+cargo run --release -p diffuse-models --example klein_pass -- <weights> <reference>    # its whole transformer
+cargo run --release -p diffuse-models --example qwen3_states -- <weights> <reference>  # its text encoder
+cargo run --release -p diffuse-models --example klein_sample -- <qwen weights> <klein weights> <reference>  # a whole sampling
+cargo run --release -p diffuse-models --example image_check   # the decoder's kernels against the CPU
+cargo run --release -p diffuse-models --example klein_decode -- <vae weights> <reference>   # the decoder
+```
+
+Windows first. Vulkan 1.3; the fast path needs a GPU whose driver offers cooperative matrices (NVIDIA RTX 20
+series and later; the fastest path NVIDIA's `VK_NV_cooperative_matrix2`).
+
+`scripts/remote.sh` builds and runs on a GPU test machine: a workstation whose only GPU drives its display is
+no place for benchmarks.
+
+`python scripts/regress.py <machine> --build` is the regression suite: every model's check against its reference,
+its speed and the command's pictures, against what was recorded on that machine. It fails on an error 2 % larger,
+a pass 6 % slower or a picture not the same bit for bit (`docs/ARCHITECTURE.md`, Checking).

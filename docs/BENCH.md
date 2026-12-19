@@ -10,6 +10,66 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 20 December 2026, GeForce cards (8-bit integers: FLUX.2 Klein 1.5 to 1.8 times as fast as ComfyUI's fastest on an RTX 3060, 3080 Ti, 4060 Ti and 4070)
+
+Five rented GeForce cards of 12 and 16 GB (vast.ai, one each, the card alone in an
+`nvidia/cuda:12.8.1-base-ubuntu22.04` container), Linux binaries built on Ubuntu 22.04 (WSL) from this branch.
+FLUX.2 Klein 4B distilled from Comfy-Org's download (`Comfy-Org/Flux-2-Klein-4B` at `5b3abca`), 1024 x 1024, 4
+steps, the fox prompt, seeds 1 to 4 for one load (`diffuse image --count 4`); the time is the sampling's, settled.
+ComfyUI v0.45.3 (`71096d1a`) on PyTorch 2.10.0+cu128 (Python 3.12), on the same card the same hour, its own
+workflow (`scripts/reference/comfy/klein_distilled.json`) through `comfy_bench.py`, three warm runs each of 4 and
+12 steps: its sampling is `(t12 - t4) / 2`, which leaves out its prompt and decoding as the engine's time does.
+Memory is the card's most used while the command ran (`nvidia-smi` every 250 ms).
+
+| Card | Driver, power limit | Engine, bf16 | Engine, `--products i8` | ComfyUI, bf16 | ComfyUI's fastest |
+|---|---|---:|---:|---:|---:|
+| RTX 3060 12 GB | 595.112.07, 170 W | 5.68 to 5.93 s | **2.81 to 2.84 s** | 6.23 s | 4.84 s (bf16, `--fast`) |
+| RTX 3080 Ti 12 GB | 595.99.02, 350 W | 2.15 to 2.17 s | **1.14 to 1.17 s** | 2.30 s | 1.70 s (bf16, `--fast`) |
+| RTX 4060 Ti 16 GB | 620.73.04, 165 W | 3.48 to 3.51 s | **1.56 to 1.57 s** | 3.90 s | 2.89 s (`fp8_e4m3fn_fast`) |
+| RTX 4070 12 GB | 620.73.04, 140 W (its host's cap; 200 W stock) | 2.54 to 2.56 s | **1.33 to 1.34 s** | 2.85 s | 2.07 s (`fp8_e4m3fn_fast`, with or without `--fast`) |
+| RTX 4080 16 GB | 595.91.07, 320 W | 1.54 s | not run | 1.76 s | 1.27 s (`fp8_e4m3fn_fast`, `--fast`) |
+
+The engine's memory: 7.7 to 7.9 GB in bf16, 5.3 to 5.4 GB in 8 bits; ComfyUI's: 11.6 to 11.8 GB on the 12 GB
+cards, 14.5 to 15.9 GB on the 16 GB ones. The 4080's 8-bit floats took 1.01 to 1.05 s; int8 was added after it was
+returned (the 4060 Ti and the 4070 show what int8 is there against 8-bit floats: the same rate as 8-bit floats with
+16-bit sums, which took 0.75 to 0.78 s on the 4080).
+
+The product of 4608 x 3072 by 3072 x 9216 (`cuda_gemm`, PTX, settled), in TFLOPS:
+
+| Card | bf16, float sums | f16, 16-bit sums | 8-bit integers | 8-bit floats, float sums | 8-bit floats, 16-bit sums |
+|---|---:|---:|---:|---:|---:|
+| RTX 3060 | 26.2 | 44.3 | **82.6** | no 8-bit floats before Ada | |
+| RTX 3080 Ti | 70.9 | 124.6 | **209.4** | | |
+| RTX 4060 Ti | 45.7 | 77.8 | **150.0** | 88.4 | 147.4 |
+| RTX 4070 (140 W) | 59.2 | 68.6 | **145.5** | 113.4 | 134.5 |
+| RTX 4080 | 96.2 | 163.2 | not run | 185.3 | 316.0 |
+
+- **GeForce cards sum floats at half rate.** NVIDIA halves a GeForce card's tensor rate when the sums are 32-bit
+  floats (bf16, and 8-bit floats), not when they are 16-bit floats or integers. Integers are exact and 8-bit
+  integers keep their full rate: 3.0 to 3.3 times bf16's on these cards, 2.5 on the 140 W 4070, which its power
+  holds back in every mode but the first.
+- **8-bit integers** (`--products i8`, new): the large layers' weights packed to integers with a scale a row as
+  they load, each layer's input packed with a scale a token by a kernel before it, `mma` of 16 x 8 x 32 of `s8`
+  into 32-bit integer sums, which become floats once, times both scales (`diffuse_cuda::gemm::Product::int8`).
+  From Ampere on (`sm_80`). On the RTX PRO 6000 Blackwell, Klein's pass against the reference in f32:
+  error 0.0573, 3.9 times bf16's 0.0148, where 8-bit floats give 0.0807 (5.4 times); the pass 89.2 ms against 93.6
+  in 8-bit floats; a picture 0.39 to 0.40 s against 0.41.
+- **The pictures:** 23.4 to 30.1 dB from bf16's (seeds 1 to 4: 28.2, 30.1, 23.4, 27.2), where 8-bit floats give
+  23.1 to 25.9 dB on the same card; the same scenes. Integer sums are exact, so the int8 pictures are the same
+  bit for bit on the 3060, the 3080 Ti, the 4060 Ti and the 4070; their bf16 pictures are too.
+- **8-bit floats with 16-bit sums**, tried first and dropped: twice 8-bit floats' rate on GeForce cards (147 against
+  88 TFLOPS on the 4060 Ti), but a sum must stay under 65504, so the inputs must be packed small. Klein's tokens
+  need most of the 8-bit range (a few channels far larger than the rest) and its weights little: packing the
+  tokens to 448 and the weights to 2 overflowed, 256 and 0.25 held, at 6.2 times bf16's error. Integers run as
+  fast and nearer the reference, so the model offers those; the PTX product keeps its 16-bit sums (`Product::half`).
+- **ComfyUI's `--fast`** (16-bit sums, among others) takes 26 % off its bf16 sampling on the 3080 Ti and 22 % on
+  the 3060, nothing on Ada with 8-bit floats. Its 8-bit floats there sum in floats, at half rate, which is the gap.
+- **Where the time goes now:** a Klein block in bf16 on the 4060 Ti (`block_bench`, ms): the first layer 5.78,
+  attention 7.12, the gated MLP 11.19, the second layer 10.70. With the products three times as fast, attention
+  (bf16, float sums: half rate on these cards too) becomes the largest part of a step.
+
+Rented for about 2.1 dollars in all.
+
 ## Apple M5
 
 19 December 2026, 10 GPU cores, 32 GB unified memory, macOS 26.3 system

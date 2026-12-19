@@ -314,11 +314,17 @@ impl Gpu {
                 }
                 // (A card older than the PTX's: none of it will be taken.)
                 Err(_) if !kernel.words.is_empty() => self.use_ptx.store(false, Ordering::Relaxed),
-                Err(e) => bail!("{}: this kernel is written for NVIDIA's cards from Ada on, and the driver refused it: {e}", c.name),
+                Err(e) => bail!(
+                    "{}: this kernel is written for newer NVIDIA cards (8-bit integers from Ampere on, 8-bit floats from Ada on), and the driver refused it: {e}",
+                    c.name
+                ),
             }
         }
         if kernel.words.is_empty() {
-            bail!("{}: this kernel runs only on NVIDIA's cards from Ada on, in a driver that runs CUDA kernels in Vulkan", c.name);
+            bail!(
+                "{}: this kernel runs only on NVIDIA's cards (8-bit integers from Ampere on, 8-bit floats from Ada on), in a driver that runs CUDA kernels in Vulkan",
+                c.name
+            );
         }
         unsafe {
             let module = self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&kernel.words), None)?;

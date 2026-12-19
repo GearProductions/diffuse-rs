@@ -55,8 +55,9 @@ diffuse music "An upbeat synth-pop song" --lyrics lyrics.txt -o song.wav --model
 `--models` names the folder of the published weight files; a ComfyUI `models` folder works as is. Every
 command, its options and the library API are in [`docs/USAGE.md`](docs/USAGE.md).
 
-You need Windows (other systems come later) and a Vulkan 1.3 GPU with cooperative matrices: NVIDIA RTX 20 series
-or later. The fastest path has been measured on Blackwell.
+You need Windows or Linux and a Vulkan 1.3 GPU with cooperative matrices: NVIDIA RTX 20 series or later. It has
+been run on Turing, Ampere (RTX 3090, A100), Ada (RTX 4090), Hopper (H100) and Blackwell (RTX 5090, RTX PRO 6000).
+On Linux without a display, see [`docs/USAGE.md`](docs/USAGE.md#linux).
 
 ## No regressions
 

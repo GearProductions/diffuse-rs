@@ -154,6 +154,31 @@ A long clip goes through windows of frames fused at every step (`--tile-frames`)
 their exposure as the whole clip does (docs/BENCH.md). The seam keyframes of their default recipe, and the diffusion
 decoder that reads them, are not done yet.
 
+## Linux
+
+The same `cargo build --release` builds it on Linux (checked on Ubuntu 22.04: the binaries need glibc and the
+Vulkan loader, `libvulkan1`, nothing else). NVIDIA's Vulkan driver comes with the display driver's graphics
+libraries:
+
+- On a desktop, nothing to do.
+- Without a display (a server, a container, a rented GPU), the driver's usual entry (`libGLX_nvidia`) gives the loader
+  nothing, and only Mesa's CPU device is left. The engine then asks through the driver's EGL library
+  (`libEGL_nvidia.so.0`) itself. It never runs on a CPU device unless `DIFFUSE_GPU` names it.
+- A container must have the graphics libraries mounted: `NVIDIA_DRIVER_CAPABILITIES=all` (or `graphics`), not the
+  `compute,utility` of CUDA images. A host that mounts only the compute libraries leaves Vulkan without a driver; the
+  same version's user-space libraries, taken from NVIDIA's installer, make up for it:
+
+```
+V=$(sed -n 's/.*Kernel Module *\([0-9.]*\).*/\1/p' /proc/driver/nvidia/version)
+curl -fLO https://us.download.nvidia.com/XFree86/Linux-x86_64/$V/NVIDIA-Linux-x86_64-$V.run
+sh NVIDIA-Linux-x86_64-$V.run --extract-only --target nv && cd nv
+for f in libGLX_nvidia libEGL_nvidia libnvidia-glcore libnvidia-eglcore libnvidia-glsi libnvidia-glvkspirv libnvidia-gpucomp libnvidia-tls; do
+  cp $f.so.$V /usr/lib/x86_64-linux-gnu/; done
+ln -sf libEGL_nvidia.so.$V /usr/lib/x86_64-linux-gnu/libEGL_nvidia.so.0 && ldconfig
+```
+
+`diffuse gpu` (or the `probe` example) says which device the engine opens and what it offers.
+
 ## Checks and benchmarks
 
 ```
@@ -170,7 +195,7 @@ cargo run --release -p diffuse-models --example image_check   # the decoder's ke
 cargo run --release -p diffuse-models --example klein_decode -- <vae weights> <reference>   # the decoder
 ```
 
-Windows first. Vulkan 1.3; the fast path needs a GPU whose driver offers cooperative matrices (NVIDIA RTX 20
+Windows and Linux. Vulkan 1.3; the fast path needs a GPU whose driver offers cooperative matrices (NVIDIA RTX 20
 series and later; the fastest path NVIDIA's `VK_NV_cooperative_matrix2`).
 
 `scripts/remote.sh` builds and runs on a GPU test machine: a workstation whose only GPU drives its display is

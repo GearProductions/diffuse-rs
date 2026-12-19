@@ -359,10 +359,7 @@ fn image(words: &Words) -> Result<()> {
     };
     let files = paths.iter().map(|path| opened(path)).collect::<Result<Vec<_>>>()?;
     // (The pictures' files are opened before anything is computed: a path that cannot be written is said now.)
-    let mut outs = Vec::new();
-    for path in numbered(out, count) {
-        outs.push((std::fs::File::create(&path).with_context(|| format!("{} cannot be written", path.display()))?, path));
-    }
+    let outs = numbered(out, count).iter().map(|path| Output::begin(path)).collect::<Result<Vec<_>>>()?;
 
     let (rows, cols) = (height / 16, width / 16);
     if model.family == Family::ZImage {
@@ -408,8 +405,8 @@ fn image(words: &Words) -> Result<()> {
         }
     }
     let decoder = klein::Decoder::load(&gpu, &files[2][0], rows, cols)?;
-    for (latents, (file, path)) in latents.iter().zip(outs) {
-        written(decoder.decode(latents)?, file, &path)?;
+    for (latents, out) in latents.iter().zip(outs) {
+        written(decoder.decode(latents)?, out)?;
     }
     eprintln!("{:.1} s in all", start.elapsed().as_secs_f64());
     Ok(())
@@ -420,14 +417,59 @@ fn opened(path: &Path) -> Result<Vec<WeightFile>> {
     diffuse_models::load::opened(path)
 }
 
+/// A file the command writes: opened beside its path (`<path>.partial`) before anything is computed, so that a
+/// path that cannot be written is said at once, and renamed over the path when it is whole. Dropped unfinished
+/// (an error on the way), the partial file is removed and whatever the path held is left as it was.
+struct Output {
+    file: Option<std::fs::File>,
+    partial: Option<PathBuf>,
+    path: PathBuf,
+}
+
+impl Output {
+    fn begin(path: &Path) -> Result<Output> {
+        let partial = PathBuf::from(format!("{}.partial", path.display()));
+        let file = std::fs::File::create(&partial).with_context(|| format!("{} cannot be written", path.display()))?;
+        Ok(Output { file: Some(file), partial: Some(partial), path: path.to_path_buf() })
+    }
+
+    /// The partial file renamed over the path.
+    fn done(mut self) -> Result<()> {
+        drop(self.file.take());
+        let partial = self.partial.take().expect("an output is done once");
+        std::fs::rename(&partial, &self.path).with_context(|| format!("{} cannot be written", self.path.display()))
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        if let Some(partial) = self.partial.take() {
+            let _ = std::fs::remove_file(partial);
+        }
+    }
+}
+
+/// That a path can be written, said before anything is computed, without touching what it holds now (the
+/// command writes beside it and renames).
+fn writable(out: &str) -> Result<()> {
+    let probe = PathBuf::from(format!("{out}.partial"));
+    std::fs::File::create(&probe).with_context(|| format!("{out} cannot be written"))?;
+    std::fs::remove_file(&probe).with_context(|| format!("{out} cannot be written"))
+}
+
 /// A picture written as a PNG.
-fn written(decoded: klein::Decoded, file: std::fs::File, path: &Path) -> Result<()> {
-    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), decoded.width, decoded.height);
+fn written(decoded: klein::Decoded, mut out: Output) -> Result<()> {
+    let file = out.file.take().expect("an output's file is written once");
+    let mut sink = std::io::BufWriter::new(file);
+    let mut encoder = png::Encoder::new(&mut sink, decoded.width, decoded.height);
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.write_header()?.write_image_data(&decoded.rgb)?;
-    eprintln!("{}: {} x {}", path.display(), decoded.width, decoded.height);
-    Ok(())
+    std::io::Write::flush(&mut sink).with_context(|| format!("{} cannot be written", out.path.display()))?;
+    drop(sink);
+    eprintln!("{}: {} x {}", out.path.display(), decoded.width, decoded.height);
+    out.done()
 }
 
 /// Z-Image's pictures: the prompt's states and the empty prompt's, the guided samplings, the decodings. Each model
@@ -442,7 +484,7 @@ fn z_image(
     steps: u32,
     guidance: f32,
     (seed, threads): (u64, usize),
-    outs: Vec<(std::fs::File, PathBuf)>,
+    outs: Vec<Output>,
     start: Instant,
 ) -> Result<()> {
     let (empty, states) = {
@@ -465,8 +507,8 @@ fn z_image(
         }
     }
     let decoder = zimage_pipeline::Decoder::load(gpu, &files[2][0], rows, cols)?;
-    for (latents, (file, path)) in latents.iter().zip(outs) {
-        written(decoder.decode(latents)?, file, &path)?;
+    for (latents, out) in latents.iter().zip(outs) {
+        written(decoder.decode(latents)?, out)?;
     }
     eprintln!("{:.1} s in all", start.elapsed().as_secs_f64());
     Ok(())
@@ -482,7 +524,7 @@ fn ideogram(
     (rows, cols): (u32, u32),
     steps: u32,
     (seed, threads): (u64, usize),
-    outs: Vec<(std::fs::File, PathBuf)>,
+    outs: Vec<Output>,
     start: Instant,
 ) -> Result<()> {
     let ids = ideogram_pipeline::ids(prompt)?;
@@ -500,8 +542,8 @@ fn ideogram(
         }
     }
     let decoder = ideogram_pipeline::Decoder::load(gpu, &files[2][0], rows, cols)?;
-    for (latents, (file, path)) in latents.iter().zip(outs) {
-        written(decoder.decode(latents)?, file, &path)?;
+    for (latents, out) in latents.iter().zip(outs) {
+        written(decoder.decode(latents)?, out)?;
     }
     eprintln!("{:.1} s in all", start.elapsed().as_secs_f64());
     Ok(())
@@ -546,7 +588,7 @@ fn upscale(words: &Words) -> Result<()> {
         .map(|(what, name)| find_in(&folders, name).with_context(|| format!("the upscaler's {what} is not under {}: {name}", shown(&folders))))
         .collect::<Result<Vec<_>>>()?;
     let (rgb, width, height) = picture(Path::new(&words.plain[1]))?;
-    let file = std::fs::File::create(out).with_context(|| format!("{out} cannot be written"))?;
+    let file = Output::begin(Path::new(out))?;
     let (model, vae) = (WeightFile::open(&paths[0])?, WeightFile::open(&paths[1])?);
     let (start, gpu) = (Instant::now(), Gpu::open()?);
     eprintln!("Kandinsky ImageSR 2.0, x{factor} at creativity {level} (t = {t}), on {} (driver {})", gpu.caps.name, gpu.caps.driver);
@@ -565,7 +607,7 @@ fn upscale(words: &Words) -> Result<()> {
         p.decoder.as_secs_f64()
     );
     let decoded = klein::Decoded { width: up.width, height: up.height, rgb: up.rgb, numbers: Vec::new(), took: up.took };
-    written(decoded, file, Path::new(out))?;
+    written(decoded, file)?;
     eprintln!("{:.1} s in all", start.elapsed().as_secs_f64());
     Ok(())
 }
@@ -602,7 +644,7 @@ fn edit(words: &Words) -> Result<()> {
     let which = words.option(&["--model"]).unwrap_or("2511");
     let (folder, transformer) = qwen_edit_folders(&folders, which)?;
     let (rgb, width, height) = picture(Path::new(&words.plain[1]))?;
-    let file = std::fs::File::create(out).with_context(|| format!("{out} cannot be written"))?;
+    let file = Output::begin(Path::new(out))?;
     let (start, gpu) = (Instant::now(), Gpu::open()?);
     eprintln!("Qwen-Image-Edit-{which}, {steps} steps, true CFG {cfg}, on {} (driver {})", gpu.caps.name, gpu.caps.driver);
     let request = diffuse_models::qwen_image_pipeline::EditRequest {
@@ -624,7 +666,7 @@ fn edit(words: &Words) -> Result<()> {
         eprintln!("  {stage}: {:.1} s", took.as_secs_f64());
     }
     let decoded = klein::Decoded { width: edited.width, height: edited.height, rgb: edited.rgb, numbers: Vec::new(), took: start.elapsed() };
-    written(decoded, file, Path::new(out))?;
+    written(decoded, file)?;
     eprintln!("{width} x {height} to {} x {}: {:.1} s in all", edited.width, edited.height, start.elapsed().as_secs_f64());
     Ok(())
 }
@@ -682,7 +724,7 @@ fn music(words: &Words) -> Result<()> {
         seed,
         lm_bits,
     };
-    std::fs::File::create(out).with_context(|| format!("{out} cannot be written"))?;
+    writable(out)?;
     let gpu = Gpu::open()?;
     eprintln!(
         "ACE Music V1 Flash (\"ACE Music\", https://acemusic.ai), seed {seed}, its language model at {lm_bits} bits, on {} (driver {})",
@@ -839,7 +881,7 @@ fn video(words: &Words) -> Result<()> {
         eprintln!("Approximate LTX-2.5 with prepacked 4-bit affine weights, groups of 64");
     }
     let files: [WeightFile; 5] = files.try_into().map_err(|_| anyhow::anyhow!("five files"))?;
-    std::fs::File::create(out).with_context(|| format!("{out} cannot be written"))?;
+    writable(out)?;
     let gpu = Gpu::open()?;
     eprintln!(
         "LTX-2.5 distilled (the LTX-2 Community License), {}x{}, {} frames at {} a second, seed {}, on {} (driver {})",

@@ -68,6 +68,49 @@ absolute error at 128 tokens and 101 valid keys was 0.00075 or less for
 full attention and 0.0026 or less under the causal mask. A separate
 188160-wide test checks the connector's addressing. The first implementation
 passed short-row tests but corrupted the prompt at that width.
+## 19 December 2026, Linux (five more cards, rented: every kernel right, FLUX.2 Klein in 0.48 to 2.6 s)
+
+Linux binaries built on Ubuntu 22.04 (WSL, the same commit for all), run in an `nvidia/cuda:12.8.1-base-ubuntu22.04`
+container on one rented card each (vast.ai), the card alone in its container. The weights are Comfy-Org's
+download (`Comfy-Org/Flux-2-Klein-4B` at `5b3abca`: the distilled transformer, Qwen3-4B, FLUX.2's autoencoder).
+The kernels' checks are against sums on the CPU in doubles; the products are of 4608 rows, settled.
+
+| Card | Architecture | Driver, power limit | Kernels | Product 9216 x 3072, PTX | the same, 8-bit | A Klein block | 4 steps, 1024 x 1024 | 8-bit |
+|---|---|---|---|---:|---:|---:|---:|---:|
+| RTX 3090 | Ampere, 8.6 | 595.91.07 | right | 59.0 TFLOPS | not on Ampere | 26.3 ms | 2.60 to 2.62 s | not on Ampere |
+| A100 SXM4 40 GB | Ampere, 8.0 | 615.71.09, 400 W | right | 196.7 | not on Ampere | 10.6 ms | 1.00 to 1.01 s | not on Ampere |
+| RTX 4090 | Ada, 8.9 | 610.57.04, 370 W | right | 145.7 | 278.0 | 10.2 ms | 1.02 to 1.06 s | 0.69 to 0.72 s |
+| H100 SXM 80 GB | Hopper, 9.0 | 595.112.13, 700 W | right | no CUDA in Vulkan | no CUDA in Vulkan | 6.1 ms | 0.58 to 0.59 s | needs CUDA in Vulkan |
+| RTX 5090 | Blackwell, 12.0 | 595.71.05, 450 W | right | 210.4 | 399.7 | 7.5 ms | 0.74 s | 0.48 to 0.49 s |
+
+- **The products are at the cards' rates.** GeForce cards sum bf16 products into floats at half the rate of the
+  professional ones: the 5090's 210 TFLOPS and 400 in 8 bits are its rated 209.5 and 419; the 4090's 146 and 278
+  are 88 % and 84 % of 165 and 330; the 3090's 59 of 71. So there the engine's Vulkan products are as fast as its
+  PTX (the 4090's best Vulkan tile 148.3 TFLOPS), and sampling with `DIFFUSE_PTX=0` takes the same time (the 3090's
+  2.54 to 2.58 s, a little faster). The A100's 197 TFLOPS are 63 % of its 312: room left there.
+- **The H100's driver does not offer `VK_NV_cuda_kernel_launch`**: the engine runs its Vulkan kernels, the
+  fastest sampling of the five all the same (the card's 700 W and HBM3). Its block at 228 TFLOPS is a quarter of
+  Hopper's rate; Hopper's own product instructions (`wgmma`) are not reached from Vulkan.
+- **8 bits** need Ada or later (`cvt` and `mma` of e4m3 are sm_89); on Ampere and on the H100 `--products f8` stops
+  with a sentence saying so.
+- **The pictures:** the same scenes on every card. The 3090, the 4090 and the A100 make the same pictures bit for
+  bit; the 5090 and the H100 each their own (other tiles), 23.7 to 29.6 dB from the others, as near as a card's 8-bit
+  pictures are to its bf16 ones (23.4 to 30.0 dB). On every card the pictures with and without PTX are the same bit
+  for bit.
+- **What Linux found** (each fixed in this change):
+  - Without a display, NVIDIA's Vulkan entry (`libGLX_nvidia`) gives the loader no instance, and only Mesa's CPU
+    device (llvmpipe) was left: the engine opened it and failed on the matrix units. It now asks through the
+    driver's EGL library, and never runs on a CPU device unless told to.
+  - One host (the 3090's) mounted only NVIDIA's compute libraries, ignoring `NVIDIA_DRIVER_CAPABILITIES=all`: no
+    Vulkan driver at all. The same version's libraries from NVIDIA's installer made up for it (`docs/USAGE.md`).
+  - Comfy-Org's copy of FLUX.2's autoencoder names its tensors as Black Forest Labs' code does (`decoder.up.3`,
+    `mid.attn_1.q`), not as `diffusers` does: the decoder said a tensor was missing. It now reads both.
+  - A failed `diffuse image` left empty PNGs where the pictures would be (and would have emptied an older picture
+    of the same name): every output is now written beside and renamed when whole.
+- The 4090's attention benchmark (`attn_bench`, its first tile) took 11.4 ms where the 5090 takes 1.8; the attention
+  inside the block is 2.5 ms there. Not looked into yet.
+
+Rented for about 1.5 dollars in all.
 
 ## 19 December 2026 (Blackwell against ComfyUI: even; the products are the gap on both cards; the engine's own products in PTX beat cuBLAS)
 

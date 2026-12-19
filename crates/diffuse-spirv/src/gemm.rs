@@ -447,17 +447,18 @@ impl Gemm {
         Kernel { ptx: self.ptx(), ..self.spirv() }
     }
 
-    /// The same product in PTX (`diffuse_cuda::gemm`), for NVIDIA's cards from Ampere on: bf16 numbers, sums in
-    /// floats, plain, a gated pair or gated and added to a start. `None` for the rest.
+    /// The same product in PTX (`diffuse_cuda::gemm`), for NVIDIA's cards from Ampere on: bf16 numbers (weights
+    /// widened from 8 bits with their scales), sums in floats, with the same ends. `None` for convolutions, a split of
+    /// the gates, a gated sum with a bias, and other types.
     pub fn ptx(&self) -> Option<crate::Ptx> {
         let g = *self;
         let bf = Elem::Bf16;
         let kinds = g.a == bf && g.w == bf && g.out == bf && g.acc == Elem::F32;
-        let ends = g.conv.is_none() && !g.bias && !g.gelu && !g.scales && !g.tanh && !g.silu && g.split.is_none();
-        let plus = match g.plus {
-            None => None,
-            Some(Plus::Gated(at)) => Some(at),
-            Some(Plus::Start) => return None,
+        let ends = g.conv.is_none() && g.split.is_none();
+        let (gated, start) = match g.plus {
+            None => (None, false),
+            Some(Plus::Gated(at)) => (Some(at), false),
+            Some(Plus::Start) => (None, true),
         };
         if !(kinds && ends) {
             return None;
@@ -467,7 +468,13 @@ impl Gemm {
             out_stride: g.out_stride,
             out_at: g.out_at,
             pair: g.pair,
-            gated: plus,
+            gated,
+            start,
+            bias: g.bias,
+            scales: g.scales,
+            gelu: g.gelu,
+            tanh: g.tanh,
+            silu: g.silu,
             ..diffuse_cuda::gemm::Product::new(g.m, g.n, g.k)
         };
         // Narrow layers in blocks of 128 x 128: more blocks fill the card's last wave (3072 outputs: 257.5 TFLOPS

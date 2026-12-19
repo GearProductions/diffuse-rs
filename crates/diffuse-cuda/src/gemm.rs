@@ -44,6 +44,20 @@ pub struct Product {
     /// Some: `C = start + gate * sums`, rounded once; the start `m` x `n` in bf16 (a fourth buffer), output `o`'s gate
     /// the bf16 at this number plus `o` of a fifth.
     pub gated: Option<u32>,
+    /// `C = start + sums`: the start a fourth buffer, `m` x `n` in bf16.
+    pub start: bool,
+    /// A bias, a bf16 an output, in the next buffer: added to the sums (and the start). Then GELU or SiLU, if asked,
+    /// of the result rounded to bf16 first, as a layer's result is.
+    pub bias: bool,
+    /// A float a row of `W` the sums are multiplied by before anything else (an 8-bit weight's scale), in the last
+    /// buffer.
+    pub scales: bool,
+    /// GELU of the sums (with the error function; by its tanh approximation with `tanh`), and with `tanh` a pair's
+    /// first through GELU's tanh approximation in place of SiLU.
+    pub gelu: bool,
+    pub tanh: bool,
+    /// SiLU of the sums and the bias (with a bias only).
+    pub silu: bool,
 }
 
 /// Inner numbers a step.
@@ -53,7 +67,28 @@ impl Product {
     /// The cut cuBLAS's fastest bf16 products use on these cards: blocks of 128 x 256, eight warps of 64 x 64, three
     /// steps ahead.
     pub fn new(m: u32, n: u32, k: u32) -> Product {
-        Product { m, n, k, bm: 128, bn: 256, warps_m: 2, warps_n: 4, stages: 4, group: 8, w_at: 0, out_stride: 0, out_at: 0, pair: 0, gated: None }
+        Product {
+            m,
+            n,
+            k,
+            bm: 128,
+            bn: 256,
+            warps_m: 2,
+            warps_n: 4,
+            stages: 4,
+            group: 8,
+            w_at: 0,
+            out_stride: 0,
+            out_at: 0,
+            pair: 0,
+            gated: None,
+            start: false,
+            bias: false,
+            scales: false,
+            gelu: false,
+            tanh: false,
+            silu: false,
+        }
     }
 
     /// Outputs a block computes: half its rows of `W` for a gated pair.
@@ -77,9 +112,22 @@ impl Product {
             && self.out_at + self.n <= stride
             && self.out_at.is_multiple_of(2)
             && stride.is_multiple_of(2)
-            && self.gated.is_none_or(|_| self.out_stride == 0 || self.out_stride == self.n)
-            && !(self.pair != 0 && self.gated.is_some())
             && self.m >= 1
+            && self.ends_fit()
+    }
+
+    /// The ends the Vulkan product has, in the combinations it allows; a start is read in rows of `n`.
+    fn ends_fit(&self) -> bool {
+        let starts = self.gated.is_some() || self.start;
+        let one_start = !(self.gated.is_some() && self.start);
+        let rows_of_n = !starts || self.out_stride == 0 || self.out_stride == self.n;
+        let pair = self.pair == 0 || (!starts && !self.bias && !self.gelu && !self.silu);
+        // (A gated sum with a bias of its own rounds three times: not here.)
+        let gated = self.gated.is_none() || !self.bias;
+        let gelu = !self.gelu || (self.pair == 0 && !starts && !self.silu);
+        let silu = !self.silu || (self.bias && !starts);
+        let tanh = !self.tanh || self.gelu || self.pair != 0;
+        one_start && rows_of_n && pair && gated && gelu && silu && tanh
     }
 
     pub fn threads(&self) -> u32 {
@@ -99,12 +147,13 @@ impl Product {
         [(self.n / self.outputs()) * self.m.div_ceil(self.bm), 1, 1]
     }
 
-    /// The buffers the kernel takes: `A`, `W`, `C`, and the start and the gates when gated.
+    /// The buffers the kernel takes: `A`, `W`, `C`, the start (and the gates when gated), the bias, the scales.
     pub fn buffers(&self) -> u32 {
-        if self.gated.is_some() { 5 } else { 3 }
+        3 + u32::from(self.start) + 2 * u32::from(self.gated.is_some()) + u32::from(self.bias) + u32::from(self.scales)
     }
 
-    /// The PTX module; its kernel is `product(A, W, C[, start, gates])`, each the card's address of its first number.
+    /// The PTX module; its kernel is `product(A, W, C[, start[, gates]][, bias][, scales])`, each the card's address of
+    /// its first number.
     pub fn ptx(&self) -> String {
         let p = *self;
         let threads = p.threads();
@@ -128,21 +177,36 @@ impl Product {
             s.push('\n');
         };
         w(".version 7.0\n.target sm_80\n.address_size 64\n.extern .shared .align 128 .b8 smem[];");
-        let extra = if p.gated.is_some() { ", .param .u64 pstart, .param .u64 pgates" } else { "" };
-        w(&format!(".visible .entry product(.param .u64 pa, .param .u64 pw, .param .u64 pc{extra})\n.maxntid {threads}, 1, 1\n{{"));
+        let params: Vec<String> = (0..p.buffers()).map(|i| format!(".param .u64 p{i}")).collect();
+        w(&format!(".visible .entry product({})\n.maxntid {threads}, 1, 1\n{{", params.join(", ")));
         w(&format!(
             ".reg .pred %p<4>;\n.reg .pred %q<{}>;\n.reg .b32 %r<48>;\n.reg .b64 %rd<24>;\n.reg .f32 %acc<{acc}>;\n.reg .b32 %fa<{}>;\n.reg .b32 %fb<{}>;\n\
              .reg .b64 %ga<{ca}>;\n.reg .b64 %gb<{cb}>;\n.reg .b32 %sa<{ca}>;\n.reg .b32 %sb<{cb}>;\n.reg .b32 %oa<2>;\n.reg .b32 %ob<2>;\n\
-             .reg .f32 %t<8>;\n.reg .b32 %h<4>;\n.reg .b32 %gt<{}>;",
+             .reg .f32 %t<16>;\n.reg .b32 %h<4>;\n.reg .b32 %gt<{}>;\n.reg .b32 %cb<{}>;\n.reg .f32 %cs<{}>;\n.reg .f32 %cz<{}>;",
             2 * mi,
             2 * mi * 4,
             2 * nb * 4,
-            nout.max(1)
+            nout.max(1),
+            nout.max(1),
+            2 * nout.max(1),
+            2 * nout.max(1)
         ));
-        w("ld.param.u64 %rd0, [pa];\nld.param.u64 %rd1, [pw];\nld.param.u64 %rd2, [pc];");
-        w("cvta.to.global.u64 %rd0, %rd0;\ncvta.to.global.u64 %rd1, %rd1;\ncvta.to.global.u64 %rd2, %rd2;");
+        // %rd0 A, %rd1 W, %rd2 C, %rd5 the start, %rd6 the gates, %rd7 the bias, %rd8 the scales.
+        let mut regs = vec!["%rd0", "%rd1", "%rd2"];
+        if p.start || p.gated.is_some() {
+            regs.push("%rd5");
+        }
         if p.gated.is_some() {
-            w("ld.param.u64 %rd5, [pstart];\nld.param.u64 %rd6, [pgates];\ncvta.to.global.u64 %rd5, %rd5;\ncvta.to.global.u64 %rd6, %rd6;");
+            regs.push("%rd6");
+        }
+        if p.bias {
+            regs.push("%rd7");
+        }
+        if p.scales {
+            regs.push("%rd8");
+        }
+        for (i, r) in regs.iter().enumerate() {
+            w(&format!("ld.param.u64 {r}, [p{i}];\ncvta.to.global.u64 {r}, {r};"));
         }
         // %r0 the thread, %r1 the block of outputs, %r2 the block of rows, %r3 shared memory, %r4 the warp, %r5 its
         // lane, %r6 the block's first row, %r7 its first output.
@@ -303,13 +367,23 @@ impl Product {
             stride * 2,
             p.out_at
         ));
-        if p.gated.is_some() {
-            // The start's place (rows of n), and the gates' (the same for every row).
+        let starts = p.start || p.gated.is_some();
+        if starts {
+            // The start's place (rows of n).
             w(&format!(
                 "mul.wide.u32 %rd14, %r34, {};\nmul.wide.u32 %rd13, %r35, 2;\nadd.u64 %rd14, %rd14, %rd13;\nadd.u64 %rd14, %rd14, %rd5;",
                 p.n * 2
             ));
-            w(&format!("add.u32 %r36, %r35, {};\nmul.wide.u32 %rd15, %r36, 2;\nadd.u64 %rd15, %rd15, %rd6;", p.gated.unwrap_or(0)));
+        }
+        if let Some(at) = p.gated {
+            // The gates' place (the same for every row).
+            w(&format!("add.u32 %r36, %r35, {at};\nmul.wide.u32 %rd15, %r36, 2;\nadd.u64 %rd15, %rd15, %rd6;"));
+        }
+        if p.bias {
+            w("mul.wide.u32 %rd16, %r35, 2;\nadd.u64 %rd16, %rd16, %rd7;");
+        }
+        if p.scales {
+            w(&format!("add.u32 %r36, %r35, {};\nmul.wide.u32 %rd17, %r36, 4;\nadd.u64 %rd17, %rd17, %rd8;", p.w_at));
         }
         if ragged {
             // Which of the thread's rows are rows of the product.
@@ -321,18 +395,29 @@ impl Product {
         let unpack = |w: &mut dyn FnMut(&str), from: &str, lo: &str, hi: &str| {
             w(&format!("shl.b32 %h3, {from}, 16;\nmov.b32 {lo}, %h3;\nand.b32 %h3, {from}, 0xffff0000;\nmov.b32 {hi}, %h3;"));
         };
-        // A gated product's starts and gates, all read before any result is written: a start may be the results' own
-        // rows, so a load after a store waits for it, and loads one after the other each wait the memory's latency.
-        // The fragments' registers are free by now, and as many as a thread's starts (64 pairs).
+        // What every row of an output shares, and a thread's starts, all read before any result is written: a start
+        // may be the results' own rows, so a load after a store waits for it, and loads one after the other each
+        // wait the memory's latency. The fragments' registers are free by now, and as many as a thread's starts.
         let start_reg = |j: u32, i: u32, half: u32| {
             let at = (j * mi + i) * 2 + half;
             let fa = 2 * mi * 4;
             if at < fa { format!("%fa{at}") } else { format!("%fb{}", at - fa) }
         };
-        if p.gated.is_some() {
-            assert!(nout * mi * 2 <= 2 * mi * 4 + 2 * nb * 4, "the starts fit the fragments' registers");
-            for j in 0..nout {
+        assert!(nout * mi * 2 <= 2 * mi * 4 + 2 * nb * 4, "the starts fit the fragments' registers");
+        for j in 0..nout {
+            if p.gated.is_some() {
                 w(&format!("ld.global.b32 %gt{j}, [%rd15+{}];", j * 8 * 2));
+            }
+            if p.bias {
+                w(&format!("ld.global.b32 %cb{j}, [%rd16+{}];", j * 8 * 2));
+            }
+            if p.scales {
+                w(&format!("ld.global.v2.f32 {{%cs{}, %cs{}}}, [%rd17+{}];", 2 * j, 2 * j + 1, j * 8 * 4));
+                if p.pair != 0 {
+                    w(&format!("ld.global.v2.f32 {{%cz{}, %cz{}}}, [%rd17+{}];", 2 * j, 2 * j + 1, (j * 8 + p.pair) * 4));
+                }
+            }
+            if starts {
                 for i in 0..mi {
                     for half in 0..2 {
                         let row = i * 16 + half * 8;
@@ -342,36 +427,98 @@ impl Product {
                 }
             }
         }
+        // exp(x) into `to` (from %t15 free): 2^(x / ln 2).
+        let exp = |w: &mut dyn FnMut(&str), to: &str, x: &str| w(&format!("mul.f32 {to}, {x}, 0f3FB8AA3B;\nex2.approx.ftz.f32 {to}, {to};"));
+        // silu(x) = x / (1 + exp(-x)), into `to`.
+        let silu = |w: &mut dyn FnMut(&str), to: &str, x: &str| {
+            w(&format!("neg.f32 %t8, {x};"));
+            exp(w, "%t8", "%t8");
+            w(&format!("add.f32 %t8, %t8, 0f3F800000;\ndiv.full.f32 {to}, {x}, %t8;"));
+        };
+        // GELU by its tanh approximation: x / 2 * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 x^3))), tanh(a) as
+        // 1 - 2 / (exp(2a) + 1).
+        let gelu_tanh = |w: &mut dyn FnMut(&str), to: &str, x: &str| {
+            w(&format!("mul.f32 %t8, {x}, {x};\nmul.f32 %t8, %t8, {x};\nmul.f32 %t8, %t8, 0f3D372713;\nadd.f32 %t8, %t8, {x};"));
+            w("mul.f32 %t8, %t8, 0f3F4C422A;\nadd.f32 %t8, %t8, %t8;");
+            exp(w, "%t8", "%t8");
+            w("add.f32 %t8, %t8, 0f3F800000;\ndiv.full.f32 %t8, 0f40000000, %t8;\nsub.f32 %t8, 0f3F800000, %t8;");
+            w(&format!("add.f32 %t8, %t8, 0f3F800000;\nmul.f32 %t9, {x}, 0f3F000000;\nmul.f32 {to}, %t9, %t8;"));
+        };
+        // GELU with the error function: x / 2 * (1 + erf(x / sqrt 2)), erf by Abramowitz and Stegun's 7.1.26 as
+        // the Vulkan kernels compute it.
+        let gelu_erf = |w: &mut dyn FnMut(&str), to: &str, x: &str| {
+            w(&format!("mul.f32 %t10, {x}, 0f3F3504F3;\nabs.f32 %t11, %t10;"));
+            w("fma.rn.f32 %t12, %t11, 0f3EA7BA05, 0f3F800000;\ndiv.full.f32 %t12, 0f3F800000, %t12;");
+            w("mov.f32 %t13, 0f3F87DC22;");
+            for c in ["0fBFBA00E3", "0f3FB5F0E3", "0fBE91A98F", "0f3E827906"] {
+                w(&format!("fma.rn.f32 %t13, %t13, %t12, {c};"));
+            }
+            w("mul.f32 %t13, %t13, %t12;\nmul.f32 %t14, %t11, %t11;\nneg.f32 %t14, %t14;");
+            exp(w, "%t14", "%t14");
+            w("mul.f32 %t13, %t13, %t14;\nsub.f32 %t13, 0f3F800000, %t13;\ncopysign.f32 %t13, %t10, %t13;");
+            w(&format!("add.f32 %t13, %t13, 0f3F800000;\nmul.f32 %t9, {x}, 0f3F000000;\nmul.f32 {to}, %t9, %t13;"));
+        };
+        // A float rounded to the nearest bf16, kept a float (a layer's result before its activation).
+        let round =
+            |w: &mut dyn FnMut(&str), x: &str| w(&format!("cvt.rn.bf16x2.f32 %h2, {x}, {x};\nand.b32 %h2, %h2, 0xffff0000;\nmov.b32 {x}, %h2;"));
         for j in 0..nout {
             if p.gated.is_some() {
                 unpack(&mut w, &format!("%gt{j}"), "%t4", "%t5");
+            }
+            if p.bias {
+                unpack(&mut w, &format!("%cb{j}"), "%t6", "%t7");
             }
             for i in 0..mi {
                 for half in 0..2 {
                     let c = (i * ni + j) * 4 + half * 2;
                     let row = i * 16 + half * 8;
                     let at = (row * stride + j * 8) * 2;
-                    let (lo, hi) = (format!("%acc{c}"), format!("%acc{}", c + 1));
                     let guard = if ragged { format!("@%q{} ", 2 * i + half) } else { String::new() };
-                    let (lo, hi) = if p.pair != 0 {
-                        // silu(first) * second: first / (1 + 2^(-first / ln 2)) * second.
-                        let second = (i * ni + j + nout) * 4 + half * 2;
-                        for (x, y, t) in [(&lo, second, "%t0"), (&hi, second + 1, "%t1")] {
-                            w(&format!(
-                                "mul.f32 %t2, {x}, 0fBFB8AA3B;\nex2.approx.ftz.f32 %t2, %t2;\nadd.f32 %t2, %t2, 0f3F800000;\n\
-                                 div.full.f32 %t2, {x}, %t2;\nmul.f32 {t}, %t2, %acc{y};"
-                            ));
-                        }
-                        ("%t0".to_string(), "%t1".to_string())
-                    } else if p.gated.is_some() {
-                        // start + gate * sum.
+                    let second = (i * ni + j + nout) * 4 + half * 2;
+                    if starts {
                         unpack(&mut w, &start_reg(j, i, half), "%t2", "%t3");
-                        w(&format!("fma.rn.f32 %t0, %t4, {lo}, %t2;\nfma.rn.f32 %t1, %t5, {hi}, %t3;"));
-                        ("%t0".to_string(), "%t1".to_string())
-                    } else {
-                        (lo, hi)
-                    };
-                    w(&format!("cvt.rn.bf16x2.f32 %r36, {hi}, {lo};\n{guard}st.global.b32 [%rd12+{at}], %r36;"));
+                    }
+                    // The two neighbours' values, each through the layer's ends, into %t0 and %t1.
+                    for (e, out) in [(0u32, "%t0"), (1, "%t1")] {
+                        w(&format!("mov.f32 {out}, %acc{};", c + e));
+                        if p.scales {
+                            w(&format!("mul.f32 {out}, {out}, %cs{};", 2 * j + e));
+                        }
+                        if p.pair != 0 {
+                            w(&format!("mov.f32 %t15, %acc{};", second + e));
+                            if p.scales {
+                                w(&format!("mul.f32 %t15, %t15, %cz{};", 2 * j + e));
+                            }
+                            if p.tanh {
+                                gelu_tanh(&mut w, out, out);
+                            } else {
+                                silu(&mut w, out, out);
+                            }
+                            w(&format!("mul.f32 {out}, {out}, %t15;"));
+                        }
+                        let (start, gate, b) = (format!("%t{}", 2 + e), format!("%t{}", 4 + e), format!("%t{}", 6 + e));
+                        if p.gated.is_some() {
+                            w(&format!("fma.rn.f32 {out}, {gate}, {out}, {start};"));
+                        } else if p.start {
+                            w(&format!("add.f32 {out}, {out}, {start};"));
+                        }
+                        if p.bias {
+                            w(&format!("add.f32 {out}, {out}, {b};"));
+                        }
+                        if p.gelu || p.silu {
+                            if p.bias {
+                                round(&mut w, out);
+                            }
+                            if p.silu {
+                                silu(&mut w, out, out);
+                            } else if p.tanh {
+                                gelu_tanh(&mut w, out, out);
+                            } else {
+                                gelu_erf(&mut w, out, out);
+                            }
+                        }
+                    }
+                    w(&format!("cvt.rn.bf16x2.f32 %r36, %t1, %t0;\n{guard}st.global.b32 [%rd12+{at}], %r36;"));
                 }
             }
         }

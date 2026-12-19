@@ -1,8 +1,10 @@
 //! The PTX product (`diffuse_cuda::gemm`) run by the Vulkan device (`Gpu::run_cuda`) on its own buffers, timed
 //! and checked as `cuda_gemm` times it through CUDA:
 //! `cargo run --release -p diffuse-vk --example vk_cuda_gemm -- [--m 4608] [--n 9216] [--k 3072] [--reps 20]
-//! [--tile 128,256,2,4,4,8] [--pair | --gated]` (`--pair`: the MLP's gated pair, `n` outputs of `2n` rows of
-//! weights; `--gated`: the sums gated and added to a start) (rows and outputs of a block, its warps along each, its stages, blocks of rows in a group).
+//! [--tile 128,256,2,4,4,8] [--pair | --gated | --start] [--bias] [--scales] [--gelu | --silu] [--tanh]` (`--pair`:
+//! the MLP's gated pair, `n` outputs of `2n` rows of weights; `--gated`: the sums gated and added to a start;
+//! `--start`: added to it; a bias, a scale a row of weights, the activations: as `diffuse_spirv::gemm::Gemm` has
+//! them) (rows and outputs of a block, its warps along each, its stages, blocks of rows in a group).
 //!
 //! Timed by this machine's clock around each submission: the median of five runs of `reps` products after 1.5 s of the same work (settled, as
 //! `gemm_bench` times), then a sample of 400 results against the same sums made on the CPU in doubles. It loads the
@@ -27,13 +29,17 @@ fn main() -> Result<()> {
             p = Product { bm, bn, warps_m, warps_n, stages, group, ..p };
         }
     }
-    let (pair, gated) = (args.iter().any(|a| a == "--pair"), args.iter().any(|a| a == "--gated"));
+    let flag = |name: &str| args.iter().any(|a| a == name);
+    let (pair, gated) = (flag("--pair"), flag("--gated"));
     if pair {
         p.pair = n;
     }
     if gated {
         p.gated = Some(n);
     }
+    (p.start, p.bias, p.scales, p.gelu, p.silu, p.tanh) =
+        (flag("--start"), flag("--bias"), flag("--scales"), flag("--gelu"), flag("--silu"), flag("--tanh"));
+    anyhow::ensure!(p.fits(), "the PTX product has no such ends: {p:?}");
     let gpu = Gpu::open()?;
     println!("{} ({}), CUDA kernels in Vulkan: {}", gpu.caps.name, gpu.caps.driver, gpu.caps.cuda);
     let kernel = gpu.cuda_kernel(&p.ptx(), "product")?;
@@ -54,15 +60,31 @@ fn main() -> Result<()> {
     // A start for a gated product, and gates (the first `n` numbers not used: the gates start at `n`).
     let (start_bytes, starts) = numbers((m * n) as usize);
     let (gate_bytes, gates) = numbers(2 * n as usize);
+    let (bias_bytes, bias) = numbers(n as usize);
+    // Scales a row of weights, around 1 (an 8-bit weight's are small; any float serves the check).
+    let scales: Vec<f32> = (0..2 * n).map(|i| 0.5 + (i % 7) as f32 / 7.0).collect();
+    let scale_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
     let (ba, bw, bc) = (gpu.buffer(a_bytes.len() as u64)?, gpu.buffer(w_bytes.len() as u64)?, gpu.buffer((m * n * 2) as u64)?);
     gpu.upload(&ba, 0, &a_bytes)?;
     gpu.upload(&bw, 0, &w_bytes)?;
     let (bs, bg) = (gpu.buffer(start_bytes.len() as u64)?, gpu.buffer(gate_bytes.len() as u64)?);
     gpu.upload(&bs, 0, &start_bytes)?;
     gpu.upload(&bg, 0, &gate_bytes)?;
+    let (bb, bsc) = (gpu.buffer(bias_bytes.len() as u64)?, gpu.buffer(scale_bytes.len() as u64)?);
+    gpu.upload(&bb, 0, &bias_bytes)?;
+    gpu.upload(&bsc, 0, &scale_bytes)?;
     let mut params = vec![gpu.address(&ba)?, gpu.address(&bw)?, gpu.address(&bc)?];
+    if gated || p.start {
+        params.push(gpu.address(&bs)?);
+    }
     if gated {
-        params.extend([gpu.address(&bs)?, gpu.address(&bg)?]);
+        params.push(gpu.address(&bg)?);
+    }
+    if p.bias {
+        params.push(gpu.address(&bb)?);
+    }
+    if p.scales {
+        params.push(gpu.address(&bsc)?);
     }
     let launch = CudaLaunch { kernel: &kernel, groups: p.groups(), threads: [p.threads(), 1, 1], shared: p.shared(), params: &params };
     let run = |times: u32| gpu.run_cuda(&launch, times);
@@ -90,14 +112,34 @@ fn main() -> Result<()> {
             _ => ((pick % m as u64) as u32, ((pick >> 32) % n as u64) as u32),
         };
         let dot = |o: u32| -> f64 { (0..k as usize).map(|q| a[(row * k) as usize + q] * w[(o * k) as usize + q]).sum() };
-        let sum = dot(col);
-        let want = if pair {
-            sum / (1.0 + (-sum).exp()) * dot(col + n)
-        } else if gated {
-            starts[(row * n + col) as usize] + gates[(n + col) as usize] * sum
-        } else {
-            sum
-        };
+        // As the Vulkan product: scales, the pair, GELU, the start, the bias, and an activation after a bias of the
+        // result rounded to bf16.
+        let scaled = |o: u32| dot(o) * if p.scales { scales[o as usize] as f64 } else { 1.0 };
+        let silu = |x: f64| x / (1.0 + (-x).exp());
+        let gelu_tanh = |x: f64| 0.5 * x * (1.0 + ((2.0 / std::f64::consts::PI).sqrt() * (x + 0.044715 * x * x * x)).tanh());
+        let gelu = |x: f64| if p.tanh { gelu_tanh(x) } else { 0.5 * x * (1.0 + erf(x / std::f64::consts::SQRT_2)) };
+        let mut want = scaled(col);
+        if pair {
+            want = if p.tanh { gelu_tanh(want) } else { silu(want) } * scaled(col + n);
+        }
+        if p.gelu && !p.bias {
+            want = gelu(want);
+        }
+        let start = starts[(row * n + col) as usize];
+        if gated {
+            want = start + gates[(n + col) as usize] * want;
+        } else if p.start {
+            want += start;
+        }
+        if p.bias {
+            want += bias[col as usize];
+            let rounded = half::bf16::from_f64(want).to_f64();
+            if p.silu {
+                want = silu(rounded);
+            } else if p.gelu {
+                want = gelu(rounded);
+            }
+        }
         let at = 2 * (row * n + col) as usize;
         let have = half::bf16::from_bits(u16::from_le_bytes([got[at], got[at + 1]])).to_f64();
         sq += (have - want).powi(2);
@@ -114,6 +156,32 @@ fn main() -> Result<()> {
     gpu.free(bc);
     gpu.free(bs);
     gpu.free(bg);
+    gpu.free(bb);
+    gpu.free(bsc);
     gpu.free_cuda_kernel(kernel);
     Ok(())
+}
+
+/// The error function in doubles, for the check: its Taylor series below 3, its complementary function's
+/// continued fraction from there.
+fn erf(x: f64) -> f64 {
+    let a = x.abs();
+    let v = if a < 3.0 {
+        // The Taylor series: erf a = 2 / sqrt(pi) * sum of (-1)^i a^(2i+1) / (i! (2i+1)).
+        let (mut term, mut sum, mut i) = (a, a, 0.0);
+        while term.abs() > 1e-17 * sum.abs() {
+            i += 1.0;
+            term *= -a * a / i;
+            sum += term / (2.0 * i + 1.0);
+        }
+        2.0 / std::f64::consts::PI.sqrt() * sum
+    } else {
+        // erfc a = exp(-a^2) / sqrt(pi) * 1 / (a + 1/2 / (a + 1 / (a + 3/2 / (a + ...)))).
+        let mut f = a;
+        for i in (1..60).rev() {
+            f = a + i as f64 / 2.0 / f;
+        }
+        1.0 - (-a * a).exp() / std::f64::consts::PI.sqrt() / f
+    };
+    v.copysign(x)
 }

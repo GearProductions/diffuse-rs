@@ -103,6 +103,14 @@ The pass's velocity is 0.01490 from the f32 pass either way (PyTorch bf16: 0.014
 for bit the same: both products add the same 16 x 8 x 16 tiles of the inner numbers in the same order and round
 once. On the Quadro RTX 6000 the command still samples in 2.16 to 2.17 s, the SPIR-V taken, no error from the driver.
 
+The PTX product then took every end of the Vulkan product but three (a convolution's borders, a split of the gates,
+a gated sum with a bias of its own): a start, a bias, a scale a row of weights (8-bit weights widened), GELU (with
+the error function, Abramowitz and Stegun's 7.1.26 as the Vulkan kernels have it, or by tanh) and SiLU, of a bias's
+result rounded to bf16 first as the Vulkan product rounds it. Each checked by `vk_cuda_gemm` against sums in doubles
+(4608 x 3072 x 3072: 237 to 246 TFLOPS with an end, the pair with scales 277), and in the models: Klein's text
+encoder (Qwen3-4B, a start added in place), its decoder and its pass give the same errors to the last digit with the
+PTX products and without.
+
 ## 18 December 2026, ComfyUI (FLUX.2 Klein 4B distilled: the engine samples 24 % faster than ComfyUI on the Quadro RTX 6000, in 45 % of the memory; ComfyUI's products are 18 % faster than the engine's)
 
 ComfyUI is the reference to beat: its own model code under PyTorch, the weights in the type it picks for the card.

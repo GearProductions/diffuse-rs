@@ -57,7 +57,8 @@ command, its options and the library API are in [`docs/USAGE.md`](docs/USAGE.md)
 
 You need Windows or Linux and a Vulkan 1.3 GPU with cooperative matrices: NVIDIA RTX 20 series or later. It has
 been run on Turing, Ampere (RTX 3090, A100), Ada (RTX 4090), Hopper (H100) and Blackwell (RTX 5090, RTX PRO 6000).
-On Linux without a display, see [`docs/USAGE.md`](docs/USAGE.md#linux).
+On Linux without a display, see [`docs/USAGE.md`](docs/USAGE.md#linux). On a Mac: Apple Silicon with Metal 4 on macOS
+(run on an M5 with Klein, Z-Image and LTX-2.5), see [`docs/METAL.md`](docs/METAL.md).
 
 ## No regressions
 

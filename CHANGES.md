@@ -10,7 +10,6 @@
 - Import BF16 image packs and prepacked affine Q4 LTX-2.5 weights with the Rust weight tools.
 - Generate approximate Z-Image previews with `--distill 2|4` and the matching Alibaba PAI adapter.
 - Choose shorter approximate LTX-2.5 schedules with `--stage1-steps` and `--stage2-steps`.
-
 - Linux: checked on five more NVIDIA cards (RTX 3090, A100, RTX 4090, H100, RTX 5090). Without a display, the engine
   reaches NVIDIA's Vulkan driver through its EGL library, and it never runs on a CPU device unless `DIFFUSE_GPU`
   names one (it said nothing and failed on llvmpipe).

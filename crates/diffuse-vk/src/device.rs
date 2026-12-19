@@ -124,6 +124,9 @@ pub struct Caps {
     /// Whether a product's walk over its inner numbers runs faster rolled when it is not whole eights of blocks
     /// (`diffuse_spirv::gemm::rolled`): measured when the device is opened (`Gpu::rolled_walks`).
     pub rolled_walks: bool,
+    /// Whether kernels written for NVIDIA's CUDA (PTX) run in the device's own command buffers, on its buffers'
+    /// addresses (`VK_NV_cuda_kernel_launch` and buffer device addresses).
+    pub cuda: bool,
 }
 
 impl Caps {
@@ -203,6 +206,11 @@ pub struct Gpu {
     pub(crate) pdev: vk::PhysicalDevice,
     pub(crate) device: ash::Device,
     pub(crate) push: ash::khr::push_descriptor::Device,
+    /// CUDA kernels in the device's command buffers, where `caps.cuda`.
+    pub(crate) cuda: Option<ash::nv::cuda_kernel_launch::Device>,
+    /// Whether kernels' CUDA forms are taken in place of their SPIR-V: where the device runs CUDA kernels, until
+    /// the driver refuses one. (A way to look, not a setting: DIFFUSE_PTX=0 keeps to the SPIR-V.)
+    pub(crate) use_ptx: std::sync::atomic::AtomicBool,
     pub(crate) queue: vk::Queue,
     pub(crate) pool: vk::CommandPool,
     pub(crate) mem_props: vk::PhysicalDeviceMemoryProperties,
@@ -397,6 +405,7 @@ impl Gpu {
                 offset_align: props.limits.min_storage_buffer_offset_alignment.max(1),
                 bf16_nearest: false,
                 rolled_walks: false,
+                cuda: has(ash::nv::cuda_kernel_launch::NAME) && have12.buffer_device_address == vk::TRUE,
             };
             if !has(ash::khr::push_descriptor::NAME) {
                 bail!("{}: the driver lacks VK_KHR_push_descriptor", caps.name);
@@ -425,7 +434,8 @@ impl Gpu {
                 .uniform_and_storage_buffer8_bit_access(have12.uniform_and_storage_buffer8_bit_access == vk::TRUE)
                 .vulkan_memory_model(have12.vulkan_memory_model == vk::TRUE)
                 .timeline_semaphore(have12.timeline_semaphore == vk::TRUE)
-                .host_query_reset(have12.host_query_reset == vk::TRUE);
+                .host_query_reset(have12.host_query_reset == vk::TRUE)
+                .buffer_device_address(caps.cuda);
             let mut want13 = vk::PhysicalDeviceVulkan13Features::default()
                 .synchronization2(have13.synchronization2 == vk::TRUE)
                 .subgroup_size_control(have13.subgroup_size_control == vk::TRUE)
@@ -461,6 +471,9 @@ impl Gpu {
                 want.p_next = (&raw mut want_coop2).cast();
                 ext_names.push(EXT_COOP2.as_ptr());
             }
+            if caps.cuda {
+                ext_names.push(ash::nv::cuda_kernel_launch::NAME.as_ptr());
+            }
             let priorities = [1.0f32];
             let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
             let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&ext_names).push_next(&mut want);
@@ -471,6 +484,7 @@ impl Gpu {
                 None,
             )?;
             let push = ash::khr::push_descriptor::Device::new(&instance, &device);
+            let cuda = caps.cuda.then(|| ash::nv::cuda_kernel_launch::Device::new(&instance, &device));
             let mem_props = instance.get_physical_device_memory_properties(pdev);
             // Compiled kernels are kept in a file by card and driver; the driver checks what it is handed, and a
             // file it does not take is as good as none.
@@ -489,6 +503,8 @@ impl Gpu {
                 pdev,
                 device,
                 push,
+                cuda,
+                use_ptx: std::sync::atomic::AtomicBool::new(std::env::var("DIFFUSE_PTX").as_deref() != Ok("0")),
                 queue,
                 pool,
                 mem_props,

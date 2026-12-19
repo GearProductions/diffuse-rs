@@ -108,6 +108,7 @@ dependencies = [
 name = "diffuse-spirv"
 version = "0.1.0"
 dependencies = [
+ "diffuse-cuda",
  "rspirv",
 ]
 
@@ -128,6 +129,7 @@ dependencies = [
  "anyhow",
  "ash",
  "bytemuck",
+ "diffuse-cuda",
  "diffuse-spirv",
  "half",
 ]

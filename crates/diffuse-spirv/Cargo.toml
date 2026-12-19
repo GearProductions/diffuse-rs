@@ -9,6 +9,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+diffuse-cuda.workspace = true
 rspirv.workspace = true
 
 [lints]

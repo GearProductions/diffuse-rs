@@ -15,5 +15,8 @@ bytemuck.workspace = true
 diffuse-spirv.workspace = true
 half.workspace = true
 
+[dev-dependencies]
+diffuse-cuda.workspace = true
+
 [lints]
 workspace = true

@@ -16,11 +16,11 @@ Every time here was taken on the same machine, the same day, as the time it is s
 checked against the reference's; `docs/BENCH.md` has how. The reference to beat is **ComfyUI**, usually the fastest
 way these models run under PyTorch (its own model code, the weights in the type it picks for the card). It has been
 measured on FLUX.2 Klein so far: on a Quadro RTX 6000 the engine samples 24 % faster than ComfyUI in 45 % of the
-memory; on an RTX PRO 6000 Blackwell the two are even (the engine 3 % behind). On both cards the engine's attention
-and fused kernels are ahead and ComfyUI's products (cuBLAS, CUTLASS) are faster than the engine's Vulkan ones, by
-the same 12 to 15 % measured alone. The engine's own products in PTX, through the driver's CUDA interface, match
-or beat cuBLAS on Blackwell (below); they are not in the models yet. The other rows are against the makers' own
-code, which ComfyUI usually beats: they are not claims against ComfyUI.
+memory; on an RTX PRO 6000 Blackwell 8 % faster, with pictures bit for bit the same as from its Vulkan kernels
+alone. There the engine's products are its own, in PTX, run by the driver inside the engine's Vulkan work
+(`VK_NV_cuda_kernel_launch`): they match or beat cuBLAS. On the Quadro its Vulkan products are still 12 % slower
+than cuBLAS; its attention and its fused kernels are ahead on both cards. The other rows are against the makers'
+own code, which ComfyUI usually beats: they are not claims against ComfyUI.
 
 | FLUX.2 Klein 4B distilled, 4 steps at 1024 x 1024, Quadro RTX 6000 | diffuse-rs | ComfyUI 0.45.3 (fp16) |
 |---|---:|---:|
@@ -31,9 +31,9 @@ code, which ComfyUI usually beats: they are not claims against ComfyUI.
 
 | FLUX.2 Klein 4B distilled, 4 steps at 1024 x 1024, RTX PRO 6000 Blackwell Max-Q | diffuse-rs | ComfyUI 0.45.3 (bf16) |
 |---|---:|---:|
-| The sampling | 0.68 to 0.70 s | **0.66 s** |
-| One pass (4096 image and 512 text tokens) | 162 ms | **155 ms** |
-| its products; attention; the rest | 125; 29; **7 ms** | **95**; **26**; 20 ms |
+| The sampling | **0.60 to 0.61 s** | 0.66 s |
+| One pass (4096 image and 512 text tokens) | **142 ms** | 155 ms |
+| its products; attention; the rest | 108; 29; **7 ms** | **95**; **26**; 20 ms |
 
 | A product of Klein's (4608 rows), RTX PRO 6000 Blackwell Max-Q, TFLOPS settled | diffuse-rs, PTX | cuBLAS (PyTorch 2.10) | diffuse-rs, Vulkan |
 |---|---:|---:|---:|

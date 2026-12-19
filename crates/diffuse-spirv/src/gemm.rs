@@ -442,9 +442,51 @@ impl Gemm {
         (panel, down, across.div_ceil(panel))
     }
 
-    /// The kernel. Buffers: `A` (m x k), `W` (its outputs x k), `C` (m rows), then the start and the gates when
-    /// `plus`, then the bias, then an 8-bit weight's scales (floats, one a row of `W`).
+    /// The kernel, with its PTX form where there is one (`Gemm::ptx`).
     pub fn kernel(&self) -> Kernel {
+        Kernel { ptx: self.ptx(), ..self.spirv() }
+    }
+
+    /// The same product in PTX (`diffuse_cuda::gemm`), for NVIDIA's cards from Ampere on: bf16 numbers, sums in
+    /// floats, plain, a gated pair or gated and added to a start. `None` for the rest.
+    pub fn ptx(&self) -> Option<crate::Ptx> {
+        let g = *self;
+        let bf = Elem::Bf16;
+        let kinds = g.a == bf && g.w == bf && g.out == bf && g.acc == Elem::F32;
+        let ends = g.conv.is_none() && !g.bias && !g.gelu && !g.scales && !g.tanh && !g.silu && g.split.is_none();
+        let plus = match g.plus {
+            None => None,
+            Some(Plus::Gated(at)) => Some(at),
+            Some(Plus::Start) => return None,
+        };
+        if !(kinds && ends) {
+            return None;
+        }
+        let mut p = diffuse_cuda::gemm::Product {
+            w_at: g.w_at,
+            out_stride: g.out_stride,
+            out_at: g.out_at,
+            pair: g.pair,
+            gated: plus,
+            ..diffuse_cuda::gemm::Product::new(g.m, g.n, g.k)
+        };
+        // Narrow layers in blocks of 128 x 128: more blocks fill the card's last wave (3072 outputs: 257.5 TFLOPS
+        // against 238 on an RTX PRO 6000 Blackwell, docs/BENCH.md, 19 December).
+        if g.pair == 0 && g.n <= 4096 {
+            p = diffuse_cuda::gemm::Product { bn: 128, warps_n: 2, ..p };
+        }
+        // Weights past a large cache's share are read once a group of rows: all of them in one group (27648 outputs
+        // of 3072: 275 TFLOPS against 244 in groups of 8).
+        let w_bytes = g.n as u64 * g.k as u64 * 2 * if g.pair == 0 { 1 } else { 2 };
+        if w_bytes > 64 << 20 {
+            p.group = g.m.div_ceil(p.bm);
+        }
+        p.fits().then(|| crate::Ptx { text: p.ptx(), groups: p.groups(), threads: p.threads(), shared: p.shared() })
+    }
+
+    /// The kernel in SPIR-V. Buffers: `A` (m x k), `W` (its outputs x k), `C` (m rows), then the start and the gates
+    /// when `plus`, then the bias, then an 8-bit weight's scales (floats, one a row of `W`).
+    fn spirv(&self) -> Kernel {
         let (g, t) = (*self, self.tiling);
         assert!(g.k % t.depth == 0, "the inner size is walked a tile's depth at a time");
         assert!(g.m >= t.rows * t.tm && g.n >= t.cols * t.tn, "a block of tiles must fit the product");

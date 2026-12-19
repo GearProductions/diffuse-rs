@@ -80,9 +80,28 @@ results of rms 17: bf16's rounding).
   through the outputs together read them once (16 rows: 258; all 36: 275). Where the weights fit, along the outputs
   stays 1 to 2 % faster.
 
-Not in the models yet: the products' fused starts and ends (the gated pair, the gate and sum, a bias), sharing the
-Vulkan device's buffers, and the Quadro (Turing has neither `cp.async` nor bf16 products: its version multiplies
-halves, as cuBLAS does there).
+**The PTX products in the models.** NVIDIA's Vulkan driver runs CUDA kernels in a Vulkan command buffer
+(`VK_NV_cuda_kernel_launch`, on both cards' drivers), reading the device's buffers by address: no memory shared
+between two APIs, no semaphores, the products between the other kernels in the same submission. A product the PTX
+computes (bf16, plain, a gated pair or gated and added to a start, results in longer rows; rows need not be whole
+blocks) carries a PTX form, which a device that runs CUDA kernels takes in place of the SPIR-V (`DIFFUSE_PTX=0`
+keeps to the SPIR-V); a driver that refuses it (the Quadro: the PTX is for Ampere on) gets the SPIR-V. Run so, the
+products are as fast as through CUDA (278.0, 276.8 and 259.8 TFLOPS on 9216, 27648 and 3072 outputs). The gated
+pair runs at 282; the gated sum at 249 against 255 plain, once its starts are all read before any result is
+written (one at a time, each waiting out the memory's latency behind a store that might be to the same place:
+241).
+
+| FLUX.2 Klein 4B, RTX PRO 6000 Blackwell | Vulkan only | with the PTX products | ComfyUI |
+|---|---:|---:|---:|
+| A pass (4096 + 512 tokens), settled | 161.5 to 163.0 ms | **142.3 ms** | 155.5 ms |
+| the MLP's gated pair, 30 calls alone | 55.6 ms (235 TFLOPS) | 46.2 ms (283) | |
+| the second layer, gated and summed | 38.0 ms (217) | 34.8 ms (238) | |
+| queries, keys, values | 28.1 ms (232) | 24.1 ms (271) | |
+| 4 steps at 1024 x 1024 (distilled), a picture after the first | 0.68 to 0.70 s | **0.60 to 0.61 s** | 0.66 s |
+
+The pass's velocity is 0.01490 from the f32 pass either way (PyTorch bf16: 0.01482), and the four pictures are bit
+for bit the same: both products add the same 16 x 8 x 16 tiles of the inner numbers in the same order and round
+once. On the Quadro RTX 6000 the command still samples in 2.16 to 2.17 s, the SPIR-V taken, no error from the driver.
 
 ## 18 December 2026, ComfyUI (FLUX.2 Klein 4B distilled: the engine samples 24 % faster than ComfyUI on the Quadro RTX 6000, in 45 % of the memory; ComfyUI's products are 18 % faster than the engine's)
 

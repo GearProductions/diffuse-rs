@@ -92,6 +92,11 @@ residuals on the accumulator. The very wide Gemma projection stages 64-column
 slices in threadgroup memory. Attention keeps a running maximum and sum per
 query, multiplying each tile of probabilities by the corresponding values.
 The scores need space for only 16 queries by 32 keys per SIMD group.
+Short affine Q4 products unpack a 32 × 128 tile into threadgroup memory.
+Four SIMD groups reuse that tile across 128 rows. Taller products unpack
+the weight matrix once and share a BF16 scratch buffer across projections.
+The driver compiles independent shaders concurrently. LTX prepares the
+upsampler during coarse sampling and the sound decoder during video decoding.
 [Metal setup](METAL.md) lists the tested paths and hardware limitations.
 
 The first step changes no number: the descriptions become the plan's data and `diffuse-vk` lowers them, and every

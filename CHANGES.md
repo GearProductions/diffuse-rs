@@ -5,6 +5,8 @@
 ### Features
 
 - Run Klein, Z-Image and LTX-2.5 with sound in Rust on Apple Silicon through Metal 4 (see `docs/METAL.md`).
+- Download and verify the tested model files on macOS with `scripts/metal/download.sh`.
+- Speed up Metal projections, attention and LTX video loading on the M5.
 - Import BF16 image packs and prepacked affine Q4 LTX-2.5 weights with the Rust weight tools.
 - Generate approximate Z-Image previews with `--distill 2|4` and the matching Alibaba PAI adapter.
 - Choose shorter approximate LTX-2.5 schedules with `--stage1-steps` and `--stage2-steps`.

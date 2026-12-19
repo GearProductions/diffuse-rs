@@ -67,6 +67,7 @@ impl Gpu {
     pub fn open() -> Result<Self> {
         let device = MTLCreateSystemDefaultDevice().context("no Metal GPU")?;
         ensure!(device.supportsFamily(MTLGPUFamily::Metal4), "requires Metal 4");
+        device.setShouldMaximizeConcurrentCompilation(true);
         let queue = device.newCommandQueue().context("no Metal command queue")?;
         let caps = Caps {
             name: device.name().to_string(),
@@ -170,7 +171,8 @@ impl Gpu {
 
     pub fn pipeline(&self, k: &Kernel) -> Result<Pipeline> {
         let shader = match k.matrix.as_deref() {
-            Some(Matrix::Product(g)) => matrix::product(*g)?,
+            Some(Matrix::Product(g)) => matrix::product(*g, false)?,
+            Some(Matrix::Affine4(g)) => matrix::product(*g, true)?,
             Some(Matrix::Attention(a)) => matrix::attention(*a)?,
             None => scalar::translate(k)?,
         };
@@ -188,7 +190,24 @@ impl Gpu {
         })
     }
     pub fn pipelines(&self, kernels: &[Kernel]) -> Result<Vec<Pipeline>> {
-        kernels.iter().enumerate().map(|(i, k)| self.pipeline(k).with_context(|| format!("Metal kernel {i}"))).collect()
+        // Each shader is independent. A small pool overlaps driver work,
+        // especially for the audio decoder's many distinct kernels. Preserve
+        // the plan's indices even when expensive kernels finish last.
+        let mut results: Vec<_> = (0..kernels.len()).map(|_| None).collect();
+        let jobs = Mutex::new(kernels.iter().zip(&mut results).enumerate());
+        let workers = std::thread::available_parallelism().map_or(1, usize::from).min(6).min(kernels.len());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        let job = jobs.lock().expect("pipeline queue").next();
+                        let Some((i, (k, slot))) = job else { break };
+                        *slot = Some(self.pipeline(k).with_context(|| format!("Metal kernel {i}")));
+                    }
+                });
+            }
+        });
+        results.into_iter().map(|p| p.expect("compiled kernel")).collect()
     }
 
     pub fn run(&self, steps: &[Step], times: u32) -> Result<Duration> {
@@ -504,7 +523,8 @@ mod tests {
     #[ignore = "requires a Metal 4 GPU"]
     fn product() -> Result<()> {
         let gpu = Gpu::open()?;
-        let (m, n, k) = (128, 128, 256);
+        // The last threadgroup has just one active SIMD row.
+        let (m, n, k) = (160, 256, 256);
         let g = Gemm::new(m, n, k, Elem::Bf16, Tiling::workgroup(128, 128, 128, 32));
         let p = gpu.pipeline(&g.kernel())?;
         let a = gpu.buffer((2 * m * k) as u64)?;

@@ -59,7 +59,39 @@ impl Affine {
         ensure!(largest > 0, "no affine weight in this plan");
         let wide = plan.buffer("affine.wide", largest, Kind::Scratch);
         let mut kernels = HashMap::new();
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let mut fused = HashMap::new();
         for mut call in std::mem::take(&mut plan.calls) {
+            // Short products read a weight tile only once. Unpack directly
+            // inside the product, leaving the full scratch matrix untouched.
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if let Some(&(w, 0)) = call.binds.get(1)
+                && let Some(&(scale, bias, bytes)) = widths.get(&w)
+                && let Some(&diffuse_spirv::Matrix::Product(g)) = plan.kernels[call.kernel].matrix.as_deref()
+                && g.m == 128
+                && g.n.is_multiple_of(32)
+                && g.k.is_multiple_of(128)
+                && g.k <= 65535
+                && g.conv.is_none()
+                && g.a == Elem::Bf16
+                && g.w == Elem::Bf16
+                && g.w_at == 0
+                && g.pair == 0
+                && bytes == 2 * g.n as u64 * g.k as u64
+            {
+                call.kernel = *fused.entry(call.kernel).or_insert_with(|| {
+                    let mut kernel = plan.kernels[call.kernel].clone();
+                    kernel.matrix = Some(Box::new(diffuse_spirv::Matrix::Affine4(g)));
+                    kernel.buffers += 2;
+                    kernel.words.clear();
+                    kernel.ptx = None;
+                    plan.kernels.push(kernel);
+                    plan.kernels.len() - 1
+                });
+                call.binds.extend([(scale, 0), (bias, 0)]);
+                plan.calls.push(call);
+                continue;
+            }
             let mut used = false;
             for (b, at) in &mut call.binds {
                 if let Some(&(scale, bias, bytes)) = widths.get(b) {
@@ -117,6 +149,48 @@ fn widen() -> Kernel {
 mod tests {
     use super::*;
     use diffuse_spirv::rows::Add;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires a Metal 4 GPU"]
+    fn fused_affine_product_matches_cpu_with_bias_and_residual() -> Result<()> {
+        use diffuse_spirv::gemm::{Gemm, Plus, Tiling};
+        let gpu = diffuse_vk::Gpu::open()?;
+        let mut p = Plan::new();
+        let g = Gemm { bias: true, plus: Some(Plus::Start), ..Gemm::new(128, 128, 256, Elem::Bf16, Tiling::workgroup(128, 128, 128, 32)) };
+        let x = p.buffer("x", 128 * 256 * 2, Kind::Input);
+        let w = p.buffer("w.weight", 128 * 256 * 2, Kind::Weight);
+        let y = p.buffer("y", 128 * 128 * 2, Kind::Scratch);
+        let res = p.buffer("res", 128 * 128 * 2, Kind::Input);
+        let bias = p.buffer("bias", 128 * 2, Kind::Input);
+        p.call("short", g.kernel(), g.groups(), &[(x, 0), (w, 0), (y, 0), (res, 0), (bias, 0)], 0.);
+        let p = Affine(["w.weight".to_owned()].into()).plan(p)?;
+        assert_eq!(p.calls.len(), 1);
+        let loaded = gpu.load(p)?;
+        let bf = |v: i32| half::bf16::from_f32(v as f32).to_le_bytes();
+        let input = |i: usize| (i % 7) as i32 - 3;
+        let scale = |i: usize| (i % 3) as i32 + 1;
+        let shift = |i: usize| (i % 17) as i32 - 9;
+        let packed: Vec<u8> = (0..128 * 128).map(|i| (i * 37 + i / 131) as u8).collect();
+        gpu.fill(&loaded, "w.weight", &packed)?;
+        gpu.fill(&loaded, "w.weight.q4_scale", &(0..512).map(scale).flat_map(bf).collect::<Vec<_>>())?;
+        gpu.fill(&loaded, "w.weight.q4_bias", &(0..512).map(shift).flat_map(bf).collect::<Vec<_>>())?;
+        gpu.fill(&loaded, "x", &(0..128 * 256).map(input).flat_map(bf).collect::<Vec<_>>())?;
+        gpu.fill(&loaded, "res", &bf(-3).repeat(128 * 128))?;
+        gpu.fill(&loaded, "bias", &(0..128).flat_map(bf).collect::<Vec<_>>())?;
+        gpu.run_plan(&loaded, 0..1, 1)?;
+        for (i, &value) in gpu.read(&loaded, "y")?.as_chunks::<2>().0.iter().enumerate() {
+            let (row, col) = (i / 128, i % 128);
+            let mut sum = col as i32 - 3;
+            for k in 0..256 {
+                let j = col * 256 + k;
+                let code = (packed[j / 2] >> (4 * (j % 2))) & 15;
+                sum += input(row * 256 + k) * (i32::from(code) * scale(j / 64) + shift(j / 64));
+            }
+            assert_eq!(value, bf(sum), "element {i}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn one_expansion_buffer_and_one_unpack_before_each_read() -> Result<()> {
         let mut p = Plan::new();

@@ -1342,6 +1342,23 @@ fn schedule(steps: [usize; 2]) -> Result<(Vec<f32>, &'static [f32])> {
     Ok((coarse, refine))
 }
 
+// On unified memory the CPU can prepare an independent plan while the
+// GPU runs the preceding one. Both plans own their buffers until the join.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn prepare_during<A, B: Send>(run: impl FnOnce() -> Result<A>, prepare: impl FnOnce() -> Result<B> + Send) -> Result<(A, B)> {
+    std::thread::scope(|scope| {
+        let pending = scope.spawn(prepare);
+        let result = run();
+        let ready = pending.join().map_err(|_| anyhow::anyhow!("LTX loader panicked"))?;
+        Ok((result?, ready?))
+    })
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn prepare_during<A, B>(run: impl FnOnce() -> Result<A>, prepare: impl FnOnce() -> Result<B>) -> Result<(A, B)> {
+    Ok((run()?, prepare()?))
+}
+
 /// An optional shorter distilled schedule changes the generated motion and sound.
 /// The first stage starts at pure noise. The refinement stage starts at the
 /// first retained noise level and adds correspondingly less noise.
@@ -1453,12 +1470,21 @@ pub fn make_with_steps(
     // (Noised to level 1 from nothing: the noise itself.)
     let (video, audio) = (noise.draw(tokens), noise.draw(audio_numbers));
     let guide = |i: usize| if stages[i].2 { guides[usize::from(!stages[i].0)].as_deref() } else { None };
-    let (mut video, mut audio) = stage(&transformer, &tiles[0], stages[0].1, video, audio, guide(0), &mut noise, log)?;
-    if stages.len() == 2 {
-        let upsampled = {
-            let model = UpsamplerPlan { frames: whole.frames, rows: whole.rows, cols: whole.cols };
-            Upsampler::load(gpu, &files[2], &files[3], model)?.upsample(&video)?.0
-        };
+    let ((mut video, mut audio), up) = prepare_during(
+        || stage(&transformer, &tiles[0], stages[0].1, video, audio, guide(0), &mut noise, log),
+        || {
+            stages
+                .get(1)
+                .map(|_| {
+                    let model = UpsamplerPlan { frames: whole.frames, rows: whole.rows, cols: whole.cols };
+                    Upsampler::load(gpu, &files[2], &files[3], model)
+                })
+                .transpose()
+        },
+    )?;
+    if let Some(up) = up {
+        let upsampled = up.upsample(&video)?.0;
+        drop(up);
         transformer.restage(layout(1))?;
         let mut noise = Gaussian::new(request.seed.wrapping_add(20_000));
         let (nv, na) = (noise.draw(upsampled.len() / 2), noise.draw(audio.len() / 2));
@@ -1472,8 +1498,11 @@ pub fn make_with_steps(
     let shape = full_shape;
     let tiles = Grid::new(shape, DECODE_TILE, DECODE_OVERLAP)?;
     let [frames, rows, cols] = tiles.tile();
-    let (frames, _) = Decoder::load(gpu, &files[3], VideoDecoder { frames, rows, cols })?.decode_tiled(&video, &tiles)?;
-    let sound = SoundDecoder::load(gpu, &files[4], crate::ltx_audio::AudioDecoder::new(whole.audio), threads)?.decode(&audio)?;
+    let ((frames, _), decoder) = prepare_during(
+        || Decoder::load(gpu, &files[3], VideoDecoder { frames, rows, cols })?.decode_tiled(&video, &tiles),
+        || SoundDecoder::load(gpu, &files[4], crate::ltx_audio::AudioDecoder::new(whole.audio), threads),
+    )?;
+    let sound = decoder.decode(&audio)?;
     let n = tiles.tiles().len();
     log(format!("decoded in {:.1} s{}", start.elapsed().as_secs_f64(), if n > 1 { format!(" ({n} tiles)") } else { String::new() }));
     let (count, height, width) = VideoDecoder { frames: shape[0], rows: shape[1], cols: shape[2] }.pixels();

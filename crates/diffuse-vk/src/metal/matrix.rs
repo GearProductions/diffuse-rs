@@ -26,7 +26,7 @@ using namespace mpp;
 using namespace mpp::tensor_ops;
 "#;
 
-pub(super) fn product(g: Gemm) -> Result<Shader> {
+pub(super) fn product(g: Gemm, affine: bool) -> Result<Shader> {
     ensure!(g.a == g.w && !g.row_scales && g.k.is_multiple_of(16), "unsupported Metal product {g:?}");
     if g.k > 65535 {
         return wide(g);
@@ -73,15 +73,43 @@ pub(super) fn product(g: Gemm) -> Result<Shader> {
     } else if g.pair != 0 || g.silu {
         post.push_str("z/=1.f+exp(-z);\n");
     }
+    let (m, n, k) = (g.m, g.n, g.k);
+    let (tm, tn) = (32, 32);
+    let gm = if m >= 128 && n.is_multiple_of(128) {
+        4
+    } else if m.is_multiple_of(64) && n.is_multiple_of(64) {
+        2
+    } else {
+        1
+    };
+    // A wide group shares its input tile across twice as many outputs.
+    // Neighbouring groups visit adjacent rows to reuse the weights.
+    let dense = gm == 4 && n.is_multiple_of(256) && k.is_multiple_of(128);
+    let gn = if dense { 8 } else { gm };
+    let stripe = if dense && m.is_multiple_of(256) { 2 } else { 1 };
+    let depth = if dense && k.is_multiple_of(512) {
+        512
+    } else if k.is_multiple_of(256) {
+        256
+    } else if k.is_multiple_of(64) {
+        64
+    } else if k.is_multiple_of(32) {
+        32
+    } else {
+        16
+    };
+    let barrier = if depth == 512 { 1 } else { 2 };
     let mut second = String::new();
     if g.pair != 0 {
         write!(
             second,
             r#"auto up=op.get_destination_cooperative_tensor<decltype(left),decltype(right),float>();
     for(ushort i=0;i<up.get_capacity();i++)up[i]=0.f;
+    #pragma clang loop unroll(disable)
     for(int j=0;j<K;j+=BK){{
+        if(j%(BK*{barrier})==0) threadgroup_barrier(mem_flags::mem_none);
         auto other=tensor(w+(n0+W0+{})*K+j,dextents<int,2>{{BK,cols}},array<int,2>{{1,K}});
-        auto u=tensor(x+m0*K+j,dextents<int,2>{{BK,rows}},array<int,2>{{1,K}});
+        auto u=tensor(x+first*K+j,dextents<int,2>{{BK,rows}},array<int,2>{{1,K}});
         op.run(u,other,up);
     }}"#,
             g.pair
@@ -103,42 +131,84 @@ pub(super) fn product(g: Gemm) -> Result<Shader> {
             writeln!(post, "uint pixel=row%{};if(pixel/{}-1u>={}u||pixel%{}-1u>={}u) z=0.f;", im.pixels(), im.row, im.height, im.row, im.width)?;
         }
     }
+    if affine {
+        args[1] = ("uint", "bits");
+        args.extend([("bfloat", "qscale"), ("bfloat", "qbias")]);
+    }
     let mut source = String::from(HEADER);
     source.push_str("kernel void compute(");
     for (i, (ty, name)) in args.iter().enumerate() {
         writeln!(source, "device {ty}* {name} [[buffer({i})]],")?;
     }
-    let (m, n, k) = (g.m, g.n, g.k);
     let stride = if g.out_stride == 0 { g.n } else { g.out_stride };
-    let (tm, tn) = (32, 32);
-    let group = if m % 128 == 0 && n % 128 == 0 {
-        4
-    } else if m % 64 == 0 && n % 64 == 0 {
-        2
+    if affine {
+        ensure!(
+            m == 128 && n.is_multiple_of(32) && k.is_multiple_of(128) && g.pair == 0 && g.w_at == 0 && g.conv.is_none() && g.w == Elem::Bf16,
+            "unsupported Q4 product"
+        );
+        write!(
+            source,
+            r#"uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]]){{
+    constexpr int M={m},N={n},K={k},W0=0,LEAD=0;
+    uint m0=simd*32,n0=group*32;
+    constexpr auto desc=matmul2d_descriptor(32,32,128,false,true,false,matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc,execution_simdgroup> op;
+    threadgroup bfloat tile[32*128];
+    auto left=tensor(x+m0*K,dextents<int,2>{{K,32}},array<int,2>{{1,K}});
+    auto right=tensor(tile,dextents<int,2>{{128,32}});
+    auto acc=op.get_destination_cooperative_tensor<decltype(left),decltype(right),float>();
+    for(ushort i=0;i<acc.get_capacity();i++) acc[i]=0.f;
+    #pragma clang loop unroll(disable)
+    for(uint j=0;j<K;j+=128){{
+        // Each lane expands four words of eight weights. The four SIMD
+        // groups use the same columns across different rows of the input.
+        #pragma clang loop unroll(full)
+        for(uint word=lane;word<512;word+=128){{
+            uint at=((n0+word/16)*K+j)/8+word%16;
+            uint q=bits[at];
+            float s=float(qscale[at/8]),b=float(qbias[at/8]);
+            for(uint i=0;i<8;i++)tile[8*word+i]=bfloat(float((q>>(4*i))&15)*s+b);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto a=tensor(x+m0*K+j,dextents<int,2>{{128,32}},array<int,2>{{1,K}});
+        op.run(a,right,acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+"#
+        )?;
     } else {
-        1
-    };
-    write!(
-        source,
-        r#"uint2 block [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]]){{
+        write!(
+            source,
+            r#"uint2 block [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]]){{
     constexpr int M={m},N={n},K={k},W0={},LEAD={lead},R={tm},C={tn};
-    int m0=(block.y*{group}+simd/{group})*R,n0=(block.x*{group}+simd%{group})*C;
-    int rows=min(R,M-m0),cols=min(C,N-n0);
-    constexpr int BK = (K%256==0?256:K%64==0?64:(K%32==0?32:16));
+    int m0=((block.y*{stripe}+block.x%{stripe})*{gm}+simd/{gn})*R;
+    int n0=(block.x/{stripe}*{gn}+simd%{gn})*C;
+    // A partial group must still reach every barrier. Inactive SIMD
+    // groups read a valid tile, but have no output rows to store.
+    int first=min(m0,M-1);
+    int rows=min(R,M-first),cols=min(C,N-n0);
+    constexpr int BK = {depth};
     constexpr auto desc=matmul2d_descriptor(R,C,BK,false,true,false,matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc,execution_simdgroup> op;
-    auto left=tensor(x+m0*K,dextents<int,2>{{K,rows}},array<int,2>{{1,K}});
+    auto left=tensor(x+first*K,dextents<int,2>{{K,rows}},array<int,2>{{1,K}});
     auto right=tensor(w+(n0+W0)*K,dextents<int,2>{{K,cols}},array<int,2>{{1,K}});
     auto acc=op.get_destination_cooperative_tensor<decltype(left),decltype(right),float>();
     for(ushort i=0;i<acc.get_capacity();i++) acc[i]=0.f;
     #pragma clang loop unroll(disable)
     for(int t=0;t<{taps}*(K/BK);t++){{
-        if(t%2==0) threadgroup_barrier(mem_flags::mem_none); int tap=t/(K/BK), offset=t%(K/BK)*BK;
-        auto a=tensor(x+(m0+({delta}))*K+offset,dextents<int,2>{{BK,rows}},array<int,2>{{1,K}});
+        if(t%{barrier}==0) threadgroup_barrier(mem_flags::mem_none); int tap=t/(K/BK), offset=t%(K/BK)*BK;
+        auto a=tensor(x+(first+({delta}))*K+offset,dextents<int,2>{{BK,rows}},array<int,2>{{1,K}});
         auto b=tensor(w+(n0+W0+({weight})*N)*K+offset,dextents<int,2>{{BK,cols}},array<int,2>{{1,K}});
         op.run(a,b,acc);
     }}
     {second}
+"#,
+            g.w_at
+        )?;
+    }
+    write!(
+        source,
+        r#"
     for(ushort i=0;i<acc.get_capacity();i++){{
         auto pos=acc.get_multidimensional_index(i);
         uint col=n0+pos[0], row=m0+pos[1];
@@ -149,15 +219,19 @@ pub(super) fn product(g: Gemm) -> Result<Shader> {
         }}
     }}
 }}"#,
-        g.w_at, g.out_at
+        g.out_at
     )?;
-    Ok(Shader { source, grid: Some([n.div_ceil(tn * group), m.div_ceil(tm * group), 1]), threads: 32 * group * group })
+    if affine {
+        return Ok(Shader { source, grid: Some([n / 32, 1, 1]), threads: 128 });
+    }
+    Ok(Shader { source, grid: Some([n.div_ceil(tn * gn) * stripe, m.div_ceil(tm * gm * stripe), 1]), threads: 32 * gm * gn })
 }
 
 /// Online softmax in a SIMD group. The two products share their tile of
 /// scores through threadgroup memory. No quadratic allocation.
 pub(super) fn attention(a: Attention) -> Result<Shader> {
     ensure!(a.elem == Elem::Bf16 && a.dim.is_multiple_of(16) && a.tokens.is_multiple_of(32), "unsupported Metal attention {a:?}");
+    let groups = if !a.causal && a.parts == 1 && a.tokens.is_multiple_of(128) { 8 } else { 2 };
     let kv = if a.kv_stride == 0 { a.stride } else { a.kv_stride };
     let limit = if a.limit { ", device uint* valid [[buffer(4)]]" } else { "" };
     let count = if a.limit { "min(valid[0],uint(S))" } else { "uint(S)" };
@@ -169,7 +243,7 @@ kernel void compute(device bfloat* q [[buffer(0)]],device bfloat* k [[buffer(1)]
     constexpr int S={},D={},PART={},QS={},KS={kv},OS={},P={},G={},R=16,T=32;
     constexpr bool CAUSAL={};
     constexpr float SCALE={}f;
-    uint h=group.y/P, off=group.y%P*PART, qs=(group.x*2+simd)*R;
+    uint h=group.y/P, off=group.y%P*PART, qs=(group.x*{groups}+simd)*R;
     q+=qs*QS+h*D+{};
     k+=h/G*D+{};
     v+=h/G*D+off+{};
@@ -187,7 +261,7 @@ kernel void compute(device bfloat* q [[buffer(0)]],device bfloat* k [[buffer(1)]
     auto sum=qk.get_row_reduction_destination_cooperative_tensor<decltype(query),decltype(query),float>();
     for(ushort i=0;i<high.get_capacity();i++){{high[i]=-1.e30f;sum[i]=0;}}
     for(ushort i=0;i<result.get_capacity();i++)result[i]=0;
-    threadgroup bfloat scratch[R*T*2]; threadgroup bfloat* tile=scratch+R*T*simd;
+    threadgroup bfloat scratch[R*T*{groups}]; threadgroup bfloat* tile=scratch+R*T*simd;
     for(uint base=0;base<end;base+=T){{
         auto key=tensor(k+base*KS,dextents<int,2>{{D,T}},array<int,2>{{1,KS}});
         auto val=tensor(v+base*KS,dextents<int,2>{{PART,T}},array<int,2>{{1,KS}});
@@ -243,7 +317,7 @@ kernel void compute(device bfloat* q [[buffer(0)]],device bfloat* k [[buffer(1)]
         a.out_offset
     );
     ensure!((a.keys_count() + a.slack()).is_multiple_of(32), "Metal attention requires keys padded to 32");
-    Ok(Shader { source, grid: Some([a.tokens / 32, a.heads * a.parts, 1]), threads: 64 })
+    Ok(Shader { source, grid: Some([a.tokens / (16 * groups), a.heads * a.parts, 1]), threads: 32 * groups })
 }
 /// Stage the very long rows of Gemma's concatenated states in compact
 /// tiles. Direct tensor loads at a stride of 188160 produced incorrect

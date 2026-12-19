@@ -16,6 +16,14 @@ defines cooperative tensors and row reductions. We used these for the two matrix
 products and online softmax in attention. [Measurements](BENCH.md#apple-m5)
 compare the native path with MLX on the same M5.
 
+We consulted the [MLX matrix product dispatch](https://github.com/ml-explore/mlx/blob/v0.32.5/mlx/backend/metal/matmul.cpp)
+([MIT licence](https://github.com/ml-explore/mlx/blob/main/LICENSE)) for tile
+selection. Our Rust generator uses 128 × 256 groups for aligned large
+products. Adjacent groups visit neighbouring rows to reuse weights.
+For 128 rows, four SIMD groups share a 32 × 128 tile of unpacked Q4
+weights. Extending that approach to taller matrices repeated the unpacking
+and lost time on the M5, so those products still expand the weights once.
+
 [The tested revisions](METAL.md#import-tested-snapshots) include
 [Reverie's LTX-2.5 Q4 pack](https://huggingface.co/reverie-studio/ltx-2.5-mlx-q4-distilled)
 and [Alibaba PAI's Z-Image distillation adapters](https://huggingface.co/alibaba-pai/Z-Image-Fun-Lora-Distill).

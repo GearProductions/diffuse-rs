@@ -75,5 +75,7 @@ pub const ROUNDS: u32 = 0;
 #[derive(Clone, Debug)]
 pub enum Matrix {
     Product(gemm::Gemm),
+    /// The second operand is affine Q4 with a scale and bias per 64 values.
+    Affine4(gemm::Gemm),
     Attention(attention::Attention),
 }

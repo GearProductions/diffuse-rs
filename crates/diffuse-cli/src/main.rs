@@ -351,12 +351,14 @@ fn image(words: &Words) -> Result<()> {
         ("bf16", "f32") => Products::Bf16,
         ("f8", "f32") => Products::F8,
         ("f8", "f16") => Products::F8Sums16,
+        ("i8", "f32") => Products::I8,
+        ("i8", "f16") => bail!("--sums f16 is for --products f8: 8-bit integers sum in integers"),
         ("bf16", "f16") => bail!("--sums f16 is for 8-bit products: --products f8 --sums f16"),
-        (_, "f32" | "f16") => bail!("--products is bf16 or f8, not {}", words.option(&["--products"]).unwrap_or_default()),
+        (_, "f32" | "f16") => bail!("--products is bf16, f8 or i8, not {}", words.option(&["--products"]).unwrap_or_default()),
         (_, other) => bail!("--sums is f32 or f16, not {other}"),
     };
     let f8 = products.f8();
-    ensure!(!f8 || model.name.starts_with("klein"), "--products f8 is for FLUX.2 Klein (klein, klein-base)");
+    ensure!(!f8 || model.name.starts_with("klein"), "8-bit products are for FLUX.2 Klein (klein, klein-base)");
     let guidance = match model.guidance {
         Some(theirs) => Some(words.number("--guidance", theirs)?),
         None => {

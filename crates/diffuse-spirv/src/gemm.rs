@@ -123,9 +123,6 @@ pub struct Gemm {
     /// One more buffer, the last: a float a row of `A` its sums are multiplied by (8-bit float rows packed on the
     /// card, `PackF8`). In PTX only: such a product runs on NVIDIA's cards from Ada on.
     pub row_scales: bool,
-    /// The PTX product of 8-bit floats keeps its sums in 16-bit floats (`diffuse_cuda::gemm::Product::half`), twice as
-    /// fast on GeForce cards; its inputs must be packed small enough for that (`PackF8::target`). Approximate.
-    pub half_sums: bool,
     /// The PTX product's 8-bit numbers are integers (`diffuse_cuda::gemm::Product::int8`), packed by `PackF8` with
     /// `int8`: `a` and `w` say `F8E4M3`, for 8-bit codes, all the same. From Ampere on.
     pub int8: bool,
@@ -448,7 +445,6 @@ impl Gemm {
             tanh: false,
             silu: false,
             row_scales: false,
-            half_sums: false,
             int8: false,
         };
         plain.cached()
@@ -551,7 +547,6 @@ impl Gemm {
             silu: g.silu,
             f8: eight,
             row_scales: g.row_scales,
-            half: eight && g.half_sums,
             int8: eight && g.int8,
             ..diffuse_cuda::gemm::Product::new(g.m, g.n, g.k)
         };

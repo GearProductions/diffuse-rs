@@ -69,55 +69,32 @@ pub struct SingleBlock {
     pub heads: u32,
     /// The scores cannot pass what `exp` holds in a float (see `score_bound`): the softmax needs no largest score.
     pub bounded: bool,
-    /// The two layers in 8-bit floats: their weights packed with a scale a row as they load, their inputs packed with
-    /// a scale a token by a kernel before each (NVIDIA's cards from Ada on). Approximate: each product's results are
-    /// a few percent from bf16's.
+    /// The two layers in 8 bits (`eight`): their weights packed with a scale a row as they load, their inputs packed
+    /// with a scale a token by a kernel before each. Approximate: each product's results are a few percent from bf16's.
     pub f8: bool,
-    /// With `f8`: which 8-bit numbers, and which sums.
+    /// With `f8`: 8-bit floats or integers.
     pub eight: Eight,
 }
 
-/// What a model's 8-bit products multiply (`SingleBlock::f8`).
+/// What a model's 8-bit products multiply (`SingleBlock::f8`), each number a code of 8 bits times its row's scale.
+/// Measured on Klein's pass against the reference (docs/BENCH.md, 20 December): integers 3.9 times bf16's error,
+/// floats 5.4 times; GeForce cards multiply integers twice as fast as 8-bit floats (whose float sums they halve).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Eight {
     /// 8-bit floats (e4m3), float sums: NVIDIA's cards from Ada on.
     Floats,
-    /// 8-bit floats with 16-bit sums, twice as fast on GeForce cards (`Gemm::half_sums`), their inputs packed small
-    /// enough for that (`SUMS16_INPUT`, `SUMS16_WEIGHTS`). Approximate.
-    FloatsSums16,
     /// 8-bit integers, integer sums (`Gemm::int8`): from Ampere on, four times bf16's rate on GeForce cards.
     Ints,
 }
 
 impl Eight {
-    pub fn half_sums(self) -> bool {
-        self == Eight::FloatsSums16
-    }
-
     pub fn int8(self) -> bool {
         self == Eight::Ints
     }
 
-    /// What a layer's input is packed to (`PackF8::target`).
-    pub fn input_target(self) -> f32 {
-        match self {
-            Eight::Floats => PackF8::FULL,
-            Eight::FloatsSums16 => SUMS16_INPUT,
-            Eight::Ints => PackF8::INT,
-        }
-    }
-
-    /// What a layer's weights are packed to (`load::packed_f8`).
-    pub fn weights_target(self) -> f32 {
-        match self {
-            Eight::Floats => PackF8::FULL,
-            Eight::FloatsSums16 => SUMS16_WEIGHTS,
-            Eight::Ints => PackF8::INT,
-        }
-    }
-
-    /// The packing of `rows` rows of `k` numbers to these 8 bits, to `target`.
-    pub fn pack(self, rows: u32, k: u32, target: f32) -> PackF8 {
+    /// The packing of `rows` rows of `k` numbers to these 8 bits: a row's largest magnitude to the largest code.
+    pub fn pack(self, rows: u32, k: u32) -> PackF8 {
+        let target = if self.int8() { PackF8::INT } else { PackF8::FULL };
         PackF8 { rows, k, target, int8: self.int8() }
     }
 }
@@ -127,7 +104,6 @@ impl Eight {
 pub enum Products {
     Bf16,
     F8,
-    F8Sums16,
     I8,
 }
 
@@ -137,21 +113,9 @@ impl Products {
     }
 
     pub fn eight(self) -> Eight {
-        match self {
-            Products::I8 => Eight::Ints,
-            Products::F8Sums16 => Eight::FloatsSums16,
-            _ => Eight::Floats,
-        }
+        if self == Products::I8 { Eight::Ints } else { Eight::Floats }
     }
 }
-
-/// With 16-bit sums: what a token's largest number, and a weight row's, become in 8 bits (448 each with float sums),
-/// so that a layer's sums stay under 65504, the largest 16-bit float. Measured on Klein's pass against the reference
-/// (docs/BENCH.md, 19 December): a token's numbers need most of the 8-bit range, as a few channels are far larger
-/// than the rest, and the weights much less (448 and 2 overflow; 448 and 1 do not, so these keep 7 to 14 times
-/// under it). The pass is 6.2 times bf16's error so, against 5.4 with float sums.
-pub const SUMS16_INPUT: f32 = 256.0;
-pub const SUMS16_WEIGHTS: f32 = 0.25;
 
 impl SingleBlock {
     /// FLUX.2 Klein 4B's: 3072 wide, 24 heads of 128.
@@ -287,11 +251,10 @@ impl SingleBlock {
         let (t, w) = (tokens as f64, width as f64);
         if self.f8 {
             // The same block with its two layers in 8-bit floats: each layer's input packed first.
-            let (kind, half_sums, int8) = (self.eight, self.eight.half_sums(), self.eight.int8());
-            let eight = |g: Gemm| Gemm { a: Elem::F8E4M3, w: Elem::F8E4M3, scales: true, row_scales: true, half_sums, int8, ..g };
+            let (kind, int8) = (self.eight, self.eight.int8());
+            let eight = |g: Gemm| Gemm { a: Elem::F8E4M3, w: Elem::F8E4M3, scales: true, row_scales: true, int8, ..g };
             let (first, pairs, second) = (eight(first), eight(pairs), eight(second));
-            let target = kind.input_target();
-            let (pack_normed, pack_joined) = (kind.pack(tokens, width, target), kind.pack(tokens, joined, target));
+            let (pack_normed, pack_joined) = (kind.pack(tokens, width), kind.pack(tokens, joined));
             use Slot::*;
             return vec![
                 part("norm, shift and scale", norm.kernel(), norm.groups(), &[Input, Mods, Normed], 0.0),
@@ -365,7 +328,7 @@ pub struct Klein {
     /// The blocks' large products in 8-bit floats (`SingleBlock::f8`, and the two-stream blocks' likewise); their
     /// weights are then inputs named `{name}.codes` and `{name}.scales`, packed as they load (`load::packed_f8`).
     pub f8: bool,
-    /// With `f8`: which 8-bit numbers, and which sums (`SingleBlock::eight`); the weights packed to its target.
+    /// With `f8`: 8-bit floats or integers (`SingleBlock::eight`).
     pub eight: Eight,
 }
 
@@ -437,10 +400,9 @@ impl Klein {
             let wcodes = p.buffer(&format!("{name}.codes"), outs as u64 * g.k as u64, Kind::Input);
             p.buffers[wcodes].parts = vec![name.to_string()];
             let wscales = p.buffer(&format!("{name}.scales"), outs as u64 * 4, Kind::Input);
-            let pack = eight.pack(g.m, g.k, eight.input_target());
+            let pack = eight.pack(g.m, g.k);
             p.call(format!("{label}: its input in 8 bits"), pack.kernel(), pack.groups(), &[a, (codes, 0), (code_scales, 0)], 0.0);
-            let (half_sums, int8) = (eight.half_sums(), eight.int8());
-            let g = Gemm { a: Elem::F8E4M3, w: Elem::F8E4M3, scales: true, row_scales: true, half_sums, int8, ..g };
+            let g = Gemm { a: Elem::F8E4M3, w: Elem::F8E4M3, scales: true, row_scales: true, int8: eight.int8(), ..g };
             let binds: Vec<_> = [(codes, 0), (wcodes, 0)].into_iter().chain(rest.iter().copied()).chain([(wscales, 0), (code_scales, 0)]).collect();
             p.call(label, g.kernel(), g.groups(), &binds, flops(&g));
         };
@@ -867,16 +829,17 @@ mod tests {
     }
 
     #[test]
-    fn klein_with_16_bit_sums_packs_its_inputs_small_and_sums_in_halves() {
+    fn klein_in_8_bit_integers_multiplies_integers_and_packs_its_inputs_to_them() {
         let base = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: None, f8: true, eight: Eight::Floats };
-        let (floats, halves) = (base.plan(), Klein { eight: Eight::FloatsSums16, ..base }.plan());
+        let (floats, ints) = (base.plan(), Klein { eight: Eight::Ints, ..base }.plan());
         let ptx = |plan: &Plan, what: &str| plan.kernels.iter().filter(|k| k.ptx.as_ref().is_some_and(|p| p.text.contains(what))).count();
-        // Every product of 8-bit floats sums in halves, every input packing scales to 256 (0x43800000), not 448.
-        let (sums16, sums32) = ("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16", "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32");
-        assert!(ptx(&halves, sums16) > 0 && ptx(&halves, sums32) == 0);
-        assert_eq!(ptx(&halves, sums16), ptx(&floats, sums32));
-        assert!(ptx(&halves, "0f43800000, %f20") > 0 && ptx(&halves, "0f43E00000, %f20") == 0);
-        assert_eq!(halves.calls.len(), floats.calls.len());
+        // Every product of 8-bit floats becomes one of integers; every packing scales to 127 (0x42FE0000) and rounds
+        // to integers.
+        let (i8, f8) = ("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32", "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32");
+        assert!(ptx(&ints, i8) > 0 && ptx(&ints, f8) == 0);
+        assert_eq!(ptx(&ints, i8), ptx(&floats, f8));
+        assert!(ptx(&ints, "0f42FE0000, %f20") > 0 && ptx(&ints, "0f43E00000, %f20") == 0 && ptx(&ints, "e4m3x2") == 0);
+        assert_eq!(ints.calls.len(), floats.calls.len());
     }
 
     #[test]

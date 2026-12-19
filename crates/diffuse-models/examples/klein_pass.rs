@@ -1,8 +1,8 @@
 //! One whole pass of FLUX.2 Klein 4B's transformer, from the model's own weight file, against the reference
 //! implementation: `cargo run --release -p diffuse-models --example klein_pass -- <weights.safetensors>
-//! <reference.safetensors> [--reps 3] [--threads 8] [--direct] [--kinds] [--f8] [--sums16] [--i8]` (`--kinds`: every
-//! call timed alone, by kind; `--f8`: the blocks' large products in 8-bit floats, on NVIDIA's cards from Ada on;
-//! `--sums16`: those products' sums in 16-bit floats; `--i8`: in 8-bit integers, from Ampere on).
+//! <reference.safetensors> [--reps 3] [--threads 8] [--direct] [--kinds] [--f8] [--i8]` (`--kinds`: every call timed
+//! alone, by kind; `--f8`: the blocks' large products in 8-bit floats, on NVIDIA's cards from Ada on; `--i8`: in
+//! 8-bit integers, from Ampere on).
 //!
 //! The reference file is written by the published model's code under PyTorch (`scripts/reference/klein_pass.py`):
 //! seeded latents and prompt states, the tokens' places, a timestep, the predicted velocity in bf16 as the
@@ -49,8 +49,6 @@ fn main() -> Result<()> {
     let kinds = flag("--kinds");
     let products = if flag("--i8") {
         Products::I8
-    } else if flag("--sums16") {
-        Products::F8Sums16
     } else if flag("--f8") {
         Products::F8
     } else {

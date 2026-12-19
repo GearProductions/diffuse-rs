@@ -64,6 +64,10 @@ pub struct Product {
     /// A float a row of `A` the sums are multiplied by (its scale, for 8-bit numbers), in the buffer after the
     /// weights' scales.
     pub row_scales: bool,
+    /// Sums in 16-bit floats (`mma` with f16 accumulators), rounded once a 16 x 8 x 16 (or x 32) tile: GeForce cards
+    /// multiply twice as fast so. Without `f8` the operands are then f16, not bf16. An approximate mode: the sums
+    /// must stay under 65504.
+    pub half: bool,
 }
 
 /// Bytes of a row a step: 32 bf16 numbers, or 64 8-bit ones.
@@ -96,6 +100,7 @@ impl Product {
             silu: false,
             f8: false,
             row_scales: false,
+            half: false,
         }
     }
 
@@ -194,7 +199,12 @@ impl Product {
             s.push('\n');
         };
         // (8-bit floats in `mma` from Ada on, PTX 8.4.)
-        let (version, target) = if p.f8 { ("8.4", "sm_89") } else { ("7.0", "sm_80") };
+        // (16-bit sums of 8-bit floats from PTX 8.7.)
+        let (version, target) = match (p.f8, p.half) {
+            (true, true) => ("8.7", "sm_89"),
+            (true, false) => ("8.4", "sm_89"),
+            _ => ("7.0", "sm_80"),
+        };
         w(&format!(".version {version}\n.target {target}\n.address_size 64\n.extern .shared .align 128 .b8 smem[];"));
         let params: Vec<String> = (0..p.buffers()).map(|i| format!(".param .u64 p{i}")).collect();
         w(&format!(".visible .entry product({})\n.maxntid {threads}, 1, 1\n{{", params.join(", ")));
@@ -290,8 +300,16 @@ impl Product {
                 p.bm * 64
             ));
         }
-        for i in 0..acc {
-            w(&format!("mov.f32 %acc{i}, 0f00000000;"));
+        if p.half {
+            // Two 16-bit sums a register: the sums of 16 x 8 in two registers a thread, not four.
+            w(&format!(".reg .b32 %hacc<{}>;\n.reg .f16 %hx<2>;", acc / 2));
+            for i in 0..acc / 2 {
+                w(&format!("mov.b32 %hacc{i}, 0;"));
+            }
+        } else {
+            for i in 0..acc {
+                w(&format!("mov.f32 %acc{i}, 0f00000000;"));
+            }
         }
         // A step's copies: into stage %r25 (its shared address), of step %r26 (k / 32), when %p0.
         let copies = |w: &mut dyn FnMut(&str)| {
@@ -336,13 +354,32 @@ impl Product {
         };
         // (An 8-bit float `mma` of 16 x 8 x 32 takes its operands' bytes as a bf16 one of 16 x 8 x 16 does: the same
         // fragments, the same `ldmatrix`.)
-        let mma = if p.f8 { "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32" } else { "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32" };
+        let mma = match (p.f8, p.half) {
+            (true, false) => "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32",
+            (true, true) => "mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16",
+            (false, false) => "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32",
+            (false, true) => "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16",
+        };
         let products = |w: &mut dyn FnMut(&str), kk: u32| {
             for i in 0..mi {
                 for j in 0..ni {
                     let c = (i * ni + j) * 4;
                     let b = (kk * nb + j / 2) * 4 + (j % 2) * 2;
                     let a = (kk * mi + i) * 4;
+                    if p.half {
+                        // 16-bit sums: row lane / 4's two in the first register, row 8 further's in the second.
+                        let h = c / 2;
+                        w(&format!(
+                            "{mma} {{%hacc{h}, %hacc{}}}, {{%fa{a}, %fa{}, %fa{}, %fa{}}}, {{%fb{b}, %fb{}}}, {{%hacc{h}, %hacc{}}};",
+                            h + 1,
+                            a + 1,
+                            a + 2,
+                            a + 3,
+                            b + 1,
+                            h + 1
+                        ));
+                        continue;
+                    }
                     w(&format!(
                         "{mma} {{%acc{c}, %acc{}, %acc{}, %acc{}}}, {{%fa{}, %fa{}, %fa{}, %fa{}}}, {{%fb{b}, %fb{}}}, {{%acc{c}, %acc{}, %acc{}, %acc{}}};",
                         c + 1,
@@ -384,6 +421,12 @@ impl Product {
         fragments(&mut w, 0);
         products(&mut w, 1);
         w(&format!("setp.lt.u32 %p2, %r28, {steps};\n@%p2 bra STEP;"));
+        if p.half {
+            // The 16-bit sums as floats, where the ends read them.
+            for q in 0..acc / 2 {
+                w(&format!("mov.b32 {{%hx0, %hx1}}, %hacc{q};\ncvt.f32.f16 %acc{}, %hx0;\ncvt.f32.f16 %acc{}, %hx1;", 2 * q, 2 * q + 1));
+            }
+        }
         // The results: a thread's two neighbours of row lane / 4 and of 8 rows further, columns (lane % 4) * 2 of each
         // 8 of the warp's outputs. %r34 the row, %r35 the output; %rd12 where the results go.
         w(&format!("shr.u32 %r34, %r5, 2;\nmad.lo.u32 %r34, %r14, {wtm}, %r34;\nadd.u32 %r34, %r34, %r6;"));

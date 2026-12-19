@@ -472,6 +472,45 @@ pub fn window_first_wide(numbers: &[f32], shape: &[u64], held: usize, wide: usiz
     bytes
 }
 
+/// The name Black Forest Labs' own code gives a tensor the engine names as `diffusers` does: the same weights,
+/// the levels counted from the other end in the decoder (`up_blocks.0` is `up.3`), a 1 x 1 convolution where
+/// `diffusers` has a layer (the same numbers). `None` where the names are the same.
+pub fn bfl_name(name: &str) -> Option<String> {
+    let (stem, end) = name.rsplit_once('.')?;
+    let parts: Vec<&str> = stem.split('.').collect();
+    let renamed = match parts[..] {
+        ["post_quant_conv"] => "decoder.post_quant_conv".to_string(),
+        ["quant_conv"] => "encoder.quant_conv".to_string(),
+        [part, "conv_norm_out"] => format!("{part}.norm_out"),
+        [part, "mid_block", "resnets", i, ref rest @ ..] => {
+            let block = if i == "0" { "block_1" } else { "block_2" };
+            [&[part, "mid", block][..], rest].concat().join(".").replace("conv_shortcut", "nin_shortcut")
+        }
+        [part, "mid_block", "attentions", "0", ref rest @ ..] => {
+            let what = match rest {
+                ["group_norm"] => "norm",
+                ["to_q"] => "q",
+                ["to_k"] => "k",
+                ["to_v"] => "v",
+                ["to_out", "0"] => "proj_out",
+                _ => return None,
+            };
+            format!("{part}.mid.attn_1.{what}")
+        }
+        ["decoder", "up_blocks", level, "resnets", block, what] => {
+            let level = 3 - level.parse::<u32>().ok()?.min(3);
+            format!("decoder.up.{level}.block.{block}.{}", what.replace("conv_shortcut", "nin_shortcut"))
+        }
+        ["decoder", "up_blocks", level, "upsamplers", "0", "conv"] => format!("decoder.up.{}.upsample.conv", 3 - level.parse::<u32>().ok()?.min(3)),
+        ["encoder", "down_blocks", level, "resnets", block, what] => {
+            format!("encoder.down.{level}.block.{block}.{}", what.replace("conv_shortcut", "nin_shortcut"))
+        }
+        ["encoder", "down_blocks", level, "downsamplers", "0", "conv"] => format!("encoder.down.{level}.downsample.conv"),
+        _ => return None,
+    };
+    Some(format!("{renamed}.{end}"))
+}
+
 /// Fills a decoder's or an encoder's weights from the autoencoder's file. The file holds f32 (FLUX.2's) or bf16 (Z-Image's copy of
 /// FLUX.1's): a norm's weights and biases go to the card as f32, everything else as bf16 (`window_first`), and
 /// the latents' scales and shifts are made of FLUX.2's running statistics or FLUX.1's constants. A tensor that is
@@ -479,6 +518,11 @@ pub fn window_first_wide(numbers: &[f32], shape: &[u64], held: usize, wide: usiz
 pub fn weights(gpu: &Gpu, loaded: &Loaded, file: &WeightFile) -> Result<Duration> {
     let start = Instant::now();
     let floats = |name: &str| -> Result<(Vec<f32>, Vec<u64>)> {
+        // A file in Black Forest Labs' own names (ComfyUI's download of FLUX.2's) is read by them.
+        let name = &match bfl_name(name) {
+            Some(bfl) if file.get(name).is_none() && file.get(&bfl).is_some() => bfl,
+            _ => name.to_string(),
+        };
         let tensor = file.get(name).with_context(|| format!("{}: the file has no tensor named {name}", file.path().display()))?;
         let bytes = file.bytes(name)?;
         let numbers = match tensor.dtype {
@@ -608,5 +652,25 @@ mod tests {
         let wide = window_first_wide(&numbers, &[2, 3, 2, 2], 1, 4);
         let at = |tap: usize, input: usize| from_bf16(u16::from_le_bytes([wide[(tap * 4 + input) * 2], wide[(tap * 4 + input) * 2 + 1]]));
         assert_eq!((wide.len(), at(3, 2), at(1, 3)), (4 * 4 * 2, 23.0, 0.0));
+    }
+
+    #[test]
+    fn every_weight_is_found_in_black_forest_labs_names() {
+        // The tensors of FLUX.2's autoencoder as ComfyUI downloads it (Comfy-Org/Flux-2-Klein-4B, revision 5b3abca).
+        let bfl: std::collections::HashSet<&str> = include_str!("flux2_vae_bfl_names.txt").lines().collect();
+        let plans = [Decoder::flux2(64, 64).plan(), Encoder { height: 1024, width: 1024 }.plan()];
+        let mut seen = 0;
+        for plan in &plans {
+            for space in plan.buffers.iter().filter(|b| b.kind == Kind::Weight && b.name != Decoder::LATENTS) {
+                for name in space.tensors() {
+                    let theirs = bfl_name(name).unwrap_or_else(|| name.to_string());
+                    assert!(bfl.contains(theirs.as_str()), "{name} is read as {theirs}, which the file does not hold");
+                    seen += 1;
+                }
+            }
+        }
+        assert!(seen > 200, "{seen} tensors");
+        assert_eq!(bfl_name("decoder.up_blocks.0.upsamplers.0.conv.weight").as_deref(), Some("decoder.up.3.upsample.conv.weight"));
+        assert_eq!(bfl_name("decoder.conv_in.weight"), None);
     }
 }

@@ -5,6 +5,23 @@ specifications and measurements about running them fast. Gathered from the web o
 line says "measured here" (then it is in `BENCH.md`). A fact from the web is a pointer, checked again before
 anything is built on it; "not verified" marks what no primary source confirmed.
 
+## Metal 4 on 19 December 2026
+
+[Apple's M5 measurements](https://machinelearning.apple.com/research/exploring-llms-mlx-m5)
+describe the GPU's matrix accelerators. The
+[Metal Performance Primitives guide](https://developer.apple.com/download/files/Metal-Performance-Primitives-Programming-Guide.pdf)
+covers tile sizes, synchronization and fused operations. The
+[Metal Shading Language specification](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf)
+defines cooperative tensors and row reductions. We used these for the two matrix
+products and online softmax in attention. [Measurements](BENCH.md#apple-m5)
+compare the native path with MLX on the same M5.
+
+[The tested revisions](METAL.md#import-tested-snapshots) include
+[Reverie's LTX-2.5 Q4 pack](https://huggingface.co/reverie-studio/ltx-2.5-mlx-q4-distilled)
+and [Alibaba PAI's Z-Image distillation adapters](https://huggingface.co/alibaba-pai/Z-Image-Fun-Lora-Distill).
+The former reduces resident weight memory. The latter reduce the number of predictions.
+Both can change the output.
+
 ## Models
 
 The rule: released less than 12 months before being chosen, weights and code licensed for a closed-source

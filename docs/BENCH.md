@@ -10,6 +10,65 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## Apple M5
+
+19 December 2026, 10 GPU cores, 32 GB unified memory, macOS 26.3 system
+Metal 4 driver, Rust 1.100 release. [Commands, prompts and exact weight
+revisions](METAL.md) in order. Each row starts a new process. Image pairs use
+seeds 1 and 2, sharing the weights and text encoding. Times include normal
+desktop use. The reference is the [MLX experiment](https://github.com/GearProductions/diffuse-rs/pull/39)
+on the same Mac that day (MLX 0.32.5, MFLUX or ltx-2-mlx). Background weight
+downloads were active during some early MLX runs. Results are single observations.
+
+| Image | Metal sampling, seconds | MLX sampling, seconds | Metal wall, seconds | MLX wall, seconds |
+|---|---:|---:|---:|---:|
+| Klein 4B, 1024 × 1024, 4 steps | 17.44 / 17.79 | 11.332 / 11.269 | 43.01 | 30.992 |
+| Klein approximate preview, 512 × 512, 2 steps | 2.17 / 2.05 | 1.679 / 1.553 | 9.89 | 7.692 |
+| Z-Image, 512 × 512, approximate 2-step adapter | 2.96 / 2.85 | 3.988 / 2.735 | 13.19 | 15.438 |
+| Z-Image, 512 × 512, approximate 4-step adapter | 5.74 / 5.66 | 5.702 / 5.487 | 17.26 | 19.572 |
+| Z-Image, 512 × 512, 50 guided steps, seed 1 | 151.53 | 127.499 | 156.60 | 133.684 |
+
+Wall time includes loading, prompt encoding and writing all PNGs. Metal merges
+the adapter once. MLX applies it while sampling. The full Klein PNGs measured
+26.10 and 31.39 dB PSNR against the MLX outputs (8-bit RGB). Seed 1 measured
+31.92 dB for the Klein preview and 26.67 and 27.88 dB for the two Z-Image
+adapters. The guided run measured 31.72 dB. The earlier Quadro RTX 6000 results were 2.15–2.18 s for
+Klein sampling at 1024 and 22.2 s for the 50 guided Z-Image steps. The
+RTX PRO 6000 Blackwell took 0.60–0.61 s for Klein sampling in BF16. The short
+schedules change the image and do not match those NVIDIA workloads.
+
+**LTX-2.5 distilled with sound**, 768 × 512, 49 frames at 24 fps, seed 10.
+Metal took 82.43 s from launch to MP4, including 4.7 s to encode the prompt,
+2.3 s to load the transformer, 66.6 s for sampling with upsampling and
+10.7 s for decoding. The 8 coarse passes took about 3.17 s each and the
+3 refinement passes 10.45 s each. The MLX repeat took 62.52 s overall.
+Both runs used prepacked affine Q4 weights. The implementations differ in
+noise, prompt tokenization and residual precision. Both clips show a fox
+moving through snow. FFmpeg decoded 49 frames and a 48 kHz stereo track.
+Audio was very quiet (Metal peak −54.3 dBFS, MLX −42.6 dBFS).
+
+The approximate preview at the same size with `--stage1-steps 5 --stage2-steps 1`
+took 51.76 s in Metal and 39.28 s in MLX. The preview also shows the fox in
+snow, at a different distance from the camera.
+
+The historical Quadro run took 97.5 s including 43.0 s to read and pack the
+transformer into 8 bits, and 22.5 s to sample with upsampling. The M5's lower
+wall time depends on using prepacked weights and excludes the one-time
+[import](METAL.md#import-tested-snapshots). The GPU passes were slower on the
+M5. Precision, prompts and hardware differ across the two runs.
+
+**Metal kernels.** Run the hardware checks with
+`CARGO_TARGET_DIR=target/metal cargo test --release -p diffuse-vk --lib metal::tests -- --ignored --nocapture --test-threads=1`.
+The timings use the median of nine submissions after 1.5 s of warm-up.
+The BF16 projection (4608 × 3072 input, 9216 × 3072 weights) took 24.27 ms,
+10.75 TFLOPS against MLX's 15.73 on that shape. At 1536 tokens, 24 heads
+of 128 channels, attention took 4.42 ms. The timing tests check constant
+inputs analytically. With random inputs and a CPU reference, maximum
+absolute error at 128 tokens and 101 valid keys was 0.00075 or less for
+full attention and 0.0026 or less under the causal mask. A separate
+188160-wide test checks the connector's addressing. The first implementation
+passed short-row tests but corrupted the prompt at that width.
+
 ## 19 December 2026 (Blackwell against ComfyUI: even; the products are the gap on both cards; the engine's own products in PTX beat cuBLAS)
 
 **FLUX.2 Klein against ComfyUI on the RTX PRO 6000 Blackwell Max-Q** (driver 621.61, nothing else on the card).

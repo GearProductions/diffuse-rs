@@ -321,7 +321,10 @@ impl Attention {
             None => at,
         };
         kb.coop_store(s, o, at, stride, Layout::RowMajor);
-        kb.finish()
+        let kernel = kb.finish();
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let kernel = Kernel { matrix: Some(Box::new(crate::Matrix::Attention(*self))), ..kernel };
+        kernel
     }
 }
 

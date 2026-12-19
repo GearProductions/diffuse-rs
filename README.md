@@ -3,7 +3,11 @@
 **Diffusion models in pure Rust, 2 to 9 times faster than their official PyTorch code, and ahead of ComfyUI.**
 
 No Python, no PyTorch, no CUDA toolkit: one binary and the display driver. The engine writes its own GPU kernels
-in Rust and runs them on the tensor cores through Vulkan. It works as a command and as a library.
+in Rust and runs them through Vulkan or Metal. It works as a command and as a library.
+
+**Apple Silicon** can run Klein, Z-Image and LTX-2.5 with sound using the native Rust
+[Metal 4 backend](docs/METAL.md). The table below reports NVIDIA results.
+[Mac measurements](docs/BENCH.md#apple-m5) include the cost of loading weights and writing the output.
 
 ## Against the official code
 

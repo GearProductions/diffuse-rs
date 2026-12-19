@@ -1,0 +1,302 @@
+//! Metal 4 tensor operations. One SIMD group owns a tile, including the
+//! activation and residual update. A convolution walks the window in place.
+use super::Shader;
+use anyhow::{Result, bail, ensure};
+use diffuse_spirv::{
+    Elem,
+    attention::Attention,
+    gemm::{Gemm, Plus},
+};
+use std::fmt::Write;
+
+fn scalar(t: Elem) -> Result<&'static str> {
+    Ok(match t {
+        Elem::Bf16 => "bfloat",
+        Elem::F16 => "half",
+        Elem::F32 => "float",
+        _ => bail!("unsupported Metal product type {t:?}"),
+    })
+}
+const HEADER: &str = r#"
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp;
+using namespace mpp::tensor_ops;
+"#;
+
+pub(super) fn product(g: Gemm) -> Result<Shader> {
+    ensure!(g.a == g.w && !g.row_scales && g.k.is_multiple_of(16), "unsupported Metal product {g:?}");
+    if g.k > 65535 {
+        return wide(g);
+    }
+    let (a, c) = (scalar(g.a)?, scalar(g.out)?);
+    let mut args = vec![(a, "x"), (a, "w"), (c, "y")];
+    let mut post = String::new();
+    if let Some(plus) = g.plus {
+        args.push((c, "res"));
+        if let Plus::Gated(at) = plus {
+            args.push((c, "gate"));
+            let (from, apart) = g.split.unwrap_or((0, 0));
+            writeln!(post, "float mult = float(gate[{at}+col+(row>={from}?{apart}:0)]);")?;
+        }
+    }
+    if g.bias {
+        args.push((c, "bias"));
+    }
+    if g.scales {
+        args.push(("float", "scales"));
+        post.push_str("z *= scales[col+W0];\n");
+    }
+    if g.bias {
+        post.push_str("z += float(bias[col]);\n");
+    }
+    if let Some(plus) = g.plus {
+        match plus {
+            Plus::Start => {}
+            Plus::Gated(_) if g.bias => post.push_str("z=float(bfloat(float(bfloat(z))*mult));\n"),
+            Plus::Gated(_) => post.push_str("z*=mult;\n"),
+        }
+        post.push_str("z+=float(res[(row+LEAD)*N+col]);\n");
+    }
+    if (g.gelu || g.silu) && g.bias {
+        post.push_str("z=float(bfloat(z));\n");
+    }
+    if g.tanh && (g.gelu || g.pair > 0) {
+        // The cubic argument overflows Metal's fast tanh in Gemma 4.
+        // At +/-10 the result has already rounded to +/-1 in f32.
+        post.push_str("z *= 0.5f*(1.f+tanh(clamp(0.79788456f*z*(1.f+0.044715f*z*z),-10.f,10.f)));\n");
+    } else if g.gelu {
+        // erf(z/sqrt(2)), Abramowitz and Stegun 7.1.26.
+        post.push_str("float t=1.f/(1.f+0.2316419f*abs(z));float e=t*(0.254829592f+t*(-0.284496736f+t*(1.421413741f+t*(-1.453152027f+t*1.061405429f))))*exp(-0.5f*z*z);z*=0.5f*(1.f+copysign(1.f-e,z));\n");
+    } else if g.pair != 0 || g.silu {
+        post.push_str("z/=1.f+exp(-z);\n");
+    }
+    let mut second = String::new();
+    if g.pair != 0 {
+        write!(
+            second,
+            r#"auto up=op.get_destination_cooperative_tensor<decltype(left),decltype(right),float>();
+    for(ushort i=0;i<up.get_capacity();i++)up[i]=0.f;
+    for(int j=0;j<K;j+=BK){{
+        auto other=tensor(w+(n0+W0+{})*K+j,dextents<int,2>{{BK,cols}},array<int,2>{{1,K}});
+        auto u=tensor(x+m0*K+j,dextents<int,2>{{BK,rows}},array<int,2>{{1,K}});
+        op.run(u,other,up);
+    }}"#,
+            g.pair
+        )?;
+        post.push_str("z *= up[i];\n");
+    }
+    let (mut taps, mut lead, mut delta, mut weight) = (1, 0, "0".to_string(), "tap".to_string());
+    if let Some(conv) = g.conv {
+        let win = conv.window;
+        taps = conv.taps();
+        let per = win.taps();
+        if conv.step > 0 {
+            delta = format!("tap/{per}*{}+tap%{per}*{}", conv.plane, conv.step);
+            weight = format!("tap%{per}");
+        } else {
+            let im = conv.image;
+            lead = im.lead();
+            delta = format!("tap/{per}*{}+({}+tap%{per}/{})*{}+{}+tap%{}", im.pixels(), win.y, win.width, im.row, win.x, win.width);
+            writeln!(post, "uint pixel=row%{};if(pixel/{}-1u>={}u||pixel%{}-1u>={}u) z=0.f;", im.pixels(), im.row, im.height, im.row, im.width)?;
+        }
+    }
+    let mut source = String::from(HEADER);
+    source.push_str("kernel void compute(");
+    for (i, (ty, name)) in args.iter().enumerate() {
+        writeln!(source, "device {ty}* {name} [[buffer({i})]],")?;
+    }
+    let (m, n, k) = (g.m, g.n, g.k);
+    let stride = if g.out_stride == 0 { g.n } else { g.out_stride };
+    let (tm, tn) = (32, 32);
+    let group = if m % 128 == 0 && n % 128 == 0 {
+        4
+    } else if m % 64 == 0 && n % 64 == 0 {
+        2
+    } else {
+        1
+    };
+    write!(
+        source,
+        r#"uint2 block [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]]){{
+    constexpr int M={m},N={n},K={k},W0={},LEAD={lead},R={tm},C={tn};
+    int m0=(block.y*{group}+simd/{group})*R,n0=(block.x*{group}+simd%{group})*C;
+    int rows=min(R,M-m0),cols=min(C,N-n0);
+    constexpr int BK = (K%256==0?256:K%64==0?64:(K%32==0?32:16));
+    constexpr auto desc=matmul2d_descriptor(R,C,BK,false,true,false,matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc,execution_simdgroup> op;
+    auto left=tensor(x+m0*K,dextents<int,2>{{K,rows}},array<int,2>{{1,K}});
+    auto right=tensor(w+(n0+W0)*K,dextents<int,2>{{K,cols}},array<int,2>{{1,K}});
+    auto acc=op.get_destination_cooperative_tensor<decltype(left),decltype(right),float>();
+    for(ushort i=0;i<acc.get_capacity();i++) acc[i]=0.f;
+    #pragma clang loop unroll(disable)
+    for(int t=0;t<{taps}*(K/BK);t++){{
+        if(t%2==0) threadgroup_barrier(mem_flags::mem_none); int tap=t/(K/BK), offset=t%(K/BK)*BK;
+        auto a=tensor(x+(m0+({delta}))*K+offset,dextents<int,2>{{BK,rows}},array<int,2>{{1,K}});
+        auto b=tensor(w+(n0+W0+({weight})*N)*K+offset,dextents<int,2>{{BK,cols}},array<int,2>{{1,K}});
+        op.run(a,b,acc);
+    }}
+    {second}
+    for(ushort i=0;i<acc.get_capacity();i++){{
+        auto pos=acc.get_multidimensional_index(i);
+        uint col=n0+pos[0], row=m0+pos[1];
+        if(row<M && col<N){{
+            float z=acc[i];
+            {post}
+            y[(row+LEAD)*{stride}+{}+col]={c}(z);
+        }}
+    }}
+}}"#,
+        g.w_at, g.out_at
+    )?;
+    Ok(Shader { source, grid: Some([n.div_ceil(tn * group), m.div_ceil(tm * group), 1]), threads: 32 * group * group })
+}
+
+/// Online softmax in a SIMD group. The two products share their tile of
+/// scores through threadgroup memory. No quadratic allocation.
+pub(super) fn attention(a: Attention) -> Result<Shader> {
+    ensure!(a.elem == Elem::Bf16 && a.dim.is_multiple_of(16) && a.tokens.is_multiple_of(32), "unsupported Metal attention {a:?}");
+    let kv = if a.kv_stride == 0 { a.stride } else { a.kv_stride };
+    let limit = if a.limit { ", device uint* valid [[buffer(4)]]" } else { "" };
+    let count = if a.limit { "min(valid[0],uint(S))" } else { "uint(S)" };
+    let source = format!(
+        r#"{HEADER}
+kernel void compute(device bfloat* q [[buffer(0)]],device bfloat* k [[buffer(1)]],
+    device bfloat* v [[buffer(2)]],device bfloat* out [[buffer(3)]]{limit},
+    uint simd [[simdgroup_index_in_threadgroup]], uint2 group [[threadgroup_position_in_grid]]){{
+    constexpr int S={},D={},PART={},QS={},KS={kv},OS={},P={},G={},R=16,T=32;
+    constexpr bool CAUSAL={};
+    constexpr float SCALE={}f;
+    uint h=group.y/P, off=group.y%P*PART, qs=(group.x*2+simd)*R;
+    q+=qs*QS+h*D+{};
+    k+=h/G*D+{};
+    v+=h/G*D+off+{};
+    out+=qs*OS+h*D+off+{};
+    uint end={count};
+    if(CAUSAL) end=min(end,qs+R);
+    constexpr auto dot=matmul2d_descriptor(R,T,D,false,true,false);
+    constexpr auto weighted=matmul2d_descriptor(R,PART,T,false,false,false,matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<dot,execution_simdgroup> qk;
+    matmul2d<weighted,execution_simdgroup> pv;
+    auto query=tensor(q,dextents<int,2>{{D,R}},array<int,2>{{1,QS}});
+    auto values=tensor(v,dextents<int,2>{{PART,T}},array<int,2>{{1,KS}});
+    auto result=pv.get_destination_cooperative_tensor<decltype(query),decltype(values),float>();
+    auto high=qk.get_row_reduction_destination_cooperative_tensor<decltype(query),decltype(query),float>();
+    auto sum=qk.get_row_reduction_destination_cooperative_tensor<decltype(query),decltype(query),float>();
+    for(ushort i=0;i<high.get_capacity();i++){{high[i]=-1.e30f;sum[i]=0;}}
+    for(ushort i=0;i<result.get_capacity();i++)result[i]=0;
+    threadgroup bfloat scratch[R*T*2]; threadgroup bfloat* tile=scratch+R*T*simd;
+    for(uint base=0;base<end;base+=T){{
+        auto key=tensor(k+base*KS,dextents<int,2>{{D,T}},array<int,2>{{1,KS}});
+        auto val=tensor(v+base*KS,dextents<int,2>{{PART,T}},array<int,2>{{1,KS}});
+        auto scores=qk.get_destination_cooperative_tensor<decltype(query),decltype(key),float>();
+        qk.run(query,key,scores);
+        for(ushort i=0;i<scores.get_capacity();i++){{
+            auto pos=scores.get_multidimensional_index(i);
+            uint col=base+pos[0];
+            scores[i]=col<end && (!CAUSAL||col<=qs+pos[1])?scores[i]*SCALE:-1.e30f;
+        }}
+        auto factor=qk.get_row_reduction_destination_cooperative_tensor<decltype(query),decltype(query),float>();
+        auto next=qk.get_row_reduction_destination_cooperative_tensor<decltype(query),decltype(query),float>();
+        reduce_rows(scores,next,reduction_operation::max,-1.e30f);
+        for(ushort i=0;i<high.get_capacity();i++){{
+            next[i]=max(high[i],next[i]);
+            factor[i]=exp(high[i]-next[i]);
+            high[i]=next[i];
+        }}
+        for(auto it=scores.begin();it!=scores.end();it++){{
+            *it=exp(*it-*high.map_iterator(it));
+        }}
+
+        for(ushort i=0;i<scores.get_capacity();i++){{
+            auto pos=scores.get_multidimensional_index(i);
+            tile[pos[1]*T+pos[0]]=bfloat(scores[i]);
+        }}
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        auto p=tensor(tile,dextents<int,2>{{T,R}});
+        auto part=qk.get_row_reduction_destination_cooperative_tensor<decltype(query),decltype(query),float>();
+        reduce_rows(scores,part);
+        for(ushort i=0;i<high.get_capacity();i++)sum[i]=factor[i]*sum[i]+part[i];
+        for(auto it=result.begin();it!=result.end();it++)*it*=*factor.map_iterator(it);
+        pv.run(p,val,result);simdgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+    for(auto it=result.begin();it!=result.end();it++)*it/=*sum.map_iterator(it);
+    for(ushort i=0;i<result.get_capacity();i++){{
+        auto pos=result.get_multidimensional_index(i);
+        out[pos[1]*OS+pos[0]]=bfloat(result[i]);
+    }}
+}}"#,
+        a.keys_count(),
+        a.parts * a.dim,
+        a.dim,
+        a.stride,
+        a.out_stride,
+        a.parts,
+        a.kv_group,
+        a.causal,
+        format_args!("{:.10}", a.scale),
+        a.q_at,
+        a.k_at,
+        a.v_at,
+        a.out_offset
+    );
+    ensure!((a.keys_count() + a.slack()).is_multiple_of(32), "Metal attention requires keys padded to 32");
+    Ok(Shader { source, grid: Some([a.tokens / 32, a.heads * a.parts, 1]), threads: 64 })
+}
+/// Stage the very long rows of Gemma's concatenated states in compact
+/// tiles. Direct tensor loads at a stride of 188160 produced incorrect
+/// offsets on the M5. Four SIMD groups share a 64 by 64 result tile.
+fn wide(g: Gemm) -> Result<Shader> {
+    ensure!(
+        g.a == Elem::Bf16
+            && g.out == Elem::Bf16
+            && g.m.is_multiple_of(64)
+            && g.n.is_multiple_of(64)
+            && g.k.is_multiple_of(64)
+            && g.scales
+            && g.bias
+            && g.plus.is_none()
+            && g.conv.is_none()
+            && g.w_at == 0
+            && g.out_at == 0
+            && g.out_stride == 0
+            && !g.gelu
+            && !g.silu
+            && g.pair == 0,
+        "unsupported wide Metal projection {g:?}"
+    );
+    let source = format!(
+        r#"{HEADER}
+kernel void compute(device bfloat* x [[buffer(0)]],device bfloat* w [[buffer(1)]],
+    device bfloat* y [[buffer(2)]],device bfloat* bias [[buffer(3)]],device float* scale [[buffer(4)]],
+    uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]){{
+    constexpr int K={}, N={};
+    uint row=group.y*64,col=group.x*64,m=lane/64*32,n=lane/32%2*32;
+    threadgroup bfloat a[4096],b[4096];
+    auto left=tensor(a+m*64,dextents<int,2>{{64,32}});
+    auto right=tensor(b+n*64,dextents<int,2>{{64,32}});
+    constexpr auto desc=matmul2d_descriptor(32,32,64,false,true,false,matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc,execution_simdgroup> op;
+    auto acc=op.get_destination_cooperative_tensor<decltype(left),decltype(right),float>();
+    for(ushort i=0;i<acc.get_capacity();i++)acc[i]=0;
+    for(uint j=0;j<K;j+=64){{
+        for(uint i=lane;i<4096/4;i+=128){{
+            ((threadgroup bfloat4*)a)[i]=*((device bfloat4*)(x+(row+i/16)*K+j+(i%16)*4));
+            ((threadgroup bfloat4*)b)[i]=*((device bfloat4*)(w+(col+i/16)*K+j+(i%16)*4));
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        op.run(left,right,acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+    for(ushort i=0;i<acc.get_capacity();i++){{
+        auto pos=acc.get_multidimensional_index(i);
+        uint c=col+n+pos[0];
+        y[(row+m+pos[1])*N+c]=bfloat(acc[i]*scale[c]+float(bias[c]));
+    }}
+}}"#,
+        g.k, g.n
+    );
+    Ok(Shader { source, grid: Some([g.n / 64, g.m / 64, 1]), threads: 128 })
+}

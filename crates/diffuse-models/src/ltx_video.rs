@@ -46,7 +46,10 @@ const LATENT: u32 = 128;
 const STATS: [&str; 2] = ["per_channel_statistics.std-of-means", "per_channel_statistics.mean-of-means"];
 
 /// The tiles of a convolution's product: workgroups of 128 x 128 where the channels allow it.
-fn tiling(outs: u32, ins: u32) -> Tiling {
+fn tiling(rows: u32, outs: u32, ins: u32) -> Tiling {
+    if rows < 128 {
+        return Tiling::subgroup((rows / 16).clamp(1, 4), (outs / 16).min(4), 16);
+    }
     if outs >= 128 && ins.is_multiple_of(64) { Tiling::workgroup(128, 128, 128, 64) } else { Tiling::subgroup(4, (outs / 16).min(4), 16) }
 }
 
@@ -78,7 +81,7 @@ impl Build {
             plus: start.map(|_| Plus::Start),
             panel: 0,
             out,
-            ..Gemm::new(video.image.pixels() * video.frames, outs, ins, BF, tiling(outs, ins))
+            ..Gemm::new(video.image.pixels() * video.frames, outs, ins, BF, tiling(video.image.pixels() * video.frames, outs, ins))
         };
         let weights = self.p.buffer(&format!("{name}.weight"), (depth * 9 * outs * ins) as u64 * 2, Kind::Weight);
         // (A bias of floats is made floats as it loads: `weights`.)
@@ -375,7 +378,7 @@ impl VideoEncoder {
                 bias: true,
                 plus: start.map(|_| Plus::Start),
                 panel: 0,
-                ..Gemm::new(video.image.pixels() * video.frames, outs, ins, BF, tiling(outs, ins))
+                ..Gemm::new(video.image.pixels() * video.frames, outs, ins, BF, tiling(video.image.pixels() * video.frames, outs, ins))
             };
             let weights = b.p.buffer(&format!("{name}.weight"), (27 * outs * ins) as u64 * 2, Kind::Weight);
             let bias = b.p.buffer(&format!("{name}.bias"), outs as u64 * 2, Kind::Weight);

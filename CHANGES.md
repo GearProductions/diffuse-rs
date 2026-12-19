@@ -4,6 +4,11 @@
 
 ### Features
 
+- Run Klein, Z-Image and LTX-2.5 with sound in Rust on Apple Silicon through Metal 4 (see `docs/METAL.md`).
+- Import BF16 image packs and prepacked affine Q4 LTX-2.5 weights with the Rust weight tools.
+- Generate approximate Z-Image previews with `--distill 2|4` and the matching Alibaba PAI adapter.
+- Choose shorter approximate LTX-2.5 schedules with `--stage1-steps` and `--stage2-steps`.
+
 - README: short, with the speed against ComfyUI, the models and a quick start; every command's options moved to
   `docs/USAGE.md`, the detailed measurements are in `docs/BENCH.md`.
 - A regression suite (`scripts/regress.py`): 32 checks on an NVIDIA Blackwell card and a Turing one, every model

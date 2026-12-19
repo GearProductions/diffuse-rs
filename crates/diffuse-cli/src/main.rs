@@ -1,7 +1,7 @@
 //! `diffuse`, the command.
 //!
 //!   diffuse image "a prompt" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram]
-//!                 [--size 1024x1024] [--steps 4] [--guidance 4] [--seed 1] [--count 1] [--products bf16|f8]
+//!                 [--size 1024x1024] [--steps 4] [--guidance 4] [--distill 2|4] [--seed 1] [--count 1] [--products bf16|f8]
 //!                 [--threads 8]
 //!
 //! `--products f8` (FLUX.2 Klein, on NVIDIA's cards from Ada on) runs the transformer's large products in 8-bit floats,
@@ -24,7 +24,7 @@
 //!   diffuse video "a prompt" -o clip.avi [--size 768x512] [--frames 121] [--fps 24] [--seed 1] [--group 128]
 //!                 [--tile 768x512] [--tile-overlap 384x256] [--tile-frames 49] [--frame-overlap 24]
 //!                 [--lora ic-lora.safetensors] [--lora-strength 1] [--guide clip.mp4] [--guide-strength 1]
-//!                 [--stages 2|1] [--models <folder>] [--threads 8]
+//!                 [--stages 2|1] [--stage1-steps 8] [--stage2-steps 3] [--models <folder>] [--threads 8]
 //!                                          a clip and its sound with LTX-2.5 (distilled, two stages): its
 //!                                          published files (`Lightricks/LTX-2.5`), under the LTX-2 Community
 //!                                          License. An AVI is written here (uncompressed); an MP4, MOV, MKV or
@@ -168,14 +168,14 @@ const UPSCALER: [(&str, &str); 2] = [
     ("autoencoder", "Kandinsky-ImageSR-2.0/vae/diffusion_pytorch_model.safetensors"),
 ];
 
-const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram] [--size 1024x1024] [--steps 4] [--guidance 4] [--seed 1] [--count 1] [--products bf16|f8]
+const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram] [--size 1024x1024] [--steps 4] [--guidance 4] [--distill 2|4] [--seed 1] [--count 1] [--products bf16|f8]
 diffuse upscale picture.png -o larger.png [--scale 4] [--creativity 4] [--models <folder>]
 diffuse edit picture.png \"an instruction\" -o edited.png [--model 2511|2509] [--negative \" \"] [--steps 40] [--cfg 4] [--size 1024x1024] [--seed 1]
              [--group 128|32] [--models <folder>]
 diffuse music \"a caption\" -o song.wav [--lyrics lyrics.txt|\"the lyrics\"] [--seconds 60] [--bpm 120] [--key \"C major\"] [--time-signature 4] [--language en] [--seed 1] [--lm-bits 4|16] [--models <folder>]
 diffuse video \"a prompt\" -o clip.avi|clip.mp4 [--size 768x512] [--frames 121] [--fps 24] [--seed 1] [--group 128|32] [--models <folder>]
               [--tile 768x512] [--tile-overlap 384x256] [--tile-frames 49] [--frame-overlap 24]
-              [--lora ic-lora.safetensors] [--lora-strength 1] [--guide clip.mp4] [--guide-strength 1] [--stages 2|1]
+              [--lora ic-lora.safetensors] [--lora-strength 1] [--guide clip.mp4] [--guide-strength 1] [--stages 2|1] [--stage1-steps 8] [--stage2-steps 3]
 diffuse hdr clip.mp4 -o clip_hdr.mp4 [--input-colorspace srgb_gamma|srgb] [--exr-colorspace acescg|acescct|srgb_linear] [--exr-depth 16|32] [--frames 385] [--seed 10]
             [--group 128|32] [--tile 1024x576] [--tile-overlap 512x288] [--tile-frames 49] [--frame-overlap 24] [--models <folder>]
 diffuse models [--models <folder>]
@@ -309,13 +309,39 @@ fn numbered(out: &str, count: u32) -> Vec<PathBuf> {
 }
 
 fn image(words: &Words) -> Result<()> {
-    words.only(&["-o", "--out", "--models", "--model", "--size", "--steps", "--guidance", "--seed", "--count", "--products", "--threads"])?;
+    words.only(&[
+        "-o",
+        "--out",
+        "--models",
+        "--model",
+        "--size",
+        "--steps",
+        "--guidance",
+        "--seed",
+        "--count",
+        "--products",
+        "--threads",
+        "--distill",
+    ])?;
     ensure!(words.plain.len() == 2, "one prompt, in quotes\n{USAGE}");
     let (prompt, out) = (&words.plain[1], words.option(&["-o", "--out"]).context("say where to write the picture: -o picture.png")?);
     let (width, height) = size(words.option(&["--size"]).unwrap_or("1024x1024"))?;
     let (model, paths) = Model::chosen(words.option(&["--model"]), &words.models()?)?;
-    let (steps, threads, seed): (u32, usize, u64) =
-        (words.number("--steps", model.steps)?, words.number("--threads", 8)?, words.number("--seed", 1)?);
+    let distill = words.option(&["--distill"]);
+    let adapter = if let Some(mode) = distill {
+        ensure!(model.family == Family::ZImage && matches!(mode, "2" | "4"), "--distill 2 or 4 requires --model z-image");
+        ensure!(words.option(&["--guidance", "--steps"]).is_none(), "--distill sets guidance and steps");
+        let name = format!("Z-Image-Fun-Lora-Distill-{mode}-Steps-2603-ComfyUI.safetensors");
+        eprintln!("Approximate Z-Image, {mode}-step distillation adapter without guidance");
+        Some(WeightFile::open(find_in(&words.models()?, &name).with_context(|| format!("missing {name}"))?)?)
+    } else {
+        None
+    };
+    let (steps, threads, seed): (u32, usize, u64) = (
+        if let Some(mode) = distill { mode.parse()? } else { words.number("--steps", model.steps)? },
+        words.number("--threads", 8)?,
+        words.number("--seed", 1)?,
+    );
     let count: u32 = words.number("--count", 1)?;
     ensure!(steps >= 1 && count >= 1, "at least one step and one picture");
     let f8 = match words.option(&["--products"]).unwrap_or("bf16") {
@@ -351,7 +377,18 @@ fn image(words: &Words) -> Result<()> {
         return ideogram(&gpu, &files, prompt, (rows, cols), steps, (seed, threads), outs, start);
     }
     if model.family == Family::ZImage {
-        return z_image(&gpu, &files, prompt, (rows, cols), steps, guidance.unwrap_or(zimage_pipeline::GUIDANCE), (seed, threads), outs, start);
+        return z_image(
+            &gpu,
+            &files,
+            adapter.as_ref(),
+            prompt,
+            (rows, cols),
+            steps,
+            guidance.unwrap_or(zimage_pipeline::GUIDANCE),
+            (seed, threads),
+            outs,
+            start,
+        );
     }
     // A guided step's two passes: the empty prompt's states first, then the prompt's.
     let prompts: &[&str] = if guidance.is_some() { &["", prompt] } else { &[prompt] };
@@ -399,6 +436,7 @@ fn written(decoded: klein::Decoded, file: std::fs::File, path: &Path) -> Result<
 fn z_image(
     gpu: &Gpu,
     files: &[Vec<WeightFile>],
+    adapter: Option<&WeightFile>,
     prompt: &str,
     (rows, cols): (u32, u32),
     steps: u32,
@@ -409,18 +447,20 @@ fn z_image(
 ) -> Result<()> {
     let (empty, states) = {
         let encoder = klein::TextEncoder::load_for(gpu, &files[0][0], threads, Qwen3::Z_IMAGE)?;
-        (encoder.z_image("")?, encoder.z_image(prompt)?)
+        (if adapter.is_some() { vec![] } else { encoder.z_image("")? }, encoder.z_image(prompt)?)
     };
     let tokens = |states: &[u8]| (states.len() / (2 * Qwen3::WIDTH as usize)) as u32;
     eprintln!("the prompt read ({} tokens): {:.1} s", tokens(&states), start.elapsed().as_secs_f64());
     let mut latents = Vec::new();
     {
-        let transformer = zimage_pipeline::Transformer::load(gpu, &files[1], rows, cols, [tokens(&empty), tokens(&states)], steps, threads)?;
+        let transformer =
+            zimage_pipeline::Transformer::with_adapter(gpu, &files[1], rows, cols, [tokens(&empty), tokens(&states)], steps, threads, adapter)?;
         eprintln!("the transformer ready: {:.1} s", transformer.loading.ready.as_secs_f64());
         for picture in 0..outs.len() as u64 {
             let noise = klein::noise(seed + picture, (16 * 4 * rows * cols) as usize);
             let sampled = transformer.sample([&empty, &states], &noise, guidance)?;
-            eprintln!("seed {}: {steps} guided steps in {:.2} s ({})", seed + picture, sampled.took.as_secs_f64(), sampled.slow_steps());
+            let kind = if adapter.is_some() { "distilled" } else { "guided" };
+            eprintln!("seed {}: {steps} {kind} steps in {:.2} s ({})", seed + picture, sampled.took.as_secs_f64(), sampled.slow_steps());
             latents.push(sampled.latents);
         }
     }
@@ -688,6 +728,15 @@ fn kept(folder: &Path, song: &diffuse_models::ace_music::Song, seed: u64) -> Res
     Ok(())
 }
 
+fn video_files(folders: &[PathBuf]) -> [(&'static str, &'static str); 5] {
+    let mut files = LTX;
+    if find_in(folders, LTX[1].1).is_none() && find_in(folders, "ltx-2.5-distilled-q4.safetensors").is_some() {
+        files[0].1 = "gemma4-12b-ltx-q4.safetensors";
+        files[1].1 = "ltx-2.5-distilled-q4.safetensors";
+    }
+    files
+}
+
 fn video(words: &Words) -> Result<()> {
     words.only(&[
         "-o",
@@ -706,6 +755,8 @@ fn video(words: &Words) -> Result<()> {
         "--guide",
         "--guide-strength",
         "--stages",
+        "--stage1-steps",
+        "--stage2-steps",
         "--models",
         "--threads",
     ])?;
@@ -779,9 +830,13 @@ fn video(words: &Words) -> Result<()> {
     let threads: usize = words.number("--threads", 8)?;
     let folders = words.models()?;
     let mut files = Vec::new();
-    for (what, name) in LTX {
+    for (what, name) in video_files(&folders) {
         let path = find_in(&folders, name).with_context(|| format!("LTX-2.5's {what} ({name}) is not under {}", shown(&folders)))?;
         files.push(WeightFile::open(&path).with_context(|| format!("{} cannot be read", path.display()))?);
+    }
+    if files[1].metadata().contains_key("diffuse.quantization") {
+        ensure!(words.option(&["--group"]).is_none(), "--group is for packing BF16 weights only");
+        eprintln!("Approximate LTX-2.5 with prepacked 4-bit affine weights, groups of 64");
     }
     let files: [WeightFile; 5] = files.try_into().map_err(|_| anyhow::anyhow!("five files"))?;
     std::fs::File::create(out).with_context(|| format!("{out} cannot be written"))?;
@@ -796,7 +851,8 @@ fn video(words: &Words) -> Result<()> {
         eprintln!("with the LoRA {} at {strength}{guided}", path.display());
     }
     let start = Instant::now();
-    let clip = diffuse_models::ltx_pipeline::make(&gpu, &files, &request, threads, &mut |line| eprintln!("{line}"))?;
+    let steps = [words.number("--stage1-steps", 8usize)?, words.number("--stage2-steps", 3usize)?];
+    let clip = diffuse_models::ltx_pipeline::make_with_steps(&gpu, &files, &request, threads, steps, &mut |line| eprintln!("{line}"))?;
     let bytes = avi::avi(&clip.frames, clip.width, clip.height, clip.count, clip.fps, &clip.sound, 48_000);
     // Written beside the clip, then renamed (or encoded) over it.
     let partial = PathBuf::from(format!("{out}.partial.avi"));
@@ -1112,7 +1168,7 @@ fn models(words: &Words) -> Result<()> {
         None => println!("music (ACE Music V1 Flash, \"ACE Music\", https://acemusic.ai): missing: {ACE_MUSIC}"),
     }
     println!("video (LTX-2.5 distilled, the LTX-2 Community License)");
-    for (what, name) in LTX {
+    for (what, name) in video_files(&folders) {
         match find_in(&folders, name) {
             Some(path) => println!("  {what:<13} {}", path.display()),
             None => println!("  {what:<13} missing: {name}"),
@@ -1146,7 +1202,8 @@ fn gpu(words: &Words) -> Result<()> {
     words.only(&[])?;
     let gpu = Gpu::open()?;
     let c = &gpu.caps;
-    println!("{} (driver {}), {:.1} GB of its own", c.name, c.driver, c.vram as f64 / (1u64 << 30) as f64);
+    let memory = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { "GiB recommended working set" } else { "GB of its own" };
+    println!("{} (driver {}), {:.1} {memory}", c.name, c.driver, c.vram as f64 / (1u64 << 30) as f64);
     println!("matrix units: {}; bf16 on them: {}", if c.coop { "yes" } else { "no" }, if c.coop_bf16 { "yes" } else { "no" });
     Ok(())
 }

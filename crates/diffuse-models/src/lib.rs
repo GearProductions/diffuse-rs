@@ -30,3 +30,5 @@ pub mod resample;
 pub mod tiles;
 pub mod zimage;
 pub mod zimage_pipeline;
+
+mod affine;

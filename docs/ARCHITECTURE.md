@@ -78,7 +78,21 @@ The backends, in order:
 | Vulkan, NVIDIA's extensions (`VK_NV_cooperative_matrix2`) | NVIDIA, Turing on | what runs today |
 | CUDA through the display driver (`nvcuda`, kernels in PTX built in Rust, no toolkit) | NVIDIA | products staged by the kernel as cuBLAS stages them; fp8 on Ada and Blackwell, NVFP4 on Blackwell, int8 on Turing and Ampere |
 | Vulkan, the standard extension (`VK_KHR_cooperative_matrix`) | AMD RDNA 3 and 4, Intel Arc | the kernels blocking their own tiles; subgroups of 32 or 64 |
-| Metal | Apple | its matrix units (`simdgroup_matrix`) |
+| Metal 4 | Apple Silicon | Rust-generated Metal shaders with Metal Performance Primitives |
+
+On arm64 macOS, `diffuse-vk` uses Metal and the same plan loader as Vulkan.
+Matrix kernels carry their product or attention description on that target.
+Other kernels lower the engine's scalar SPIR-V subset to Metal Shading Language.
+Unsupported instructions fail during pipeline creation. Metal compiles the shaders
+through the system driver. Allocation locks cover writes, readback and completion
+of each command buffer on shared memory. The Rust device bindings use objc2.
+
+The product kernel walks the inner dimension and applies bias, activation and
+residuals on the accumulator. The very wide Gemma projection stages 64-column
+slices in threadgroup memory. Attention keeps a running maximum and sum per
+query, multiplying each tile of probabilities by the corresponding values.
+The scores need space for only 16 queries by 32 keys per SIMD group.
+[Metal setup](METAL.md) lists the tested paths and hardware limitations.
 
 The first step changes no number: the descriptions become the plan's data and `diffuse-vk` lowers them, and every
 model's plan must give the same SPIR-V, word for word, before and after (a test of plans, on the CPU).

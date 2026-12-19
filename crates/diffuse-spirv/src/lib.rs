@@ -31,6 +31,9 @@ pub struct Kernel {
     /// The same work written for NVIDIA's CUDA, faster there: a device that runs CUDA kernels takes it in place of
     /// the SPIR-V, with the same buffers.
     pub ptx: Option<Ptx>,
+    /// Retain the matrix operation on Apple. The Metal driver has its own tiling.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub matrix: Option<Box<Matrix>>,
 }
 
 /// A kernel in PTX, the form NVIDIA's driver compiles for its cards. It takes the card's address of each buffer the
@@ -67,3 +70,10 @@ pub struct Needs {
 /// whether the kernel rounds a float to the nearest bf16 itself before converting it. True unless told: a device
 /// says false where it has measured that its driver's conversion gives the nearest already.
 pub const ROUNDS: u32 = 0;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[derive(Clone, Debug)]
+pub enum Matrix {
+    Product(gemm::Gemm),
+    Attention(attention::Attention),
+}

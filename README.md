@@ -50,6 +50,10 @@ GeForce cards multiply 8-bit integers four times as fast as bf16 with float sums
 halved), which `--products i8` uses for its products and its attentions' scores; ComfyUI's fastest is 8-bit floats
 with float sums. The consumer cards were rented, on Linux (docs/BENCH.md, 20 December, later).
 
+LTX-2.5 and Qwen-Image-Edit stream the blocks a card cannot hold from the machine's memory, beside the blocks that
+compute: on an RTX 5060 Ti 16 GB a 49-frame clip with sound takes 90 s; planned as for a 12 GB card, both fit in
+11.1 GB at nearly the same speed.
+
 Z-Image and Ideogram take `--products i8` too, which puts them on 12 GB cards: an RTX 3060 makes Z-Image's 1024 x
 1024 picture in 152 s and Ideogram's in 41 s; an RTX 5060 Ti, Z-Image's in 66 s against 136 s in bf16.
 

@@ -42,6 +42,12 @@ on an RTX 5060 Ti Z-Image's picture takes 66 s against 136 s in bf16. A text enc
 13.9 GB, on a 12 GB card) runs in parts, each loaded, run and freed in turn: the same states, about 5 s a prompt.
 `DIFFUSE_MEMORY=<GB>` plans for a card of that size.
 
+A model larger than the card streams the blocks it cannot hold: their weights stay in the machine's memory and
+each is copied onto the card while the blocks before it compute, on the card's copy engines. LTX-2.5 (its
+transformer 20 GB in 8 bits, its text encoder 26 GB) and Qwen-Image-Edit (14 GB, and a 16 GB text encoder) run so on
+16 and 12 GB cards, at the speed of the whole model or a few percent below it; the command says how many blocks it
+streamed. The machine needs the streamed weights in its memory besides (a 12 GB card running LTX-2.5: 12 GB).
+
 `--model z-image` uses the base model with 50 steps and guidance 5. Place its
 `Z-Image/transformer` shards and `Z-Image/vae/diffusion_pytorch_model.safetensors`
 under a models directory alongside the shared `qwen_3_4b.safetensors` text encoder.

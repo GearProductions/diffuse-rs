@@ -28,9 +28,10 @@ options. The same steps are a library (`diffuse_models::klein`: `TextEncoder`, `
 loaded once, run as often as wanted and freed when dropped).
 
 `--products i8` (Klein, NVIDIA's cards from Ampere on) runs the transformer's large layers in 8-bit integers, a
-scale for each row of weights and each token, packed as they load: about twice as fast on GeForce cards (they
-multiply integers four times as fast as bf16), 2.4 GB less memory, and approximate (a pass is 3.9 times as far from
-the reference as bf16's; the pictures are the same scenes, 23 to 30 dB from bf16's). Its pictures are the same bit
+scale for each row of weights and each token, packed as they load, and its attentions' scores from queries and
+keys in bytes, a scale for each token's head: 2.1 to 2.5 times as fast as bf16 on GeForce cards (they multiply
+integers four times as fast as bf16), 2.4 GB less memory, and approximate (a pass is 3.9 times as far from the
+reference as bf16's; the pictures are the same scenes, 24 to 29 dB from bf16's). Its pictures are the same bit
 for bit on every card it was run on. `--products f8` does the same in 8-bit floats (from Ada on): a little further
 from the reference, and on GeForce cards slower than integers.
 

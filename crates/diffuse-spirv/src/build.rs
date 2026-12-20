@@ -492,6 +492,16 @@ impl Kb {
         self.b.cooperative_matrix_mul_add_khr(acc_ty, None, a, b, c, None).unwrap()
     }
 
+    /// `a * b + c` on the matrix units, of signed integers (bytes multiplied, 32-bit integers summed).
+    pub fn coop_mul_add_signed(&mut self, acc_ty: Word, a: Word, b: Word, c: Word) -> Word {
+        use rspirv::spirv::CooperativeMatrixOperands as O;
+        let signed = O::MATRIX_A_SIGNED_COMPONENTS_KHR
+            | O::MATRIX_B_SIGNED_COMPONENTS_KHR
+            | O::MATRIX_C_SIGNED_COMPONENTS_KHR
+            | O::MATRIX_RESULT_SIGNED_COMPONENTS_KHR;
+        self.b.cooperative_matrix_mul_add_khr(acc_ty, None, a, b, c, Some(signed)).unwrap()
+    }
+
     /// A cooperative matrix converted number by number to another float type (same size and use).
     pub fn coop_convert(&mut self, to_ty: Word, m: Word) -> Word {
         self.b.f_convert(to_ty, None, m).unwrap()

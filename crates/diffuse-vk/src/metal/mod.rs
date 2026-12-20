@@ -327,6 +327,7 @@ mod tests {
             walk: 1,
             kv_tokens: 0,
             kv_stride: 0,
+            int8: false,
         };
         let count = (tokens * dim) as usize;
         let mut seed = 17u32;
@@ -403,6 +404,7 @@ mod tests {
             walk: 1,
             kv_tokens: 0,
             kv_stride: 0,
+            int8: false,
         };
         let count = (tokens * dim * heads) as u64;
         let x = gpu.buffer(6 * count)?;

@@ -333,6 +333,7 @@ impl ZImage {
             turned: dim,
             norm: true,
             position: false,
+            codes: false,
         };
         let scales = [weight(p, &of("attention.norm_q.weight"), rows_of(1, dim)), weight(p, &of("attention.norm_k.weight"), rows_of(1, dim))];
         let binds = [(b.qkv, at(3 * w)), (scales[0], 0), (scales[1], 0), (turns, first as u64 * dim as u64 * 4)];
@@ -364,6 +365,7 @@ impl ZImage {
                 walk: SingleBlock::WALK,
                 kv_tokens: 0,
                 kv_stride: 0,
+                int8: false,
             };
             let q = rows_of(start, 3 * w);
             let mut binds = vec![(b.qkv, q), (b.qkv, q), (b.qkv, q), (b.attended, rows_of(start, w))];

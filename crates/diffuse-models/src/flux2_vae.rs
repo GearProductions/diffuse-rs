@@ -150,6 +150,7 @@ impl Build {
             walk: SingleBlock::WALK,
             kv_tokens: 0,
             kv_stride: 0,
+            int8: false,
         };
         let binds = [(qkv, 0), (qkv, 0), (qkv, 0), (attended, 0)];
         // (The scores are computed once a part of the head.)

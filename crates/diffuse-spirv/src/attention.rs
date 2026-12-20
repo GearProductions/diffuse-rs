@@ -78,6 +78,12 @@ pub struct Attention {
     pub kv_tokens: u32,
     /// The rows of the keys and values are this long (0: `stride`).
     pub kv_stride: u32,
+    /// Queries and keys are signed bytes, each token's head with a scale of its own (`QkRope::codes`), and the
+    /// scores are their products summed in 32-bit integers, times both scales: GeForce cards multiply bytes four
+    /// times as fast as bf16 with float sums. The scales are two more buffers, last, of floats: the queries' and
+    /// the keys', a token's head at `token * heads + head`, the keys' going on for `slack()` tokens. The values stay
+    /// `elem`. Not with `parts`, `kv_group` or `kv_tokens`.
+    pub int8: bool,
 }
 
 impl Attention {
@@ -104,15 +110,20 @@ impl Attention {
         assert!(a.tokens >= a.rows, "a block of queries must fit the tokens");
         assert!(a.parts >= 1 && (a.parts == 1 || a.reload), "a wide head's queries are read part by part");
         assert!(a.kv_tokens == 0 || !a.causal, "a causal attention's keys are its queries'");
+        assert!(!a.int8 || (a.parts == 1 && a.kv_group == 1 && a.kv_tokens == 0), "bytes of queries and keys are a token's own heads");
         let mut kb = Kb::new(a.threads);
-        let q = kb.storage(a.elem, true);
-        let k = kb.storage(a.elem, true);
+        let qk_elem = if a.int8 { Elem::I8 } else { a.elem };
+        let q = kb.storage(qk_elem, true);
+        let k = kb.storage(qk_elem, true);
         let v = kb.storage(a.elem, true);
         let o = kb.storage(a.elem, false);
         let limits = a.limit.then(|| kb.storage(Elem::U32, true));
+        let scales = a.int8.then(|| (kb.storage(Elem::F32, true), kb.storage(Elem::F32, true)));
         let w = Scope::Workgroup;
-        let t_q = kb.coop_ty(a.elem, a.rows, a.dim, CoopUse::A, w);
-        let t_k = kb.coop_ty(a.elem, a.dim, a.keys, CoopUse::B, w);
+        let t_q = kb.coop_ty(qk_elem, a.rows, a.dim, CoopUse::A, w);
+        let t_k = kb.coop_ty(qk_elem, a.dim, a.keys, CoopUse::B, w);
+        // The scores as summed: in floats, or in integers.
+        let t_raw = kb.coop_ty(if a.int8 { Elem::I32 } else { Elem::F32 }, a.rows, a.keys, CoopUse::Acc, w);
         // Scores, weights and what runs along with them: queries x keys, floats.
         let t_s = kb.coop_ty(Elem::F32, a.rows, a.keys, CoopUse::Acc, w);
         // One number a query.
@@ -157,19 +168,42 @@ impl Attention {
             let after = kb.ugt(key, query);
             kb.or(past, after)
         };
-        // A score scaled, or `NEVER` for a key not seen: (row, column, score, first key, first query, keys).
-        let f_score = kb.func(f32t, &[u32t, u32t, f32t, u32t, u32t, u32t], move |kb, p| {
+        // A score times the scale, and with bytes the query's and the key's: (row, column, score, first key,
+        // first query, keys[, head]).
+        let heads = a.heads;
+        let scaled = move |kb: &mut Kb, p: &[u32]| {
+            let by = kb.cf(scale);
+            let by = match scales {
+                Some((qs, ks)) => {
+                    let heads = kb.cu(heads);
+                    let (query, key) = (kb.add(p[0], p[4]), kb.add(p[1], p[3]));
+                    let (query, key) = (kb.mul(query, heads), kb.mul(key, heads));
+                    let (query, key) = (kb.add(query, p[6]), kb.add(key, p[6]));
+                    let (sq, sk) = (kb.load(qs, query), kb.load(ks, key));
+                    let s = kb.fmul(sq, sk);
+                    kb.fmul(s, by)
+                }
+                None => by,
+            };
+            kb.fmul(p[2], by)
+        };
+        let mut score_params = vec![u32t, u32t, f32t, u32t, u32t, u32t];
+        if a.int8 {
+            score_params.push(u32t);
+        }
+        // A score scaled, or `NEVER` for a key not seen.
+        let f_score = kb.func(f32t, &score_params, move |kb, p| {
             let unseen = unseen(kb, p);
-            let (never, by) = (kb.cf(NEVER), kb.cf(scale));
-            let scaled = kb.fmul(p[2], by);
+            let never = kb.cf(NEVER);
+            let scaled = scaled(kb, p);
             kb.fselect(unseen, never, scaled)
         });
         // The same for bounded scores, as a weight: `exp` of the score scaled, or nothing for a key not seen.
         let shift = a.shift;
-        let f_weight = kb.func(f32t, &[u32t, u32t, f32t, u32t, u32t, u32t], move |kb, p| {
+        let f_weight = kb.func(f32t, &score_params, move |kb, p| {
             let unseen = unseen(kb, p);
-            let (zero, by) = (kb.cf(0.0), kb.cf(scale));
-            let scaled = kb.fmul(p[2], by);
+            let zero = kb.cf(0.0);
+            let scaled = scaled(kb, p);
             let scaled = if shift != 0.0 {
                 let shift = kb.cf(shift);
                 kb.fsub(scaled, shift)
@@ -230,7 +264,8 @@ impl Attention {
         let q_at = kb.mul(q0, in_stride);
         let q_at = kb.add(q_at, q_first);
         let q_at = kb.add(q_at, head_off);
-        let held = if a.reload { None } else { Some(kb.coop_load(t_q, q, q_at, in_stride, Layout::RowMajor)) };
+        let load_q = move |kb: &mut Kb, at: u32| kb.coop_load(t_q, q, at, in_stride, Layout::RowMajor);
+        let held = if a.reload { None } else { Some(load_q(&mut kb, q_at)) };
 
         // A row's number spread over a matrix of other columns (every element of a row is that number already).
         let spread = move |kb: &mut Kb, to: u32, from: u32, m: u32| if to == from { m } else { kb.coop_reduce_rows(to, m, f_max) };
@@ -242,24 +277,35 @@ impl Attention {
         kb.set(total, init);
         let init = kb.coop_const(t_o, zero);
         kb.set(sums, init);
-        let no_scores = kb.coop_const(t_s, zero);
+        let no_scores = kb.coop_zero(t_raw);
+        // (Number d of key c is at `c * stride + d`: the tile's columns are the keys.)
+        let load_k = move |kb: &mut Kb, at: u32| kb.coop_load(t_k, k, at, kv_stride, Layout::ColumnMajor);
+        let product = move |kb: &mut Kb, queries: u32, keys: u32, sums: u32| {
+            if a.int8 { kb.coop_mul_add_signed(t_raw, queries, keys, sums) } else { kb.coop_mul_add(t_raw, queries, keys, sums) }
+        };
+        // The extras of the scores' functions: the first key, the first query, the keys that count[, the head].
+        let head_id = head;
 
         let (from, step) = (kb.cu(0), kb.cu(a.keys));
         kb.for_range(from, walked, step, |kb, k0| {
             let row = kb.mul(k0, kv_stride);
             let row = kb.add(row, kv_off);
             let (k_at, v_at) = (kb.add(row, k_first), kb.add(row, v_first));
-            let queries = held.unwrap_or_else(|| kb.coop_load(t_q, q, q_at, in_stride, Layout::RowMajor));
-            // (Number d of key c is at `c * stride + d`: the tile's columns are the keys.)
-            let keys = kb.coop_load(t_k, k, k_at, kv_stride, Layout::ColumnMajor);
-            let mut scores = kb.coop_mul_add(t_s, queries, keys, no_scores);
+            let queries = held.unwrap_or_else(|| load_q(kb, q_at));
+            let keys = load_k(kb, k_at);
+            let mut scores = product(kb, queries, keys, no_scores);
             // (A wide head's other parts add to the scores.)
             for p in 1..a.parts {
                 let further = kb.cu(p * a.dim);
                 let (q_at, k_at) = (kb.add(q_at, further), kb.add(k_at, further));
-                let queries = kb.coop_load(t_q, q, q_at, in_stride, Layout::RowMajor);
-                let keys = kb.coop_load(t_k, k, k_at, kv_stride, Layout::ColumnMajor);
-                scores = kb.coop_mul_add(t_s, queries, keys, scores);
+                let queries = load_q(kb, q_at);
+                let keys = load_k(kb, k_at);
+                scores = product(kb, queries, keys, scores);
+            }
+            let scores = if a.int8 { kb.coop_from_ints(t_s, scores) } else { scores };
+            let mut extras = vec![k0, q0, n];
+            if a.int8 {
+                extras.push(head_id);
             }
             // (The values and the result are the workgroup's part.)
             let v_at = match part {
@@ -271,14 +317,14 @@ impl Attention {
             };
             let mut s = kb.get(sums);
             let weights = if a.bounded {
-                let weights = kb.coop_map(t_s, scores, f_weight, &[k0, q0, n]);
+                let weights = kb.coop_map(t_s, scores, f_weight, &extras);
                 let block_total = kb.coop_reduce_rows(t_n, weights, f_add);
                 let t = kb.get(total);
                 let t = kb.coop_fadd(t_n, t, block_total);
                 kb.set(total, t);
                 weights
             } else {
-                let scores = kb.coop_map(t_s, scores, f_score, &[k0, q0, n]);
+                let scores = kb.coop_map(t_s, scores, f_score, &extras);
                 let block_largest = kb.coop_reduce_rows(t_n, scores, f_max);
                 let before = kb.get(largest);
                 let now = kb.coop_map(t_n, before, f_max_el, &[block_largest]);
@@ -360,6 +406,7 @@ mod tests {
             walk: 1,
             kv_tokens: 0,
             kv_stride: 0,
+            int8: false,
         };
         // A walk in eights of blocks reads to the end of the last eight.
         let eights = Attention { tokens: 4336, keys: 64, threads: 256, rows: 128, walk: 8, ..a };
@@ -388,5 +435,11 @@ mod tests {
             assert!(k.needs.coop2 && k.needs.bf16);
         }
         assert_eq!(a.groups(), [36, 24, 1]);
+        // Bytes of queries and keys: their scales are two more buffers, and their products sum in integers.
+        for bounded in [false, true] {
+            let k = Attention { int8: true, bounded, ..eights }.kernel();
+            assert_eq!(k.buffers, 6);
+            assert!(k.needs.coop2 && k.needs.bf16);
+        }
     }
 }

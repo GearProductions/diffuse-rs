@@ -1,8 +1,8 @@
 //! One whole pass of FLUX.2 Klein 4B's transformer, from the model's own weight file, against the reference
 //! implementation: `cargo run --release -p diffuse-models --example klein_pass -- <weights.safetensors>
-//! <reference.safetensors> [--reps 3] [--threads 8] [--direct] [--kinds] [--f8] [--i8]` (`--kinds`: every call timed
-//! alone, by kind; `--f8`: the blocks' large products in 8-bit floats, on NVIDIA's cards from Ada on; `--i8`: in
-//! 8-bit integers, from Ampere on).
+//! <reference.safetensors> [--reps 3] [--threads 8] [--direct] [--kinds] [--f8] [--i8] [--int8-scores]` (`--kinds`:
+//! every call timed alone, by kind; `--f8`: the blocks' large products in 8-bit floats, on NVIDIA's cards from Ada
+//! on; `--i8`: in 8-bit integers, from Ampere on, and the attentions' scores too; `--int8-scores`: the scores alone).
 //!
 //! The reference file is written by the published model's code under PyTorch (`scripts/reference/klein_pass.py`):
 //! seeded latents and prompt states, the tokens' places, a timestep, the predicted velocity in bf16 as the
@@ -55,6 +55,8 @@ fn main() -> Result<()> {
         Products::Bf16
     };
     let (f8, eight) = (products.f8(), products.eight());
+    // `--int8-scores`: the attentions' scores from queries and keys in bytes, as `--i8` has them.
+    let int8_scores = products.int8_scores() || flag("--int8-scores");
     let threads = number("--threads", 8) as usize;
     let reference = WeightFile::open(paths[1])?;
 
@@ -74,7 +76,7 @@ fn main() -> Result<()> {
             |names: &[String]| -> Result<Vec<f32>> { Ok(names.iter().map(|n| weights.bytes(n).map(bf16s)).collect::<Result<Vec<_>>>()?.concat()) };
         bound = bound.max(SingleBlock::klein(128, false).score_bound(&all(&queries)?, &all(&keys)?));
     }
-    let model = Klein { txt, img, batch: 1, bounded: bound < SingleBlock::BOUNDED_UNDER, sampling: None, f8, eight };
+    let model = Klein { txt, img, batch: 1, bounded: bound < SingleBlock::BOUNDED_UNDER, sampling: None, f8, eight, int8_scores };
     // Opened first: the products' walks are written for this card as the plan is made (`Gpu::rolled_walks`).
     let gpu = Gpu::open()?;
     println!("{} (driver {})", gpu.caps.name, gpu.caps.driver);

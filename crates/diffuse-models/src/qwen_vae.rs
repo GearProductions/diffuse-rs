@@ -151,6 +151,7 @@ impl Build {
             walk: SingleBlock::WALK,
             kv_tokens: 0,
             kv_stride: 0,
+            int8: false,
         };
         let binds = [(qkv, 0), (qkv, 0), (qkv, 0), (attended, 0)];
         let scores = 2.0 * (w / 128) as f64 * pixels as f64 * pixels as f64 * w as f64;

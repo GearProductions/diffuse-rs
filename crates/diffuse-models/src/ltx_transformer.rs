@@ -489,6 +489,7 @@ impl Transformer {
             walk: 1,
             kv_tokens,
             kv_stride,
+            int8: false,
         };
         let modulate = |norm: NormBy, tokens: u32, width: u32| Modulate { tokens, width, elem: bf, norm, eps: 1e-6, split: None };
         // The video's reference tokens read their rows of the modulation a stage's steps further (the blocks', and

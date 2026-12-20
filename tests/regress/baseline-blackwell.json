@@ -31,10 +31,10 @@
   "time 4 steps s": 0.41
  },
  "klein-image-i8": {
-  "sha256 klein-i8-1.png": "dddfcedc719f58d2eb9e5ca80d7ab4496aa9ad6c6348c8e816d0083236a63238",
-  "sha256 klein-i8-2.png": "c73d9bb9344aa19ce24d030a47ccfe2578882185218661190478f62660d90ca6",
-  "sha256 klein-i8-3.png": "a1f45e344cc380e8fa171bf2a7768df7998a6f52b280d9fc2a5ec42eb9a8aabf",
-  "time 4 steps s": 0.42
+  "sha256 klein-i8-1.png": "ad3d8073baf182b30290ad8660b6f962e255c1d92ea3211491330703e9638206",
+  "sha256 klein-i8-2.png": "e1d4195cc175a6f89f4d464e60452a1917b2be8d1451391dfeb3dd0895882277",
+  "sha256 klein-i8-3.png": "a8cc138e4be82e680480ace50fea251d74f319d37ec0ee22f663ecaa3ad9961e",
+  "time 4 steps s": 0.4
  },
  "klein-pass": {
   "error 1": 0.0149,
@@ -45,8 +45,8 @@
   "time pass ms": 93.57
  },
  "klein-pass-i8": {
-  "error 1": 0.05728,
-  "time pass ms": 89.24
+  "error 1": 0.05541,
+  "time pass ms": 88.42
  },
  "klein-pass-spirv": {
   "error 1": 0.0149,

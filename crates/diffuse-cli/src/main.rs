@@ -5,9 +5,10 @@
 //!                 [--products bf16|i8|f8] [--threads 8]
 //!
 //! `--products i8` (FLUX.2 Klein, on NVIDIA's cards from Ampere on) runs the transformer's large products in 8-bit
-//! integers, a scale for each row of weights and each token: faster (GeForce cards multiply them four times as fast as
-//! bf16) and half the weights' memory, and approximate (a pass is some times further from the reference than in bf16;
-//! docs/BENCH.md says how far). `--products f8` does the same in 8-bit floats, from Ada on: no faster on workstation
+//! integers, a scale for each row of weights and each token, and its attentions' scores too (queries and keys in
+//! bytes, a scale for each token's head): faster (GeForce cards multiply them four times as fast as bf16) and half the
+//! weights' memory, and approximate (a pass is some times further from the reference than in bf16; docs/BENCH.md says
+//! how far). `--products f8` does the same in 8-bit floats, from Ada on: no faster on workstation
 //! cards, half as fast on GeForce cards, and a little further from the reference.
 //!
 //! Ideogram 4.6 dev (`--model ideogram`) is its makers' folder, `Ideogram-4.6-dev`, as published; its weights are

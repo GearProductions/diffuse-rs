@@ -130,6 +130,7 @@ impl Language {
             walk: 1,
             kv_tokens: 0,
             kv_stride: 0,
+            int8: false,
         };
         let rope = QkRope {
             tokens: t,
@@ -146,6 +147,7 @@ impl Language {
             turned: DIM,
             norm: false,
             position: false,
+            codes: false,
         };
         let norm = RmsNorm { tokens: t, width: w, elem: BF, weights: BF, eps: 1e-6 };
         let mut from = embeddings;
@@ -342,6 +344,7 @@ impl Vision {
             turned: HELD,
             norm: false,
             position: false,
+            codes: false,
         };
         let full = Attention {
             heads: V_HEADS,
@@ -369,6 +372,7 @@ impl Vision {
             walk: 1,
             kv_tokens: 0,
             kv_stride: 0,
+            int8: false,
         };
         let windows = self.windows();
         for n in 0..V_BLOCKS {

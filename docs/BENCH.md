@@ -10,6 +10,73 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 20 December 2026, later: the attentions' scores in 8-bit integers (FLUX.2 Klein 1.8 to 2.1 times as fast as ComfyUI's fastest on seven GeForce cards)
+
+After the 8-bit integer products, attention was the largest part of a step on GeForce cards (43 % of a pass
+on the 4060 Ti), its two products in bf16 with float sums, at half rate. `--products i8` now computes its scores from
+queries and keys in signed bytes: the queries' and keys' kernel (norm and RoPE) writes each token's head as bytes
+with a scale of its own (its largest number over 127) instead of writing it back in bf16
+(`QkRope::codes`), and the attention multiplies the bytes on the matrix units into 32-bit integer sums, which
+become floats once, times both scales (`Attention::int8`, NVIDIA's second cooperative matrix extension, SPIR-V;
+from Ampere on). The weights times the values stay bf16 with float sums. Klein's scores are bounded (under 67.7
+for its learnt scales), so the softmax keeps no largest score, as before.
+
+Seven rented cards (vast.ai, one each, `nvidia/cuda:12.8.1-base-ubuntu22.04`), Linux binaries built on Ubuntu
+22.04 (WSL): this branch and `main` (06f99b8) side by side on each card, then ComfyUI v0.45.3 (`71096d1a`, PyTorch
+2.10.0+cu128) on the same card the same hour, measured as on 20 December below (FLUX.2 Klein 4B distilled,
+Comfy-Org's download at `5b3abca`, 1024 x 1024, 4 steps, the fox prompt, seeds 1 to 4 for one load; the
+sampling's time, settled: seeds 2 to 4; ComfyUI's `(t12 - t4) / 2` over three warm runs each).
+
+| Card | Driver, power limit | Engine, bf16 | `--products i8`, `main` | `--products i8` now | ComfyUI, bf16 | ComfyUI's fastest |
+|---|---|---:|---:|---:|---:|---:|
+| RTX 3060 12 GB | 595.112.07, 170 W | 5.61 to 5.67 s | 2.71 to 2.89 s | **2.41 to 2.45 s** | 6.25 s | 4.87 s (bf16, `--fast`) |
+| RTX 3080 Ti 12 GB | 615.71.09, 300 W (350 W stock) | 2.21 to 2.22 s | 1.11 to 1.15 s | **1.00 to 1.01 s** | 2.40 s | 1.77 s (bf16, `--fast`) |
+| RTX 3090 24 GB | 595.91.07, 300 W (350 W stock) | 2.18 to 2.19 s | 1.12 s | **1.01 to 1.03 s** | 2.38 s | 1.82 s (bf16, `--fast`) |
+| RTX 4060 Ti 16 GB | 615.71.09, 100 W (its host's cap; 165 W stock) | 3.50 to 3.51 s | 1.59 to 1.60 s | **1.40 s** | 3.92 s | 2.89 s (`fp8_e4m3fn_fast`) |
+| RTX 4070 12 GB | 610.57.04, 200 W | 2.58 to 2.61 s | 1.26 s | **1.12 s** | 2.84 s | 1.98 s (`fp8_e4m3fn_fast`) |
+| RTX 5060 Ti 16 GB | 620.73.04, 150 W (180 W stock) | 3.04 s | 1.45 s | **1.27 to 1.28 s** | 3.51 s | 2.48 s (`fp8_e4m3fn_fast`) |
+| RTX 5070 12 GB | 595.99.02, 200 W (250 W stock) | 2.22 to 2.23 s | 1.04 to 1.05 s | **0.93 s** | 2.50 s | 1.73 s (`fp8_e4m3fn_fast`, `--fast`) |
+
+- **9 to 13 % off `--products i8`** on every card, which puts it 1.76 (3080 Ti) to 2.06 (4060 Ti) times as fast
+  as ComfyUI's fastest. The engine's memory: 5.2 to 5.3 GB in 8 bits (the bytes and their scales add 48 MB),
+  7.6 to 7.7 GB in bf16; ComfyUI's: 11.2 to 11.6 GB on the 12 GB cards, 14.1 to 15.5 GB on the 16 GB ones, 17.9
+  to 21.0 GB on the 3090.
+- **Where the time went** (the 4060 Ti, `klein_pass --kinds`, every call alone, ms a pass): attention 167.3 to
+  115.1; the queries' and keys' kernel 11.5 to 9.2 (no bf16 written back); the pass 386.3 to 341.9 ms settled.
+  The products (149 to 164 TFLOPS, at the card's integer rate) are now half the pass and attention a third.
+- **The error.** Klein's pass against the published model's code (black-forest-labs/flux2 at `50fe516`) in f32,
+  on the same seeded inputs as `klein_pass.py` (the distilled weights): on the RTX 3090, bf16 0.01162, bf16 with
+  byte scores 0.01368 (PyTorch's bf16: 0.01430); `--products i8` 0.05512 before, 0.05542 now (+0.5 %). On a rented
+  RTX PRO 6000 Blackwell Max-Q (595.99.02, 275 W): `main`'s i8 0.05458, now 0.05565 (+2 %), the pass 107.4 to
+  109.0 ms before, 103.8 to 104.8 now. The RTX PRO 6000 Blackwell was not used for this.
+- **The pictures:** 24.0 to 28.7 dB from bf16's (seeds 1 to 4: 25.5, 25.5, 24.0, 28.7), where the products alone
+  gave 23.4 to 30.1: the same scenes. They are the same bit for bit on the 3060, 3080 Ti, 3090, 4060 Ti and 4070,
+  and on the 5060 Ti and 5070 (another set, in every mode: Blackwell's kernels differ); bf16's and `main`'s i8
+  pictures are those of the earlier runs.
+
+The attention alone (`attn_bench`, Klein's sizes and tile: 256 threads, 128 queries x 64 keys, a walk of 8, ms):
+
+| Card | bf16, bounded (as before) | bytes, bounded (now) | bf16, largest score kept | f16 sums, f16 numbers | f16 sums, bf16 numbers converted |
+|---|---:|---:|---:|---:|---:|
+| RTX 4060 Ti (100 W) | 7.38 | **4.52 to 5.02** | 8.80 | 7.72 to 8.22 | 19.75 |
+| RTX 3060 | 26.42 to 26.72 | **18.16 to 18.69** | 31.36 | 26.85 to 26.88 | 60.26 |
+
+- **Tried and dropped: 16-bit sums.** f16 with f16 sums runs at twice bf16's rate on these cards, but a weight in
+  f16 must stay under 65504: Klein's bounded weights reach `exp(67.7)`, so the softmax must keep each row's largest
+  score, whose reductions cost more than the halves save. Converting bf16 numbers to f16 in the kernel costs more
+  still. With byte scores and f16 values summed in f16 (`--elem f16`) the attention took 6.5 to 7.0 ms on the
+  4060 Ti, against 4.5 to 5.0 bounded with bf16 values.
+- **Tried and dropped: the softmax's totals as a product** (the weights times a block of ones, instead of a sum by
+  row each block): slower (3060: 33.3 against 26.4 ms in bf16, 25.0 against 18.5 with bytes).
+- The scales cost nothing measurable: without their loads (a wrong result, for the time only) the attention took
+  4.74 ms on the 4060 Ti, against 4.53 with them. A tile of 128 threads and 64 x 64 measured 4 to 8 % faster in
+  this bench; not yet tried in the model.
+- `attn_bench` takes the bench's sizes at random numbers, uploaded as bytes with `--int8`: it times an attention
+  as the model's does on the 4060 Ti, and on the 3060 about twice as slowly as a block does (`block_bench`: 15.3 ms
+  for its bf16 attention); compare its rows only with each other.
+
+Rented for about 3.2 dollars in all.
+
 ## 20 December 2026, GeForce cards (8-bit integers: FLUX.2 Klein 1.5 to 1.8 times as fast as ComfyUI's fastest on an RTX 3060, 3080 Ti, 4060 Ti and 4070)
 
 Five rented GeForce cards of 12 and 16 GB (vast.ai, one each, the card alone in an

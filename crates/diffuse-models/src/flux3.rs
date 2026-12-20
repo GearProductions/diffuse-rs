@@ -136,7 +136,16 @@ impl Klein3 {
 
         // A block's kernels at the four sizes they run at: the image's tokens, the text's, a pass's, all.
         let block = |tokens: u32| {
-            SingleBlock { tokens, width: w, heads: Self::HEADS, bounded: self.bounded, f8: false, eight: crate::flux2::Eight::Floats }.parts()
+            SingleBlock {
+                tokens,
+                width: w,
+                heads: Self::HEADS,
+                bounded: self.bounded,
+                f8: false,
+                eight: crate::flux2::Eight::Floats,
+                int8_scores: false,
+            }
+            .parts()
         };
         let (of_image, of_text, of_pass, of_all) = (block(img), block(txt), block(t), block(all));
         // A block's weights: the first layer's four tensors one after another, the second's two side by side.
@@ -172,7 +181,13 @@ impl Klein3 {
                     Slot::Second => (weights[1], 0),
                     Slot::QueryScale => (weights[2], 0),
                     Slot::KeyScale => (weights[3], 0),
-                    Slot::FirstScales | Slot::SecondScales | Slot::Codes | Slot::CodeScales => unreachable!("FLUX 3's blocks are in bf16"),
+                    Slot::FirstScales
+                    | Slot::SecondScales
+                    | Slot::Codes
+                    | Slot::CodeScales
+                    | Slot::QkCodes
+                    | Slot::QueryCodeScales
+                    | Slot::KeyCodeScales => unreachable!("FLUX 3's blocks are in bf16"),
                 })
                 .collect();
             p.call(label, part.kernel.clone(), part.groups, &binds, part.flops);

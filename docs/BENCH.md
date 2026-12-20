@@ -20,7 +20,7 @@ timeline semaphores order the two queues. The blocks so kept are the fewest that
 the model so that each copy has several blocks' time to arrive (`stream::choose`). LTX-2.5's transformer and Gemma
 4 encoder, and Qwen-Image-Edit's transformer, text encoder and modulation, load so.
 
-One rented RTX 5060 Ti 16 GB (vast.ai, Israel; driver 595.91.07, PCIe 4.0 x8, 62 GB of memory), Linux binaries
+One rented RTX 5060 Ti 16 GB (vast.ai; driver 595.91.07, PCIe 4.0 x8, 62 GB of memory), Linux binaries
 of this branch built on Ubuntu 22.04 (WSL). Weights as published, each file checked against its SHA-256:
 Qwen-Image-Edit-2511 at `6f3ccc0b`, LTX-2.5 at `69ecadd4`. `DIFFUSE_MEMORY=<GB>` plans as for a card of that size.
 Memory is the card's most used through the whole command. The clips and the edits are each the same bit for bit
@@ -168,7 +168,7 @@ driver 590.48, differ), and again on the 5060 Ti and 5070.
   refused four kernels of the sound's decoder (`vkCreateComputePipelines`: "an unknown error", VK_ERROR_UNKNOWN), so
   neither clip nor the sound check finished. The four are valid SPIR-V (`spirv-val`): f16 products into floats,
   tiles of 128 x 128 by 64, 128 threads, workgroup scope, which the driver lists as supported. The Quadro RTX 6000's 581.42 and
-  The RTX PRO 6000 Blackwell's 621.61 takes them; a 3090 and a 5090 on 610.57 were returned before their LTX run. `DIFFUSE_REFUSED`
+  the RTX PRO 6000's 621.61 take them; a 3090 and a 5090 on 610.57 were returned before their LTX run. `DIFFUSE_REFUSED`
   (new) keeps a refused kernel in a folder, for a validator or a driver's bug report.
 - **Where 8 bits would help most on these cards:** Z-Image and Ideogram in 8-bit integers would fit 12 and 16 GB
   cards (Klein's i8 takes 5.3 GB), and their products would run at the integer rate, as Klein's `--products i8` does.
@@ -214,7 +214,7 @@ sampling's time, settled: seeds 2 to 4; ComfyUI's `(t12 - t4) / 2` over three wa
   on the same seeded inputs as `klein_pass.py` (the distilled weights): on the RTX 3090, bf16 0.01162, bf16 with
   byte scores 0.01368 (PyTorch's bf16: 0.01430); `--products i8` 0.05512 before, 0.05542 now (+0.5 %). On a rented
   RTX PRO 6000 Blackwell Max-Q (595.99.02, 275 W): `main`'s i8 0.05458, now 0.05565 (+2 %), the pass 107.4 to
-  109.0 ms before, 103.8 to 104.8 now. The RTX PRO 6000 Blackwell was not used for this.
+  109.0 ms before, 103.8 to 104.8 now. The RTX PRO 6000 was not used for this.
 - **The pictures:** 24.0 to 28.7 dB from bf16's (seeds 1 to 4: 25.5, 25.5, 24.0, 28.7), where the products alone
   gave 23.4 to 30.1: the same scenes. They are the same bit for bit on the 3060, 3080 Ti, 3090, 4060 Ti and 4070,
   and on the 5060 Ti and 5070 (another set, in every mode: Blackwell's kernels differ); bf16's and `main`'s i8

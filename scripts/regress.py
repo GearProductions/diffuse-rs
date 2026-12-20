@@ -1,7 +1,7 @@
 # The regression suite: every model's check against its reference, its speed and its pictures, on a test machine,
 # against the numbers recorded there before. Not part of the engine; Python's standard library and ssh only.
 #
-#   python scripts/regress.py <machine> [--record] [--only a,b] [--build] [--keep-going]
+#   python scripts/regress.py <machine> [--record] [--only a,b] [--build]
 #
 # <machine> is a key of tests/regress/machines.json (not in the repository: how to reach each test machine, where
 # its models and reference files are; tests/regress/machines.example.json shows the form). The checks are in

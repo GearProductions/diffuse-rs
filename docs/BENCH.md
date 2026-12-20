@@ -10,7 +10,29 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
-## 20 December 2026, latest: streamed blocks (LTX-2.5 and Qwen-Image-Edit on a 16 GB card, and as on a 12 GB one)
+## 20 December 2026, latest: LTX-2.5's text encoder against the reference, on Windows and Linux
+
+The regression suite gains `ltx-states` and `ltx-states-streamed`: Gemma 4's 49 states of the fox prompt (37 tokens,
+`ltx_check states`) against the states the makers' code gave (`scripts/reference/ltx_ref.py`), and the same with
+`DIFFUSE_MEMORY=12`, which streams 28 of its layers (12.7 GB) from the machine's memory. Each also checks that this
+engine's tokenizer gives the reference's ids. The weights as published (LTX-2.5 at `69ecadd4`, the encoder in bf16,
+`gemma4-12b-with-proj-ltx-2.5-bf16.safetensors`).
+
+| | the card | distance from the reference (of rms): mean of states 1 to 48, worst, last | a prompt, whole | streamed (12 GB) |
+|---|---|---|---:|---:|
+| Windows | Quadro RTX 6000 (Turing, driver 581.42) | 0.0096, 0.0411, 0.0042 | 112 ms | 1063 ms |
+| Linux | rented RTX 4500 Ada (vast.ai, driver 595.91.07, Ubuntu 22.04) | 0.0083, 0.0298, 0.0051 | 317 ms | 711 ms |
+
+- On each machine all 49 states are the same bit for bit whole and streamed.
+- The two cards differ from each other by their kernels (Ada's products are not Turing's); the Ada is the closer to
+  the reference on 35 of the 48 states.
+- A short prompt is too little work to hide the copies behind: streamed, a prompt costs the time to copy the 12.7 GB
+  across the bus, once per prompt (0.4 to 1 s here).
+- The rented machine's container held only NVIDIA's compute libraries, so Vulkan saw only llvmpipe (the engine says
+  so and stops). The same driver's Vulkan libraries from NVIDIA's installer (`NVIDIA-Linux-x86_64-595.91.07.run -x`,
+  its `lib*.so.595.91.07` not already there and `nvidia_icd.json`) made the card usable.
+
+## 20 December 2026, later again: streamed blocks (LTX-2.5 and Qwen-Image-Edit on a 16 GB card, and as on a 12 GB one)
 
 A model larger than the card keeps some blocks' weights in the machine's memory (`Gpu::load_streamed`). Before
 each such block runs, its weights are copied onto the card into one of two slots. The copy is made by the card's

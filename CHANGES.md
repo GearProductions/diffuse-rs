@@ -4,6 +4,10 @@
 
 ### Features
 
+- FLUX.2 Klein's `--products i8` also computes its attentions' scores in 8-bit integers (queries and keys in bytes,
+  a scale for each token's head): 9 to 13 % faster on every GeForce card measured (RTX 3060 2.43 s, 3080 Ti 1.00 s,
+  3090 1.02 s, 4060 Ti 1.40 s, 4070 1.12 s, 5060 Ti 1.27 s, 5070 0.93 s for a 1024 x 1024 picture), 1.8 to 2.1
+  times as fast as ComfyUI's fastest on the same card; the pass's error grows by 0.5 to 2 %.
 - FLUX.2 Klein in 8-bit integers (`diffuse image --products i8`, NVIDIA's cards from Ampere on): GeForce cards
   multiply them four times as fast as bf16, so a 1024 x 1024 picture samples about twice as fast (RTX 3060 2.83 s,
   3080 Ti 1.16 s, 4060 Ti 1.57 s, 4070 1.34 s), 1.5 to 1.8 times as fast as ComfyUI's fastest on the same card, in

@@ -97,6 +97,9 @@ impl Gpu {
     pub fn heaps(&self) -> Option<Vec<(bool, u64)>> {
         None
     }
+    pub fn room(&self) -> Option<u64> {
+        None
+    }
     pub fn take_slow(&self) -> Vec<(usize, Duration)> {
         Vec::new()
     }

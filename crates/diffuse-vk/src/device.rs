@@ -479,6 +479,22 @@ impl Gpu {
         Some((0..count).map(|i| (heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL), budget.heap_usage[i])).collect())
     }
 
+    /// Bytes of the card's own memory this process may still take, as the driver says now: its budget for the process
+    /// (the card's memory less what other programs and the display hold) less what the process holds. `None` where the
+    /// driver does not say (`VK_EXT_memory_budget`).
+    pub fn room(&self) -> Option<u64> {
+        if !self.budget {
+            return None;
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        unsafe { self.instance.get_physical_device_memory_properties2(self.pdev, &mut props) };
+        let heaps = props.memory_properties.memory_heaps;
+        let count = props.memory_properties.memory_heap_count as usize;
+        let own = (0..count).filter(|&i| heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL));
+        Some(own.map(|i| budget.heap_budget[i].saturating_sub(budget.heap_usage[i])).sum())
+    }
+
     /// Bytes of the card's own memory in the buffers this device holds now, and the most it has held at once:
     /// what the engine asked for, staging areas included where the driver keeps them on the card.
     pub fn held(&self) -> (u64, u64) {

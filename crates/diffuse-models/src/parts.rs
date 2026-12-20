@@ -14,11 +14,14 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 /// Bytes of the card's own memory a model may take: what the card has, less what the driver and the system keep (a
-/// tenth, and 512 MB). `DIFFUSE_MEMORY=<GB>` says the card is smaller: to try a smaller card's way on a larger one.
+/// tenth, and 512 MB), and no more than the driver says the process may still take (other programs, a display, the
+/// engine's own models already loaded hold the rest), less 512 MB. `DIFFUSE_MEMORY=<GB>` says the card is smaller: to
+/// try a smaller card's way on a larger one.
 pub fn budget(gpu: &Gpu) -> u64 {
     let said = std::env::var("DIFFUSE_MEMORY").ok().and_then(|v| v.parse::<f64>().ok()).map(|gb| (gb * 1e9) as u64);
     let card = said.map_or(gpu.caps.vram, |said| said.min(gpu.caps.vram));
-    (card / 10 * 9).saturating_sub(512 << 20)
+    let room = gpu.room().map_or(u64::MAX, |room| room.saturating_sub(512 << 20));
+    (card / 10 * 9).saturating_sub(512 << 20).min(room)
 }
 
 /// Every byte a plan holds on the card.

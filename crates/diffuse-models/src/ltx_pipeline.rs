@@ -23,8 +23,7 @@ pub fn tokenizer(file: &WeightFile) -> Result<SentencePiece> {
 
 /// Gemma 4's text tower on the card, laid out for prompts of up to so many tokens.
 pub struct TextEncoder<'a> {
-    held: Held<'a>,
-    file: &'a WeightFile,
+    encoder: crate::parts::Encoder<'a>,
     model: Gemma4,
     pub loading: Loading,
 }
@@ -34,36 +33,41 @@ impl<'a> TextEncoder<'a> {
     pub fn load(gpu: &'a Gpu, file: &'a WeightFile, tokens: u32, threads: usize) -> Result<Self> {
         let start = Instant::now();
         let model = Gemma4 { tokens: Gemma4::rows(tokens) };
-        // (Layers the card cannot hold with the rest are streamed onto it as the prompt comes to them.)
-        let held = Held::streamed(gpu, crate::affine::Affine::from_file(file)?.plan(model.plan())?, "model.layers.")?;
-        let weights = load::weights(gpu, &held, file, threads)?;
-        gpu.fill(&held, "ones", &Gemma4::ones())?;
-        let loading = Loading { ready: start.elapsed(), compiling: held.compiling, weights: weights.took };
-        Ok(TextEncoder { held, file, model, loading })
+        let plan = crate::affine::Affine::from_file(file)?.plan(model.plan())?;
+        let (encoder, mut loading) = crate::parts::Encoder::load(gpu, file, plan, threads, ("ones", Gemma4::ones()), Some("model.layers."))?;
+        loading.ready = start.elapsed();
+        Ok(TextEncoder { encoder, model, loading })
+    }
+
+    /// The number of parts loaded for each prompt, one for a resident encoder.
+    pub fn parts(&self) -> usize {
+        self.encoder.parts()
     }
 
     /// How many of its layers are streamed from the machine's memory, and their bytes.
     pub fn streamed(&self) -> (usize, u64) {
-        self.held.streamed()
+        self.encoder.streamed()
     }
 
     /// The 49 states of a prompt's ids (`Gemma4::ids`): for each token, its 49 rows of 3840 bf16 one after another.
     pub fn states(&self, ids: &[u32]) -> Result<Vec<u8>> {
-        let (gpu, loaded) = (self.held.gpu, &*self.held);
         ensure!(
             !ids.is_empty() && ids.len() <= self.model.tokens as usize,
             "the encoder is laid out for prompts of 1 to {} tokens",
             self.model.tokens
         );
-        let table = self.file.bytes("model.embed_tokens.weight")?;
-        gpu.fill(loaded, "embeddings", &self.model.embeddings(ids, table))?;
+        let table = self.encoder.file.bytes("model.embed_tokens.weight")?;
         let [local, global] = self.model.turns(ids.len() as u32);
-        let bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-        gpu.fill(loaded, "turns.local", &bytes(&local))?;
-        gpu.fill(loaded, "turns.global", &bytes(&global))?;
-        gpu.fill(loaded, "prompt", &(ids.len() as u32).to_le_bytes())?;
-        gpu.run_plan(loaded, 0..loaded.plan.calls.len(), 1)?;
-        let mut states = gpu.read(loaded, "states")?;
+        let bytes = |v: Vec<f32>| v.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>();
+        let [mut states] = self.encoder.run(
+            &[
+                ("embeddings", &self.model.embeddings(ids, table)),
+                ("turns.local", &bytes(local)),
+                ("turns.global", &bytes(global)),
+                ("prompt", &(ids.len() as u32).to_le_bytes()),
+            ],
+            ["states"],
+        )?;
         states.truncate(ids.len() * (Gemma4::STATES * Gemma4::WIDTH) as usize * 2);
         ensure!(floats(&states).all(f32::is_finite), "non-finite Gemma 4 prompt states");
         Ok(states)
@@ -234,6 +238,8 @@ impl<'a> Transformer<'a> {
         let affine = crate::affine::Affine::from_file(file)?;
         ensure!(!affine.used() || model.lora.rank == 0, "Q4 does not support LoRA merging");
         let laid = |model: Layout| if affine.used() { Layout { group: 0, ..model } } else { model };
+        // Metal keeps a single copy of each block. No staging slots to size.
+        let later = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { &[][..] } else { later };
         let later = later.iter().map(|&l| affine.plan(laid(l).plan())).collect::<Result<Vec<_>>>()?;
         let held = Held::streamed_for(gpu, affine.plan(laid(model).plan())?, "transformer_blocks.", &later)?;
         let filled = load::weights(gpu, &held, file, threads)?;
@@ -1407,6 +1413,9 @@ pub fn make_with_steps(
     let ids = Gemma4::ids(&tokenizer(&files[0])?, &request.prompt);
     let encoder = TextEncoder::load(gpu, &files[0], ids.len() as u32, threads)?;
     let states = encoder.states(&ids)?;
+    if encoder.parts() > 1 {
+        log(format!("Gemma 4 loaded in {} parts", encoder.parts()));
+    }
     let (streamed, _) = encoder.streamed();
     drop(encoder);
     // (The connectors read the text encoder's file and the transformer's.)

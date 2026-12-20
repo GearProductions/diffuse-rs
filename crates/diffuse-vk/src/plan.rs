@@ -68,7 +68,7 @@ impl Loaded {
 
     /// How many blocks of the plan lie in the machine's memory (`Gpu::load_streamed`), and their bytes.
     pub fn streamed(&self) -> (usize, u64) {
-        self.stream.as_ref().map_or((0, 0), |s| (s.blocks.len(), s.blocks.iter().flatten().map(|&b| self.plan.buffers[b].bytes).sum()))
+        self.stream.as_ref().map_or((0, 0), |s| (s.calls.len(), s.blocks.iter().flatten().map(|&b| self.plan.buffers[b].bytes).sum()))
     }
 
     /// The plan's buffer of that name, for a kernel run on it outside the plan (`Gpu::run`).

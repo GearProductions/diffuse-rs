@@ -354,6 +354,8 @@ fn image(words: &Words) -> Result<()> {
         other => bail!("--products is bf16, i8 or f8, not {other}"),
     };
     let f8 = products.f8();
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    ensure!(!f8, "8-bit image products require NVIDIA kernels. Use --products bf16 on Apple Silicon.");
     ensure!(
         !f8 || model.name.starts_with("klein") || matches!(model.family, Family::ZImage | Family::Ideogram),
         "8-bit products are for FLUX.2 Klein, Z-Image and Ideogram"
@@ -399,7 +401,13 @@ fn image(words: &Words) -> Result<()> {
     let prompts: &[&str] = if guidance.is_some() { &["", prompt] } else { &[prompt] };
     // Each model is on the card once for all the pictures, and freed before the next is loaded: the most held at
     // once is the transformer.
-    let context = klein::TextEncoder::load(&gpu, &files[0][0], threads)?.states(prompts)?;
+    let context = {
+        let encoder = klein::TextEncoder::load(&gpu, &files[0][0], threads)?;
+        if encoder.parts() > 1 {
+            eprintln!("Qwen3 loaded in {} parts per prompt", encoder.parts());
+        }
+        encoder.states(prompts)?
+    };
     eprintln!("the prompt read: {:.1} s", start.elapsed().as_secs_f64());
     let mut latents = Vec::new();
     {
@@ -496,7 +504,10 @@ fn z_image(
     start: Instant,
 ) -> Result<()> {
     let (empty, states) = {
-        let encoder = klein::TextEncoder::load_for(gpu, &files[0][0], threads, Qwen3::Z_IMAGE)?;
+        let encoder = klein::TextEncoder::load_z_image(gpu, &files[0][0], threads, prompt)?;
+        if encoder.parts() > 1 {
+            eprintln!("Qwen3 loaded in {} parts per prompt", encoder.parts());
+        }
         (if adapter.is_some() { vec![] } else { encoder.z_image("")? }, encoder.z_image(prompt)?)
     };
     let tokens = |states: &[u8]| (states.len() / (2 * Qwen3::WIDTH as usize)) as u32;

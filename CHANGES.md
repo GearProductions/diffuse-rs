@@ -4,6 +4,10 @@
 
 ### Features
 
+- Apple Silicon can load Klein, Z-Image and LTX-2.5 text encoders in parts when they exceed the Metal budget.
+  `DIFFUSE_MEMORY` can lower that budget. The command reports the number of parts used.
+- Z-Image skips unused rows of prompt padding on Metal. The image command flags NVIDIA-only 8-bit products
+  before running the text encoder.
 - A model larger than the card streams the blocks it cannot hold from the machine's memory: each copied onto the
   card while the blocks before it compute (the card's copy engines), the fewest needed, spread through the model.
   LTX-2.5 (20 GB of weights) now runs on a 16 GB card, a 49-frame 768 x 512 clip with sound in 90 s on an RTX 5060

@@ -1,5 +1,5 @@
 //! FLUX.2 Klein 4B from a prompt to a picture: the text encoder, the sampling, the decoder. Each is a model put on
-//! the card once, run as many times as wanted and freed when dropped. One after the other, the most held at once
+//! the card, run as many times as wanted and freed when dropped. The encoder can load in parts per prompt. The most held at once
 //! is the transformer; kept, a picture more costs no loading.
 //!
 //! The examples that compare the engine with the reference implementations run these same models.
@@ -46,6 +46,9 @@ impl<'a> Held<'a> {
     /// The same, for `later` plans of the model too (`Held::replan` keeps the blocks streamed): the blocks chosen so
     /// that the largest fits.
     pub(crate) fn streamed_for(gpu: &'a Gpu, plan: Plan, marker: &str, later: &[Plan]) -> Result<Self> {
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            return Self::new(gpu, plan);
+        }
         let (now, most) = (crate::parts::bytes(&plan), later.iter().map(crate::parts::bytes).max().unwrap_or(0));
         let budget = crate::parts::budget(gpu).saturating_sub(most.saturating_sub(now));
         let blocks = crate::stream::choose(&plan, marker, budget)?;
@@ -78,9 +81,9 @@ impl Drop for Held<'_> {
 
 /// The text encoder on the card: the layers of Qwen3-4B whose states a model reads (Klein's 27, Z-Image's 35).
 pub struct TextEncoder<'a> {
-    held: Held<'a>,
-    file: &'a WeightFile,
+    encoder: crate::parts::Encoder<'a>,
     tokenizer: Tokenizer,
+    tokens: u32,
     states: &'static [u32],
     pub loading: Loading,
 }
@@ -93,33 +96,57 @@ impl<'a> TextEncoder<'a> {
 
     /// The encoder for the states a model reads (`Qwen3::KLEIN`, `Qwen3::Z_IMAGE`).
     pub fn load_for(gpu: &'a Gpu, file: &'a WeightFile, threads: usize, states: &'static [u32]) -> Result<Self> {
+        Self::load_sized(gpu, file, threads, states, None)
+    }
+
+    /// Z-Image reads only valid tokens. On Metal, size the causal encoder for this
+    /// prompt and the empty guidance prompt. Klein needs all 512 output rows.
+    pub fn load_z_image(gpu: &'a Gpu, file: &'a WeightFile, threads: usize, prompt: &str) -> Result<Self> {
+        Self::load_sized(gpu, file, threads, Qwen3::Z_IMAGE, Some(prompt))
+    }
+
+    fn load_sized(gpu: &'a Gpu, file: &'a WeightFile, threads: usize, states: &'static [u32], prompt: Option<&str>) -> Result<Self> {
         let start = Instant::now();
+        let tokenizer = Tokenizer::qwen3()?;
+        let tokens = match prompt {
+            Some(text) if cfg!(all(target_os = "macos", target_arch = "aarch64")) => {
+                let count = tokenizer.encode_z_image(text).len().max(tokenizer.encode_z_image("").len());
+                (count.min(TEXT as usize) as u32).next_multiple_of(128)
+            }
+            _ => TEXT,
+        };
         let mut bound = 0f32;
-        let layout = Qwen3 { tokens: TEXT, bounded: false, states, size: Size::QWEN3_4B };
+        let layout = Qwen3 { tokens, bounded: false, states, size: Size::QWEN3_4B };
         for (queries, keys) in layout.attention_scales() {
             let block = SingleBlock::klein(128, false);
             bound = bound.max(block.score_bound(&Qwen3::numbers(file.bytes(&queries)?), &Qwen3::numbers(file.bytes(&keys)?)));
         }
-        let held = Held::new(gpu, Qwen3 { bounded: bound < SingleBlock::BOUNDED_UNDER, ..layout }.plan())?;
-        let weights = load::weights(gpu, &held, file, threads)?;
-        let turns: Vec<u8> = Qwen3::turns(TEXT).iter().flat_map(|v| v.to_le_bytes()).collect();
-        gpu.fill(&held, "turns", &turns)?;
-        let tokenizer = Tokenizer::qwen3()?;
-        let loading = Loading { ready: start.elapsed(), compiling: held.compiling, weights: weights.took };
-        Ok(TextEncoder { held, file, tokenizer, states, loading })
+        let plan = Qwen3 { bounded: bound < SingleBlock::BOUNDED_UNDER, ..layout }.plan();
+        let turns = Qwen3::turns(tokens).into_iter().flat_map(f32::to_le_bytes).collect();
+        let (encoder, mut loading) = crate::parts::Encoder::load(gpu, file, plan, threads, ("turns", turns), None)?;
+        loading.ready = start.elapsed();
+        Ok(TextEncoder { encoder, tokenizer, tokens, states, loading })
+    }
+
+    /// The number of parts loaded for each prompt, one for a resident encoder.
+    pub fn parts(&self) -> usize {
+        self.encoder.parts()
+    }
+
+    fn encode<const N: usize>(&self, ids: &[u32], count: u32, outputs: [&str; N]) -> Result<[Vec<u8>; N]> {
+        let embeddings = Qwen3::embeddings(ids, self.encoder.file.bytes("model.embed_tokens.weight")?);
+        self.encoder.run(&[("embeddings", &embeddings), ("prompt", &count.to_le_bytes())], outputs)
     }
 
     /// The states Z-Image reads of a prompt: its own tokens (the prompt in Z-Image's template, at most `TEXT`),
     /// each the state after layer 35, 2560 numbers in bf16. Of an encoder loaded for `Qwen3::Z_IMAGE`.
     pub fn z_image(&self, prompt: &str) -> Result<Vec<u8>> {
         ensure!(self.states == Qwen3::Z_IMAGE, "the encoder is not laid out for Z-Image's states");
-        let (gpu, loaded) = (self.held.gpu, &*self.held);
-        let (ids, mask) = self.tokenizer.pad_to(self.tokenizer.encode_z_image(prompt), TEXT as usize);
+        let ids = self.tokenizer.encode_z_image(prompt);
+        ensure!(ids.len().min(TEXT as usize) <= self.tokens as usize, "the encoder was sized for a shorter prompt");
+        let (ids, mask) = self.tokenizer.pad_to(ids, self.tokens as usize);
         let count = mask.iter().sum::<u32>();
-        gpu.fill(loaded, "embeddings", &Qwen3::embeddings(&ids, self.file.bytes("model.embed_tokens.weight")?))?;
-        gpu.fill(loaded, "prompt", &count.to_le_bytes())?;
-        gpu.run_plan(loaded, 0..loaded.plan.calls.len(), 1)?;
-        let mut states = gpu.read(loaded, &format!("states.{}", Qwen3::Z_IMAGE[0]))?;
+        let [mut states] = self.encode(&ids, count, [&format!("states.{}", Qwen3::Z_IMAGE[0])])?;
         states.truncate(count as usize * Qwen3::WIDTH as usize * 2);
         Ok(states)
     }
@@ -128,14 +155,12 @@ impl<'a> TextEncoder<'a> {
     /// each.
     pub fn states(&self, prompts: &[&str]) -> Result<Vec<u8>> {
         ensure!(self.states == Qwen3::KLEIN, "the encoder is not laid out for Klein's states");
-        let (gpu, loaded, mut all) = (self.held.gpu, &*self.held, Vec::new());
+        let mut all = Vec::new();
+        let outputs = Qwen3::STATES.map(|n| format!("states.{n}"));
         for prompt in prompts {
             let (ids, mask) = self.tokenizer.encode_klein(prompt, TEXT as usize);
-            gpu.fill(loaded, "embeddings", &Qwen3::embeddings(&ids, self.file.bytes("model.embed_tokens.weight")?))?;
-            gpu.fill(loaded, "prompt", &mask.iter().sum::<u32>().to_le_bytes())?;
-            gpu.run_plan(loaded, 0..loaded.plan.calls.len(), 1)?;
-            let [a, b, c] = Qwen3::STATES.map(|n| gpu.read(loaded, &format!("states.{n}")));
-            all.extend(Qwen3::context([&a?, &b?, &c?]));
+            let [a, b, c] = self.encode(&ids, mask.iter().sum(), outputs.each_ref().map(String::as_str))?;
+            all.extend(Qwen3::context([&a, &b, &c]));
         }
         Ok(all)
     }

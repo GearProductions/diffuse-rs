@@ -4,6 +4,7 @@
 //! whole would: what they add is the kernels compiled again for each part and the buffers carried, small beside the
 //! weights for a prompt.
 
+use crate::klein::{Held, Loading};
 use crate::load;
 use anyhow::{Context, Result, ensure};
 use diffuse_spirv::plan::{Kind, Plan};
@@ -63,6 +64,79 @@ pub fn split(plan: &Plan, budget: u64) -> Result<Vec<Range<usize>>> {
     }
     parts.push(start..plan.calls.len());
     Ok(parts)
+}
+
+/// Qwen3 and Gemma keep the model resident when it fits. On Metal, copying
+/// blocks between two allocations of unified memory would not free any RAM.
+/// Instead load consecutive parts for each prompt and carry their states.
+pub(crate) struct Encoder<'a> {
+    pub file: &'a WeightFile,
+    storage: Storage<'a>,
+}
+
+enum Storage<'a> {
+    Loaded(Held<'a>),
+    Split { gpu: &'a Gpu, plan: Parted, threads: usize, constant: (&'static str, Vec<u8>) },
+}
+
+impl<'a> Encoder<'a> {
+    pub fn load(
+        gpu: &'a Gpu,
+        file: &'a WeightFile,
+        plan: Plan,
+        threads: usize,
+        constant: (&'static str, Vec<u8>),
+        stream: Option<&str>,
+    ) -> Result<(Self, Loading)> {
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            let limit = budget(gpu);
+            if bytes(&plan) > limit {
+                let storage = Storage::Split { gpu, plan: Parted::new(plan, limit)?, threads, constant };
+                return Ok((Self { file, storage }, Loading::default()));
+            }
+        }
+        let held = match stream {
+            Some(marker) => Held::streamed(gpu, plan, marker)?,
+            None => Held::new(gpu, plan)?,
+        };
+        let weights = load::weights(gpu, &held, file, threads)?;
+        gpu.fill(&held, constant.0, &constant.1)?;
+        let loading = Loading { compiling: held.compiling, weights: weights.took, ..Loading::default() };
+        Ok((Self { file, storage: Storage::Loaded(held) }, loading))
+    }
+
+    pub fn parts(&self) -> usize {
+        match &self.storage {
+            Storage::Loaded(_) => 1,
+            Storage::Split { plan, .. } => plan.parts.len(),
+        }
+    }
+
+    pub fn streamed(&self) -> (usize, u64) {
+        match &self.storage {
+            Storage::Loaded(held) => held.streamed(),
+            Storage::Split { .. } => (0, 0),
+        }
+    }
+
+    pub fn run<const N: usize>(&self, inputs: &[(&str, &[u8])], outputs: [&str; N]) -> Result<[Vec<u8>; N]> {
+        let values = match &self.storage {
+            Storage::Loaded(held) => {
+                let gpu = held.gpu;
+                for &(name, data) in inputs {
+                    gpu.fill(held, name, data)?;
+                }
+                gpu.run_plan(held, 0..held.plan.calls.len(), 1)?;
+                outputs.iter().map(|name| gpu.read(held, name)).collect::<Result<Vec<_>>>()?
+            }
+            Storage::Split { gpu, plan, threads, constant } => {
+                let mut inputs = inputs.to_vec();
+                inputs.push((constant.0, &constant.1));
+                plan.run(gpu, std::slice::from_ref(self.file), *threads, &inputs, &outputs)?.outputs
+            }
+        };
+        values.try_into().map_err(|_| anyhow::anyhow!("wrong number of text encoder outputs"))
+    }
 }
 
 /// A plan to run in parts (`split`).
@@ -142,6 +216,45 @@ mod tests {
     use super::*;
     use crate::qwen3::{Qwen3, Size};
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires a Metal 4 GPU"]
+    fn split_encoder_keeps_intermediate_states_and_reloads_for_each_prompt() -> Result<()> {
+        use diffuse_spirv::{Elem, rows::Add};
+        use diffuse_weights::{Dtype, TensorData, write_safetensors};
+
+        let mut gpu = Gpu::open()?;
+        let mut plan = Plan::new();
+        let data = |x: f32| half::bf16::from_f32(x).to_le_bytes().repeat(4096);
+        let one = data(1.);
+        let two = data(2.);
+        let tensors = [("a", &one), ("b", &two)].map(|(name, data)| TensorData { name, dtype: Dtype::BF16, shape: &[4096], data });
+        let path = std::env::temp_dir().join(format!("diffuse-encoder-{}.safetensors", std::process::id()));
+        write_safetensors(&path, &tensors, &Default::default())?;
+        let file = WeightFile::open(&path)?;
+        std::fs::remove_file(path)?;
+        let input = plan.buffer("input", 8192, Kind::Input);
+        let fixed = plan.buffer("fixed", 8192, Kind::Input);
+        let a = plan.buffer("a", 8192, Kind::Weight);
+        let b = plan.buffer("b", 8192, Kind::Weight);
+        let first = plan.buffer("first", 8192, Kind::Output);
+        let mid = plan.buffer("mid", 8192, Kind::Scratch);
+        let last = plan.buffer("last", 8192, Kind::Output);
+        let add = Add { tokens: 32, width: 128, elem: Elem::Bf16 };
+        for (x, y, z) in [(input, a, first), (first, b, mid), (mid, fixed, last)] {
+            plan.call("add", add.kernel(), add.groups(), &[(x, 0), (y, 0), (z, 0)], 0.);
+        }
+        // Leave room for exactly one weight after the planner's reserves.
+        gpu.caps.vram = ((512 << 20) + 6 * 8192 + 1024) * 10 / 9;
+        let (encoder, _) = Encoder::load(&gpu, &file, plan, 1, ("fixed", data(4.)), None)?;
+        assert_eq!(encoder.parts(), 2);
+        for x in [3., 8.] {
+            let outputs = encoder.run(&[("input", &data(x))], ["last", "first"])?;
+            assert_eq!(outputs, [data(x + 7.), data(x + 1.)]);
+        }
+        Ok(())
+    }
+
     #[test]
     fn ideogram_s_text_encoder_is_cut_into_parts_that_fit() {
         let plan = Qwen3 { tokens: 128, bounded: true, states: Qwen3::IDEOGRAM, size: Size::QWEN3_VL_8B }.plan();
@@ -149,7 +262,9 @@ mod tests {
         // (The text tower alone, without the table of embeddings: 13.9 GB of the file's 16.3.)
         assert!(all > 13_800_000_000 && all < 14_000_000_000, "{all}");
         // Whole where it fits, as on a 16 GB card's budget; on a 12 GB card's, in two parts; on smaller, more.
-        assert_eq!(split(&plan, all).unwrap(), [0..plan.calls.len()]);
+        let whole = split(&plan, all).unwrap();
+        assert_eq!(whole.len(), 1);
+        assert_eq!(whole[0], 0..plan.calls.len());
         for (gb, count) in [(10.0, 2), (6.5, 3), (4.0, 4)] {
             let parts = split(&plan, (gb * 1e9) as u64).unwrap();
             assert_eq!(parts.len(), count, "{gb} GB");

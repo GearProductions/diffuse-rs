@@ -356,8 +356,18 @@ impl Gpu {
                 stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
             }
             let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
-            let pipeline =
-                self.device.create_compute_pipelines(self.kernels, &info, None).map_err(|(_, e)| anyhow!("the driver refused the kernel: {e}"))?[0];
+            let pipeline = self.device.create_compute_pipelines(self.kernels, &info, None).map_err(|(_, e)| {
+                // `DIFFUSE_REFUSED=<folder>` keeps a refused kernel there, for a validator or a driver's bug report.
+                let kept = std::env::var_os("DIFFUSE_REFUSED").and_then(|folder| {
+                    let path = std::path::Path::new(&folder)
+                        .join(format!("refused-{:08x}.spv", kernel.words.iter().fold(0u32, |h, w| h.rotate_left(5) ^ w)));
+                    std::fs::write(&path, bytemuck::cast_slice::<u32, u8>(&kernel.words)).ok().map(|_| path)
+                });
+                match kept {
+                    Some(path) => anyhow!("the driver refused the kernel: {e} (kept in {})", path.display()),
+                    None => anyhow!("the driver refused the kernel: {e}"),
+                }
+            })?[0];
             Ok(Pipeline { module, set_layout, layout, pipeline, buffers: kernel.buffers, cuda: None })
         }
     }

@@ -10,6 +10,52 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 20 December 2026, last: the other models on rented GeForce cards (all right where they fit; Z-Image needs 16 GB, Ideogram 24, LTX-2.5 24)
+
+Nine rented cards (vast.ai, one each, `nvidia/cuda:12.8.1-base-ubuntu22.04`), seven of which ran the models (a 3090
+and a 5090 were returned before theirs). Linux binaries of `main`'s code at 9e81909 built on Ubuntu 22.04 (WSL). Each model's checks from `tests/regress/suite.json` against the same reference files
+as the Quadro RTX 6000's (made by the makers' code), then each model's command. The weights as published, each file checked
+against its SHA-256: Z-Image (`Tongyi-MAI/Z-Image` at `04cc4abb`), FLUX 3 Image Klein (`3b767ff9`), Ideogram 4.6 dev
+(`3293483f`), ACE Music V1 Flash (`24af681c`), Kandinsky ImageSR 2.0 (`8282a763`), Qwen-Image-Edit-2511
+(`6f3ccc0b`), LTX-2.5 (`69ecadd4`). Times are the whole command's unless said; memory is the card's most used.
+
+Every check that ran said `right`, its distances from the f32 reference within a few percent of the Quadro RTX 6000's (FLUX 3
+0.0187 against 0.0189; Z-Image's pass 0.0238 to 0.0240 against 0.0241; ACE's DiT 0.0362 to 0.0365 against 0.0373;
+Kandinsky's velocity 0.0747 to 0.0755 against 0.0795; Qwen-Edit's velocity 0.0170 to 0.0176 against 0.0183;
+Ideogram's 0.0179 against 0.0174; LTX's video prediction 0.0399 against 0.0386). The pictures are right (Z-Image's
+fox, Ideogram's, the watercolor edit, the 4x upscale looked at); the 40 s songs and the upscales are the same bit for
+bit on the 3060, 3080 Ti, 4060 Ti and 4070 (the songs on the 4090 too; its upscale and Z-Image's picture, on
+driver 590.48, differ), and again on the 5060 Ti and 5070.
+
+| Card (driver) | FLUX 3 Klein, a pass, 4096 tokens | Z-Image, 1024², 50 guided steps | Ideogram, 1024², 12 steps | ACE Music, a 40 s song | Kandinsky SR, 512 to 2048 | Qwen-Edit 2511, 1024², 40 steps |
+|---|---:|---:|---:|---:|---:|---:|
+| RTX 3060 12 GB (595.71) | 1956 ms | does not fit | does not fit | 53.8 s, 3.0 GB | 36.7 s, 10.4 GB | not run (12 GB) |
+| RTX 3080 Ti 12 GB (615.71) | 719 ms | does not fit | does not fit | 36.6 s | 24.9 s | not run (12 GB) |
+| RTX 4070 12 GB (615.71) | 801 ms | does not fit | does not fit | 28.4 s | 16.6 s | not run (12 GB) |
+| RTX 5070 12 GB (620.73) | 674 ms | does not fit | does not fit | 24.2 s | 14.8 s | not run (12 GB) |
+| RTX 4060 Ti 16 GB, 100 W (615.71) | 1121 ms | 170.0 s (148.2 sampling), 12.2 GB | does not fit | 35.4 s | 21.5 s | 441.8 s (361.0 sampling), 14.9 GB |
+| RTX 5060 Ti 16 GB (620.70) | 941 ms | 141.5 s (127.5), 12.2 GB | does not fit | 24.5 s | 18.1 s | stalled: stopped after 16 min |
+| RTX 4090 24 GB (590.48) | 313 ms | 53.0 s (40.6), 12.3 GB | 33.4 s (7.2 sampling), 18.0 GB | 27.2 s | 10.0 s | 200.6 s (106.7), 14.0 GB |
+
+- **"Does not fit"**: the weights are held in bf16 (Z-Image's transformer 11.7 GB, Ideogram's 18.6 GB with a 16.3 GB
+  text encoder), and the engine stops at the first buffer the card cannot hold ("A device memory allocation has
+  failed"). FLUX 3 Klein's pass takes 9.4 to 10.3 GB, Kandinsky 10.3 to 12.5, ACE 2.8 to 4.0.
+- **Qwen-Image-Edit at the edge of 16 GB:** the 4060 Ti held it (14.9 GB at most). The 5060 Ti (69 MB less memory)
+  ran its 40 steps at 100 % and 40 W of its 150: the driver had put part of the working memory in the system's,
+  read over PCIe; stopped after 16 minutes. Its check (one pass, smaller) ran: 915 ms against the 4060 Ti's 1054.
+- **LTX-2.5 on the 4090** (24 GB): its check right (a pass 407 ms against the Quadro RTX 6000's 686), a clip of 49
+  frames of 768 x 512 sampled in 94.5 s with the load (8 steps of 407 ms, 3 of 840), 20.6 GB; then driver 590.48
+  refused four kernels of the sound's decoder (`vkCreateComputePipelines`: "an unknown error", VK_ERROR_UNKNOWN), so
+  neither clip nor the sound check finished. The four are valid SPIR-V (`spirv-val`): f16 products into floats,
+  tiles of 128 x 128 by 64, 128 threads, workgroup scope, which the driver lists as supported. The Quadro RTX 6000's 581.42 and
+  The RTX PRO 6000 Blackwell's 621.61 takes them; a 3090 and a 5090 on 610.57 were returned before their LTX run. `DIFFUSE_REFUSED`
+  (new) keeps a refused kernel in a folder, for a validator or a driver's bug report.
+- **Where 8 bits would help most on these cards:** Z-Image and Ideogram in 8-bit integers would fit 12 and 16 GB
+  cards (Klein's i8 takes 5.3 GB), and their products would run at the integer rate, as Klein's `--products i8` does.
+
+Rented for about 33 dollars, most of it per-GB download charges (one host billed 0.052 dollars a GB) and downloads
+done twice after a script of mine ran two downloaders on the same files.
+
 ## 20 December 2026, later: the attentions' scores in 8-bit integers (FLUX.2 Klein 1.8 to 2.1 times as fast as ComfyUI's fastest on seven GeForce cards)
 
 After the 8-bit integer products, attention was the largest part of a step on GeForce cards (43 % of a pass

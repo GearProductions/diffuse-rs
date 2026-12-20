@@ -38,6 +38,22 @@
   "error state 9": 0.53079,
   "time prompt ms": 75.0
  },
+ "ideogram-states-parts": {
+  "error state": 0.00051,
+  "error state 10": 0.52763,
+  "error state 11": 0.51852,
+  "error state 12": 0.44871,
+  "error state 13": 0.27207,
+  "error state 2": 0.00225,
+  "error state 3": 0.48372,
+  "error state 4": 0.4766,
+  "error state 5": 0.47191,
+  "error state 6": 0.4484,
+  "error state 7": 0.5094,
+  "error state 8": 0.51964,
+  "error state 9": 0.53079,
+  "time prompt ms": 3579.0
+ },
  "kernels": {
   "error kernel": 0.00104,
   "error kernel 10": 0.0057,
@@ -87,6 +103,11 @@
   "error vectors": 0.0002,
   "error velocity": 0.0183,
   "time pass ms": 717.0
+ },
+ "qwen-edit-pass-streamed": {
+  "error vectors": 0.0002,
+  "error velocity": 0.0183,
+  "time pass ms": 765.0
  },
  "qwen-edit-vae": {
   "error latents": 0.0031,

@@ -103,6 +103,13 @@ impl Gpu {
     pub fn take_slow(&self) -> Vec<(usize, Duration)> {
         Vec::new()
     }
+    /// The machine's memory is the card's: a buffer as any other (`Gpu::load_streamed` loads the plan whole here).
+    pub fn host_buffer(&self, size: u64) -> Result<Buffer> {
+        self.buffer(size)
+    }
+    pub fn slot_buffer(&self, size: u64) -> Result<Buffer> {
+        self.buffer(size)
+    }
     pub fn buffer(&self, size: u64) -> Result<Buffer> {
         ensure!(size > 0 && size <= self.caps.max_binding, "invalid Metal allocation of {size} bytes");
         let raw = self.device.newBufferWithLength_options(size as usize, MTLResourceOptions::StorageModeShared).context("Metal allocation failed")?;

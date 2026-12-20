@@ -10,7 +10,57 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
-## 20 December 2026, latest: Z-Image and Ideogram in 8 bits, a text encoder in parts (both models on a 12 GB card)
+## 20 December 2026, latest: streamed blocks (LTX-2.5 and Qwen-Image-Edit on a 16 GB card, and as on a 12 GB one)
+
+A model larger than the card keeps some blocks' weights in the machine's memory (`Gpu::load_streamed`). Before
+each such block runs, its weights are copied onto the card into one of two slots. The copy is made by the card's
+copy engines (a queue of the family that copies and does not compute) while the blocks before it compute, and
+timeline semaphores order the two queues. The blocks so kept are the fewest that let the rest fit
+(`parts::budget`: the card less a tenth and 512 MB, and no more than the driver says is free), spread evenly through
+the model so that each copy has several blocks' time to arrive (`stream::choose`). LTX-2.5's transformer and Gemma
+4 encoder, and Qwen-Image-Edit's transformer, text encoder and modulation, load so.
+
+One rented RTX 5060 Ti 16 GB (vast.ai, Israel; driver 595.91.07, PCIe 4.0 x8, 62 GB of memory), Linux binaries
+of this branch built on Ubuntu 22.04 (WSL). Weights as published, each file checked against its SHA-256:
+Qwen-Image-Edit-2511 at `6f3ccc0b`, LTX-2.5 at `69ecadd4`. `DIFFUSE_MEMORY=<GB>` plans as for a card of that size.
+Memory is the card's most used through the whole command. The clips and the edits are each the same bit for bit
+whatever was streamed (`cf7e72ff` and `14cf9bf5`): the numbers do not depend on what is streamed.
+
+**A pass, streamed blocks beside the kernels and between them** (`qwen_check pass`, `ltx_check pass`; the copies
+between the kernels with `DIFFUSE_COPIER=0`):
+
+| | streamed | copies beside | copies between | error |
+|---|---|---:|---:|---|
+| Qwen-Image-Edit, whole | none | 893 ms | | velocity 0.0170 of rms |
+| Qwen-Image-Edit, `DIFFUSE_MEMORY=8` | 35 of 60 blocks, 8.2 GB | 921 ms | 1506 ms | 0.0170 |
+| LTX-2.5 (20.0 GB of weights) | 16 of 48 blocks, 6.4 GB | 827 ms | 1283 ms | video 0.04447 apart, audio 0.01454 |
+
+The copies between the kernels cost what crossing the bus costs (about 13.5 GB/s); beside them, Qwen-Image-Edit's
+pass is 3 % slower with more than half its blocks in the machine's memory, and LTX's no slower than the bus allows.
+LTX's video error is the same with the copies beside and between, which rules out the copies; the RTX 4090's in the
+section below, with nothing streamed, was 0.0399.
+
+**The commands** (Qwen-Image-Edit: the fox at 1024 x 1024 made a watercolour, 40 steps with true CFG; LTX-2.5:
+49 frames of 768 x 512 with sound, 8 + 3 steps), the kernels compiled before (a fresh machine's first clip took
+224.6 s, 113.7 s of it compiling the decoders' kernels):
+
+| | streamed | steps | in all | memory |
+|---|---|---:|---:|---:|
+| Qwen-Image-Edit, the whole card | none (the transformer 14.0 GB) | 310.4 s (80 passes) | 373.4 s | 14.2 GB |
+| Qwen-Image-Edit, as on 12 GB | encoder 9 layers, transformer 21 blocks (4.9 GB) | 310.9 s | 367.1 s | **11.1 GB** |
+| LTX-2.5, the whole card | encoder 18 layers, transformer 17 blocks (6.8 GB) | 830 and 2088 ms | **89.9 s** | 15.0 GB |
+| LTX-2.5, as on 12 GB | encoder 28 layers, transformer 29 blocks (11.6 GB) | 862 and 2120 ms | 92.6 s | **10.4 GB** |
+
+Neither ran on a 16 GB card before: the earlier round's 5060 Ti stopped Qwen-Image-Edit after 16 minutes (the driver
+had put working memory in the system's), and LTX-2.5 needed 20.6 GB (the 4090: 94.5 s to load and sample).
+Planned as for a 12 GB card, both fit in 11.1 GB, Qwen-Image-Edit at the same speed and LTX-2.5 3 % slower. The edit
+and the clip were looked at: the watercolour keeps the composition; the fox runs across snow at sunrise, frame
+after frame.
+
+Rented for about 0.6 dollars (the first host, its uploads at 25 KB/s through vast's proxy, returned after a few
+minutes).
+
+## 20 December 2026, later still: Z-Image and Ideogram in 8 bits, a text encoder in parts (both models on a 12 GB card)
 
 Two rented cards (vast.ai, `nvidia/cuda:12.8.1-base-ubuntu22.04`): an RTX 5060 Ti 16 GB (driver 595.112.07, 180 W)
 and an RTX 3060 12 GB (driver 595.71.05, 170 W). Linux binaries of this branch built on Ubuntu 22.04 (WSL); the

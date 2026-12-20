@@ -14,11 +14,61 @@ pub struct Loaded {
     /// How long the buffers took to allocate and the kernels to compile.
     pub allocating: Duration,
     pub compiling: Duration,
+    /// Blocks whose weights lie in the machine's memory (`Gpu::load_streamed`).
+    stream: Option<Stream>,
+}
+
+/// Blocks of a plan whose weights lie in the machine's memory, each copied onto the card, into one of two slots,
+/// just before its calls run.
+struct Stream {
+    /// Each block's buffers (the plan's), in the same order from block to block.
+    blocks: Vec<Vec<usize>>,
+    /// Each block's calls.
+    calls: Vec<Range<usize>>,
+    /// The two slots: a buffer on the card for each of a block's buffers, the largest of them.
+    slots: [Vec<Buffer>; 2],
+}
+
+/// Each block's calls: from the first that binds one of its buffers to the last. Refused unless the blocks' calls
+/// come one block after another, a call binding the buffers of one block at most.
+pub fn block_calls(plan: &Plan, blocks: &[Vec<usize>]) -> Result<Vec<Range<usize>>> {
+    let mut of = vec![None; plan.buffers.len()];
+    for (k, block) in blocks.iter().enumerate() {
+        for &b in block {
+            ensure!(of[b].is_none(), "{} is in two streamed blocks", plan.buffers[b].name);
+            of[b] = Some(k);
+        }
+    }
+    let mut calls: Vec<Option<Range<usize>>> = vec![None; blocks.len()];
+    for (i, call) in plan.calls.iter().enumerate() {
+        let mut bound = call.binds.iter().filter_map(|(b, _)| of[*b]);
+        if let Some(k) = bound.next() {
+            ensure!(bound.all(|other| other == k), "{} binds the weights of two streamed blocks", call.label);
+            let range = calls[k].get_or_insert(i..i + 1);
+            range.end = i + 1;
+        }
+    }
+    let calls: Vec<Range<usize>> =
+        calls.into_iter().enumerate().map(|(k, c)| c.with_context(|| format!("streamed block {k} is bound by no call"))).collect::<Result<_>>()?;
+    for pair in calls.windows(2) {
+        ensure!(pair[0].end <= pair[1].start, "the streamed blocks' calls are not one block after another");
+    }
+    for (k, range) in calls.iter().enumerate() {
+        // (A call within a block's stretch binding another block's weights is caught above; one binding none is
+        // the block's own work, as a norm between its products.)
+        ensure!(!range.is_empty(), "streamed block {k} has no calls");
+    }
+    Ok(calls)
 }
 
 impl Loaded {
     fn index(&self, name: &str) -> Result<usize> {
         self.plan.find(name).ok_or_else(|| anyhow!("the plan has no buffer named {name}"))
+    }
+
+    /// How many blocks of the plan lie in the machine's memory (`Gpu::load_streamed`), and their bytes.
+    pub fn streamed(&self) -> (usize, u64) {
+        self.stream.as_ref().map_or((0, 0), |s| (s.blocks.len(), s.blocks.iter().flatten().map(|&b| self.plan.buffers[b].bytes).sum()))
     }
 
     /// The plan's buffer of that name, for a kernel run on it outside the plan (`Gpu::run`).
@@ -42,12 +92,40 @@ impl Gpu {
     /// Allocates a plan's buffers and compiles its kernels. On a failure, what was made is freed.
     pub fn load(&self, plan: Plan) -> Result<Loaded> {
         self.dispatchable(&plan)?;
-        let mut loaded = Loaded { plan, buffers: Vec::new(), pipelines: Vec::new(), allocating: Duration::ZERO, compiling: Duration::ZERO };
+        self.load_streamed(plan, Vec::new())
+    }
+
+    /// The same, with the buffers of `blocks` (each a list of the plan's buffers, the same sizes in the same order
+    /// from block to block: a transformer's blocks' weights) in the machine's memory, filled as any other; a run
+    /// copies each block onto the card into one of two slots as its calls come (`Gpu::run_streamed`), the copy
+    /// beside the blocks before it. A model larger than the card runs so, its weights crossing the bus once a run.
+    pub fn load_streamed(&self, plan: Plan, blocks: Vec<Vec<usize>>) -> Result<Loaded> {
+        self.dispatchable(&plan)?;
+        // (On a machine whose memory is the card's, Apple's, nothing is gained: the plan is loaded whole.)
+        let blocks = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { Vec::new() } else { blocks };
+        let calls = block_calls(&plan, &blocks)?;
+        let sizes: Vec<u64> = match blocks.first() {
+            Some(first) => {
+                ensure!(blocks.iter().all(|b| b.len() == first.len()), "the streamed blocks hold different numbers of buffers");
+                (0..first.len()).map(|j| blocks.iter().map(|b| plan.buffers[b[j]].bytes).max().unwrap_or(0)).collect()
+            }
+            None => Vec::new(),
+        };
+        let mut machine = vec![false; plan.buffers.len()];
+        blocks.iter().flatten().for_each(|&b| machine[b] = true);
+        let mut loaded =
+            Loaded { plan, buffers: Vec::new(), pipelines: Vec::new(), allocating: Duration::ZERO, compiling: Duration::ZERO, stream: None };
         let made = (|| -> Result<()> {
             let start = Instant::now();
-            for space in &loaded.plan.buffers {
+            for (i, space) in loaded.plan.buffers.iter().enumerate() {
                 ensure!(space.bytes <= self.caps.max_binding, "{} is {} MB: more than one binding covers", space.name, space.bytes >> 20);
-                loaded.buffers.push(self.buffer(space.bytes).with_context(|| format!("the buffer {}", space.name))?);
+                let buffer = if machine[i] { self.host_buffer(space.bytes) } else { self.buffer(space.bytes) };
+                loaded.buffers.push(buffer.with_context(|| format!("the buffer {}", space.name))?);
+            }
+            if !blocks.is_empty() {
+                let slot = || sizes.iter().map(|&size| self.slot_buffer(size)).collect::<Result<Vec<_>>>();
+                let slots = [slot().context("a streamed block's slot")?, slot().context("a streamed block's slot")?];
+                loaded.stream = Some(Stream { blocks: blocks.clone(), calls: calls.clone(), slots });
             }
             // The rows the plan's kernels read and none writes start as zeros.
             self.clear(&loaded.plan.zeros.iter().map(|(buffer, at)| (&loaded.buffers[*buffer], *at)).collect::<Vec<_>>())?;
@@ -76,6 +154,9 @@ impl Gpu {
         for b in loaded.buffers {
             self.free(b);
         }
+        for b in loaded.stream.into_iter().flat_map(|s| s.slots).flatten() {
+            self.free(b);
+        }
     }
 
     /// Another plan of the same model in place of `old` (a window of another length, say), keeping the buffers
@@ -84,13 +165,28 @@ impl Gpu {
     /// freed. On a failure, what was made and `old` are freed.
     pub fn replan(&self, old: Loaded, plan: Plan, keep: impl Fn(&diffuse_spirv::plan::Space) -> bool) -> Result<Loaded> {
         self.dispatchable(&plan)?;
-        let Loaded { plan: old_plan, buffers: old_buffers, pipelines: old_pipelines, .. } = old;
+        let Loaded { plan: old_plan, buffers: old_buffers, pipelines: old_pipelines, stream: old_stream, .. } = old;
         for p in old_pipelines {
             self.free_pipeline(p);
         }
+        // The streamed blocks are the new plan's buffers of the same names, kept in the machine's memory.
+        let (blocks, old_slots) = match old_stream {
+            Some(Stream { blocks, slots, .. }) => {
+                let named = |b: usize| plan.find(&old_plan.buffers[b].name);
+                let blocks: Option<Vec<Vec<usize>>> = blocks.iter().map(|block| block.iter().map(|&b| named(b)).collect()).collect();
+                (blocks, Some(slots))
+            }
+            None => (Some(Vec::new()), None),
+        };
         let mut spare: Vec<Option<Buffer>> = old_buffers.into_iter().map(Some).collect();
-        let mut loaded = Loaded { plan, buffers: Vec::new(), pipelines: Vec::new(), allocating: Duration::ZERO, compiling: Duration::ZERO };
+        let mut loaded =
+            Loaded { plan, buffers: Vec::new(), pipelines: Vec::new(), allocating: Duration::ZERO, compiling: Duration::ZERO, stream: None };
+        let mut slots_left = old_slots;
         let made = (|| -> Result<()> {
+            let blocks = blocks.context("a streamed block's buffer is not in the new plan")?;
+            let calls = block_calls(&loaded.plan, &blocks)?;
+            let mut machine = vec![false; loaded.plan.buffers.len()];
+            blocks.iter().flatten().for_each(|&b| machine[b] = true);
             let start = Instant::now();
             let mut fresh = Vec::new();
             for (i, space) in loaded.plan.buffers.iter().enumerate() {
@@ -99,10 +195,19 @@ impl Gpu {
                     Some(buffer) => loaded.buffers.push(buffer),
                     None => {
                         ensure!(space.bytes <= self.caps.max_binding, "{} is {} MB: more than one binding covers", space.name, space.bytes >> 20);
-                        loaded.buffers.push(self.buffer(space.bytes).with_context(|| format!("the buffer {}", space.name))?);
+                        let buffer = if machine[i] { self.host_buffer(space.bytes) } else { self.buffer(space.bytes) };
+                        loaded.buffers.push(buffer.with_context(|| format!("the buffer {}", space.name))?);
                         fresh.push(i);
                     }
                 }
+            }
+            if !blocks.is_empty() {
+                let slots = slots_left.take().context("streamed blocks without slots")?;
+                ensure!(
+                    blocks.iter().all(|b| b.iter().enumerate().all(|(j, &i)| loaded.plan.buffers[i].bytes <= slots[0][j].size)),
+                    "a streamed block of the new plan is larger than its slot"
+                );
+                loaded.stream = Some(Stream { blocks, calls, slots });
             }
             let zeros: Vec<_> = loaded.plan.zeros.iter().filter(|(b, _)| fresh.contains(b)).map(|(b, at)| (&loaded.buffers[*b], *at)).collect();
             self.clear(&zeros)?;
@@ -113,7 +218,7 @@ impl Gpu {
             let _ = self.keep_kernels();
             Ok(())
         })();
-        for buffer in spare.into_iter().flatten() {
+        for buffer in spare.into_iter().flatten().chain(slots_left.into_iter().flatten().flatten()) {
             self.free(buffer);
         }
         match made {
@@ -158,6 +263,7 @@ impl Gpu {
     /// Some of a plan's calls recorded once to run many times (`Gpu::repeated`): each run fills the buffer named
     /// `input` whole and hands back the one named `output`.
     pub fn repeat_plan<'a>(&'a self, loaded: &Loaded, calls: Range<usize>, input: &str, output: &str) -> Result<crate::Repeated<'a>> {
+        ensure!(loaded.stream.is_none(), "a plan with streamed blocks is run by run_plan");
         let calls = &loaded.plan.calls[calls];
         let bound: Vec<Vec<&Buffer>> = calls.iter().map(|c| c.binds.iter().map(|(b, _)| &loaded.buffers[*b]).collect()).collect();
         let offsets: Vec<Vec<u64>> = calls.iter().map(|c| c.binds.iter().map(|(_, at)| *at).collect()).collect();
@@ -172,6 +278,7 @@ impl Gpu {
     /// Some of a plan's calls, in the order given (a measurement of what a call costs among the others: the
     /// plan without it).
     pub fn run_listed(&self, loaded: &Loaded, listed: &[usize], times: u32) -> Result<Duration> {
+        ensure!(loaded.stream.is_none(), "a plan with streamed blocks is run by run_plan");
         let calls: Vec<&diffuse_spirv::plan::Call> = listed.iter().map(|&i| &loaded.plan.calls[i]).collect();
         let bound: Vec<Vec<&Buffer>> = calls.iter().map(|c| c.binds.iter().map(|(b, _)| &loaded.buffers[*b]).collect()).collect();
         let offsets: Vec<Vec<u64>> = calls.iter().map(|c| c.binds.iter().map(|(_, at)| *at).collect()).collect();
@@ -188,14 +295,60 @@ impl Gpu {
     pub fn run_plan_shifted(&self, loaded: &Loaded, calls: Range<usize>, times: u32, shifts: &[(&str, u64)]) -> Result<Duration> {
         let shifts = shifts.iter().map(|(name, by)| loaded.index(name).map(|i| (i, *by))).collect::<Result<Vec<_>>>()?;
         let shift = |buffer: usize| shifts.iter().filter(|(i, _)| *i == buffer).map(|(_, by)| by).sum::<u64>();
+        let range = calls.clone();
         let calls = &loaded.plan.calls[calls];
-        let bound: Vec<Vec<&Buffer>> = calls.iter().map(|c| c.binds.iter().map(|(b, _)| &loaded.buffers[*b]).collect()).collect();
+        // A streamed block's buffers are bound in its slot (block k's in slot k % 2).
+        let mut in_slot: Vec<Option<&Buffer>> = vec![None; loaded.buffers.len()];
+        if let Some(stream) = &loaded.stream {
+            for (k, block) in stream.blocks.iter().enumerate() {
+                for (j, &b) in block.iter().enumerate() {
+                    in_slot[b] = Some(&stream.slots[k % 2][j]);
+                }
+            }
+        }
+        let bound: Vec<Vec<&Buffer>> =
+            calls.iter().map(|c| c.binds.iter().map(|(b, _)| in_slot[*b].unwrap_or(&loaded.buffers[*b])).collect()).collect();
         let offsets: Vec<Vec<u64>> = calls.iter().map(|c| c.binds.iter().map(|(b, at)| *at + shift(*b)).collect()).collect();
         let steps: Vec<Step> = calls
             .iter()
             .enumerate()
             .map(|(i, c)| Step { pipeline: &loaded.pipelines[c.kernel], buffers: &bound[i], groups: c.groups, offsets: &offsets[i] })
             .collect();
-        self.run(&steps, times)
+        match &loaded.stream {
+            None => self.run(&steps, times),
+            Some(stream) => self.run_stream(loaded, stream, range, &steps, times),
+        }
+    }
+
+    /// A run of some calls of a streamed plan: in stretches, a block's own after its weights' copy into its slot.
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    fn run_stream(&self, loaded: &Loaded, stream: &Stream, range: Range<usize>, steps: &[Step], times: u32) -> Result<Duration> {
+        let mut segments = Vec::new();
+        let mut at = range.start;
+        for (k, calls) in stream.calls.iter().enumerate() {
+            let (start, end) = (calls.start.max(range.start), calls.end.min(range.end));
+            if start >= end {
+                continue;
+            }
+            if at < start {
+                segments.push(crate::run::Segment { steps: at - range.start..start - range.start, copies: None });
+            }
+            let copies = stream.blocks[k].iter().enumerate().map(|(j, &b)| (&loaded.buffers[b], &stream.slots[k % 2][j])).collect();
+            segments.push(crate::run::Segment { steps: start - range.start..end - range.start, copies: Some((k % 2, copies)) });
+            at = end;
+        }
+        if at < range.end {
+            segments.push(crate::run::Segment { steps: at - range.start..range.end - range.start, copies: None });
+        }
+        let mut took = Duration::ZERO;
+        for _ in 0..times {
+            took += self.run_streamed(steps, &segments)?;
+        }
+        Ok(took)
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn run_stream(&self, _: &Loaded, _: &Stream, _: Range<usize>, _: &[Step], _: u32) -> Result<Duration> {
+        bail!("streamed blocks are loaded whole on this machine")
     }
 }

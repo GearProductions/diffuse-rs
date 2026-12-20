@@ -413,6 +413,31 @@ impl Modulation {
 mod tests {
     use super::*;
 
+    #[test]
+    fn blocks_the_card_cannot_hold_are_streamed_spread_through_the_model() {
+        let plan = QwenImage { noise: (64, 64), picture: (64, 64), text: 300, group: QwenImage::GROUP, zero_picture: true }.plan();
+        let blocks = crate::stream::blocks(&plan, "transformer_blocks.");
+        assert_eq!(blocks.len(), 60);
+        let total = crate::parts::bytes(&plan);
+        let block: u64 = blocks[0].iter().map(|&b| plan.buffers[b].bytes).sum();
+        // Whole where it fits; at a card 6 blocks short, 8 blocks streamed (6, and 2 for the slots), spread out.
+        assert!(crate::stream::choose(&plan, "transformer_blocks.", total).unwrap().is_empty());
+        let chosen = crate::stream::choose(&plan, "transformer_blocks.", total - 6 * block).unwrap();
+        assert_eq!(chosen.len(), 8);
+        let numbers: Vec<usize> = chosen.iter().map(|c| blocks.iter().position(|b| b == c).unwrap()).collect();
+        assert_eq!(numbers, [3, 11, 18, 26, 33, 41, 48, 56]);
+        // Their calls come one block after another, as the slots need.
+        diffuse_vk::block_calls(&plan, &chosen).unwrap();
+        diffuse_vk::block_calls(&plan, &blocks).unwrap();
+        // The modulation of every step, the blocks' modulation layers in bf16, streams the same way.
+        let modulation = Modulation { levels: 41 }.plan();
+        let layers = crate::stream::blocks(&modulation, "transformer_blocks.");
+        assert_eq!(layers.len(), 60);
+        diffuse_vk::block_calls(&modulation, &layers).unwrap();
+        // A card that cannot hold the rest even with every block streamed is told so.
+        assert!(crate::stream::choose(&plan, "transformer_blocks.", total - 60 * block).is_err());
+    }
+
     fn model() -> QwenImage {
         QwenImage { noise: (8, 16), picture: (8, 16), text: 130, group: QwenImage::GROUP, zero_picture: true }
     }

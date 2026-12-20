@@ -4,6 +4,12 @@
 
 ### Features
 
+- A model larger than the card streams the blocks it cannot hold from the machine's memory: each copied onto the
+  card while the blocks before it compute (the card's copy engines), the fewest needed, spread through the model.
+  LTX-2.5 (20 GB of weights) now runs on a 16 GB card, a 49-frame 768 x 512 clip with sound in 90 s on an RTX 5060
+  Ti, and Qwen-Image-Edit-2511 no longer stalls there (373 s for 40 steps); planned as for a 12 GB card both fit in
+  11.1 GB, at the same speed and 3 % slower. The results are the same bit for bit whatever is streamed.
+  `DIFFUSE_COPIER=0` makes the copies between the kernels instead, to compare.
 - Z-Image and Ideogram take `--products i8|f8` (NVIDIA's cards from Ampere on; floats from Ada on): their large
   products in 8 bits, half the weights' memory. Both now run on a 12 GB card: on an RTX 3060, Z-Image's 1024 x 1024
   picture (50 guided steps) in 152 s and 8.4 GB, Ideogram's in 41 s and 10.6 GB. On an RTX 5060 Ti, Z-Image's in

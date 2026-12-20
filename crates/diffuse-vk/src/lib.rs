@@ -7,7 +7,7 @@
 mod caps;
 mod plan;
 pub use caps::{Caps, Coop2, CoopKind, FlexKind, Number};
-pub use plan::Loaded;
+pub use plan::{Loaded, block_calls};
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod metal;

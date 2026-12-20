@@ -338,9 +338,11 @@ fn main() -> Result<()> {
     let mods = QwenImage::mods(&table, 0, 1);
     let transformer = Transformer::load(&gpu, &files, model, 8)?;
     println!(
-        "the transformer ready in {:.1} s ({:.1} GB on the card; packing {:.1} s)",
+        "the transformer ready in {:.1} s ({:.1} GB of weights, {} blocks of {:.1} GB streamed from the machine's memory; packing {:.1} s)",
         transformer.loading.ready.as_secs_f64(),
         transformer.weights as f64 / 1e9,
+        transformer.streamed().0,
+        transformer.streamed().1 as f64 / 1e9,
         transformer.packed.packing.as_secs_f64()
     );
     let mut latents = reference.bytes("noise")?.to_vec();

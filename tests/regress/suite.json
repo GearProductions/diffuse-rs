@@ -265,6 +265,23 @@
    }
   },
   {
+   "name": "qwen-edit-pass-streamed",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "QWEN_EDIT"
+   ],
+   "run": "mkdir -p regress\nDIFFUSE_MEMORY=8 $BIN/examples/qwen_check.exe pass $QWEN_EDIT/transformer $REFS/qwen_pass.safetensors > regress/streamed.txt; code=$?\ncat regress/streamed.txt\ngrep -q \" 0 blocks of\" regress/streamed.txt && echo \"WRONG: no block was streamed\"\nexit $code",
+   "errors": {
+    "velocity": "the velocity ([\\d.]+) of rms from the reference's",
+    "vectors": "vectors at the step: ([\\d.]+) of rms"
+   },
+   "times": {
+    "pass ms": "a pass: (\\d+) ms \\("
+   }
+  },
+  {
    "name": "qwen-edit-vae",
    "machines": [
     "turing"

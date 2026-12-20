@@ -30,6 +30,13 @@ pub struct Pipeline {
     pub(crate) cuda: Option<(crate::CudaKernel, [u32; 3], u32, u32)>,
 }
 
+/// A stretch of a streamed run (`Gpu::run_streamed`): some of its steps, and the copies onto the card they need
+/// first, into slot 0 or 1 (each copy a whole buffer in the machine's memory into a buffer of the slot).
+pub struct Segment<'a> {
+    pub steps: std::ops::Range<usize>,
+    pub copies: Option<(usize, Vec<(&'a Buffer, &'a Buffer)>)>,
+}
+
 /// One dispatch of a run: a kernel, the buffers it binds in order, and its workgroups.
 pub struct Step<'a> {
     pub pipeline: &'a Pipeline,
@@ -47,14 +54,45 @@ impl Gpu {
             .ok_or_else(|| anyhow!("no memory of the kind asked (flags {:#x})", flags.as_raw()))
     }
 
+    /// The same, of the machine's memory (a heap not the card's own) where the driver offers it there.
+    fn host_memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Result<u32> {
+        let machine = |i: u32| {
+            let heap = self.mem_props.memory_types[i as usize].heap_index as usize;
+            !self.mem_props.memory_heaps[heap].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+        };
+        (0..self.mem_props.memory_type_count)
+            .find(|&i| bits & (1 << i) != 0 && self.mem_props.memory_types[i as usize].property_flags.contains(flags) && machine(i))
+            .map_or_else(|| self.memory_type(bits, flags), Ok)
+    }
+
     unsafe fn raw_buffer(&self, size: u64, usage: vk::BufferUsageFlags, flags: vk::MemoryPropertyFlags) -> Result<Buffer> {
+        unsafe { self.raw_buffer_of(size, usage, flags, false, false) }
+    }
+
+    /// A buffer; `machine`: in the machine's memory; `shared`: used by the copy engines' queue too (`Gpu::copier`).
+    unsafe fn raw_buffer_of(
+        &self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        flags: vk::MemoryPropertyFlags,
+        machine: bool,
+        shared: bool,
+    ) -> Result<Buffer> {
         unsafe {
             // A buffer kernels read is given an address too where CUDA kernels may read it (`Gpu::address`).
             let addressed = self.caps.cuda && usage.contains(vk::BufferUsageFlags::STORAGE_BUFFER);
             let usage = if addressed { usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS } else { usage };
-            let buffer = self.device.create_buffer(&vk::BufferCreateInfo::default().size(size.max(4)).usage(usage), None)?;
+            let families = match self.copier {
+                Some((_, copying, _)) if shared => vec![self.family, copying],
+                _ => Vec::new(),
+            };
+            let mut info = vk::BufferCreateInfo::default().size(size.max(4)).usage(usage);
+            if !families.is_empty() {
+                info = info.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&families);
+            }
+            let buffer = self.device.create_buffer(&info, None)?;
             let req = self.device.get_buffer_memory_requirements(buffer);
-            let kind = self.memory_type(req.memory_type_bits, flags)?;
+            let kind = if machine { self.host_memory_type(req.memory_type_bits, flags)? } else { self.memory_type(req.memory_type_bits, flags)? };
             let mut addresses = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
             let mut alloc = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(kind);
             if addressed {
@@ -76,6 +114,167 @@ impl Gpu {
     pub fn buffer(&self, size: u64) -> Result<Buffer> {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
         unsafe { self.raw_buffer(size, usage, vk::MemoryPropertyFlags::DEVICE_LOCAL) }
+    }
+
+    /// A buffer of `size` bytes in the machine's memory, which the card reads and writes across its bus: kernels
+    /// may fill it (as the plan's weights are filled), and `run_streamed` copies it onto the card.
+    pub fn host_buffer(&self, size: u64) -> Result<Buffer> {
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        let flags = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        unsafe { self.raw_buffer_of(size, usage, flags, true, true) }
+    }
+
+    /// A buffer on the card that the copy engines' queue writes too: a slot of `run_streamed`.
+    pub fn slot_buffer(&self, size: u64) -> Result<Buffer> {
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        unsafe { self.raw_buffer_of(size, usage, vk::MemoryPropertyFlags::DEVICE_LOCAL, false, true) }
+    }
+
+    /// Whether `run_streamed` copies on the copy engines while the kernels run (else between them).
+    pub fn copies_beside(&self) -> bool {
+        self.copier.is_some()
+    }
+
+    /// Runs steps in stretches, copying before each stretch that asks it the buffers it names from the machine's
+    /// memory into a slot, and waits. With a copy engines' queue the copies run beside the kernels: a slot's copy
+    /// starts as soon as the stretch that last read that slot is done, so a stretch's weights arrive while the
+    /// stretches before it compute (timeline semaphores order them). Without one, each copy runs before its stretch.
+    pub fn run_streamed(&self, steps: &[Step], segments: &[Segment]) -> Result<Duration> {
+        self.check(steps)?;
+        let all: Vec<&Step> = steps.iter().collect();
+        let region = |from: &Buffer, to: &Buffer| [vk::BufferCopy::default().size(from.size.min(to.size))];
+        let Some((copy_queue, _, copy_pool)) = self.copier else {
+            return unsafe {
+                self.submit(|cmd| {
+                    for segment in segments {
+                        if let Some((_, copies)) = &segment.copies {
+                            // (What read the slot is done, the copy is done, before the stretch reads it.)
+                            self.after_before(cmd);
+                            for (from, to) in copies {
+                                self.device.cmd_copy_buffer(cmd, from.buffer, to.buffer, &region(from, to));
+                            }
+                            self.after_before(cmd);
+                        }
+                        self.record(cmd, &all[segment.steps.clone()]);
+                    }
+                })
+            };
+        };
+        let _one_at_a_time = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let timeline = |_: ()| {
+                let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+                self.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind), None)
+            };
+            let (copied, done) = (timeline(())?, timeline(())?);
+            let mut made: Vec<(vk::CommandPool, vk::CommandBuffer)> = Vec::new();
+            let started = Instant::now();
+            let ran = (|| -> Result<u64> {
+                let command = |pool: vk::CommandPool, made: &mut Vec<(vk::CommandPool, vk::CommandBuffer)>| -> Result<vk::CommandBuffer> {
+                    let info =
+                        vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1);
+                    let cmd = self.device.allocate_command_buffers(&info)?[0];
+                    made.push((pool, cmd));
+                    self.device
+                        .begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+                    Ok(cmd)
+                };
+                let submit =
+                    |queue: vk::Queue, cmd: vk::CommandBuffer, wait: Option<(vk::Semaphore, u64)>, signal: (vk::Semaphore, u64)| -> Result<()> {
+                        let (waits, wait_values) = match wait {
+                            Some((s, v)) => (vec![s], vec![v]),
+                            None => (Vec::new(), Vec::new()),
+                        };
+                        let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; waits.len()];
+                        let (signals, signal_values) = ([signal.0], [signal.1]);
+                        let mut values =
+                            vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wait_values).signal_semaphore_values(&signal_values);
+                        let cmds = [cmd];
+                        let info = vk::SubmitInfo::default()
+                            .command_buffers(&cmds)
+                            .wait_semaphores(&waits)
+                            .wait_dst_stage_mask(&stages)
+                            .signal_semaphores(&signals)
+                            .push_next(&mut values);
+                        self.device.queue_submit(queue, &[info], vk::Fence::null())?;
+                        Ok(())
+                    };
+                // The copies in order, each with the stretch that last read its slot before it (its slot's previous
+                // copy's stretch): it is sent once that stretch is.
+                let copying: Vec<usize> = (0..segments.len()).filter(|&i| segments[i].copies.is_some()).collect();
+                let slot = |i: usize| segments[i].copies.as_ref().map_or(0, |c| c.0);
+                let mut free_after = [0u64; 2]; // the `done` value after which each slot may be written
+                let mut last_reader: [Option<usize>; 2] = [None, None];
+                let mut sent_up_to = 0usize; // stretches sent
+                let mut copy_value = vec![0u64; segments.len()];
+                let (mut next_copy, mut copies_sent, mut done_value) = (0usize, 0u64, 0u64);
+                for (i, segment) in segments.iter().enumerate() {
+                    // Every copy whose slot's last reader is sent goes now, ahead of the stretches that need it.
+                    while next_copy < copying.len() {
+                        let c = copying[next_copy];
+                        let s = slot(c);
+                        if last_reader[s].is_some_and(|r| r >= sent_up_to) {
+                            break;
+                        }
+                        let cmd = command(copy_pool, &mut made)?;
+                        for (from, to) in &segments[c].copies.as_ref().expect("a copying stretch").1 {
+                            self.device.cmd_copy_buffer(cmd, from.buffer, to.buffer, &region(from, to));
+                        }
+                        self.device.end_command_buffer(cmd)?;
+                        copies_sent += 1;
+                        submit(copy_queue, cmd, (free_after[s] > 0).then_some((done, free_after[s])), (copied, copies_sent))?;
+                        copy_value[c] = copies_sent;
+                        last_reader[s] = Some(c);
+                        next_copy += 1;
+                    }
+                    let cmd = command(self.pool, &mut made)?;
+                    self.after_before(cmd);
+                    self.record(cmd, &all[segment.steps.clone()]);
+                    if i + 1 == segments.len() {
+                        let to_host =
+                            [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ)];
+                        self.device.cmd_pipeline_barrier(
+                            cmd,
+                            vk::PipelineStageFlags::ALL_COMMANDS,
+                            vk::PipelineStageFlags::HOST,
+                            vk::DependencyFlags::empty(),
+                            &to_host,
+                            &[],
+                            &[],
+                        );
+                    }
+                    self.device.end_command_buffer(cmd)?;
+                    done_value += 1;
+                    let wait = segment.copies.as_ref().map(|_| (copied, copy_value[i]));
+                    submit(self.queue, cmd, wait, (done, done_value))?;
+                    if let Some((s, _)) = &segment.copies {
+                        free_after[*s] = done_value;
+                    }
+                    sent_up_to = i + 1;
+                }
+                Ok(done_value)
+            })();
+            // Waited for whatever was sent, even after a failure, before the command buffers go.
+            let last = *ran.as_ref().unwrap_or(&0);
+            let waited = if last > 0 {
+                let (semaphores, values) = ([done], [last]);
+                self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values), u64::MAX)
+            } else {
+                Ok(())
+            };
+            let took = started.elapsed();
+            if ran.is_err() || waited.is_err() {
+                let _ = self.device.device_wait_idle();
+            }
+            for (pool, cmd) in made {
+                self.device.free_command_buffers(pool, &[cmd]);
+            }
+            self.device.destroy_semaphore(copied, None);
+            self.device.destroy_semaphore(done, None);
+            ran?;
+            waited.context("the GPU did not finish the run (a kernel the driver rejected resets the device)")?;
+            Ok(took)
+        }
     }
 
     /// Frees a buffer.

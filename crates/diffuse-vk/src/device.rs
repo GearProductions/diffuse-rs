@@ -100,6 +100,12 @@ pub struct Gpu {
     pub(crate) use_ptx: std::sync::atomic::AtomicBool,
     pub(crate) queue: vk::Queue,
     pub(crate) pool: vk::CommandPool,
+    /// The compute queue's family.
+    pub(crate) family: u32,
+    /// A queue of the card's copy engines (a family that copies and does not compute), its family and command pool,
+    /// where the device has one and timeline semaphores: weights streamed onto the card are copied there while the
+    /// compute queue runs (`Gpu::run_streamed`).
+    pub(crate) copier: Option<(vk::Queue, u32, vk::CommandPool)>,
     pub(crate) mem_props: vk::PhysicalDeviceMemoryProperties,
     /// What the driver made of the kernels it compiled, kept from a run to the next in `kernels_file`.
     pub(crate) kernels: vk::PipelineCache,
@@ -392,15 +398,36 @@ impl Gpu {
             if caps.cuda {
                 ext_names.push(ash::nv::cuda_kernel_launch::NAME.as_ptr());
             }
+            // A family of the copy engines alone (NVIDIA's cards have one): copies sent there run beside the kernels.
+            let copying = (have12.timeline_semaphore == vk::TRUE)
+                .then(|| {
+                    families.iter().position(|f| {
+                        f.queue_flags.contains(vk::QueueFlags::TRANSFER)
+                            && !f.queue_flags.intersects(vk::QueueFlags::COMPUTE | vk::QueueFlags::GRAPHICS)
+                    })
+                })
+                .flatten()
+                .filter(|_| std::env::var("DIFFUSE_COPIER").as_deref() != Ok("0"))
+                .map(|f| f as u32);
             let priorities = [1.0f32];
-            let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
+            let mut queues = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
+            if let Some(copying) = copying {
+                queues.push(vk::DeviceQueueCreateInfo::default().queue_family_index(copying).queue_priorities(&priorities));
+            }
             let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&ext_names).push_next(&mut want);
             let device = instance.create_device(pdev, &info, None).with_context(|| format!("{}: the device did not open", caps.name))?;
             let queue = device.get_device_queue(family, 0);
-            let pool = device.create_command_pool(
-                &vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
-                None,
-            )?;
+            let pool_of = |family: u32| {
+                device.create_command_pool(
+                    &vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                    None,
+                )
+            };
+            let pool = pool_of(family)?;
+            let copier = match copying {
+                Some(copying) => Some((device.get_device_queue(copying, 0), copying, pool_of(copying)?)),
+                None => None,
+            };
             let push = ash::khr::push_descriptor::Device::new(&instance, &device);
             let cuda = caps.cuda.then(|| ash::nv::cuda_kernel_launch::Device::new(&instance, &device));
             let mem_props = instance.get_physical_device_memory_properties(pdev);
@@ -425,6 +452,8 @@ impl Gpu {
                 use_ptx: std::sync::atomic::AtomicBool::new(std::env::var("DIFFUSE_PTX").as_deref() != Ok("0")),
                 queue,
                 pool,
+                family,
+                copier,
                 mem_props,
                 kernels,
                 kernels_file,
@@ -524,6 +553,9 @@ impl Drop for Gpu {
             let _ = self.device.device_wait_idle();
             self.device.destroy_pipeline_cache(self.kernels, None);
             self.device.destroy_command_pool(self.pool, None);
+            if let Some((_, _, pool)) = self.copier {
+                self.device.destroy_command_pool(pool, None);
+            }
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }

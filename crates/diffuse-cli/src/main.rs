@@ -1,12 +1,14 @@
 //! `diffuse`, the command.
 //!
 //!   diffuse image "a prompt" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram]
-//!                 [--size 1024x1024] [--steps 4] [--guidance 4] [--distill 2|4] [--seed 1] [--count 1] [--products bf16|f8]
-//!                 [--threads 8]
+//!                 [--size 1024x1024] [--steps 4] [--guidance 4] [--distill 2|4] [--seed 1] [--count 1]
+//!                 [--products bf16|i8|f8] [--threads 8]
 //!
-//! `--products f8` (FLUX.2 Klein, on NVIDIA's cards from Ada on) runs the transformer's large products in 8-bit floats,
-//! a scale for each row of weights and each token: faster and half the weights' memory, and approximate (a pass is
-//! some times further from the reference than in bf16; docs/BENCH.md says how far).
+//! `--products i8` (FLUX.2 Klein, on NVIDIA's cards from Ampere on) runs the transformer's large products in 8-bit
+//! integers, a scale for each row of weights and each token: faster (GeForce cards multiply them four times as fast as
+//! bf16) and half the weights' memory, and approximate (a pass is some times further from the reference than in bf16;
+//! docs/BENCH.md says how far). `--products f8` does the same in 8-bit floats, from Ada on: no faster on workstation
+//! cards, half as fast on GeForce cards, and a little further from the reference.
 //!
 //! Ideogram 4.6 dev (`--model ideogram`) is its makers' folder, `Ideogram-4.6-dev`, as published; its weights are
 //! under the Ideogram Non-Commercial Model Agreement (NOTICE). The prompt is read as written: the makers' "magic
@@ -58,7 +60,7 @@
 //! the one run.
 
 use anyhow::{Context, Result, bail, ensure};
-use diffuse_models::flux2::Klein;
+use diffuse_models::flux2::{Klein, Products};
 use diffuse_models::ideogram;
 use diffuse_models::ideogram_pipeline;
 use diffuse_models::kandinsky_sr::KandinskySr;
@@ -168,7 +170,7 @@ const UPSCALER: [(&str, &str); 2] = [
     ("autoencoder", "Kandinsky-ImageSR-2.0/vae/diffusion_pytorch_model.safetensors"),
 ];
 
-const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram] [--size 1024x1024] [--steps 4] [--guidance 4] [--distill 2|4] [--seed 1] [--count 1] [--products bf16|f8]
+const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram] [--size 1024x1024] [--steps 4] [--guidance 4] [--distill 2|4] [--seed 1] [--count 1] [--products bf16|i8|f8]
 diffuse upscale picture.png -o larger.png [--scale 4] [--creativity 4] [--models <folder>]
 diffuse edit picture.png \"an instruction\" -o edited.png [--model 2511|2509] [--negative \" \"] [--steps 40] [--cfg 4] [--size 1024x1024] [--seed 1]
              [--group 128|32] [--models <folder>]
@@ -344,12 +346,14 @@ fn image(words: &Words) -> Result<()> {
     );
     let count: u32 = words.number("--count", 1)?;
     ensure!(steps >= 1 && count >= 1, "at least one step and one picture");
-    let f8 = match words.option(&["--products"]).unwrap_or("bf16") {
-        "bf16" => false,
-        "f8" => true,
-        other => bail!("--products is bf16 or f8, not {other}"),
+    let products = match words.option(&["--products"]).unwrap_or("bf16") {
+        "bf16" => Products::Bf16,
+        "i8" => Products::I8,
+        "f8" => Products::F8,
+        other => bail!("--products is bf16, i8 or f8, not {other}"),
     };
-    ensure!(!f8 || model.name.starts_with("klein"), "--products f8 is for FLUX.2 Klein (klein, klein-base)");
+    let f8 = products.f8();
+    ensure!(!f8 || model.name.starts_with("klein"), "8-bit products are for FLUX.2 Klein (klein, klein-base)");
     let guidance = match model.guidance {
         Some(theirs) => Some(words.number("--guidance", theirs)?),
         None => {
@@ -395,7 +399,7 @@ fn image(words: &Words) -> Result<()> {
     eprintln!("the prompt read: {:.1} s", start.elapsed().as_secs_f64());
     let mut latents = Vec::new();
     {
-        let transformer = klein::Transformer::load(&gpu, &files[1][0], rows, cols, steps, guidance.is_some(), f8, threads)?;
+        let transformer = klein::Transformer::load(&gpu, &files[1][0], rows, cols, steps, guidance.is_some(), products, threads)?;
         let schedule = Klein::schedule(steps, rows * cols);
         for picture in 0..count as u64 {
             let noise = klein::noise(seed + picture, (rows * cols * Klein::LATENT) as usize);

@@ -4,6 +4,12 @@
 
 ### Features
 
+- FLUX.2 Klein in 8-bit integers (`diffuse image --products i8`, NVIDIA's cards from Ampere on): GeForce cards
+  multiply them four times as fast as bf16, so a 1024 x 1024 picture samples about twice as fast (RTX 3060 2.83 s,
+  3080 Ti 1.16 s, 4060 Ti 1.57 s, 4070 1.34 s), 1.5 to 1.8 times as fast as ComfyUI's fastest on the same card, in
+  5.4 GB; nearer the reference than 8-bit floats, and the same pictures bit for bit on every card.
+- `cuda_gemm` measures 16-bit sums (`--half`), 8-bit floats (`--f8`) and 8-bit integers (`--i8`); `comfy_bench.py`
+  passes ComfyUI's own options (`COMFY_BENCH_ARGS`, for `--fast`).
 - Run Klein, Z-Image and LTX-2.5 with sound in Rust on Apple Silicon through Metal 4 (see `docs/METAL.md`).
 - Download and verify the tested model files on macOS with `scripts/metal/download.sh`.
 - Speed up Metal projections, attention and LTX video loading on the M5.

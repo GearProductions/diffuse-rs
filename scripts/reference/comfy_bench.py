@@ -4,6 +4,7 @@
 # ComfyUI's own (from its execution's start to its success); its log goes to <out>.log. Not part of the engine.
 #   python -s comfy_bench.py <comfyui folder> <models.yaml> <workflow.json> <seed node>:<input> <out.json> [runs] [port]
 # <models.yaml> is ComfyUI's extra_model_paths.yaml: where the model files are. The pictures go to <out>-files.
+# COMFY_BENCH_ARGS: more of ComfyUI's own options, as one string (for example "--fast").
 import json, os, subprocess, sys, time, urllib.request
 from pathlib import Path
 
@@ -27,7 +28,7 @@ extra = [p for p in os.environ.get("COMFY_BENCH_PATH", "").split(os.pathsep) if 
 arguments = ["main.py", "--listen", "127.0.0.1", "--port", str(port), "--disable-auto-launch", "--disable-all-custom-nodes",
              "--extra-model-paths-config", paths, "--output-directory", str(folder / "output"),
              "--input-directory", str(folder / "input"), "--temp-directory", str(folder / "temp"),
-             "--user-directory", str(folder / "user")]
+             "--user-directory", str(folder / "user")] + os.environ.get("COMFY_BENCH_ARGS", "").split()
 launch = (
     "import sys, runpy\n"
     f"home = {comfy!r}\n"

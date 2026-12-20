@@ -53,6 +53,19 @@
    }
   },
   {
+   "name": "klein-pass-i8",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "KLEIN_BASE"
+   ],
+   "run": "$BIN/examples/klein_pass.exe $KLEIN_BASE $REFS/klein_pass_ref.safetensors --reps 5 --i8",
+   "times": {
+    "pass ms": "the pass: ([\\d.]+) ms settled"
+   }
+  },
+  {
    "name": "klein-sample",
    "machines": [
     "blackwell"
@@ -133,6 +146,20 @@
     "MODELS"
    ],
    "run": "rm -rf regress/out && mkdir -p regress/out\nDIFFUSE_MODELS=\"$MODELS\" $BIN/diffuse.exe image \"A red fox asleep on a mossy stone wall at dawn, mist in the valley behind, 85 mm photograph\" --model klein --count 3 --products f8 -o regress/out/klein-f8.png\ncd regress/out && sha256sum *.png | awk '{print \"sha256\", $1, $2}'",
+   "times": {
+    "4 steps s": "seed 2: 4 steps in ([\\d.]+) s"
+   },
+   "slower": 0.08
+  },
+  {
+   "name": "klein-image-i8",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "MODELS"
+   ],
+   "run": "rm -rf regress/out && mkdir -p regress/out\nDIFFUSE_MODELS=\"$MODELS\" $BIN/diffuse.exe image \"A red fox asleep on a mossy stone wall at dawn, mist in the valley behind, 85 mm photograph\" --model klein --count 3 --products i8 -o regress/out/klein-i8.png\ncd regress/out && sha256sum *.png | awk '{print \"sha256\", $1, $2}'",
    "times": {
     "4 steps s": "seed 2: 4 steps in ([\\d.]+) s"
    },

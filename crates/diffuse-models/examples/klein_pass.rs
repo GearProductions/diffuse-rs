@@ -1,7 +1,8 @@
 //! One whole pass of FLUX.2 Klein 4B's transformer, from the model's own weight file, against the reference
 //! implementation: `cargo run --release -p diffuse-models --example klein_pass -- <weights.safetensors>
-//! <reference.safetensors> [--reps 3] [--threads 8] [--direct] [--kinds] [--f8]` (`--kinds`: every call timed alone,
-//! by kind; `--f8`: the blocks' large products in 8-bit floats, on NVIDIA's cards from Ada on).
+//! <reference.safetensors> [--reps 3] [--threads 8] [--direct] [--kinds] [--f8] [--i8]` (`--kinds`: every call timed
+//! alone, by kind; `--f8`: the blocks' large products in 8-bit floats, on NVIDIA's cards from Ada on; `--i8`: in
+//! 8-bit integers, from Ampere on).
 //!
 //! The reference file is written by the published model's code under PyTorch (`scripts/reference/klein_pass.py`):
 //! seeded latents and prompt states, the tokens' places, a timestep, the predicted velocity in bf16 as the
@@ -10,7 +11,7 @@
 //! its memory: not for a machine whose GPU drives a display.
 
 use anyhow::{Context, Result, ensure};
-use diffuse_models::flux2::{Klein, SingleBlock, from_bf16};
+use diffuse_models::flux2::{Klein, Products, SingleBlock, from_bf16};
 use diffuse_models::load;
 use diffuse_spirv::plan::Kind;
 use diffuse_vk::Gpu;
@@ -44,7 +45,16 @@ fn main() -> Result<()> {
     let reps = number("--reps", 3);
     // `--direct` reads the weights past the system's file cache (for a file read for the first time).
     let weights = if args.iter().any(|a| a == "--direct") { WeightFile::open_unbuffered(paths[0])? } else { WeightFile::open(paths[0])? };
-    let (kinds, f8) = (args.iter().any(|a| a == "--kinds"), args.iter().any(|a| a == "--f8"));
+    let flag = |name: &str| args.iter().any(|a| a == name);
+    let kinds = flag("--kinds");
+    let products = if flag("--i8") {
+        Products::I8
+    } else if flag("--f8") {
+        Products::F8
+    } else {
+        Products::Bf16
+    };
+    let (f8, eight) = (products.f8(), products.eight());
     let threads = number("--threads", 8) as usize;
     let reference = WeightFile::open(paths[1])?;
 
@@ -64,7 +74,7 @@ fn main() -> Result<()> {
             |names: &[String]| -> Result<Vec<f32>> { Ok(names.iter().map(|n| weights.bytes(n).map(bf16s)).collect::<Result<Vec<_>>>()?.concat()) };
         bound = bound.max(SingleBlock::klein(128, false).score_bound(&all(&queries)?, &all(&keys)?));
     }
-    let model = Klein { txt, img, batch: 1, bounded: bound < SingleBlock::BOUNDED_UNDER, sampling: None, f8 };
+    let model = Klein { txt, img, batch: 1, bounded: bound < SingleBlock::BOUNDED_UNDER, sampling: None, f8, eight };
     // Opened first: the products' walks are written for this card as the plan is made (`Gpu::rolled_walks`).
     let gpu = Gpu::open()?;
     println!("{} (driver {})", gpu.caps.name, gpu.caps.driver);
@@ -81,7 +91,7 @@ fn main() -> Result<()> {
     let result = (|| -> Result<()> {
         println!("weights to the card: {}", load::weights(&gpu, &loaded, &weights, threads)?);
         if f8 {
-            let (bytes, packed) = load::packed_f8(&gpu, &loaded, std::slice::from_ref(&weights), threads)?;
+            let (bytes, packed) = load::packed_f8(&gpu, &loaded, std::slice::from_ref(&weights), eight, threads)?;
             println!(
                 "8-bit weights: {} MB, read {:.2} s, packed {:.2} s, sent {:.2} s",
                 bytes >> 20,

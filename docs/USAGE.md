@@ -27,6 +27,13 @@ first whose files are there is run, or the one `--model` names. `--size 1024x768
 options. The same steps are a library (`diffuse_models::klein`: `TextEncoder`, `Transformer`, `Decoder`, each
 loaded once, run as often as wanted and freed when dropped).
 
+`--products i8` (Klein, NVIDIA's cards from Ampere on) runs the transformer's large layers in 8-bit integers, a
+scale for each row of weights and each token, packed as they load: about twice as fast on GeForce cards (they
+multiply integers four times as fast as bf16), 2.4 GB less memory, and approximate (a pass is 3.9 times as far from
+the reference as bf16's; the pictures are the same scenes, 23 to 30 dB from bf16's). Its pictures are the same bit
+for bit on every card it was run on. `--products f8` does the same in 8-bit floats (from Ada on): a little further
+from the reference, and on GeForce cards slower than integers.
+
 `--model z-image` uses the base model with 50 steps and guidance 5. Place its
 `Z-Image/transformer` shards and `Z-Image/vae/diffusion_pytorch_model.safetensors`
 under a models directory alongside the shared `qwen_3_4b.safetensors` text encoder.

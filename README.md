@@ -36,8 +36,16 @@ ComfyUI is usually the fastest way to run these models under PyTorch. FLUX.2 Kle
 | Card | diffuse-rs | ComfyUI |
 |---|---:|---:|
 | RTX PRO 6000 Blackwell, bf16 | **0.60 s** | 0.66 s |
-| RTX PRO 6000 Blackwell, 8-bit floats | **0.41 s** | 0.49 s (`fp8_e4m3fn_fast`) |
+| RTX PRO 6000 Blackwell, 8 bits | **0.39 s** (`--products i8`) | 0.49 s (`fp8_e4m3fn_fast`) |
+| RTX 3060 12 GB, 8 bits | **2.83 s, 5.4 GB** | 4.84 s, 11.6 GB (bf16, `--fast`: no 8-bit floats before Ada) |
+| RTX 3080 Ti 12 GB, 8 bits | **1.16 s** | 1.70 s (bf16, `--fast`) |
+| RTX 4060 Ti 16 GB, 8 bits | **1.57 s** | 2.89 s (`fp8_e4m3fn_fast`) |
+| RTX 4070 12 GB (140 W), 8 bits | **1.34 s** | 2.07 s (`fp8_e4m3fn_fast`) |
 | Quadro RTX 6000 (Turing) | **2.16 s, 8.3 GB** | 2.68 s, 18.6 GB (fp16) |
+
+GeForce cards multiply 8-bit integers four times as fast as bf16 with float sums (their rate of float sums is
+halved), which `--products i8` uses; ComfyUI's fastest is 8-bit floats with float sums. The consumer cards were
+rented, on Linux (docs/BENCH.md, 20 December).
 
 On Blackwell the engine's own matrix products beat cuBLAS on every Klein layer (257 to 279 TFLOPS against 255 to
 271); on Turing they are still 12 % behind. The other models are not yet measured against ComfyUI.

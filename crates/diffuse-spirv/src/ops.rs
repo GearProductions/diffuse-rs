@@ -320,6 +320,15 @@ impl Kb {
         self.b.group_non_uniform_f_add(t, None, scope, GroupOperation::Reduce, a, None).unwrap()
     }
 
+    /// The largest of `a` over the subgroup's threads.
+    pub fn subgroup_max(&mut self, a: Word) -> Word {
+        self.cap(Capability::GroupNonUniform);
+        self.cap(Capability::GroupNonUniformArithmetic);
+        self.needs.subgroup = true;
+        let (t, scope) = (self.f32(), self.cu(3));
+        self.b.group_non_uniform_f_max(t, None, scope, GroupOperation::Reduce, a, None).unwrap()
+    }
+
     /// `a` of the thread whose place in the subgroup is this one's with the bits of `mask` flipped.
     pub fn subgroup_xor(&mut self, a: Word, mask: u32) -> Word {
         self.cap(Capability::GroupNonUniform);
@@ -357,6 +366,21 @@ impl Kb {
     /// A float's bits as an unsigned integer.
     pub fn bits(&mut self, value: Word) -> Word {
         self.b.bitcast(self.t_u32, None, value).unwrap()
+    }
+    /// A float written to a buffer of signed bytes: the nearest whole number (a tie to the even one), within
+    /// -127 and 127.
+    pub fn store_byte(&mut self, buf: crate::Buf, index: Word, value: Word) {
+        assert!(buf.elem == Elem::I8, "the buffer holds signed bytes");
+        let f = self.f32();
+        // GLSL.std.450 RoundEven, FMin, FClamp's two ends by FMax.
+        let r = self.b.ext_inst(f, None, self.glsl, 2, [Operand::IdRef(value)]).unwrap();
+        let (low, high) = (self.cf(-127.0), self.cf(127.0));
+        let r = self.fmax(r, low);
+        let r = self.b.ext_inst(f, None, self.glsl, 37, [Operand::IdRef(r), Operand::IdRef(high)]).unwrap();
+        let t = self.ty(Elem::I8);
+        let v = self.b.convert_f_to_s(t, None, r).unwrap();
+        let ptr = self.at(buf, index);
+        self.b.store(ptr, v, None, []).unwrap();
     }
     /// Sixteen bytes written to a buffer of quads (`storage_quads`) at `index` (counted in quads).
     pub fn store_quad(&mut self, buf: crate::Buf, index: Word, words: [Word; 4]) {

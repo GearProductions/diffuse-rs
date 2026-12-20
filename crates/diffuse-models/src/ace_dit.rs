@@ -206,6 +206,7 @@ fn tower(b: &mut Build, t: Tower, prefix: &str, tokens: u32, rows: u32, from: us
                 turned: Tower::TURNED,
                 norm: true,
                 position: false,
+                codes: false,
             };
             let binds = [(qkv, 0), (scales[0], 0), (scales[1], 0), (turns, 0)];
             b.p.call(format!("{n}: queries, norm and RoPE"), rope.kernel(), rope.groups(), &binds, 0.0);
@@ -239,6 +240,7 @@ fn tower(b: &mut Build, t: Tower, prefix: &str, tokens: u32, rows: u32, from: us
                 walk: 1,
                 kv_tokens: 0,
                 kv_stride: 0,
+                int8: false,
             };
             let reach = if t.bidirectional { tokens as f64 } else { tokens as f64 / 2.0 };
             let attention_flops = 4.0 * tokens as f64 * reach * inner as f64;

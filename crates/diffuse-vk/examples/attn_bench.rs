@@ -1,11 +1,14 @@
 //! Attention in one kernel on the matrix units, timed and checked:
 //! `cargo run --release -p diffuse-vk --example attn_bench -- [--heads 24] [--tokens 4608] [--dim 128] [--reps 20]
-//! [--elem bf16|f16] [--tile threads,rows,keys] [--sharp 4] [--parts 1]`.
+//! [--elem bf16|f16] [--tile threads,rows,keys] [--sharp 4] [--parts 1] [--int8]`.
 //!
 //! The sizes are those of FLUX.2 Klein at 1024 x 1024 (4096 image tokens and 512 of text, 24 heads of 128). Rows of
 //! the result are compared with a softmax made on the CPU in doubles. `--sharp` multiplies the usual scale
 //! (`1 / sqrt(dim)`), so that random numbers give weights as uneven as a model's. It loads the GPU fully for a few
 //! seconds: not for a machine whose GPU drives a display that must stay up.
+//!
+//! `--int8` gives the kernel the queries and keys as bytes, each token's head scaled by its largest number, and the
+//! check is still against the numbers before they were bytes.
 
 use anyhow::Result;
 use diffuse_spirv::Elem;
@@ -77,6 +80,7 @@ fn main() -> Result<()> {
     // scores here are under `sharp * sqrt(dim)`); `--reload`: queries read again at every block of keys.
     let flag = |name: &str| std::env::args().any(|a| a == name);
     let (narrow, bounded, reload) = (arg("--narrow", keys), flag("--bounded"), flag("--reload"));
+    let int8 = flag("--int8");
 
     let a = Attention {
         heads,
@@ -106,6 +110,7 @@ fn main() -> Result<()> {
         walk: arg("--walk", 1),
         kv_tokens: 0,
         kv_stride: 0,
+        int8,
     };
     // `--spv file` writes the kernel for a validator and stops before any device is opened.
     if let Some(path) = text("--spv") {
@@ -133,12 +138,46 @@ fn main() -> Result<()> {
     }
     let (q, k, v) = (gpu.buffer(q_bytes.len() as u64)?, gpu.buffer(k_bytes.len() as u64)?, gpu.buffer(v_bytes.len() as u64)?);
     let o = gpu.buffer(count as u64 * 2)?;
-    gpu.upload(&q, 0, &q_bytes)?;
-    gpu.upload(&k, 0, &k_bytes)?;
     gpu.upload(&v, 0, &v_bytes)?;
+    // With bytes: each token's head divided by its largest number over 127, rounded; the scales beside.
+    let bytes = |values: &[f64], rows: usize| -> (Vec<u8>, Vec<u8>) {
+        let mut codes = vec![0u8; rows * wide as usize * heads as usize];
+        let mut scales = Vec::new();
+        for (r, head) in values.chunks(wide as usize).enumerate().take(rows * heads as usize) {
+            let largest = head.iter().fold(0.0f64, |m, x| m.max(x.abs())).max(1e-30);
+            let by = largest / 127.0;
+            for (c, x) in head.iter().enumerate() {
+                codes[r * wide as usize + c] = ((x / by).round().clamp(-127.0, 127.0) as i8) as u8;
+            }
+            scales.extend_from_slice(&(by as f32).to_le_bytes());
+        }
+        (codes, scales)
+    };
+    let mut held = Vec::new();
+    if int8 {
+        let rows = (tokens + a.slack().max(keys)) as usize;
+        let (q_codes, q_scales) = bytes(&q_vals, tokens as usize);
+        let (mut k_codes, mut k_scales) = bytes(&k_vals, tokens as usize);
+        // (The keys past the last read as ones, scale 1.)
+        k_codes.resize(rows * (heads * wide) as usize, 1);
+        while k_scales.len() < rows * heads as usize * 4 {
+            k_scales.extend_from_slice(&1f32.to_le_bytes());
+        }
+        let (qc, kc) = (gpu.buffer(q_codes.len() as u64)?, gpu.buffer(k_codes.len() as u64)?);
+        let (qs, ks) = (gpu.buffer(q_scales.len() as u64)?, gpu.buffer(k_scales.len() as u64)?);
+        gpu.upload(&qc, 0, &q_codes)?;
+        gpu.upload(&kc, 0, &k_codes)?;
+        gpu.upload(&qs, 0, &q_scales)?;
+        gpu.upload(&ks, 0, &k_scales)?;
+        held = vec![qc, kc, qs, ks];
+    } else {
+        gpu.upload(&q, 0, &q_bytes)?;
+        gpu.upload(&k, 0, &k_bytes)?;
+    }
 
     let pipeline = gpu.pipeline(&a.kernel())?;
-    let steps = [Step { pipeline: &pipeline, buffers: &[&q, &k, &v, &o], groups: a.groups(), offsets: &[] }];
+    let binds: Vec<&diffuse_vk::Buffer> = if int8 { vec![&held[0], &held[1], &v, &o, &held[2], &held[3]] } else { vec![&q, &k, &v, &o] };
+    let steps = [Step { pipeline: &pipeline, buffers: &binds, groups: a.groups(), offsets: &[] }];
     let first = gpu.run(&steps, 1)?;
     println!("the first run: {:.1} ms", first.as_secs_f64() * 1e3);
     let took = gpu.run(&steps, reps)?;
@@ -178,11 +217,16 @@ fn main() -> Result<()> {
     println!("{:<28} {:>8} {:>7}   error against doubles (rms, worst; the results' rms)", "threads: queries x keys, row", "ms", "TFLOPS");
     println!(
         "{:<28} {ms:>8.3} {:>7.1}   {rms:.5}, {worst:.5}; {ref_rms:.4}{verdict}",
-        format!("{threads}: {rows} x {keys}, {narrow}{}{}", if bounded { " b" } else { "" }, if reload { " r" } else { "" }),
+        format!(
+            "{threads}: {rows} x {keys}, {narrow}{}{}{}",
+            if bounded { " b" } else { "" },
+            if reload { " r" } else { "" },
+            if int8 { " i8" } else { "" }
+        ),
         flop / (ms * 1e-3) / 1e12
     );
     gpu.free_pipeline(pipeline);
-    for b in [q, k, v, o] {
+    for b in [q, k, v, o].into_iter().chain(held) {
         gpu.free(b);
     }
     Ok(())

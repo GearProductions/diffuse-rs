@@ -131,6 +131,7 @@ impl Gemma4 {
                 turned: dim,
                 norm: true,
                 position: false,
+                codes: false,
             };
             let scales = [weight(&mut p, "self_attn.q_norm.weight", size(1, dim)), weight(&mut p, "self_attn.k_norm.weight", size(1, dim))];
             let turns = turns[usize::from(global)];
@@ -171,6 +172,7 @@ impl Gemma4 {
                 walk: 1,
                 kv_tokens: 0,
                 kv_stride: 0,
+                int8: false,
             };
             // A causal attention walks, on average, half the keys.
             let attention_flops = 2.0 * t as f64 * t as f64 * q as f64;

@@ -237,6 +237,7 @@ impl QwenImage {
             walk: 1,
             kv_tokens: 0,
             kv_stride: 0,
+            int8: false,
         };
         // (stream, its first row in the joint sequence, its rows, its modules' names, where its vectors are in a
         // block's, and the pictures' tokens' split.)
@@ -275,6 +276,7 @@ impl QwenImage {
                     turned: DIM,
                     norm: true,
                     position: false,
+                    codes: false,
                 };
                 let (qs, ks) = (
                     weight(&mut p, &format!("attn.{}.weight", names[4]), size(1, DIM)),

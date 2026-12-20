@@ -193,6 +193,7 @@ impl PromptPath {
                 walk: 1,
                 kv_tokens: 0,
                 kv_stride: 0,
+                int8: false,
             };
             let attention_flops = 4.0 * rows as f64 * rows as f64 * w as f64;
             for b in 0..Connector::BLOCKS {

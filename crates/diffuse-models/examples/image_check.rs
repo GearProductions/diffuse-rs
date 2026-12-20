@@ -377,6 +377,7 @@ fn main() -> Result<()> {
             walk: 1,
             kv_tokens: 0,
             kv_stride: 0,
+            int8: false,
         };
         let (bq, out) = (b.holding(&bf16s(&qkv))?, b.dirty((tokens * w * 2) as u64)?);
         b.run(&attention.kernel(), attention.groups(), &[&bq, &bq, &bq, &out])?;

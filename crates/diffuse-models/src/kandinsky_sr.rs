@@ -149,6 +149,7 @@ impl KandinskySr {
                 turned: Self::DIM,
                 norm: true,
                 position: false,
+                codes: false,
             };
             let scales = [
                 weight(&mut p, &of("self_attention.query_norm.weight"), rows_of(1, Self::DIM)),
@@ -182,6 +183,7 @@ impl KandinskySr {
                 walk: SingleBlock::WALK,
                 kv_tokens: 0,
                 kv_stride: 0,
+                int8: false,
             };
             let scores = 4.0 * tokens as f64 * tokens as f64 * w as f64;
             p.call(format!("{name}: attention"), attention.kernel(), attention.groups(), &[(qkv, 0), (qkv, 0), (qkv, 0), (attended, 0)], scores);

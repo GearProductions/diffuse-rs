@@ -45,6 +45,11 @@ pub enum Slot {
     /// Written, in 8 bits: a product's input packed to 8-bit floats (tokens x up to 4 x width), and a scale a token.
     Codes,
     CodeScales,
+    /// Written, with `int8_scores`: the queries and keys as signed bytes, each at its number's place in `Qkv` (a byte
+    /// a number), and a float a token's head for the queries and for the keys (`QkRope::codes`).
+    QkCodes,
+    QueryCodeScales,
+    KeyCodeScales,
 }
 
 /// One kernel of a block, and the buffers it binds in order.
@@ -74,6 +79,9 @@ pub struct SingleBlock {
     pub f8: bool,
     /// With `f8`: 8-bit floats or integers.
     pub eight: Eight,
+    /// The attention's scores from queries and keys in signed bytes, each token's head with a scale of its own,
+    /// summed in integers (`Attention::int8`): from Ampere on.
+    pub int8_scores: bool,
 }
 
 /// What a model's 8-bit products multiply (`SingleBlock::f8`), each number a code of 8 bits times its row's scale.
@@ -115,12 +123,18 @@ impl Products {
     pub fn eight(self) -> Eight {
         if self == Products::I8 { Eight::Ints } else { Eight::Floats }
     }
+
+    /// In 8-bit integers the attentions' scores are too (`SingleBlock::int8_scores`): on Klein's pass against the
+    /// reference they add under 1 % to the 8-bit products' error (docs/BENCH.md, 20 December).
+    pub fn int8_scores(self) -> bool {
+        self == Products::I8
+    }
 }
 
 impl SingleBlock {
     /// FLUX.2 Klein 4B's: 3072 wide, 24 heads of 128.
     pub fn klein(tokens: u32, bounded: bool) -> SingleBlock {
-        SingleBlock { tokens, width: 3072, heads: 24, bounded, f8: false, eight: Eight::Floats }
+        SingleBlock { tokens, width: 3072, heads: 24, bounded, f8: false, eight: Eight::Floats, int8_scores: false }
     }
 
     /// The numbers of a head.
@@ -177,6 +191,8 @@ impl SingleBlock {
             Slot::QueryScale | Slot::KeyScale => d * 2,
             Slot::Turns => t * d * 4,
             Slot::Qkv => (t + Self::key_slack(self.tokens) as u64) * 3 * w * 2,
+            Slot::QkCodes => (t + Self::key_slack(self.tokens) as u64) * 3 * w,
+            Slot::QueryCodeScales | Slot::KeyCodeScales => (t + Self::key_slack(self.tokens) as u64) * self.heads as u64 * 4,
             Slot::Joined => t * 4 * w * 2,
         }
     }
@@ -215,6 +231,7 @@ impl SingleBlock {
             turned: dim,
             norm: true,
             position: false,
+            codes: self.int8_scores,
         };
         let attention = Attention {
             heads,
@@ -242,6 +259,18 @@ impl SingleBlock {
             walk: SingleBlock::WALK,
             kv_tokens: 0,
             kv_stride: 0,
+            int8: self.int8_scores,
+        };
+        // The queries' and keys' kernel, and the attention, bind the bytes too.
+        let qk_slots: Vec<Slot> = if self.int8_scores {
+            vec![Slot::Qkv, Slot::QueryScale, Slot::KeyScale, Slot::Turns, Slot::QkCodes, Slot::QueryCodeScales, Slot::KeyCodeScales]
+        } else {
+            vec![Slot::Qkv, Slot::QueryScale, Slot::KeyScale, Slot::Turns]
+        };
+        let attention_slots: Vec<Slot> = if self.int8_scores {
+            vec![Slot::QkCodes, Slot::QkCodes, Slot::Qkv, Slot::Joined, Slot::QueryCodeScales, Slot::KeyCodeScales]
+        } else {
+            vec![Slot::Qkv, Slot::Qkv, Slot::Qkv, Slot::Joined]
         };
         // The MLP's halves are 3 x width outputs each, a pair 3 x width rows apart in the weights.
         let pairs = Gemm { w_at: qkv, pair: qkv, out_stride: joined, out_at: width, ..Gemm::new(tokens, qkv, width, bf, half_tiles) }.cached();
@@ -266,8 +295,8 @@ impl SingleBlock {
                     &[Codes, First, Qkv, FirstScales, CodeScales],
                     2.0 * t * w * 3.0 * w,
                 ),
-                part("queries and keys, norm and RoPE", qk.kernel(), qk.groups(), &[Qkv, QueryScale, KeyScale, Turns], 0.0),
-                part("attention", attention.kernel(), attention.groups(), &[Qkv, Qkv, Qkv, Joined], 4.0 * t * t * w),
+                part("queries and keys, norm and RoPE", qk.kernel(), qk.groups(), &qk_slots, 0.0),
+                part("attention", attention.kernel(), attention.groups(), &attention_slots, 4.0 * t * t * w),
                 part(
                     "first layer: the MLP, gated",
                     pairs.kernel(),
@@ -294,8 +323,8 @@ impl SingleBlock {
                 &[Slot::Normed, Slot::First, Slot::Qkv],
                 2.0 * t * w * 3.0 * w,
             ),
-            part("queries and keys, norm and RoPE", qk.kernel(), qk.groups(), &[Slot::Qkv, Slot::QueryScale, Slot::KeyScale, Slot::Turns], 0.0),
-            part("attention", attention.kernel(), attention.groups(), &[Slot::Qkv, Slot::Qkv, Slot::Qkv, Slot::Joined], 4.0 * t * t * w),
+            part("queries and keys, norm and RoPE", qk.kernel(), qk.groups(), &qk_slots, 0.0),
+            part("attention", attention.kernel(), attention.groups(), &attention_slots, 4.0 * t * t * w),
             part("first layer: the MLP, gated", pairs.kernel(), pairs.groups(), &[Slot::Normed, Slot::First, Slot::Joined], 2.0 * t * w * 6.0 * w),
             part(
                 "second layer, gate and sum",
@@ -330,6 +359,8 @@ pub struct Klein {
     pub f8: bool,
     /// With `f8`: 8-bit floats or integers (`SingleBlock::eight`).
     pub eight: Eight,
+    /// The attentions' scores from queries and keys in signed bytes (`SingleBlock::int8_scores`).
+    pub int8_scores: bool,
 }
 
 impl Klein {
@@ -379,6 +410,23 @@ impl Klein {
         let qkv = p.buffer("qkv", rows_of(all + SingleBlock::key_slack(t), 3 * w), Kind::Scratch);
         p.zeros_from(qkv, rows_of(all, 3 * w));
         let joined = p.buffer("joined", rows_of(all, 4 * w), Kind::Scratch);
+        // With bytes for scores: the queries' and keys' bytes at their numbers' places in `qkv` (a byte a number),
+        // and their scales, a float a token's head.
+        let int8_scores = self.int8_scores;
+        let slack_rows = all + SingleBlock::key_slack(t);
+        let bytes_at = |first: u32| first as u64 * 3 * w as u64;
+        let scales_at = |first: u32| first as u64 * heads as u64 * 4;
+        let (qk_codes, q_code_scales, k_code_scales) = if int8_scores {
+            let codes = p.buffer("qk.codes", bytes_at(slack_rows), Kind::Scratch);
+            let (q, k) =
+                (p.buffer("qk.query_scales", scales_at(slack_rows), Kind::Scratch), p.buffer("qk.key_scales", scales_at(slack_rows), Kind::Scratch));
+            p.zeros_from(codes, bytes_at(all));
+            p.zeros_from(q, scales_at(all));
+            p.zeros_from(k, scales_at(all));
+            (codes, q, k)
+        } else {
+            (0, 0, 0)
+        };
         let prediction = p.buffer("prediction", rows_of(batch * img, Self::LATENT), Kind::Output);
         let weight = |p: &mut Plan, name: &str, outs: u32, ins: u32| p.buffer(name, rows_of(outs, ins), Kind::Weight);
         // In 8 bits, a block's layer: its input packed with a scale a token into `codes`, its weights packed as they
@@ -462,6 +510,7 @@ impl Klein {
             walk: SingleBlock::WALK,
             kv_tokens: 0,
             kv_stride: 0,
+            int8: int8_scores,
         };
         for n in 0..Self::DOUBLE {
             for (s, (name, first, rows, mods)) in (0..batch).flat_map(|s| streams.map(|stream| (s, stream))) {
@@ -487,15 +536,31 @@ impl Klein {
                     turned: dim,
                     norm: true,
                     position: false,
+                    codes: int8_scores,
                 };
                 let queries = p.buffer(&format!("{at}.norm.query_norm.scale"), dim as u64 * 2, Kind::Weight);
                 let keys = p.buffer(&format!("{at}.norm.key_norm.scale"), dim as u64 * 2, Kind::Weight);
                 // (A token's turns are its place's, whatever the pass.)
-                let binds = [(qkv, rows_of(first, 3 * w)), (queries, 0), (keys, 0), (turns, (first - s * t) as u64 * dim as u64 * 4)];
+                let mut binds = vec![(qkv, rows_of(first, 3 * w)), (queries, 0), (keys, 0), (turns, (first - s * t) as u64 * dim as u64 * 4)];
+                if int8_scores {
+                    binds.extend([(qk_codes, bytes_at(first)), (q_code_scales, scales_at(first)), (k_code_scales, scales_at(first))]);
+                }
                 p.call(format!("{n} {name} {s}: queries and keys, norm and RoPE"), qk.kernel(), qk.groups(), &binds, 0.0);
             }
             for s in 0..batch {
-                let binds = [(qkv, rows_of(s * t, 3 * w)), (qkv, rows_of(s * t, 3 * w)), (qkv, rows_of(s * t, 3 * w)), (joined, rows_of(s * t, w))];
+                let binds = if int8_scores {
+                    let (codes, scales) = (bytes_at(s * t), scales_at(s * t));
+                    vec![
+                        (qk_codes, codes),
+                        (qk_codes, codes),
+                        (qkv, rows_of(s * t, 3 * w)),
+                        (joined, rows_of(s * t, w)),
+                        (q_code_scales, scales),
+                        (k_code_scales, scales),
+                    ]
+                } else {
+                    vec![(qkv, rows_of(s * t, 3 * w)), (qkv, rows_of(s * t, 3 * w)), (qkv, rows_of(s * t, 3 * w)), (joined, rows_of(s * t, w))]
+                };
                 p.call(format!("{n}: attention, pass {s}"), attention.kernel(), attention.groups(), &binds, 4.0 * t as f64 * t as f64 * w as f64);
             }
             for (s, (name, first, rows, mods)) in (0..batch).flat_map(|s| streams.map(|stream| (s, stream))) {
@@ -524,7 +589,7 @@ impl Klein {
 
         // Single-stream blocks over text and image together, each reading one of the two buffers of tokens and
         // writing the other.
-        let block = SingleBlock { tokens: all, width: w, heads, bounded: self.bounded, f8, eight };
+        let block = SingleBlock { tokens: all, width: w, heads, bounded: self.bounded, f8, eight, int8_scores };
         let (parts, by_pass) = (block.parts(), SingleBlock { tokens: t, ..block }.parts());
         let (mut from, mut to) = (a, b);
         for n in 0..Self::SINGLE {
@@ -546,6 +611,9 @@ impl Klein {
                             Slot::Joined => (joined, if alone { rows_of(s * t, 4 * w) } else { 0 }),
                             Slot::Codes => (codes, 0),
                             Slot::CodeScales => (code_scales, 0),
+                            Slot::QkCodes => (qk_codes, if alone { bytes_at(s * t) } else { 0 }),
+                            Slot::QueryCodeScales => (q_code_scales, if alone { scales_at(s * t) } else { 0 }),
+                            Slot::KeyCodeScales => (k_code_scales, if alone { scales_at(s * t) } else { 0 }),
                             Slot::First | Slot::Second if f8 => {
                                 let name = &names.iter().find(|(s, _)| s == slot).expect("a block's weights are named").1;
                                 let i = p.buffer(&format!("{name}.codes"), block.bytes(*slot), Kind::Input);
@@ -810,9 +878,12 @@ mod tests {
 
     #[test]
     fn klein_in_8_bits_packs_the_blocks_large_layers_and_their_inputs() {
-        let bf16 = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: None, f8: false, eight: Eight::Floats }.plan();
-        let plan =
-            Klein { f8: true, ..Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: None, f8: false, eight: Eight::Floats } }.plan();
+        let bf16 = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: None, f8: false, eight: Eight::Floats, int8_scores: false }.plan();
+        let plan = Klein {
+            f8: true,
+            ..Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: None, f8: false, eight: Eight::Floats, int8_scores: false }
+        }
+        .plan();
         // Each single-stream block's two layers, each two-stream block's four for each stream: packed as they load.
         let codes: Vec<_> = plan.buffers.iter().filter(|b| b.name.ends_with(".codes") && b.kind == Kind::Input).collect();
         assert_eq!(codes.len(), 20 * 2 + 5 * 2 * 4);
@@ -830,7 +901,7 @@ mod tests {
 
     #[test]
     fn klein_in_8_bit_integers_multiplies_integers_and_packs_its_inputs_to_them() {
-        let base = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: None, f8: true, eight: Eight::Floats };
+        let base = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: None, f8: true, eight: Eight::Floats, int8_scores: false };
         let (floats, ints) = (base.plan(), Klein { eight: Eight::Ints, ..base }.plan());
         let ptx = |plan: &Plan, what: &str| plan.kernels.iter().filter(|k| k.ptx.as_ref().is_some_and(|p| p.text.contains(what))).count();
         // Every product of 8-bit floats becomes one of integers; every packing scales to 127 (0x42FE0000) and rounds
@@ -843,8 +914,32 @@ mod tests {
     }
 
     #[test]
+    fn klein_s_scores_in_bytes_read_its_queries_and_keys_as_bytes_with_their_scales() {
+        let base = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: None, f8: true, eight: Eight::Ints, int8_scores: false };
+        let (floats, bytes) = (base.plan(), Klein { int8_scores: true, ..base }.plan());
+        assert_eq!(bytes.calls.len(), floats.calls.len());
+        // Beside `qkv`, slack included: a byte a number, and a float a token's head for the queries and the keys.
+        let rows = 4608 + SingleBlock::key_slack(4608) as u64;
+        let size = |name: &str| bytes.find(name).map(|i| bytes.buffers[i].bytes);
+        let scales = rows * 24 * 4;
+        assert_eq!((size("qk.codes"), size("qk.query_scales"), size("qk.key_scales")), (Some(rows * 9216), Some(scales), Some(scales)));
+        assert_eq!(bytes.bytes(Kind::Scratch) - floats.bytes(Kind::Scratch), rows * 9216 + 2 * scales);
+        // Each of the 25 attentions reads them (six buffers), and each queries' and keys' kernel writes them (seven).
+        let binds = |what: &str| {
+            bytes
+                .calls
+                .iter()
+                .filter(|c| c.label.ends_with(what) || c.label.contains(&format!("{what}, pass")))
+                .map(|c| c.binds.len())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(binds("attention"), vec![6; 25]);
+        assert_eq!(binds("queries and keys, norm and RoPE"), vec![7; 30]);
+    }
+
+    #[test]
     fn klein_s_transformer_is_laid_out_whole() {
-        let plan = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: None, f8: false, eight: Eight::Floats }.plan();
+        let plan = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: None, f8: false, eight: Eight::Floats, int8_scores: false }.plan();
         // The 149 tensors of the model's file but the two of the timestep's embedding, which the CPU computes.
         let weights = plan.buffers.iter().filter(|b| b.kind == Kind::Weight).count();
         assert_eq!(weights, 147);
@@ -870,23 +965,26 @@ mod tests {
         assert!(vec.len() == 128 * 3072 * 2 && vec.iter().all(|b| *b == 0));
         // A guided step's pair of passes: the same weights, twice the rows written, 5 two-stream blocks of 30
         // runs, 20 single-stream blocks of 8.
-        let pair = Klein { txt: 512, img: 4096, batch: 2, bounded: true, sampling: None, f8: false, eight: Eight::Floats }.plan();
+        let pair = Klein { txt: 512, img: 4096, batch: 2, bounded: true, sampling: None, f8: false, eight: Eight::Floats, int8_scores: false }.plan();
         assert_eq!(pair.bytes(Kind::Weight), plan.bytes(Kind::Weight));
         assert_eq!(pair.calls.len(), 4 + 4 + 5 * 30 + 20 * 8 + 4);
         assert_eq!(pair.bytes(Kind::Scratch), 2 * 4608 * 3072 * 2 * 10 + 128 * 3072 * 2 * 17);
         // A sampling's plan: one more run a step, a timestep vector and a row of two floats for every step.
-        let sampling = Klein { txt: 512, img: 4096, batch: 2, bounded: true, sampling: Some(50), f8: false, eight: Eight::Floats }.plan();
+        let sampling =
+            Klein { txt: 512, img: 4096, batch: 2, bounded: true, sampling: Some(50), f8: false, eight: Eight::Floats, int8_scores: false }.plan();
         assert_eq!(sampling.calls.len(), pair.calls.len() + 1);
         let bytes = |name: &str| sampling.buffers[sampling.find(name).unwrap()].bytes;
         assert_eq!((bytes("vec"), bytes("steps"), bytes("state")), (50 * Klein::VEC_STEP, 50 * 256, 4096 * 128 * 4));
         // A picture whose tokens are no multiple of a block (1280 x 720 is 80 x 45): the same runs, and the keys'
         // buffer goes on to the end of the last eight blocks of 64 keys (4112 tokens: 496 rows more).
-        let odd = Klein { txt: 512, img: 3600, batch: 2, bounded: true, sampling: Some(4), f8: false, eight: Eight::Floats }.plan();
+        let odd =
+            Klein { txt: 512, img: 3600, batch: 2, bounded: true, sampling: Some(4), f8: false, eight: Eight::Floats, int8_scores: false }.plan();
         assert_eq!(odd.calls.len(), sampling.calls.len());
         assert_eq!(odd.buffers[odd.find("qkv").unwrap()].bytes, (2 * 4112 + 496) * 9216 * 2);
         assert_eq!((SingleBlock::key_slack(4608), SingleBlock::key_slack(4112), SingleBlock::key_slack(129)), (0, 496, 383));
         // A distilled model's: one pass and a plain step, four times.
-        let distilled = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: Some(4), f8: false, eight: Eight::Floats }.plan();
+        let distilled =
+            Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: Some(4), f8: false, eight: Eight::Floats, int8_scores: false }.plan();
         assert_eq!((distilled.calls.len(), distilled.bytes(Kind::Scratch)), (plan.calls.len() + 1, plan.bytes(Kind::Scratch)));
         assert_eq!(distilled.calls.last().unwrap().label, "step");
         let rows = Klein::steps(&[1.0, 0.75, 0.0], 4.0);

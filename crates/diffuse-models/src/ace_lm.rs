@@ -353,6 +353,7 @@ fn layer(b: &mut Build, pass: Pass, visit: u32, physical: u32, from: usize, to: 
             turned: Tower::TURNED,
             norm: true,
             position: one,
+            codes: false,
         };
         let mut binds = vec![(qkv, 0), (scales[0], 0), (scales[1], 0), (turns, 0)];
         if one {
@@ -416,6 +417,7 @@ fn layer(b: &mut Build, pass: Pass, visit: u32, physical: u32, from: usize, to: 
                 walk: 1,
                 kv_tokens: 0,
                 kv_stride: 0,
+                int8: false,
             };
             let attention_flops = 2.0 * rows as f64 * rows as f64 * inner as f64;
             b.p.call(

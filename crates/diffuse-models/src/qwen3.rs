@@ -152,6 +152,7 @@ impl Qwen3 {
             walk: 1,
             kv_tokens: 0,
             kv_stride: 0,
+            int8: false,
         };
         // A causal attention walks, on average, half the keys.
         let attention_flops = 2.0 * t as f64 * t as f64 * q as f64;
@@ -170,6 +171,7 @@ impl Qwen3 {
             turned: dim,
             norm: true,
             position: false,
+            codes: false,
         };
         let norm = RmsNorm { tokens: t, width: w, elem: bf, weights: bf, eps: 1e-6 };
 

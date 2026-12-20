@@ -265,6 +265,7 @@ impl Ideogram {
             turned: dim,
             norm: true,
             position: false,
+            codes: false,
         };
         let scales = [weight(p, &of("attention.norm_q.weight"), rows_of(1, dim)), weight(p, &of("attention.norm_k.weight"), rows_of(1, dim))];
         let binds = [(b.qkv, 0), (scales[0], 0), (scales[1], 0), (b.turns, 0)];
@@ -323,6 +324,7 @@ impl Ideogram {
             walk: SingleBlock::WALK,
             kv_tokens: 0,
             kv_stride: 0,
+            int8: false,
         }
     }
 

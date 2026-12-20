@@ -463,6 +463,11 @@ pub struct QkRope {
     /// The tokens' places are not their rows: an extra buffer last (unsigned integers) holds the first token's
     /// place as its second number (a language model writing its tokens one at a time).
     pub position: bool,
+    /// The queries and keys also written as signed bytes, each token's head with a scale of its own (its largest
+    /// number over 127), for an attention that multiplies bytes (`Attention::int8`), and then not in `elem` (such an
+    /// attention reads none of them). Three more buffers, last: the bytes, a byte at each number's own place, then
+    /// the queries' scales and the keys', a float at `token * heads + head`. Every number of a head turned and normed.
+    pub codes: bool,
 }
 
 impl QkRope {
@@ -480,6 +485,8 @@ impl QkRope {
         let k_scale = kb.storage(n.scales, true);
         let turns = kb.storage(Elem::F32, true);
         let step_buf = n.position.then(|| kb.storage(Elem::U32, true));
+        assert!(!n.codes || (n.turned == n.dim && n.norm), "bytes are of whole heads, normed and turned");
+        let bytes = n.codes.then(|| (kb.storage(Elem::I8, false), kb.storage(Elem::F32, false), kb.storage(Elem::F32, false)));
         let f32t = kb.ty(Elem::F32);
         let (token, head, me) = (kb.workgroup_id(0), kb.workgroup_id(1), kb.local_index());
         let (stride, dim, two) = (kb.cu(n.stride), kb.cu(n.dim), kb.cu(2));
@@ -490,6 +497,7 @@ impl QkRope {
         let (pairs, step) = (kb.cu(n.dim / 2), kb.cu(THREADS));
         let (spread, apart) = if n.halves { (kb.cu(1), kb.cu(n.dim / 2)) } else { (kb.cu(2), kb.cu(1)) };
         let (count, eps, zero, one) = (kb.cf(n.dim as f32), kb.cf(n.eps), kb.cf(0.0), kb.cu(1));
+        let zero_u = kb.cu(0);
         // The turned pairs: of the first `turned` numbers, paired the same way.
         let (turned_pairs, turned_apart) = (kb.cu(n.turned / 2), if n.halves { kb.cu(n.turned / 2) } else { apart });
         let turned = kb.cu(n.turned);
@@ -502,8 +510,8 @@ impl QkRope {
             None => token,
         };
         let turn_row = kb.mul(place, turned);
-        let sides = [(n.q_at, q_scale, Side::Keys), (n.k_at, k_scale, Side::Queries)];
-        for (start, scale, _) in sides.into_iter().filter(|(_, _, other)| n.side != *other) {
+        let sides = [(n.q_at, q_scale, Side::Keys, 1), (n.k_at, k_scale, Side::Queries, 2)];
+        for (start, scale, _, which) in sides.into_iter().filter(|(_, _, other, _)| n.side != *other) {
             let start = kb.cu(start);
             let base = kb.add(row, start);
             let base = kb.add(base, in_row);
@@ -525,12 +533,14 @@ impl QkRope {
             let mean = kb.fdiv(all, count);
             let mean = kb.fadd(mean, eps);
             let by = kb.inv_sqrt(mean);
-            kb.for_range(me, turned_pairs, step, |kb, p| {
+            // Pair `p` normed and turned: where its two numbers are, and what they become.
+            let norm = n.norm;
+            let turn = move |kb: &mut Kb, p: u32| {
                 let i = kb.mul(p, spread);
                 let i1 = kb.add(i, turned_apart);
                 let (at, at1) = (kb.add(base, i), kb.add(base, i1));
                 let (mut a, mut b) = (kb.load(x, at), kb.load(x, at1));
-                if n.norm {
+                if norm {
                     let (sa, sb) = (kb.load(scale, i), kb.load(scale, i1));
                     let (na, nb) = (kb.fmul(a, by), kb.fmul(b, by));
                     (a, b) = (kb.fmul(na, sa), kb.fmul(nb, sb));
@@ -541,10 +551,46 @@ impl QkRope {
                 let t1 = kb.add(t, one);
                 let (cos, sin) = (kb.load(turns, t), kb.load(turns, t1));
                 let (ac, bs, as_, bc) = (kb.fmul(a, cos), kb.fmul(b, sin), kb.fmul(a, sin), kb.fmul(b, cos));
-                let (ra, rb) = (kb.fsub(ac, bs), kb.fadd(as_, bc));
-                kb.store(x, at, ra);
-                kb.store(x, at1, rb);
+                (at, at1, kb.fsub(ac, bs), kb.fadd(as_, bc))
+            };
+            // (With bytes, the numbers are not written: their largest size is found, then each is turned again.)
+            let largest = kb.var(f32t);
+            kb.set(largest, zero);
+            kb.for_range(me, turned_pairs, step, |kb, p| {
+                let (at, at1, ra, rb) = turn(kb, p);
+                if bytes.is_some() {
+                    let (sa, sb) = (kb.fabs(ra), kb.fabs(rb));
+                    let m = kb.get(largest);
+                    let m = kb.fmax(m, sa);
+                    let m = kb.fmax(m, sb);
+                    kb.set(largest, m);
+                } else {
+                    kb.store(x, at, ra);
+                    kb.store(x, at1, rb);
+                }
             });
+            if let Some((codes, q_scales, k_scales)) = bytes {
+                // The head's largest over 127 is its scale (one, for a head of zeros); its numbers over the scale,
+                // rounded, are its bytes.
+                let mine = kb.get(largest);
+                let all = kb.subgroup_max(mine);
+                let (tiny, steps) = (kb.cf(1e-30), kb.cf(127.0));
+                let all = kb.fmax(all, tiny);
+                let scale = kb.fdiv(all, steps);
+                let inv = kb.fdiv(steps, all);
+                kb.for_range(me, turned_pairs, step, |kb, p| {
+                    let (at, at1, ra, rb) = turn(kb, p);
+                    let (a, b) = (kb.fmul(ra, inv), kb.fmul(rb, inv));
+                    kb.store_byte(codes, at, a);
+                    kb.store_byte(codes, at1, b);
+                });
+                let first = kb.ueq(me, zero_u);
+                let heads = kb.cu(n.heads);
+                let place = kb.mul(token, heads);
+                let place = kb.add(place, head);
+                let out = if which == 1 { q_scales } else { k_scales };
+                kb.if_(first, |kb| kb.store(out, place, scale));
+            }
             if n.turned < n.dim && n.norm {
                 let first = kb.add(turned, me);
                 kb.for_range(first, dim, step, |kb, i| {
@@ -1410,8 +1456,13 @@ mod tests {
             turned: 128,
             norm: true,
             position: false,
+            codes: false,
         };
         assert_eq!((qk.kernel().buffers, qk.groups()), (4, [4608, 24, 1]));
+        // With bytes: the bytes and the two sides' scales, written; the numbers no longer are.
+        let bytes = QkRope { codes: true, ..qk }.kernel();
+        assert_eq!(bytes.buffers, 7);
+        assert!(bytes.words.len() > qk.kernel().words.len());
         let gated = Gated { tokens: 4608, width: 9216, stride: 27648, a_at: 9216, out_stride: 12288, out_at: 3072, elem: Elem::Bf16 };
         assert_eq!((gated.kernel().buffers, gated.groups()), (2, [36, 4608, 1]));
         let add = Add { tokens: 4608, width: 3072, elem: Elem::Bf16 };

@@ -10,6 +10,76 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 20 December 2026, latest: Z-Image and Ideogram in 8 bits, a text encoder in parts (both models on a 12 GB card)
+
+Two rented cards (vast.ai, `nvidia/cuda:12.8.1-base-ubuntu22.04`): an RTX 5060 Ti 16 GB (driver 595.112.07, 180 W)
+and an RTX 3060 12 GB (driver 595.71.05, 170 W). Linux binaries of this branch built on Ubuntu 22.04 (WSL); the
+weights as in the section below (Z-Image at `04cc4abb`, Ideogram 4.6 dev at `3293483f`, each file checked against
+its SHA-256), the same reference files as the Quadro RTX 6000's. The prompt: "A red fox asleep on a mossy stone wall at dawn,
+mist in the valley behind, 85 mm photograph", seed 1, 1024 x 1024. Memory is the card's most used.
+
+**Z-Image's pass in 8 bits** (`zimage_pass`, two guided passes of 1024 picture tokens; PyTorch in bf16 is 0.02895
+from the pass in f32):
+
+| RTX 5060 Ti | error | times bf16's | a pass | memory |
+|---|---:|---:|---:|---:|
+| bf16 | 0.02403 | | 592.6 ms | 12.0 GB |
+| 8-bit floats (`--products f8`) | 0.12428 | 4.3 | 345.6 ms | 6.4 GB |
+| 8-bit integers, every product | 0.33262 | 11.5 | 211.7 ms | 6.4 GB |
+| the same, the scores in bf16 | 0.32670 | 11.3 | 223.3 ms | |
+| integers, queries, keys and values in bf16 | 0.31926 | 11.0 | 318.7 ms | |
+| integers, the attention's layer in bf16 | 0.32728 | 11.3 | 252.4 ms | |
+| integers, the MLP's first layer in bf16 | 0.32012 | 11.1 | 389.9 ms | |
+| integers, the MLP's second layer in bf16 | 0.14966 | 5.2 | 302.4 ms | |
+| **integers, the MLP's second layer in 8-bit floats (`--products i8`)** | **0.16095** | **5.6** | **238.3 ms** | 6.4 GB |
+
+The MLP's second layer reads `silu(w1 x) * w3 x`, whose few outlying channels leave one scale a token too coarse for
+integers; 8-bit floats keep them. So `--products i8` holds that layer in floats, or in bf16 on a card without them:
+on the RTX 3060 a pass is 0.15221 (5.3 times) in 625.3 ms and 7.8 GB, against 0.32792 in 465.1 ms with every
+product in integers. Klein's products are not changed. The 4-step sampling check: 1.2693 (5060 Ti) and 1.2670 (3060)
+from the sampling in f32, PyTorch's 0.8383 (1.5 times), the same latents twice.
+
+**Z-Image's command**, 50 guided steps:
+
+| | sampling | in all | memory |
+|---|---:|---:|---:|
+| RTX 5060 Ti, bf16 | 125.0 s (2498 ms a step) | 135.7 s | 12.5 GB |
+| RTX 5060 Ti, `--products f8` | 79.7 s | 91.9 s | 7.0 GB |
+| RTX 5060 Ti, `--products i8` | **55.5 s** (1106 ms a step) | **66.0 s** | 7.1 GB |
+| RTX 3060, `--products i8` | **140.1 s** (2797 ms a step) | **151.9 s** | 8.4 GB |
+
+The RTX 3060 could not run Z-Image before (11.7 GB of bf16 weights). The pictures are the same scene, each of the
+8-bit ones a little differently laid out; with every product in integers (50.5 s on the 5060 Ti) the sky was
+mottled, with the second layer in floats it is as smooth as bf16's. The bf16 picture is the same bit for bit as the
+section below's on its 5060 Ti (`eed729d0`): the bf16 plan is unchanged.
+
+**Ideogram in 8 bits** (`--products i8`: its four products and, its head of 256 taken whole, the attentions' scores
+in integers). Its pass at 512 x 512 against the reference: 0.09552 (5060 Ti) and 0.09425 (3060) from the pass in
+f32, PyTorch's 0.01754 (5.4 times), 9.8 GB; with the MLP's second layer in floats 0.07962 (4.5 times) but 11 % slower
+(789 against 710 ms a pass at 1024 x 1024), so Ideogram keeps every product in integers. A pass at 1024 x 1024:
+713 ms on the 5060 Ti, 1938 ms on the 3060, 10.2 GB.
+
+**A text encoder in parts.** Ideogram's (Qwen3-VL-8B's text tower) holds 13.9 GB: a card that cannot hold it runs it
+in parts, each part's layers loaded, run and freed before the next, what a part leaves for the next carried in the
+system's memory (`parts::Parted`). Its 13 states against the reference are the same to the digit whole and in parts:
+
+| Ideogram's text encoder | parts | a prompt | memory |
+|---|---:|---:|---:|
+| RTX 5060 Ti | 1 | 92 ms (loaded once, 5.1 s) | 13.4 GB |
+| RTX 5060 Ti, `DIFFUSE_MEMORY=8` | 3 | 4.9 s | 6.4 GB |
+| RTX 3060 | 2 | 5.3 s | 10.6 GB |
+| RTX 3060, `DIFFUSE_MEMORY=8` | 3 | 6.5 s | 6.5 GB |
+
+The parts are cut by the smaller of the card's size and what the driver says the process may still take
+(`VK_EXT_memory_budget`). On the 5060 Ti with a Z-Image pass check holding 6.4 GB in another process, the encoder ran
+in 2 parts, its states the same to the digit, 6.3 s a prompt; the build before this guard planned it whole and
+failed to allocate (`the buffer language_model.layers.25.mlp.gate_up`).
+
+**Ideogram's command**, 12 steps, `--products i8`: 22.7 s in all on the 5060 Ti (12 steps in 8.7 s, 13.4 GB, the
+encoder whole; with `DIFFUSE_MEMORY=10` in 2 parts, 22.3 s and 10.2 GB, the same picture bit for bit); 40.6 s on the
+3060 (12 steps in 23.3 s, 10.6 GB, the encoder in 2 parts; with `DIFFUSE_MEMORY=10` 39.1 s, the same picture).
+Neither card could run it before (18.6 GB of transformer in bf16); the 4090 took 33.4 s in bf16 (section below).
+
 ## 20 December 2026, last: the other models on rented GeForce cards (all right where they fit; Z-Image needs 16 GB, Ideogram 24, LTX-2.5 24)
 
 Nine rented cards (vast.ai, one each, `nvidia/cuda:12.8.1-base-ubuntu22.04`), seven of which ran the models (a 3090

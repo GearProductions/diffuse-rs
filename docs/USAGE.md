@@ -35,6 +35,13 @@ reference as bf16's; the pictures are the same scenes, 24 to 29 dB from bf16's).
 for bit on every card it was run on. `--products f8` does the same in 8-bit floats (from Ada on): a little further
 from the reference, and on GeForce cards slower than integers.
 
+Z-Image and Ideogram take `--products i8` and `f8` too, which puts them on 12 GB cards (their transformers in 6.0 and
+9.8 GB in place of 11.7 and 18.6). In integers a Z-Image pass is 5.6 times as far from the reference as bf16's (the MLP's
+second layer, whose inputs have outlying channels, is held in 8-bit floats, or bf16 on Ampere), Ideogram's 5.4 times;
+on an RTX 5060 Ti Z-Image's picture takes 66 s against 136 s in bf16. A text encoder larger than the card (Ideogram's,
+13.9 GB, on a 12 GB card) runs in parts, each loaded, run and freed in turn: the same states, about 5 s a prompt.
+`DIFFUSE_MEMORY=<GB>` plans for a card of that size.
+
 `--model z-image` uses the base model with 50 steps and guidance 5. Place its
 `Z-Image/transformer` shards and `Z-Image/vae/diffusion_pytorch_model.safetensors`
 under a models directory alongside the shared `qwen_3_4b.safetensors` text encoder.

@@ -1,7 +1,7 @@
 //! Z-Image from a prompt to a picture: the text encoder (`klein::TextEncoder` laid out for Z-Image's states), the
 //! guided sampling, FLUX.1's decoder. Each is a model put on the card once and freed when dropped, as Klein's.
 
-use crate::flux2::{SingleBlock, from_bf16, to_bf16};
+use crate::flux2::{Products, SingleBlock, from_bf16, to_bf16};
 use crate::flux2_vae;
 use crate::klein::{Decoded, Held, Loading, Sampled};
 use crate::load;
@@ -39,10 +39,12 @@ impl<'a> Transformer<'a> {
     /// From the transformer's files (its shards), for a picture of `rows` x `cols` tokens (16 pixels a side each)
     /// and prompts of so many tokens (`TextEncoder::z_image`'s rows).
     pub fn load(gpu: &'a Gpu, files: &[WeightFile], rows: u32, cols: u32, prompts: [u32; 2], steps: u32, threads: usize) -> Result<Self> {
-        Self::with_adapter(gpu, files, rows, cols, prompts, steps, threads, None)
+        Self::with_adapter(gpu, files, rows, cols, prompts, steps, threads, None, Products::Bf16)
     }
 
-    /// The optional distillation adapter takes one positive prompt, without CFG.
+    /// The optional distillation adapter takes one positive prompt, without CFG. With 8-bit `products` the blocks'
+    /// large products are in 8 bits (`ZImage::products`), their weights packed on the card as they load.
+    #[allow(clippy::too_many_arguments)]
     pub fn with_adapter(
         gpu: &'a Gpu,
         files: &[WeightFile],
@@ -52,8 +54,10 @@ impl<'a> Transformer<'a> {
         steps: u32,
         threads: usize,
         adapter: Option<&WeightFile>,
+        products: Products,
     ) -> Result<Self> {
         ensure!(steps >= 1, "a sampling is at least one step");
+        ensure!(adapter.is_none() || !products.f8(), "the distillation adapter is merged into bf16 weights: not with 8-bit products");
         let img = rows * cols;
         ensure!(img >= 128 && img.is_multiple_of(ZImage::PAD), "Z-Image's pictures are a multiple of 32 squares of 16 pixels, 128 at least");
         let start = Instant::now();
@@ -68,13 +72,28 @@ impl<'a> Transformer<'a> {
             bound = bound.max(SingleBlock::klein(128, false).score_bound(&numbers("attention.norm_q.weight")?, &numbers("attention.norm_k.weight")?));
         }
         let (prompts, batch) = if adapter.is_some() { ([prompts[1], 0], 1) } else { (prompts, 2) };
-        let model = ZImage { prompts, img, batch, bounded: bound < SingleBlock::BOUNDED_UNDER, sampling: Some(steps) };
+        let model = ZImage {
+            prompts,
+            img,
+            batch,
+            bounded: bound < SingleBlock::BOUNDED_UNDER,
+            sampling: Some(steps),
+            products,
+            int8_scores: products.int8_scores(),
+            second_layer: products.outliers(gpu.caps.coop_f8),
+        };
         let plan = model.plan();
         let prompt_calls = ZImage::prompt_calls(&plan);
         let step_flops = plan.calls[prompt_calls..].iter().map(|c| c.flops).sum();
-        let (weights, written) = (plan.bytes(Kind::Weight), plan.bytes(Kind::Scratch) + plan.bytes(Kind::Output));
+        let weights = plan.bytes(Kind::Weight) + if products.f8() { plan.bytes(Kind::Input) } else { 0 };
+        let written = plan.bytes(Kind::Scratch) + plan.bytes(Kind::Output);
         let held = Held::new(gpu, plan)?;
-        let filled = load::weights_from(gpu, &held, files, threads)?;
+        let mut filled = load::weights_from(gpu, &held, files, threads)?;
+        if products.f8() {
+            let begun = Instant::now();
+            load::packed_f8(gpu, &held, files, products.eight(), threads)?;
+            filled.took += begun.elapsed();
+        }
         if let Some(adapter) = adapter {
             merge(gpu, &held, adapter)?;
         }

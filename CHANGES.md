@@ -4,6 +4,17 @@
 
 ### Features
 
+- Z-Image and Ideogram take `--products i8|f8` (NVIDIA's cards from Ampere on; floats from Ada on): their large
+  products in 8 bits, half the weights' memory. Both now run on a 12 GB card: on an RTX 3060, Z-Image's 1024 x 1024
+  picture (50 guided steps) in 152 s and 8.4 GB, Ideogram's in 41 s and 10.6 GB. On an RTX 5060 Ti, Z-Image's in
+  66 s against 136 s in bf16 (7.1 GB against 12.5). A pass is 5.6 (Z-Image) and 5.4 (Ideogram) times bf16's distance
+  from the reference; Z-Image's MLP's second layer, whose inputs have outlying channels, is held in 8-bit floats (bf16
+  on Ampere), which halves that distance.
+- A text encoder the card cannot hold runs in parts, each part's layers loaded, run and freed in turn: Ideogram's
+  (13.9 GB) in 2 parts on a 12 GB card, the same states and pictures bit for bit, about 5 s a prompt. The parts are
+  cut by what the driver says is still free, so a card shared with other programs splits too (on a 16 GB card with
+  6.4 GB taken by another process: 2 parts, where the encoder whole failed to allocate).
+  `DIFFUSE_MEMORY=<GB>` makes the engine plan for a card of that size, to try a smaller card's way on a larger one.
 - `DIFFUSE_REFUSED=<folder>` keeps a kernel the driver refuses there (its SPIR-V), for a validator or a driver's bug
   report; the error names the file.
 - FLUX.2 Klein's `--products i8` also computes its attentions' scores in 8-bit integers (queries and keys in bytes,

@@ -124,11 +124,67 @@ impl Products {
         if self == Products::I8 { Eight::Ints } else { Eight::Floats }
     }
 
+    /// For a product whose inputs have a few channels far larger than the rest (a gated MLP's second layer): with one
+    /// scale a token, integers lose most of their precision there (Z-Image's pass: 11 times bf16's error, 5.4 times
+    /// with that layer in 8-bit floats; docs/BENCH.md, 20 December), so among integer products it is in 8-bit floats
+    /// where the card has them (`f8`), else in bf16.
+    pub fn outliers(self, f8: bool) -> Products {
+        match self {
+            Products::I8 if f8 => Products::F8,
+            Products::I8 => Products::Bf16,
+            other => other,
+        }
+    }
+
     /// In 8-bit integers the attentions' scores are too (`SingleBlock::int8_scores`): on Klein's pass against the
     /// reference they add under 1 % to the 8-bit products' error (docs/BENCH.md, 20 December).
     pub fn int8_scores(self) -> bool {
         self == Products::I8
     }
+}
+
+/// A model's large product `g` over `input` in a plan, its weights the tensors `parts` one after another in a buffer
+/// named `name` (made the first time it is asked for); `rest` is what the product binds after its weights. In bf16;
+/// or in 8 bits (`products`): the input packed with a scale a token into `packed` (codes, then a float a token) by a
+/// kernel first, the weights inputs named `{name}.codes` and `{name}.scales` packed as they load
+/// (`load::packed_f8`), the sums times both scales.
+#[allow(clippy::too_many_arguments)]
+pub fn product(
+    p: &mut Plan,
+    products: Products,
+    packed: (usize, usize),
+    label: String,
+    g: Gemm,
+    name: &str,
+    parts: &[String],
+    input: (usize, u64),
+    rest: &[(usize, u64)],
+    flops: f64,
+) {
+    // The weights' rows: both halves of a gated pair.
+    let outs = if g.pair == 0 { g.n } else { 2 * g.n };
+    if !products.f8() {
+        let bytes = outs as u64 * g.k as u64 * 2;
+        let weights =
+            p.find(name).unwrap_or_else(|| if parts.len() == 1 { p.buffer(name, bytes, Kind::Weight) } else { p.weights(name, parts, bytes) });
+        let binds: Vec<_> = [input, (weights, 0)].into_iter().chain(rest.iter().copied()).collect();
+        p.call(label, g.kernel(), g.groups(), &binds, flops);
+        return;
+    }
+    let (eight, (codes, code_scales)) = (products.eight(), packed);
+    // (Weights in 8-bit floats are named so, to be packed as floats beside a model's integers: `load::packed_f8`.)
+    let name = &if eight == Eight::Floats { format!("{name}.f8") } else { name.to_string() };
+    let weights = p.find(&format!("{name}.codes")).unwrap_or_else(|| {
+        let i = p.buffer(&format!("{name}.codes"), outs as u64 * g.k as u64, Kind::Input);
+        p.buffers[i].parts = parts.to_vec();
+        i
+    });
+    let scales = p.find(&format!("{name}.scales")).unwrap_or_else(|| p.buffer(&format!("{name}.scales"), outs as u64 * 4, Kind::Input));
+    let pack = eight.pack(g.m, g.k);
+    p.call(format!("{label}: its input in 8 bits"), pack.kernel(), pack.groups(), &[input, (codes, 0), (code_scales, 0)], 0.0);
+    let g = Gemm { a: Elem::F8E4M3, w: Elem::F8E4M3, scales: true, row_scales: true, int8: eight.int8(), ..g };
+    let binds: Vec<_> = [(codes, 0), (weights, 0)].into_iter().chain(rest.iter().copied()).chain([(scales, 0), (code_scales, 0)]).collect();
+    p.call(label, g.kernel(), g.groups(), &binds, flops);
 }
 
 impl SingleBlock {

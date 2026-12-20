@@ -10,11 +10,14 @@
 //!     prompt, whether this engine's tokenizer gives the reference's ids; with `--exact`, both samplings against
 //!     the same in f32
 //!
+//! `--i8` (or `--f8`) with `pass` or `picture`: the transformer's large products in 8-bit integers (floats), the
+//! attentions' scores from bytes too with `--i8`.
+//!
 //! `<model folder>` is the published `Ideogram-4.6-dev` folder. It holds up to 19 GB of the card's memory and
 //! loads it for seconds: not for a machine whose GPU drives a display.
 
 use anyhow::{Context, Result, bail, ensure};
-use diffuse_models::flux2::from_bf16;
+use diffuse_models::flux2::{Products, from_bf16};
 use diffuse_models::ideogram::Ideogram;
 use diffuse_models::ideogram_pipeline::{Decoder, TextEncoder, Transformer, ids};
 use diffuse_vk::Gpu;
@@ -65,6 +68,15 @@ fn states_of(reference: &WeightFile) -> Result<Vec<Vec<u8>>> {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let products = if args.iter().any(|a| a == "--i8") {
+        Products::I8
+    } else if args.iter().any(|a| a == "--f8") {
+        Products::F8
+    } else {
+        Products::Bf16
+    };
+    // (Numbers given after the files: the flags are not among them.)
+    let args: Vec<String> = args.into_iter().filter(|a| a != "--i8" && a != "--f8").collect();
     ensure!(args.len() >= 3, "states|pass|picture <model folder> <reference.safetensors>...");
     let (mode, folder) = (args[0].as_str(), Path::new(&args[1]));
     let threads = 8;
@@ -77,7 +89,12 @@ fn main() -> Result<()> {
             println!("{} prompt tokens", theirs.len());
             let file = WeightFile::open(folder.join("text_encoder/model.safetensors"))?;
             let encoder = TextEncoder::load(&gpu, &file, theirs.len() as u32, threads)?;
-            println!("the encoder ready in {:.2} s (weights {:.2} s)", encoder.loading.ready.as_secs_f64(), encoder.loading.weights.as_secs_f64());
+            println!(
+                "the encoder ready in {:.2} s (weights {:.2} s), in {} part(s)",
+                encoder.loading.ready.as_secs_f64(),
+                encoder.loading.weights.as_secs_f64(),
+                encoder.parts()
+            );
             let start = Instant::now();
             let states = encoder.states(&theirs)?;
             let first = start.elapsed();
@@ -114,9 +131,9 @@ fn main() -> Result<()> {
             let states = states_of(&states_file)?;
             let tokens = ids_of(&states_file)?.len() as u32;
             let files = shards(&folder.join("transformer"))?;
-            let transformer = Transformer::load(&gpu, &files, height / 16, width / 16, tokens, 1, threads)?;
+            let transformer = Transformer::load(&gpu, &files, height / 16, width / 16, tokens, 1, products, threads)?;
             println!(
-                "the transformer ready in {:.2} s (weights {:.2} s, {:.2} GB; {:.2} GB written); attention bounded: {:?}",
+                "the transformer ready in {:.2} s (weights {:.2} s, {:.2} GB; {:.2} GB written); attention bounded: {:?}; products {products:?}",
                 transformer.loading.ready.as_secs_f64(),
                 transformer.loading.weights.as_secs_f64(),
                 transformer.weights as f64 / 1e9,
@@ -180,7 +197,7 @@ fn main() -> Result<()> {
             let noise = f32s(reference.bytes("noise")?);
             let latents = {
                 let files = shards(&folder.join("transformer"))?;
-                let transformer = Transformer::load(&gpu, &files, rows, cols, theirs.len() as u32, 12, threads)?;
+                let transformer = Transformer::load(&gpu, &files, rows, cols, theirs.len() as u32, 12, products, threads)?;
                 println!("the transformer ready in {:.2} s", transformer.loading.ready.as_secs_f64());
                 let sampled = transformer.sample(&states, &noise)?;
                 println!(

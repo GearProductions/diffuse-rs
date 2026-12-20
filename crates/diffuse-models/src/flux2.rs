@@ -131,6 +131,48 @@ impl Products {
     }
 }
 
+/// A model's large product `g` over `input` in a plan, its weights the tensors `parts` one after another in a buffer
+/// named `name` (made the first time it is asked for); `rest` is what the product binds after its weights. In bf16;
+/// or in 8 bits (`products`): the input packed with a scale a token into `packed` (codes, then a float a token) by a
+/// kernel first, the weights inputs named `{name}.codes` and `{name}.scales` packed as they load
+/// (`load::packed_f8`), the sums times both scales.
+#[allow(clippy::too_many_arguments)]
+pub fn product(
+    p: &mut Plan,
+    products: Products,
+    packed: (usize, usize),
+    label: String,
+    g: Gemm,
+    name: &str,
+    parts: &[String],
+    input: (usize, u64),
+    rest: &[(usize, u64)],
+    flops: f64,
+) {
+    // The weights' rows: both halves of a gated pair.
+    let outs = if g.pair == 0 { g.n } else { 2 * g.n };
+    if !products.f8() {
+        let bytes = outs as u64 * g.k as u64 * 2;
+        let weights =
+            p.find(name).unwrap_or_else(|| if parts.len() == 1 { p.buffer(name, bytes, Kind::Weight) } else { p.weights(name, parts, bytes) });
+        let binds: Vec<_> = [input, (weights, 0)].into_iter().chain(rest.iter().copied()).collect();
+        p.call(label, g.kernel(), g.groups(), &binds, flops);
+        return;
+    }
+    let (eight, (codes, code_scales)) = (products.eight(), packed);
+    let weights = p.find(&format!("{name}.codes")).unwrap_or_else(|| {
+        let i = p.buffer(&format!("{name}.codes"), outs as u64 * g.k as u64, Kind::Input);
+        p.buffers[i].parts = parts.to_vec();
+        i
+    });
+    let scales = p.find(&format!("{name}.scales")).unwrap_or_else(|| p.buffer(&format!("{name}.scales"), outs as u64 * 4, Kind::Input));
+    let pack = eight.pack(g.m, g.k);
+    p.call(format!("{label}: its input in 8 bits"), pack.kernel(), pack.groups(), &[input, (codes, 0), (code_scales, 0)], 0.0);
+    let g = Gemm { a: Elem::F8E4M3, w: Elem::F8E4M3, scales: true, row_scales: true, int8: eight.int8(), ..g };
+    let binds: Vec<_> = [(codes, 0), (weights, 0)].into_iter().chain(rest.iter().copied()).chain([(scales, 0), (code_scales, 0)]).collect();
+    p.call(label, g.kernel(), g.groups(), &binds, flops);
+}
+
 impl SingleBlock {
     /// FLUX.2 Klein 4B's: 3072 wide, 24 heads of 128.
     pub fn klein(tokens: u32, bounded: bool) -> SingleBlock {

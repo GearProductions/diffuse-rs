@@ -354,7 +354,10 @@ fn image(words: &Words) -> Result<()> {
         other => bail!("--products is bf16, i8 or f8, not {other}"),
     };
     let f8 = products.f8();
-    ensure!(!f8 || model.name.starts_with("klein"), "8-bit products are for FLUX.2 Klein (klein, klein-base)");
+    ensure!(
+        !f8 || model.name.starts_with("klein") || matches!(model.family, Family::ZImage | Family::Ideogram),
+        "8-bit products are for FLUX.2 Klein, Z-Image and Ideogram"
+    );
     let guidance = match model.guidance {
         Some(theirs) => Some(words.number("--guidance", theirs)?),
         None => {
@@ -376,7 +379,7 @@ fn image(words: &Words) -> Result<()> {
     let (start, gpu) = (Instant::now(), Gpu::open()?);
     eprintln!("{}, on {} (driver {})", model.title, gpu.caps.name, gpu.caps.driver);
     if model.family == Family::Ideogram {
-        return ideogram(&gpu, &files, prompt, (rows, cols), steps, (seed, threads), outs, start);
+        return ideogram(&gpu, &files, prompt, (rows, cols), steps, (seed, threads, products), outs, start);
     }
     if model.family == Family::ZImage {
         return z_image(
@@ -387,7 +390,7 @@ fn image(words: &Words) -> Result<()> {
             (rows, cols),
             steps,
             guidance.unwrap_or(zimage_pipeline::GUIDANCE),
-            (seed, threads),
+            (seed, threads, products),
             outs,
             start,
         );
@@ -488,7 +491,7 @@ fn z_image(
     (rows, cols): (u32, u32),
     steps: u32,
     guidance: f32,
-    (seed, threads): (u64, usize),
+    (seed, threads, products): (u64, usize, Products),
     outs: Vec<Output>,
     start: Instant,
 ) -> Result<()> {
@@ -500,8 +503,17 @@ fn z_image(
     eprintln!("the prompt read ({} tokens): {:.1} s", tokens(&states), start.elapsed().as_secs_f64());
     let mut latents = Vec::new();
     {
-        let transformer =
-            zimage_pipeline::Transformer::with_adapter(gpu, &files[1], rows, cols, [tokens(&empty), tokens(&states)], steps, threads, adapter)?;
+        let transformer = zimage_pipeline::Transformer::with_adapter(
+            gpu,
+            &files[1],
+            rows,
+            cols,
+            [tokens(&empty), tokens(&states)],
+            steps,
+            threads,
+            adapter,
+            products,
+        )?;
         eprintln!("the transformer ready: {:.1} s", transformer.loading.ready.as_secs_f64());
         for picture in 0..outs.len() as u64 {
             let noise = klein::noise(seed + picture, (16 * 4 * rows * cols) as usize);
@@ -528,7 +540,7 @@ fn ideogram(
     prompt: &str,
     (rows, cols): (u32, u32),
     steps: u32,
-    (seed, threads): (u64, usize),
+    (seed, threads, products): (u64, usize, Products),
     outs: Vec<Output>,
     start: Instant,
 ) -> Result<()> {
@@ -537,7 +549,7 @@ fn ideogram(
     eprintln!("the prompt read ({} tokens): {:.1} s", ids.len(), start.elapsed().as_secs_f64());
     let mut latents = Vec::new();
     {
-        let transformer = ideogram_pipeline::Transformer::load(gpu, &files[1], rows, cols, ids.len() as u32, steps, threads)?;
+        let transformer = ideogram_pipeline::Transformer::load(gpu, &files[1], rows, cols, ids.len() as u32, steps, products, threads)?;
         eprintln!("the transformer ready: {:.1} s", transformer.loading.ready.as_secs_f64());
         for picture in 0..outs.len() as u64 {
             let noise = klein::noise(seed + picture, (rows * cols * ideogram::Ideogram::LATENT) as usize);

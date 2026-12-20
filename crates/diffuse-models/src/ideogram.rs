@@ -19,10 +19,14 @@
 //! rows start the stream. Every token sees every other and each is turned by its own place, so the order changes
 //! nothing.
 //!
+//! With 8-bit `products` (`flux2::Products`) the blocks' four large products multiply 8-bit numbers, their weights
+//! packed with a scale a row as they load (9.3 GB in place of 18.6); in integers, and where a head is taken whole
+//! (`bounded`), the attentions' scores are made from bytes too.
+//!
 //! Text to image only for now: the reference pictures an edit starts from (`ref_latent_proj`, the encoder's
 //! latents in 4 x 4 patches) are not laid out.
 
-use crate::flux2::{self, SingleBlock, from_bf16, to_bf16};
+use crate::flux2::{self, Products, SingleBlock, from_bf16, to_bf16};
 use diffuse_spirv::Elem;
 use diffuse_spirv::attention::Attention;
 use diffuse_spirv::gemm::{Gemm, Tiling};
@@ -42,6 +46,8 @@ pub struct Ideogram {
     pub bounded: Option<f32>,
     /// For a sampling of so many steps: the plan ends with the step, and holds every step's vector.
     pub sampling: Option<u32>,
+    /// The blocks' large products in bf16, or in 8 bits (`flux2::product`).
+    pub products: Products,
 }
 
 /// The buffers a block reads and writes.
@@ -54,6 +60,14 @@ struct Buffers {
     mods: usize,
     vec: usize,
     turns: usize,
+    /// In 8 bits: a product's input packed (tokens x up to 12288 bytes) and a scale a token.
+    codes: usize,
+    code_scales: usize,
+    /// With the scores from bytes: the queries' and keys' bytes at their numbers' places in `qkv`, and a scale a
+    /// token's head each.
+    qk_codes: usize,
+    q_code_scales: usize,
+    k_code_scales: usize,
 }
 
 impl Ideogram {
@@ -150,8 +164,25 @@ impl Ideogram {
         let (a, b) = (p.buffer("tokens.a", rows_of(all, w), Kind::Scratch), p.buffer("tokens.b", rows_of(all, w), Kind::Scratch));
         // (An attention reads whole blocks of keys, past the last row to the end of the last block it walks: they
         // must hold numbers, and start as zeros.)
-        let qkv = p.buffer("qkv", rows_of(all + SingleBlock::key_slack(all), 3 * w), Kind::Scratch);
+        let slack = all + SingleBlock::key_slack(all);
+        let qkv = p.buffer("qkv", rows_of(slack, 3 * w), Kind::Scratch);
         p.zeros_from(qkv, 0);
+        let (codes, code_scales) = if self.products.f8() {
+            (p.buffer("f8.codes", all as u64 * Self::HIDDEN as u64, Kind::Scratch), p.buffer("f8.scales", all as u64 * 4, Kind::Scratch))
+        } else {
+            (0, 0)
+        };
+        let (qk_codes, q_code_scales, k_code_scales) = if self.int8_scores() {
+            let heads = slack as u64 * Self::HEADS as u64 * 4;
+            let codes = p.buffer("qk.codes", slack as u64 * 3 * w as u64, Kind::Scratch);
+            let (q, k) = (p.buffer("qk.query_scales", heads, Kind::Scratch), p.buffer("qk.key_scales", heads, Kind::Scratch));
+            for b in [codes, q, k] {
+                p.zeros_from(b, 0);
+            }
+            (codes, q, k)
+        } else {
+            (0, 0, 0)
+        };
         let bufs = Buffers {
             normed: p.buffer("normed", rows_of(all, w), Kind::Scratch),
             qkv,
@@ -161,6 +192,11 @@ impl Ideogram {
             mods: p.buffer("mods", rows_of(Self::VEC_ROWS, 4 * w), Kind::Scratch),
             vec,
             turns,
+            codes,
+            code_scales,
+            qk_codes,
+            q_code_scales,
+            k_code_scales,
         };
         let prediction = p.buffer("prediction", rows_of(img, Self::LATENT), Kind::Output);
 
@@ -247,9 +283,10 @@ impl Ideogram {
         // Attention.
         opening(p, "norm and scale", "attention_norm1.weight", 0, from);
         let parts = ["to_q", "to_k", "to_v"].map(|part| of(&format!("attention.{part}.weight")));
-        let weights = p.weights(&of("attention.qkv"), &parts, rows_of(3 * w, w));
         let g = Gemm::new(all, 3 * w, w, bf, tile);
-        p.call(format!("{name}: queries, keys, values"), g.kernel(), g.groups(), &[(b.normed, 0), (weights, 0), (b.qkv, 0)], flops(&g));
+        let label = format!("{name}: queries, keys, values");
+        self.product(p, b, label, g, &of("attention.qkv"), &parts, (b.normed, 0), &[(b.qkv, 0)], flops(&g));
+        let int8 = self.int8_scores();
         let qk = QkRope {
             tokens: all,
             heads,
@@ -265,30 +302,60 @@ impl Ideogram {
             turned: dim,
             norm: true,
             position: false,
-            codes: false,
+            codes: int8,
         };
         let scales = [weight(p, &of("attention.norm_q.weight"), rows_of(1, dim)), weight(p, &of("attention.norm_k.weight"), rows_of(1, dim))];
-        let binds = [(b.qkv, 0), (scales[0], 0), (scales[1], 0), (b.turns, 0)];
+        let mut binds = vec![(b.qkv, 0), (scales[0], 0), (scales[1], 0), (b.turns, 0)];
+        if int8 {
+            binds.extend([(b.qk_codes, 0), (b.q_code_scales, 0), (b.k_code_scales, 0)]);
+        }
         p.call(format!("{name}: queries and keys, norm and RoPE"), qk.kernel(), qk.groups(), &binds, 0.0);
         let attention = self.attention();
         let flops = 4.0 * all as f64 * all as f64 * w as f64;
-        let binds = [(b.qkv, 0), (b.qkv, 0), (b.qkv, 0), (b.attended, 0)];
+        let binds = if int8 {
+            vec![(b.qk_codes, 0), (b.qk_codes, 0), (b.qkv, 0), (b.attended, 0), (b.q_code_scales, 0), (b.k_code_scales, 0)]
+        } else {
+            vec![(b.qkv, 0), (b.qkv, 0), (b.qkv, 0), (b.attended, 0)]
+        };
         p.call(format!("{name}: attention"), attention.kernel(), attention.groups(), &binds, flops);
-        let weights = weight(p, &of("attention.to_out.0.weight"), rows_of(w, w));
         let g = Gemm::new(all, w, w, bf, tile);
-        p.call(format!("{name}: attention's layer"), g.kernel(), g.groups(), &[(b.attended, 0), (weights, 0), (b.projected, 0)], self::flops(&g));
+        let (label, weights) = (format!("{name}: attention's layer"), of("attention.to_out.0.weight"));
+        self.product(p, b, label, g, &weights, std::slice::from_ref(&weights), (b.attended, 0), &[(b.projected, 0)], self::flops(&g));
         closing(p, "norm, gate and sum", "attention_norm2.weight", w, from, mid);
 
         // The MLP.
         opening(p, "second norm and scale", "ffn_norm1.weight", 2 * w, mid);
         let parts = ["w1", "w3"].map(|part| of(&format!("feed_forward.{part}.weight")));
-        let weights = p.weights(&of("feed_forward.w13"), &parts, rows_of(2 * hidden, w));
         let g = Gemm { pair: hidden, ..Gemm::new(all, hidden, w, bf, half_tiles) }.cached();
-        p.call(format!("{name}: the MLP, gated"), g.kernel(), g.groups(), &[(b.normed, 0), (weights, 0), (b.hidden, 0)], 2.0 * self::flops(&g));
-        let weights = weight(p, &of("feed_forward.w2.weight"), rows_of(w, hidden));
+        let label = format!("{name}: the MLP, gated");
+        self.product(p, b, label, g, &of("feed_forward.w13"), &parts, (b.normed, 0), &[(b.hidden, 0)], 2.0 * self::flops(&g));
         let g = Gemm::new(all, w, hidden, bf, tile);
-        p.call(format!("{name}: second layer"), g.kernel(), g.groups(), &[(b.hidden, 0), (weights, 0), (b.projected, 0)], self::flops(&g));
+        let (label, weights) = (format!("{name}: second layer"), of("feed_forward.w2.weight"));
+        self.product(p, b, label, g, &weights, std::slice::from_ref(&weights), (b.hidden, 0), &[(b.projected, 0)], self::flops(&g));
         closing(p, "second norm, gate and sum", "ffn_norm2.weight", 3 * w, mid, from);
+    }
+
+    /// A block's large product (`flux2::product`), in bf16 or in 8 bits as the model's `products` say.
+    #[allow(clippy::too_many_arguments)]
+    fn product(
+        &self,
+        p: &mut Plan,
+        b: &Buffers,
+        label: String,
+        g: Gemm,
+        name: &str,
+        parts: &[String],
+        input: (usize, u64),
+        rest: &[(usize, u64)],
+        flops: f64,
+    ) {
+        flux2::product(p, self.products, (b.codes, b.code_scales), label, g, name, parts, input, rest, flops);
+    }
+
+    /// Whether the attentions' scores are made from bytes: with 8-bit integer products, where a head of 256 is
+    /// taken whole (`bounded`; the scores of bytes are a token's whole head).
+    pub fn int8_scores(&self) -> bool {
+        self.products.int8_scores() && self.bounded.is_some()
     }
 
     /// The blocks' attention over the stream. Bounded, a head of 256 is taken whole; otherwise as two parts of 128
@@ -324,7 +391,7 @@ impl Ideogram {
             walk: SingleBlock::WALK,
             kv_tokens: 0,
             kv_stride: 0,
-            int8: false,
+            int8: self.int8_scores(),
         }
     }
 
@@ -703,7 +770,7 @@ mod tests {
 
     #[test]
     fn ideogram_s_transformer_is_laid_out_whole() {
-        let model = Ideogram { prompt: 37, img: 4096, bounded: None, sampling: Some(12) };
+        let model = Ideogram { prompt: 37, img: 4096, bounded: None, sampling: Some(12), products: Products::Bf16 };
         assert_eq!((model.txt(), model.all()), (128, 4133));
         let plan = model.plan();
         // Every tensor of the published file but the timestep's layers (on the CPU), the reference pictures'
@@ -724,6 +791,13 @@ mod tests {
         assert_eq!(plan.calls.len(), 2 + 2 + 34 * 11 + 3 + 1);
         // Bounded, a head is one part of 256; otherwise two of 128, the queries read again.
         let (whole, halves) = (Ideogram { bounded: Some(1.2), ..model }.attention(), model.attention());
+        // In 8-bit integers the scores are from bytes only where a head is taken whole.
+        let eight = Ideogram { products: Products::I8, ..model };
+        assert!(!eight.int8_scores() && Ideogram { bounded: Some(1.2), ..eight }.int8_scores());
+        let codes: u64 = eight.plan().buffers.iter().filter(|b| b.kind == Kind::Input && b.name.ends_with(".codes")).map(|b| b.bytes).sum();
+        assert_eq!(codes, 34 * (4 * 4608 * 4608 + 3 * 4608 * 12288));
+        let plan = Ideogram { products: Products::I8, bounded: Some(1.2), ..model }.plan();
+        assert!(plan.find("qk.codes").is_some());
         assert_eq!((whole.dim, whole.parts, whole.shift, whole.reload), (256, 1, 1.2, false));
         assert_eq!((halves.dim, halves.parts, halves.bounded, halves.reload), (128, 2, false, true));
     }
@@ -734,7 +808,7 @@ mod tests {
         let axes: Vec<usize> = (0..128).map(Ideogram::axis).collect();
         assert_eq!((axes.iter().filter(|a| **a == 1).count(), axes.iter().filter(|a| **a == 2).count()), (20, 20));
         assert_eq!((&axes[..6], axes[58], axes[59], axes[61], axes[62]), (&[0, 1, 2, 0, 1, 2][..], 1, 2, 0, 0));
-        let model = Ideogram { prompt: 3, img: 2 * 64, bounded: None, sampling: None };
+        let model = Ideogram { prompt: 3, img: 2 * 64, bounded: None, sampling: None, products: Products::Bf16 };
         let turns = model.turns(2, 64);
         assert_eq!(turns.len(), 131 * 256);
         // The picture's token at row 1, column 5 (the 69th), pair 1 (a row's): 65537 times its frequency.
@@ -775,7 +849,7 @@ mod tests {
         let float = |i: usize| f32::from_le_bytes(affine[4 * i..4 * i + 4].try_into().unwrap());
         assert_eq!((float(4 * 5 + 2), float(128 + 4 * 5 + 2)), (LATENT_SCALE[2 * 32 + 5], LATENT_SHIFT[2 * 32 + 5]));
         // The context interleaves the states: state s's number i at i * 13 + s.
-        let model = Ideogram { prompt: 2, img: 128, bounded: None, sampling: None };
+        let model = Ideogram { prompt: 2, img: 128, bounded: None, sampling: None, products: Products::Bf16 };
         let states: Vec<Vec<u8>> = (0..13).map(|s| (0..2 * 4096).flat_map(|i| to_bf16((s * 10000 + i) as f32).to_le_bytes()).collect()).collect();
         let refs: Vec<&[u8]> = states.iter().map(|s| s.as_slice()).collect();
         let context = model.context(&refs);

@@ -3,7 +3,7 @@
 //! card once and freed when dropped: the encoder (14 GB) and the transformer (18.5 GB) are never on the card
 //! together, which a card of 24 GB could not hold.
 
-use crate::flux2::{SingleBlock, from_bf16, to_bf16};
+use crate::flux2::{Products, SingleBlock, from_bf16, to_bf16};
 use crate::flux2_vae;
 use crate::ideogram::{Ideogram, TimeEmbed};
 use crate::klein::{Decoded, Held, Loading, Sampled};
@@ -105,8 +105,19 @@ pub struct Transformer<'a> {
 
 impl<'a> Transformer<'a> {
     /// From the transformer's files (its shards), for a picture of `rows` x `cols` tokens (16 pixels a side each)
-    /// and a prompt of so many tokens.
-    pub fn load(gpu: &'a Gpu, files: &[WeightFile], rows: u32, cols: u32, prompt: u32, steps: u32, threads: usize) -> Result<Self> {
+    /// and a prompt of so many tokens. With 8-bit `products` the blocks' large products are in 8 bits
+    /// (`Ideogram::products`), their weights packed on the card as they load.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load(
+        gpu: &'a Gpu,
+        files: &[WeightFile],
+        rows: u32,
+        cols: u32,
+        prompt: u32,
+        steps: u32,
+        products: Products,
+        threads: usize,
+    ) -> Result<Self> {
         ensure!(steps >= 1, "a sampling is at least one step");
         let start = Instant::now();
         let tensor = |name: &str| -> Result<&[u8]> {
@@ -119,13 +130,19 @@ impl<'a> Transformer<'a> {
             let scales = |part: &str| numbers(&format!("layers.{n}.attention.{part}.weight"));
             bound = bound.max(Ideogram::score_bound(&scales("norm_q")?, &scales("norm_k")?));
         }
-        let model = Ideogram { prompt, img: rows * cols, bounded: SingleBlock::shift(bound), sampling: Some(steps) };
+        let model = Ideogram { prompt, img: rows * cols, bounded: SingleBlock::shift(bound), sampling: Some(steps), products };
         let plan = model.plan();
         let prompt_calls = Ideogram::prompt_calls(&plan);
         let step_flops = plan.calls[prompt_calls..].iter().map(|c| c.flops).sum();
-        let (weights, written) = (plan.bytes(Kind::Weight), plan.bytes(Kind::Scratch) + plan.bytes(Kind::Output));
+        let weights = plan.bytes(Kind::Weight) + if products.f8() { plan.bytes(Kind::Input) } else { 0 };
+        let written = plan.bytes(Kind::Scratch) + plan.bytes(Kind::Output);
         let held = Held::new(gpu, plan)?;
-        let filled = load::weights_from(gpu, &held, files, threads)?;
+        let mut filled = load::weights_from(gpu, &held, files, threads)?;
+        if products.f8() {
+            let begun = Instant::now();
+            load::packed_f8(gpu, &held, files, products.eight(), threads)?;
+            filled.took += begun.elapsed();
+        }
         let pair = |name: &str| -> Result<[&[u8]; 2]> { Ok([tensor(&format!("{name}.weight"))?, tensor(&format!("{name}.bias"))?]) };
         let time = TimeEmbed::new(pair("t_embedding.mlp_in")?, pair("t_embedding.mlp_out")?, pair("adaln_proj")?);
         let turns: Vec<u8> = model.turns(rows, cols).iter().flat_map(|v| v.to_le_bytes()).collect();

@@ -14,8 +14,12 @@
 //! Prompts are padded to a multiple of 32 tokens with a learnt token, and the padding is attended to as the
 //! prompt is. A guided step's two prompts may differ in length: the shorter's rows past its padding are masked
 //! (each pass's attention sees only its own length, read from a buffer).
+//!
+//! With 8-bit `products` (`flux2::Products`, as Klein's) the blocks' four large products multiply 8-bit numbers: their
+//! weights packed with a scale a row as they load (6.0 GB in place of 12.0), each input packed with a scale a token
+//! by a kernel before the product; in integers the attentions' scores are made from bytes too.
 
-use crate::flux2::{self, SingleBlock, from_bf16, to_bf16};
+use crate::flux2::{self, Products, SingleBlock, from_bf16, to_bf16};
 use diffuse_spirv::Elem;
 use diffuse_spirv::attention::Attention;
 use diffuse_spirv::gemm::{Gemm, Tiling};
@@ -35,6 +39,9 @@ pub struct ZImage {
     pub bounded: bool,
     /// For a sampling of so many steps: the plan ends with the step, and holds every step's vector.
     pub sampling: Option<u32>,
+    /// The blocks' large products in bf16, or in 8 bits: their weights are then inputs named `{name}.codes` and
+    /// `{name}.scales`, packed as they load (`load::packed_f8`).
+    pub products: Products,
 }
 
 /// A block's place: the rows its norms and products run over, and each pass's attention.
@@ -55,6 +62,13 @@ struct Buffers {
     mods: usize,
     vec: usize,
     limits: usize,
+    /// In 8 bits: a product's input packed (tokens x up to 10240 bytes) and a scale a token.
+    codes: usize,
+    code_scales: usize,
+    /// In integers: the queries' and keys' bytes at their numbers' places in `qkv`, and a scale a token's head each.
+    qk_codes: usize,
+    q_code_scales: usize,
+    k_code_scales: usize,
 }
 
 impl ZImage {
@@ -159,6 +173,22 @@ impl ZImage {
         let slack = SingleBlock::key_slack(img).max(SingleBlock::key_slack(t)).max(SingleBlock::key_slack(txt));
         let qkv = p.buffer("qkv", rows_of(all + slack, 3 * w), Kind::Scratch);
         p.zeros_from(qkv, 0);
+        let (codes, code_scales) = if self.products.f8() {
+            (p.buffer("f8.codes", all as u64 * Self::HIDDEN as u64, Kind::Scratch), p.buffer("f8.scales", all as u64 * 4, Kind::Scratch))
+        } else {
+            (0, 0)
+        };
+        let (qk_codes, q_code_scales, k_code_scales) = if self.products.int8_scores() {
+            let heads = (all + slack) as u64 * Self::HEADS as u64 * 4;
+            let codes = p.buffer("qk.codes", (all + slack) as u64 * 3 * w as u64, Kind::Scratch);
+            let (q, k) = (p.buffer("qk.query_scales", heads, Kind::Scratch), p.buffer("qk.key_scales", heads, Kind::Scratch));
+            for b in [codes, q, k] {
+                p.zeros_from(b, 0);
+            }
+            (codes, q, k)
+        } else {
+            (0, 0, 0)
+        };
         let bufs = Buffers {
             normed: p.buffer("normed", rows_of(all, w), Kind::Scratch),
             qkv,
@@ -168,6 +198,11 @@ impl ZImage {
             mods: p.buffer("mods", rows_of(Self::VEC_ROWS, 4 * w), Kind::Scratch),
             vec,
             limits,
+            codes,
+            code_scales,
+            qk_codes,
+            q_code_scales,
+            k_code_scales,
         };
         let prediction = p.buffer("prediction", rows_of(batch * img, Self::LATENT), Kind::Output);
 
@@ -315,9 +350,12 @@ impl ZImage {
         // Attention.
         opening(p, "norm and scale", "attention_norm1.weight", 0, from);
         let parts = ["to_q", "to_k", "to_v"].map(|part| of(&format!("attention.{part}.weight")));
-        let weights = p.find(&of("attention.qkv")).unwrap_or_else(|| p.weights(&of("attention.qkv"), &parts, rows_of(3 * w, w)));
         let g = Gemm::new(count, 3 * w, w, bf, tile);
-        p.call(format!("{name}: queries, keys, values"), g.kernel(), g.groups(), &[(b.normed, at(w)), (weights, 0), (b.qkv, at(3 * w))], flops(&g));
+        let label = format!("{name}: queries, keys, values");
+        self.product(p, b, label, g, &of("attention.qkv"), &parts, (b.normed, at(w)), &[(b.qkv, at(3 * w))], flops(&g));
+        let int8 = self.products.int8_scores();
+        let bytes_at = |row: u32| row as u64 * 3 * w as u64;
+        let scales_at = |row: u32| row as u64 * heads as u64 * 4;
         let qk = QkRope {
             tokens: count,
             heads,
@@ -333,10 +371,13 @@ impl ZImage {
             turned: dim,
             norm: true,
             position: false,
-            codes: false,
+            codes: int8,
         };
         let scales = [weight(p, &of("attention.norm_q.weight"), rows_of(1, dim)), weight(p, &of("attention.norm_k.weight"), rows_of(1, dim))];
-        let binds = [(b.qkv, at(3 * w)), (scales[0], 0), (scales[1], 0), (turns, first as u64 * dim as u64 * 4)];
+        let mut binds = vec![(b.qkv, at(3 * w)), (scales[0], 0), (scales[1], 0), (turns, first as u64 * dim as u64 * 4)];
+        if int8 {
+            binds.extend([(b.qk_codes, bytes_at(first)), (b.q_code_scales, scales_at(first)), (b.k_code_scales, scales_at(first))]);
+        }
         p.call(format!("{name}: queries and keys, norm and RoPE"), qk.kernel(), qk.groups(), &binds, 0.0);
         for (s, &(start, tokens, limit)) in rows.passes.iter().enumerate() {
             let attention = Attention {
@@ -365,37 +406,56 @@ impl ZImage {
                 walk: SingleBlock::WALK,
                 kv_tokens: 0,
                 kv_stride: 0,
-                int8: false,
+                int8,
             };
             let q = rows_of(start, 3 * w);
-            let mut binds = vec![(b.qkv, q), (b.qkv, q), (b.qkv, q), (b.attended, rows_of(start, w))];
+            let mut binds = if int8 {
+                vec![(b.qk_codes, bytes_at(start)), (b.qk_codes, bytes_at(start)), (b.qkv, q), (b.attended, rows_of(start, w))]
+            } else {
+                vec![(b.qkv, q), (b.qkv, q), (b.qkv, q), (b.attended, rows_of(start, w))]
+            };
             if let Some(limit) = limit {
                 binds.push((b.limits, limit));
+            }
+            if int8 {
+                binds.extend([(b.q_code_scales, scales_at(start)), (b.k_code_scales, scales_at(start))]);
             }
             let flops = 4.0 * tokens as f64 * tokens as f64 * w as f64;
             p.call(format!("{name}: attention, pass {s}"), attention.kernel(), attention.groups(), &binds, flops);
         }
-        let weights = weight(p, &of("attention.to_out.0.weight"), rows_of(w, w));
         let g = Gemm::new(count, w, w, bf, tile);
-        p.call(format!("{name}: attention's layer"), g.kernel(), g.groups(), &[(b.attended, at(w)), (weights, 0), (b.projected, at(w))], flops(&g));
+        let label = format!("{name}: attention's layer");
+        let weights = of("attention.to_out.0.weight");
+        self.product(p, b, label, g, &weights, std::slice::from_ref(&weights), (b.attended, at(w)), &[(b.projected, at(w))], flops(&g));
         closing(p, "norm, gate and sum", "attention_norm2.weight", w, from, mid);
 
         // The MLP.
         opening(p, "second norm and scale", "ffn_norm1.weight", 2 * w, mid);
         let parts = ["w1", "w3"].map(|part| of(&format!("feed_forward.{part}.weight")));
-        let weights = p.find(&of("feed_forward.w13")).unwrap_or_else(|| p.weights(&of("feed_forward.w13"), &parts, rows_of(2 * hidden, w)));
         let g = Gemm { pair: hidden, ..Gemm::new(count, hidden, w, bf, half_tiles) }.cached();
-        p.call(
-            format!("{name}: the MLP, gated"),
-            g.kernel(),
-            g.groups(),
-            &[(b.normed, at(w)), (weights, 0), (b.hidden, at(hidden))],
-            2.0 * flops(&g),
-        );
-        let weights = weight(p, &of("feed_forward.w2.weight"), rows_of(w, hidden));
+        let label = format!("{name}: the MLP, gated");
+        self.product(p, b, label, g, &of("feed_forward.w13"), &parts, (b.normed, at(w)), &[(b.hidden, at(hidden))], 2.0 * flops(&g));
         let g = Gemm::new(count, w, hidden, bf, tile);
-        p.call(format!("{name}: second layer"), g.kernel(), g.groups(), &[(b.hidden, at(hidden)), (weights, 0), (b.projected, at(w))], flops(&g));
+        let (label, weights) = (format!("{name}: second layer"), of("feed_forward.w2.weight"));
+        self.product(p, b, label, g, &weights, std::slice::from_ref(&weights), (b.hidden, at(hidden)), &[(b.projected, at(w))], flops(&g));
         closing(p, "second norm, gate and sum", "ffn_norm2.weight", 3 * w, mid, from);
+    }
+
+    /// A block's large product (`flux2::product`), in bf16 or in 8 bits as the model's `products` say.
+    #[allow(clippy::too_many_arguments)]
+    fn product(
+        &self,
+        p: &mut Plan,
+        b: &Buffers,
+        label: String,
+        g: Gemm,
+        name: &str,
+        parts: &[String],
+        input: (usize, u64),
+        rest: &[(usize, u64)],
+        flops: f64,
+    ) {
+        flux2::product(p, self.products, (b.codes, b.code_scales), label, g, name, parts, input, rest, flops);
     }
 
     /// The `limits` buffer: for each pass, the tokens its attention over image and prompt sees (the image and its
@@ -575,7 +635,7 @@ mod tests {
 
     #[test]
     fn z_image_s_transformer_is_laid_out_whole() {
-        let z = ZImage { prompts: [9, 40], img: 4096, batch: 2, bounded: false, sampling: Some(50) };
+        let z = ZImage { prompts: [9, 40], img: 4096, batch: 2, bounded: false, sampling: Some(50), products: Products::Bf16 };
         assert_eq!((z.caption(0), z.caption(1), z.txt()), (32, 64, 128));
         let plan = z.plan();
         // The weights: every tensor of the published file but the timestep's layers (read on the CPU), the
@@ -595,6 +655,20 @@ mod tests {
         let limits = z.limits();
         let count = |entry: usize| u32::from_le_bytes(limits[entry * 256..entry * 256 + 4].try_into().unwrap());
         assert_eq!((count(0), count(1), count(2), count(3)), (4128, 4160, 32, 64));
+
+        // In 8 bits: the blocks' four products' weights are inputs of a byte a number (and a float a row), the rest
+        // of the weights as in bf16; the attentions' scores from bytes in integers.
+        for products in [Products::I8, Products::F8] {
+            let eight = ZImage { products, ..z }.plan();
+            let codes: u64 = eight.buffers.iter().filter(|b| b.kind == Kind::Input && b.name.ends_with(".codes")).map(|b| b.bytes).sum();
+            let rows: u64 = eight.buffers.iter().filter(|b| b.kind == Kind::Input && b.name.ends_with(".scales")).map(|b| b.bytes / 4).sum();
+            let w = 3840u64;
+            assert_eq!((codes, rows), (34 * (4 * w * w + 3 * w * 10240), 34 * (5 * w + 2 * 10240)));
+            assert_eq!(eight.bytes(Kind::Weight), plan.bytes(Kind::Weight) - 2 * codes);
+            // Four inputs packed a block's run: the 30 layers, the 2 context refiners, the 2 noise refiners once a pass.
+            assert_eq!(eight.calls.iter().filter(|c| c.label.ends_with("in 8 bits")).count(), 4 * (30 + 2 + 2 * 2));
+            assert_eq!(eight.find("qk.codes").is_some(), products == Products::I8);
+        }
     }
 
     #[test]

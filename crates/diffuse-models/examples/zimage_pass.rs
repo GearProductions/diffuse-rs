@@ -1,7 +1,8 @@
 //! Z-Image's transformer on the card against diffusers' own: a guided pass (the empty prompt's and a prompt's), or
 //! a whole guided sampling, as the reference file holds:
 //! `cargo run --release -p diffuse-models --example zimage_pass -- <transformer shards...> <reference.safetensors>
-//! [--reps 3] [--threads 8]`.
+//! [--reps 3] [--threads 8] [--i8 | --f8]` (`--i8`: the blocks' large products and the attentions' scores in 8-bit
+//! integers, from Ampere on; `--f8`: the products in 8-bit floats, from Ada on; their error is said, not judged).
 //!
 //! The reference file is written by `scripts/reference/zimage_ref.py`: the latents, the two prompts' states, and
 //! the result in bf16 as diffusers computes it and in f32. The weight files are the transformer's shards (the
@@ -9,7 +10,7 @@
 //! machine whose GPU drives a display.
 
 use anyhow::{Context, Result, ensure};
-use diffuse_models::flux2::{SingleBlock, from_bf16, to_bf16};
+use diffuse_models::flux2::{Products, SingleBlock, from_bf16, to_bf16};
 use diffuse_models::load;
 use diffuse_models::zimage::{TimeEmbed, ZImage};
 use diffuse_spirv::plan::Kind;
@@ -44,6 +45,14 @@ fn main() -> Result<()> {
     let number =
         |name: &str, default: u32| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(default);
     let (reps, threads) = (number("--reps", 3), number("--threads", 8) as usize);
+    let flag = |name: &str| args.iter().any(|a| a == name);
+    let products = if flag("--i8") {
+        Products::I8
+    } else if flag("--f8") {
+        Products::F8
+    } else {
+        Products::Bf16
+    };
     let mut paths: Vec<&String> = args.iter().skip(1).filter(|a| a.ends_with(".safetensors")).collect();
     ensure!(paths.len() >= 2, "give the transformer's weight files, then the reference file");
     let reference = WeightFile::open(paths.pop().unwrap())?;
@@ -73,6 +82,7 @@ fn main() -> Result<()> {
         batch: 2,
         bounded: bound < SingleBlock::BOUNDED_UNDER,
         sampling: sampling.then_some(steps),
+        products,
     };
     // Opened first: the products' walks are written for this card as the plan is made (`Gpu::rolled_walks`).
     let gpu = Gpu::open()?;
@@ -80,7 +90,8 @@ fn main() -> Result<()> {
     let plan = z.plan();
     let flops = plan.flops();
     let prompt_calls = ZImage::prompt_calls(&plan);
-    let (held, written) = (plan.bytes(Kind::Weight), plan.bytes(Kind::Scratch) + plan.bytes(Kind::Output));
+    let held = plan.bytes(Kind::Weight) + if products.f8() { plan.bytes(Kind::Input) } else { 0 };
+    let written = plan.bytes(Kind::Scratch) + plan.bytes(Kind::Output);
 
     println!(
         "Z-Image, 2 passes of {} image tokens and prompts of {} and {} tokens: {:.1} TFLOP of products a step; scores under {bound:.1}",
@@ -90,12 +101,16 @@ fn main() -> Result<()> {
         flops / 1e12
     );
     println!("{} kernels compiled for {} runs ({prompt_calls} of them once a prompt)", plan.kernels.len(), plan.calls.len());
-    println!("memory: {} MB of weights, {} MB written", held >> 20, written >> 20);
+    println!("products: {products:?}; memory: {} MB of weights, {} MB written", held >> 20, written >> 20);
     let loaded = gpu.load(plan)?;
     println!("buffers: {:.2} s; kernels: {:.2} s", loaded.allocating.as_secs_f64(), loaded.compiling.as_secs_f64());
 
     let result = (|| -> Result<()> {
         println!("weights to the card: {}", load::weights_from(&gpu, &loaded, &files, threads)?);
+        if products.f8() {
+            let (bytes, packed) = load::packed_f8(&gpu, &loaded, &files, products.eight(), threads)?;
+            println!("8-bit weights: {} MB packed on the card ({packed:?})", bytes >> 20);
+        }
         let time = TimeEmbed::new(
             [tensor("t_embedder.mlp.0.weight")?, tensor("t_embedder.mlp.0.bias")?],
             [tensor("t_embedder.mlp.2.weight")?, tensor("t_embedder.mlp.2.bias")?],
@@ -143,7 +158,12 @@ fn main() -> Result<()> {
                 "  diffuse-rs against PyTorch: {between:.5}; the second sampling's latents are {}",
                 if ours == again { "the same" } else { "others" }
             );
-            println!("{}", if us.is_finite() && us <= 1.25 * them && ours == again { "right" } else { "WRONG" });
+            if products.f8() {
+                println!("8 bits: {:.1} times bf16's error", us / them);
+                println!("{}", if us.is_finite() && us < 0.25 * rms(&exact) && ours == again { "right" } else { "WRONG" });
+            } else {
+                println!("{}", if us.is_finite() && us <= 1.25 * them && ours == again { "right" } else { "WRONG" });
+            }
             return Ok(());
         }
 
@@ -164,7 +184,13 @@ fn main() -> Result<()> {
         println!("  diffuse-rs      error {us:.5} (worst {us_worst:.4})");
         println!("  PyTorch, bf16   error {them:.5} (worst {them_worst:.4})");
         println!("  diffuse-rs against PyTorch: {between:.5}");
-        println!("{}", if us.is_finite() && us < 0.05 * size && us <= 1.5 * them { "right" } else { "WRONG" });
+        // (8 bits are approximate: their error is said against bf16's, and judged only against the result's size.)
+        if products.f8() {
+            println!("8 bits: {:.1} times bf16's error", us / them);
+            println!("{}", if us.is_finite() && us < 0.1 * size { "right" } else { "WRONG" });
+        } else {
+            println!("{}", if us.is_finite() && us < 0.05 * size && us <= 1.5 * them { "right" } else { "WRONG" });
+        }
 
         // Settled: the median of five runs of the step's calls after two seconds of the same work.
         let run = || -> Result<f64> { Ok(gpu.run_plan(&loaded, prompt_calls..calls, reps)?.as_secs_f64() * 1e3 / reps as f64) };

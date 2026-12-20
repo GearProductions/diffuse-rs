@@ -70,6 +70,11 @@ system's memory (`parts::Parted`). Its 13 states against the reference are the s
 | RTX 3060 | 2 | 5.3 s | 10.6 GB |
 | RTX 3060, `DIFFUSE_MEMORY=8` | 3 | 6.5 s | 6.5 GB |
 
+The parts are cut by the smaller of the card's size and what the driver says the process may still take
+(`VK_EXT_memory_budget`). On the 5060 Ti with a Z-Image pass check holding 6.4 GB in another process, the encoder ran
+in 2 parts, its states the same to the digit, 6.3 s a prompt; the build before this guard planned it whole and
+failed to allocate (`the buffer language_model.layers.25.mlp.gate_up`).
+
 **Ideogram's command**, 12 steps, `--products i8`: 22.7 s in all on the 5060 Ti (12 steps in 8.7 s, 13.4 GB, the
 encoder whole; with `DIFFUSE_MEMORY=10` in 2 parts, 22.3 s and 10.2 GB, the same picture bit for bit); 40.6 s on the
 3060 (12 steps in 23.3 s, 10.6 GB, the encoder in 2 parts; with `DIFFUSE_MEMORY=10` 39.1 s, the same picture).

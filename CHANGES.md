@@ -11,7 +11,9 @@
   from the reference; Z-Image's MLP's second layer, whose inputs have outlying channels, is held in 8-bit floats (bf16
   on Ampere), which halves that distance.
 - A text encoder the card cannot hold runs in parts, each part's layers loaded, run and freed in turn: Ideogram's
-  (13.9 GB) in 2 parts on a 12 GB card, the same states and pictures bit for bit, about 5 s a prompt.
+  (13.9 GB) in 2 parts on a 12 GB card, the same states and pictures bit for bit, about 5 s a prompt. The parts are
+  cut by what the driver says is still free, so a card shared with other programs splits too (on a 16 GB card with
+  6.4 GB taken by another process: 2 parts, where the encoder whole failed to allocate).
   `DIFFUSE_MEMORY=<GB>` makes the engine plan for a card of that size, to try a smaller card's way on a larger one.
 - `DIFFUSE_REFUSED=<folder>` keeps a kernel the driver refuses there (its SPIR-V), for a validator or a driver's bug
   report; the error names the file.

@@ -545,8 +545,14 @@ fn ideogram(
     start: Instant,
 ) -> Result<()> {
     let ids = ideogram_pipeline::ids(prompt)?;
-    let states = ideogram_pipeline::TextEncoder::load(gpu, &files[0][0], ids.len() as u32, threads)?.states(&ids)?;
-    eprintln!("the prompt read ({} tokens): {:.1} s", ids.len(), start.elapsed().as_secs_f64());
+    let encoder = ideogram_pipeline::TextEncoder::load(gpu, &files[0][0], ids.len() as u32, threads)?;
+    let states = encoder.states(&ids)?;
+    let parts = match encoder.parts() {
+        1 => String::new(),
+        n => format!(", the encoder in {n} parts"),
+    };
+    drop(encoder);
+    eprintln!("the prompt read ({} tokens{parts}): {:.1} s", ids.len(), start.elapsed().as_secs_f64());
     let mut latents = Vec::new();
     {
         let transformer = ideogram_pipeline::Transformer::load(gpu, &files[1], rows, cols, ids.len() as u32, steps, products, threads)?;

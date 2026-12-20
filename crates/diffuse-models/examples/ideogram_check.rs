@@ -89,7 +89,12 @@ fn main() -> Result<()> {
             println!("{} prompt tokens", theirs.len());
             let file = WeightFile::open(folder.join("text_encoder/model.safetensors"))?;
             let encoder = TextEncoder::load(&gpu, &file, theirs.len() as u32, threads)?;
-            println!("the encoder ready in {:.2} s (weights {:.2} s)", encoder.loading.ready.as_secs_f64(), encoder.loading.weights.as_secs_f64());
+            println!(
+                "the encoder ready in {:.2} s (weights {:.2} s), in {} part(s)",
+                encoder.loading.ready.as_secs_f64(),
+                encoder.loading.weights.as_secs_f64(),
+                encoder.parts()
+            );
             let start = Instant::now();
             let states = encoder.states(&theirs)?;
             let first = start.elapsed();

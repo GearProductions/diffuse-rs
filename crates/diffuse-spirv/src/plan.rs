@@ -126,6 +126,42 @@ impl Plan {
     pub fn bytes(&self, kind: Kind) -> u64 {
         self.buffers.iter().filter(|b| b.kind == kind).map(|b| b.bytes).sum()
     }
+
+    /// The calls `calls` alone, as a plan of their own: the buffers they bind (names, sizes, kinds and parts kept, in
+    /// the order the calls first bind them), their kernels, the zeros of those buffers. For a model run in parts on
+    /// a card that cannot hold it whole: what one part writes and a later part reads is its user's to carry.
+    pub fn part(&self, calls: std::ops::Range<usize>) -> Plan {
+        let mut part = Plan::new();
+        let (mut buffers, mut kernels) = (vec![None; self.buffers.len()], vec![None; self.kernels.len()]);
+        for call in &self.calls[calls] {
+            let kernel = *kernels[call.kernel].get_or_insert_with(|| {
+                part.kernels.push(self.kernels[call.kernel].clone());
+                part.kernels.len() - 1
+            });
+            let binds = call
+                .binds
+                .iter()
+                .map(|&(b, at)| {
+                    let b = *buffers[b].get_or_insert_with(|| {
+                        part.buffers.push(self.buffers[b].clone());
+                        part.buffers.len() - 1
+                    });
+                    (b, at)
+                })
+                .collect();
+            part.calls.push(Call { label: call.label.clone(), kernel, groups: call.groups, binds, flops: call.flops });
+        }
+        part.zeros = self.zeros.iter().filter_map(|&(b, at)| buffers[b].map(|b| (b, at))).collect();
+        part
+    }
+
+    /// The buffers the calls `calls` bind, by their index in this plan.
+    pub fn bound(&self, calls: std::ops::Range<usize>) -> Vec<usize> {
+        let mut bound: Vec<usize> = self.calls[calls].iter().flat_map(|c| c.binds.iter().map(|b| b.0)).collect();
+        bound.sort_unstable();
+        bound.dedup();
+        bound
+    }
 }
 
 #[cfg(test)]
@@ -133,6 +169,21 @@ mod tests {
     use super::*;
     use crate::Elem;
     use crate::rows::Add;
+
+    #[test]
+    fn a_part_of_a_plan_binds_its_own_buffers_and_kernels() {
+        let mut plan = Plan::new();
+        let names = ["w0", "w1", "x", "y"];
+        let [w0, w1, x, y] = names.map(|n| plan.buffer(n, 1024, if n.starts_with('w') { Kind::Weight } else { Kind::Scratch }));
+        plan.zeros_from(y, 512);
+        let add = Add { tokens: 4, width: 128, elem: Elem::Bf16 }.kernel();
+        plan.call("first", add.clone(), [1, 1, 1], &[(w0, 0), (x, 0), (x, 0)], 0.0);
+        plan.call("second", add, [1, 1, 1], &[(w1, 0), (x, 0), (y, 0)], 0.0);
+        let second = plan.part(1..2);
+        assert_eq!(second.buffers.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["w1", "x", "y"]);
+        assert_eq!((second.kernels.len(), second.calls[0].binds.clone(), second.zeros.clone()), (1, vec![(0, 0), (1, 0), (2, 0)], vec![(2, 512)]));
+        assert_eq!((plan.part(0..1).zeros.len(), plan.bound(0..2)), (0, vec![w0, w1, x, y]));
+    }
 
     #[test]
     fn a_kernel_called_twice_is_kept_once() {

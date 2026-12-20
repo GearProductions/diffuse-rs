@@ -399,6 +399,42 @@
    "slower": 0.1
   },
   {
+   "name": "ltx-states",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "LTX"
+   ],
+   "run": "mkdir -p regress\n$BIN/examples/ltx_check.exe states $LTX/text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors $REFS/fox_states.safetensors $REFS/fox.txt > regress/ltx-states.txt; code=$?\ncat regress/ltx-states.txt\ngrep -q 'the tokenizer: the same ids' regress/ltx-states.txt || echo 'WRONG: the tokenizer gave other ids'\nexit $code",
+   "timeout": 1200,
+   "errors": {
+    "state": "^state\\s+\\d+ \\(rms\\s+[\\d.]+\\): ([\\d.]+) apart"
+   },
+   "times": {
+    "prompt ms": "the prompt read in \\d+ ms the first time, (\\d+) ms after"
+   },
+   "slower": 0.15
+  },
+  {
+   "name": "ltx-states-streamed",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "LTX"
+   ],
+   "run": "mkdir -p regress\nDIFFUSE_MEMORY=12 $BIN/examples/ltx_check.exe states $LTX/text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors $REFS/fox_states.safetensors $REFS/fox.txt > regress/ltx-streamed.txt; code=$?\ncat regress/ltx-streamed.txt\ngrep -q 'the tokenizer: the same ids' regress/ltx-streamed.txt || echo 'WRONG: the tokenizer gave other ids'\ngrep -qE '; (1?[0-9]|2[0-4]) layers of' regress/ltx-streamed.txt && echo 'WRONG: too few layers streamed for a 12 GB card'\nexit $code",
+   "timeout": 1200,
+   "errors": {
+    "state": "^state\\s+\\d+ \\(rms\\s+[\\d.]+\\): ([\\d.]+) apart"
+   },
+   "times": {
+    "prompt ms": "the prompt read in \\d+ ms the first time, (\\d+) ms after"
+   },
+   "slower": 0.15
+  },
+  {
    "name": "ace-dit",
    "machines": [
     "turing"

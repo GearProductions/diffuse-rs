@@ -90,7 +90,13 @@ fn main() -> Result<()> {
             let gpu = Gpu::open()?;
             println!("{} (driver {})", gpu.caps.name, gpu.caps.driver);
             let encoder = TextEncoder::load(&gpu, &file, theirs.len() as u32, threads)?;
-            println!("the encoder ready in {:.2} s (weights {:.2} s)", encoder.loading.ready.as_secs_f64(), encoder.loading.weights.as_secs_f64());
+            let (layers, bytes) = encoder.streamed();
+            println!(
+                "the encoder ready in {:.2} s (weights {:.2} s; {layers} layers of {:.2} GB streamed from the machine's memory)",
+                encoder.loading.ready.as_secs_f64(),
+                encoder.loading.weights.as_secs_f64(),
+                bytes as f64 / 1e9
+            );
             let start = Instant::now();
             let states = encoder.states(&theirs)?;
             let first = start.elapsed();

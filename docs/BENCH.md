@@ -305,6 +305,39 @@ Rented for about 2.1 dollars in all.
 
 ## Apple M5
 
+### 20 December 2026, prompt encoding
+
+10 GPU cores, 32 GB unified memory, macOS 26.3 system Metal 4 driver,
+Rust 1.100 release. [Imported weights](METAL.md#import-tested-snapshots).
+Run with `DIFFUSE_MEMORY` unset on a Mac large enough for the resident reference.
+
+```sh
+prompt="A red fox asleep on a mossy stone wall at dawn, mist in the valley behind, 85 mm photograph"
+CARGO_TARGET_DIR=target/metal cargo run --release -p diffuse-models --example metal_encoders -- models/native "$prompt"
+```
+
+Each model first produced reference states with resident weights. The
+example then interleaved three runs of each configuration, with a new
+device handle and encoder each time. Medians include encoder setup,
+weight loading and prompt execution through state readback. The split
+runs use the same planning budget as `DIFFUSE_MEMORY=3`. Peak MB counts
+Metal allocations observed by the engine during this stage only. Other
+processes, CPU buffers and the rest of generation are outside the measurement.
+
+| Encoder | Resident MB | Resident ms | Parts | Split MB | Split ms |
+|---|---:|---:|---:|---:|---:|
+| Klein Qwen3 | 5492 | 644 | 3 | 2152 | 710 |
+| Z-Image Qwen3, 128 rows | 7075 | 608 | 4 | 2129 | 678 |
+| LTX-2.5 Gemma 4, affine Q4 | 6440 | 823 | 4 | 2155 | 1048 |
+
+With the earlier fixed 512 rows, resident Z-Image used 7102 MB and took
+828 ms on the same prompt. All returned states matched each model's
+reference byte for byte. The two-step Klein and Z-Image previews and
+the 5 + 1 LTX preview from the runs below also matched the earlier
+Rust files with both the default and reduced budgets.
+
+### 19 December 2026, full generation
+
 19 December 2026, 10 GPU cores, 32 GB unified memory, macOS 26.3 system
 Metal 4 driver, Rust 1.100 release. [Commands, prompts and weight revisions](METAL.md).
 The reference is the [MLX experiment](https://github.com/GearProductions/diffuse-rs/pull/39)
@@ -324,7 +357,7 @@ the adapter while sampling.
 | Z-Image, 512 × 512, approximate 2-step adapter | 2.51 / 2.40 | 3.128 / 2.907 | 12.04 | 15.40 |
 | Z-Image, 512 × 512, approximate 4-step adapter | 4.87 / 4.71 | 5.993 / 5.806 | 14.72 | 20.49 |
 
-The earlier native build (`b71b86d`) took 43.01, 9.89, 13.19 and 17.26 s
+The earlier native build (`5fb0d1c`) took 43.01, 9.89, 13.19 and 17.26 s
 respectively. All eight PNGs matched that build byte for byte. An earlier
 MLX run took 30.99 s for the full Klein pair, including 11.332 and 11.269 s
 of sampling. The variation exceeds the margin in the table for Klein.

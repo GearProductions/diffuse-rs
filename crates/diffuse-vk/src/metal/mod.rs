@@ -98,7 +98,8 @@ impl Gpu {
         None
     }
     pub fn room(&self) -> Option<u64> {
-        None
+        // Metal reports our allocations, not the memory used by other apps.
+        Some(self.device.recommendedMaxWorkingSetSize().saturating_sub(self.device.currentAllocatedSize() as u64))
     }
     pub fn take_slow(&self) -> Vec<(usize, Duration)> {
         Vec::new()

@@ -88,6 +88,30 @@ and Gemma matrices stay compressed between calls. For eligible 128-row
 projections the Metal kernel unpacks each tile in shared memory and
 uses it immediately. Other projections share a reusable BF16 buffer.
 
+## Prompt memory
+
+The CLI keeps the text encoder resident during prompt encoding when it
+fits. Otherwise it loads groups of layers in turn and reports how many
+parts it used. Each prompt then reads the weights again. The planner uses
+Metal's recommended working set and accounts for allocations on this
+device in the current process. It cannot see memory held by other apps.
+
+To leave more room during prompt encoding, try a lower planning budget
+in decimal GB for one command.
+
+```sh
+DIFFUSE_MEMORY=3 scripts/metal/diffuse image "a red fox" --size 512x512 -o fox.png
+```
+
+The planner reserves 10% and 512 MiB, leaving about 2.16 GB for encoder
+buffers in this example. The transformer and decoder still need their
+usual memory. Metal shares system memory, so the Vulkan copy queue and
+`DIFFUSE_COPIER` do not apply. Use the default `--products bf16` for images.
+The `i8` and `f8` image kernels require NVIDIA hardware.
+
+Z-Image sizes the encoder in groups of 128 rows, up to 512 tokens, to
+cover the prompt and the empty guidance prompt. Klein uses all 512 rows.
+
 ## Verify the device
 
 The hardware tests require a free local Metal GPU. They cover causal and

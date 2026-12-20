@@ -6,6 +6,8 @@ in folders inside them; a ComfyUI `models` folder is laid out right.
 
 On Apple Silicon, see [Metal 4 setup and tested models](METAL.md). Z-Image accepts
 `--distill 2` or `--distill 4` with the matching adapter, in place of `--steps` and `--guidance`.
+On Metal, `DIFFUSE_MEMORY` can lower the [text encoder budget](METAL.md#prompt-memory).
+The transformer stays in unified memory and the image products use BF16.
 For video, `--stage1-steps` accepts 1 through 8 and `--stage2-steps` accepts 1 through 3.
 The adapters, shorter schedules and prepacked Q4 weights are approximate.
 

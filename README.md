@@ -5,9 +5,9 @@
 No Python, no PyTorch, no CUDA toolkit: one binary and the display driver. The engine writes its own GPU kernels
 in Rust and runs them through Vulkan or Metal. It works as a command and as a library.
 
-**Apple Silicon** can run Klein, Z-Image and LTX-2.5 with sound using the native Rust
-[Metal 4 backend](docs/METAL.md). The table below reports NVIDIA results.
-[Mac measurements](docs/BENCH.md#apple-m5) include the cost of loading weights and writing the output.
+**On a Mac?** Start with the [Apple Silicon quick start](#apple-silicon) for FLUX.2 Klein, Z-Image
+and LTX-2.5 with stereo sound. The comparisons below use NVIDIA GPUs.
+[Mac benchmarks](docs/BENCH.md#apple-m5) report end-to-end times and prompt memory separately.
 
 ## Against the official code
 
@@ -62,6 +62,53 @@ On Blackwell the engine's own matrix products beat cuBLAS on every Klein layer (
 
 ## Quick start
 
+### Apple Silicon
+
+The native Rust backend uses Metal 4. Setup and generation need neither Python nor MLX.
+We tested on a 32 GB M5 running macOS 26.3. Use a native arm64 shell, Rust 1.99 or newer
+and the Xcode Command Line Tools. If you installed Rust with rustup and your shell cannot
+find `cargo`, run `. "$HOME/.cargo/env"` first.
+
+Run these commands from the repository root. The first builds the CLI and checks the GPU.
+The last two download and import the Klein and Z-Image weights once per installation.
+Allow about 53 GiB for the downloads and converted files together.
+
+```sh
+scripts/metal/setup.sh
+
+# Skip these two commands if the image weights are already imported.
+scripts/metal/download.sh images
+CARGO_TARGET_DIR=target/metal cargo run --release -p diffuse-weights --example import_images -- models models/native
+```
+
+Once the weights are installed, generation works offline.
+
+```sh
+scripts/metal/diffuse models
+scripts/metal/diffuse image "A red fox asleep on a mossy stone wall at dawn" -o fox.png
+```
+
+| Tested model | Mac options |
+|---|---|
+| FLUX.2 Klein 4B | Defaults to 1024 × 1024 and four steps. Add `--size 512x512 --steps 2` for a quick preview. |
+| Z-Image | Add `--model z-image` for 50 guided steps. With the optional adapters, `--distill 2` or `--distill 4` makes an approximate preview. |
+| LTX-2.5 with stereo sound | Use the [4-bit pack](docs/METAL.md#import-tested-snapshots) for approximate generation. MP4 needs FFmpeg. Use `.avi` for Rust-only output. |
+
+After importing the LTX-2.5 weights, try a 49-frame clip.
+
+```sh
+scripts/metal/diffuse video "A fox running through snow" --size 768x512 --frames 49 -o fox.mp4
+```
+
+When memory is tight, prefix a command with `DIFFUSE_MEMORY=3` to load the text encoder in parts.
+This lowers [prompt memory](docs/METAL.md#prompt-memory) and can add loading time. The transformer
+and decoder still need their usual memory. Keep the default BF16 image products on Mac.
+
+The [Metal guide](docs/METAL.md#import-tested-snapshots) covers model licences, verified downloads,
+optional Z-Image adapters and LTX-2.5 setup.
+
+### Windows and Linux
+
 ```
 cargo build --release
 diffuse image "A red fox asleep on a mossy stone wall at dawn" -o fox.png --models <folder>
@@ -73,10 +120,9 @@ diffuse music "An upbeat synth-pop song" --lyrics lyrics.txt -o song.wav --model
 `--models` names the folder of the published weight files; a ComfyUI `models` folder works as is. Every
 command, its options and the library API are in [`docs/USAGE.md`](docs/USAGE.md).
 
-You need Windows or Linux and a Vulkan 1.3 GPU with cooperative matrices: NVIDIA RTX 20 series or later. It has
-been run on Turing, Ampere (RTX 3090, A100), Ada (RTX 4090), Hopper (H100) and Blackwell (RTX 5090, RTX PRO 6000).
-On Linux without a display, see [`docs/USAGE.md`](docs/USAGE.md#linux). On a Mac: Apple Silicon with Metal 4 on macOS
-(run on an M5 with Klein, Z-Image and LTX-2.5), see [`docs/METAL.md`](docs/METAL.md).
+These platforms need a Vulkan 1.3 GPU with cooperative matrices, such as an NVIDIA RTX 20 series or later.
+The engine has run on Turing, Ampere (RTX 3090, A100), Ada (RTX 4090), Hopper (H100) and Blackwell
+(RTX 5090, RTX PRO 6000). On Linux without a display, see [`docs/USAGE.md`](docs/USAGE.md#linux).
 
 ## No regressions
 

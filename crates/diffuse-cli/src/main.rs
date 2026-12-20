@@ -4,7 +4,7 @@
 //!                 [--size 1024x1024] [--steps 4] [--guidance 4] [--distill 2|4] [--seed 1] [--count 1]
 //!                 [--products bf16|i8|f8] [--threads 8]
 //!
-//! `--products i8` (FLUX.2 Klein, on NVIDIA's cards from Ampere on) runs the transformer's large products in 8-bit
+//! `--products i8` (FLUX.2 Klein, Z-Image and Ideogram, on NVIDIA's cards from Ampere on) runs the transformer's large products in 8-bit
 //! integers, a scale for each row of weights and each token, and its attentions' scores too (queries and keys in
 //! bytes, a scale for each token's head): faster (GeForce cards multiply them four times as fast as bf16) and half the
 //! weights' memory, and approximate (a pass is some times further from the reference than in bf16; docs/BENCH.md says

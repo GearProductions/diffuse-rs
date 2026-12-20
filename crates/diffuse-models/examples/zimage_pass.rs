@@ -3,7 +3,7 @@
 //! `cargo run --release -p diffuse-models --example zimage_pass -- <transformer shards...> <reference.safetensors>
 //! [--reps 3] [--threads 8] [--i8 | --f8]` (`--i8`: the blocks' large products and the attentions' scores in 8-bit
 //! integers, from Ampere on, `--bf16-scores` keeping the scores in bf16; `--f8`: the products in 8-bit floats, from Ada
-//! on; their error is said, and judged against the result's size, not bf16's).
+//! on; their error is said, and judged against 8 times bf16's).
 //!
 //! The reference file is written by `scripts/reference/zimage_ref.py`: the latents, the two prompts' states, and
 //! the result in bf16 as diffusers computes it and in f32. The weight files are the transformer's shards (the
@@ -194,10 +194,11 @@ fn main() -> Result<()> {
         println!("  diffuse-rs      error {us:.5} (worst {us_worst:.4})");
         println!("  PyTorch, bf16   error {them:.5} (worst {them_worst:.4})");
         println!("  diffuse-rs against PyTorch: {between:.5}");
-        // (8 bits are approximate: their error is said against bf16's, and judged only against the result's size.)
+        // (8 bits are approximate: measured 4 to 6 times bf16's error on this pass, 11 with the MLP's second layer in
+        // integers; past 8 times, something is wrong.)
         if products.f8() {
             println!("8 bits: {:.1} times bf16's error", us / them);
-            println!("{}", if us.is_finite() && us < 0.1 * size { "right" } else { "WRONG" });
+            println!("{}", if us.is_finite() && us <= 8.0 * them { "right" } else { "WRONG" });
         } else {
             println!("{}", if us.is_finite() && us < 0.05 * size && us <= 1.5 * them { "right" } else { "WRONG" });
         }

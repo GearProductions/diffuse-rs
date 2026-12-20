@@ -196,6 +196,19 @@
    }
   },
   {
+   "name": "zimage-pass-i8",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "ZIMAGE"
+   ],
+   "run": "$BIN/examples/zimage_pass.exe \"$ZIMAGE/transformer/diffusion_pytorch_model-00001-of-00002.safetensors\" \"$ZIMAGE/transformer/diffusion_pytorch_model-00002-of-00002.safetensors\" $REFS/zimage_pass_64.safetensors --i8",
+   "times": {
+    "pass ms": "a guided pass \\(the prompts' path apart\\): ([\\d.]+) ms settled"
+   }
+  },
+  {
    "name": "zimage-sample",
    "machines": [
     "turing"
@@ -284,6 +297,22 @@
    }
   },
   {
+   "name": "ideogram-pass-i8",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "IDEOGRAM"
+   ],
+   "run": "$BIN/examples/ideogram_check.exe pass $IDEOGRAM $REFS/ideogram/states.safetensors $REFS/ideogram/pass512.safetensors 512 512 --i8",
+   "errors": {
+    "velocity": "velocity \\(rms [\\d.]+\\): diffuse-rs ([\\d.]+)"
+   },
+   "times": {
+    "pass ms": "(\\d+) ms settled"
+   }
+  },
+  {
    "name": "ideogram-states",
    "machines": [
     "turing"
@@ -292,6 +321,23 @@
     "IDEOGRAM"
    ],
    "run": "$BIN/examples/ideogram_check.exe states $IDEOGRAM $REFS/ideogram/states.safetensors",
+   "errors": {
+    "state": "^state\\s+\\d+ \\(rms\\s+[\\d.]+\\): diffuse-rs ([\\d.]+)"
+   },
+   "times": {
+    "prompt ms": "the prompt read in \\d+ ms the first time, (\\d+) ms after"
+   },
+   "slower": 0.15
+  },
+  {
+   "name": "ideogram-states-parts",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "IDEOGRAM"
+   ],
+   "run": "mkdir -p regress\nDIFFUSE_MEMORY=8 $BIN/examples/ideogram_check.exe states $IDEOGRAM $REFS/ideogram/states.safetensors > regress/parts.txt; code=$?\ncat regress/parts.txt\ngrep -q 'in 3 part(s)' regress/parts.txt || echo 'WRONG: the encoder did not run in parts'\nexit $code",
    "errors": {
     "state": "^state\\s+\\d+ \\(rms\\s+[\\d.]+\\): diffuse-rs ([\\d.]+)"
    },

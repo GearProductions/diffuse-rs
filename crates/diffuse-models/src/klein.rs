@@ -37,6 +37,21 @@ impl<'a> Held<'a> {
         Ok(Held { gpu, loaded: Some(gpu.load(plan)?) })
     }
 
+    /// The same, the weights of the blocks named by `marker` that the card cannot hold with the rest kept in the
+    /// machine's memory and copied onto the card as their calls come (`stream::choose`, `Gpu::load_streamed`).
+    pub(crate) fn streamed(gpu: &'a Gpu, plan: Plan, marker: &str) -> Result<Self> {
+        Self::streamed_for(gpu, plan, marker, &[])
+    }
+
+    /// The same, for `later` plans of the model too (`Held::replan` keeps the blocks streamed): the blocks chosen so
+    /// that the largest fits.
+    pub(crate) fn streamed_for(gpu: &'a Gpu, plan: Plan, marker: &str, later: &[Plan]) -> Result<Self> {
+        let (now, most) = (crate::parts::bytes(&plan), later.iter().map(crate::parts::bytes).max().unwrap_or(0));
+        let budget = crate::parts::budget(gpu).saturating_sub(most.saturating_sub(now));
+        let blocks = crate::stream::choose(&plan, marker, budget)?;
+        Ok(Held { gpu, loaded: Some(gpu.load_streamed(plan, blocks)?) })
+    }
+
     /// Another plan of the same model in place of this one, keeping the buffers `keep` says to (of the same name,
     /// size and kind in both) with what they hold (`Gpu::replan`).
     pub(crate) fn replan(&mut self, plan: Plan, keep: impl Fn(&diffuse_spirv::plan::Space) -> bool) -> Result<()> {

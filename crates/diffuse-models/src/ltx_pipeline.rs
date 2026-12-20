@@ -34,11 +34,17 @@ impl<'a> TextEncoder<'a> {
     pub fn load(gpu: &'a Gpu, file: &'a WeightFile, tokens: u32, threads: usize) -> Result<Self> {
         let start = Instant::now();
         let model = Gemma4 { tokens: Gemma4::rows(tokens) };
-        let held = Held::new(gpu, crate::affine::Affine::from_file(file)?.plan(model.plan())?)?;
+        // (Layers the card cannot hold with the rest are streamed onto it as the prompt comes to them.)
+        let held = Held::streamed(gpu, crate::affine::Affine::from_file(file)?.plan(model.plan())?, "model.layers.")?;
         let weights = load::weights(gpu, &held, file, threads)?;
         gpu.fill(&held, "ones", &Gemma4::ones())?;
         let loading = Loading { ready: start.elapsed(), compiling: held.compiling, weights: weights.took };
         Ok(TextEncoder { held, file, model, loading })
+    }
+
+    /// How many of its layers are streamed from the machine's memory, and their bytes.
+    pub fn streamed(&self) -> (usize, u64) {
+        self.held.streamed()
     }
 
     /// The 49 states of a prompt's ids (`Gemma4::ids`): for each token, its 49 rows of 3840 bf16 one after another.
@@ -210,11 +216,26 @@ impl<'a> Transformer<'a> {
     /// The transformer of `file` (the published bf16 one; in 8 bits as `model` says, packed here), with a prompt's
     /// context, for video at `fps` frames a second.
     pub fn load(gpu: &'a Gpu, file: &WeightFile, model: Layout, context: &Context, fps: f32, threads: usize) -> Result<Self> {
+        Self::load_staged(gpu, file, model, &[], context, fps, threads)
+    }
+
+    /// The same, to be laid out for the `later` stages too (`restage`): blocks the card cannot hold with the rest,
+    /// at the largest stage's size, are streamed onto it as each pass comes to them.
+    pub fn load_staged(
+        gpu: &'a Gpu,
+        file: &WeightFile,
+        model: Layout,
+        later: &[Layout],
+        context: &Context,
+        fps: f32,
+        threads: usize,
+    ) -> Result<Self> {
         let start = Instant::now();
         let affine = crate::affine::Affine::from_file(file)?;
         ensure!(!affine.used() || model.lora.rank == 0, "Q4 does not support LoRA merging");
-        let layout = if affine.used() { Layout { group: 0, ..model } } else { model };
-        let held = Held::new(gpu, affine.plan(layout.plan())?)?;
+        let laid = |model: Layout| if affine.used() { Layout { group: 0, ..model } } else { model };
+        let later = later.iter().map(|&l| affine.plan(laid(l).plan())).collect::<Result<Vec<_>>>()?;
+        let held = Held::streamed_for(gpu, affine.plan(laid(model).plan())?, "transformer_blocks.", &later)?;
         let filled = load::weights(gpu, &held, file, threads)?;
         let mut weights = filled.bytes;
         // The 8-bit products: each buffer's tensors packed one after another, rows by rows.
@@ -236,6 +257,11 @@ impl<'a> Transformer<'a> {
         }
         let loading = Loading { ready: start.elapsed(), compiling: held.compiling, weights: filled.took };
         Ok(Transformer { held, model, loading, weights, keyframe, fps, packed, affine, first: std::cell::Cell::new(0), guide_strength: 1.0 })
+    }
+
+    /// How many of its blocks are streamed from the machine's memory, and their bytes.
+    pub fn streamed(&self) -> (usize, u64) {
+        self.held.streamed()
     }
 
     /// A LoRA's factors onto the card, the strength folded into `B` and `A` transposed (the plan's `{layer}.lora_b`
@@ -1379,10 +1405,14 @@ pub fn make_with_steps(
     }
     let start = Instant::now();
     let ids = Gemma4::ids(&tokenizer(&files[0])?, &request.prompt);
-    let states = TextEncoder::load(gpu, &files[0], ids.len() as u32, threads)?.states(&ids)?;
+    let encoder = TextEncoder::load(gpu, &files[0], ids.len() as u32, threads)?;
+    let states = encoder.states(&ids)?;
+    let (streamed, _) = encoder.streamed();
+    drop(encoder);
     // (The connectors read the text encoder's file and the transformer's.)
     let context = Prompt::load(gpu, &files[..2], ids.len() as u32, threads)?.context(&states)?;
-    log(format!("the prompt ({} tokens) read in {:.1} s", ids.len(), start.elapsed().as_secs_f64()));
+    let streaming = if streamed > 0 { format!(", {streamed} of the encoder's layers streamed from the machine's memory") } else { String::new() };
+    log(format!("the prompt ({} tokens) read in {:.1} s{streaming}", ids.len(), start.elapsed().as_secs_f64()));
 
     // The guide's latents, before the transformer is on the card: at each size a stage that sees it runs at.
     let mut stages: Vec<(bool, &[f32], bool)> = request.stages();
@@ -1440,7 +1470,8 @@ pub fn make_with_steps(
             log(format!("stage {}: {n} tiles of {} frames, {} x {} pixels", i + 1, 8 * (f - 1) + 1, px * c, px * r));
         }
     }
-    let mut transformer = Transformer::load(gpu, &files[1], layout(0), &context, request.fps, threads)?;
+    let later: Vec<Layout> = (1..stages.len()).map(layout).collect();
+    let mut transformer = Transformer::load_staged(gpu, &files[1], layout(0), &later, &context, request.fps, threads)?;
     if let (Some(lora), true) = (&lora, layout(0).lora.rank != 0) {
         transformer.lora(lora)?;
     }
@@ -1453,8 +1484,12 @@ pub fn make_with_steps(
         ));
     } else {
         let p = transformer.packed;
+        let (streamed, bytes) = transformer.streamed();
+        if streamed > 0 {
+            log(format!("{streamed} of the transformer's blocks, {:.1} GB, streamed from the machine's memory", bytes as f64 / 1e9));
+        }
         log(format!(
-            "the transformer ready in {:.1} s ({:.1} GB on the card; its bf16 weights {:.1} s, the 8-bit ones read in {:.1} s beside packing {:.1} s and sending {:.1} s)",
+            "the transformer ready in {:.1} s ({:.1} GB of weights; its bf16 weights {:.1} s, the 8-bit ones read in {:.1} s beside packing {:.1} s and sending {:.1} s)",
             start.elapsed().as_secs_f64(),
             transformer.weights as f64 / 1e9,
             transformer.loading.weights.as_secs_f64(),

@@ -121,9 +121,17 @@ impl<'a> TextEncoder<'a> {
         let vision = Held::new(gpu, tower.plan())?;
         qwen25vl::vision_weights(gpu, &vision, &files)?;
         let tokens = 256;
-        let language = Held::new(gpu, Language { tokens }.plan())?;
+        // (Layers the card cannot hold with the rest, the vision tower's included, are streamed onto it as each
+        // prompt comes to them; chosen so that a prompt of 2048 tokens with the picture's fits too.)
+        let later = [Language { tokens: 2048 }.plan()];
+        let language = Held::streamed_for(gpu, Language { tokens }.plan(), "model.layers.", &later)?;
         load::weights_from(gpu, &language, &files, threads)?;
         Ok(TextEncoder { vision, language, tokens, files, tokenizer, tower, loading: start.elapsed() })
+    }
+
+    /// How many of the language model's layers are streamed from the machine's memory, and their bytes.
+    pub fn streamed(&self) -> (usize, u64) {
+        self.language.streamed()
     }
 
     /// The picture as the language model reads it: a merged patch's 3584 numbers (bf16) each, row after row.
@@ -196,7 +204,8 @@ impl<'a> TextEncoder<'a> {
 /// The vectors of every block for each of `sigmas` (`Modulation`'s `table`, a level a row), made by the
 /// modulation's plan with its weights on the card only while it runs.
 pub fn modulation(gpu: &Gpu, files: &[WeightFile], sigmas: &[f32], threads: usize) -> Result<Vec<u8>> {
-    let held = Held::new(gpu, Modulation { levels: sigmas.len() as u32 }.plan())?;
+    // (Every block's modulation layers in bf16, 13.6 GB: those the card cannot hold are streamed.)
+    let held = Held::streamed(gpu, Modulation { levels: sigmas.len() as u32 }.plan(), "transformer_blocks.")?;
     load::weights_from(gpu, &held, files, threads)?;
     gpu.fill(&held, "time.input", &Modulation::time_input(sigmas))?;
     gpu.run_plan(&held, 0..held.plan.calls.len(), 1)?;
@@ -216,13 +225,19 @@ pub struct Transformer<'a> {
 impl<'a> Transformer<'a> {
     pub fn load(gpu: &'a Gpu, files: &[WeightFile], model: QwenImage, threads: usize) -> Result<Self> {
         let start = Instant::now();
-        let held = Held::new(gpu, model.plan())?;
+        // (Blocks the card cannot hold with the rest are streamed onto it as each pass comes to them.)
+        let held = Held::streamed(gpu, model.plan(), "transformer_blocks.")?;
         let filled = load::weights_from(gpu, &held, files, threads)?;
         let (sent, packed) = load::packed(gpu, &held, files, model.group, threads)?;
         let turns: Vec<u8> = model.turns().iter().flat_map(|v| v.to_le_bytes()).collect();
         gpu.fill(&held, "turns", &turns)?;
         let loading = Loading { ready: start.elapsed(), compiling: held.compiling, weights: filled.took };
         Ok(Transformer { held, model, loading, weights: filled.bytes + sent, packed })
+    }
+
+    /// How many of its blocks are streamed from the machine's memory, and their bytes.
+    pub fn streamed(&self) -> (usize, u64) {
+        self.held.streamed()
     }
 
     /// One pass: `latents` (the noise's tokens then the picture's, x 64 bf16), a prompt's states (`text` rows x
@@ -330,16 +345,19 @@ pub fn edit(gpu: &Gpu, folder: &Path, transformer: &Path, request: &EditRequest,
     let begun = Instant::now();
     let (tower, planes) = vision_picture(request.picture, h, w);
     let guided = request.cfg > 1.0;
+    let mut streamed = 0;
     let (context, negative) = if let Some(given) = &request.contexts {
         given.clone()
     } else {
         let mut text = TextEncoder::load(gpu, folder, tower, threads)?;
+        streamed = text.streamed().0;
         let picture = text.picture(&planes)?;
         let context = text.context(request.prompt, &picture)?;
         let negative = if guided { Some(text.context(request.negative, &picture)?) } else { None };
         (context, negative)
     };
-    stages.push(("the prompts read".to_string(), begun.elapsed()));
+    let streaming = if streamed > 0 { format!(" ({streamed} of the encoder's layers streamed from the machine's memory)") } else { String::new() };
+    stages.push((format!("the prompts read{streaming}"), begun.elapsed()));
 
     // Every step's modulation, and timestep 0's for the picture's tokens (2511).
     let begun = Instant::now();
@@ -357,7 +375,13 @@ pub fn edit(gpu: &Gpu, folder: &Path, transformer: &Path, request: &EditRequest,
     let model = QwenImage { noise: noise_grid, picture: (vh / 16, vw / 16), text, group: request.group, zero_picture };
     let transformer = Transformer::load(gpu, &files, model, threads)?;
     let weights = transformer.weights;
-    stages.push((format!("the transformer loaded ({:.1} GB)", weights as f64 / 1e9), begun.elapsed()));
+    let (streamed, streamed_bytes) = transformer.streamed();
+    let streaming = if streamed > 0 {
+        format!(", {streamed} blocks of it, {:.1} GB, streamed from the machine's memory", streamed_bytes as f64 / 1e9)
+    } else {
+        String::new()
+    };
+    stages.push((format!("the transformer loaded ({:.1} GB{streaming})", weights as f64 / 1e9), begun.elapsed()));
 
     let begun = Instant::now();
     let tokens = model.noise_tokens() as usize;

@@ -694,10 +694,12 @@ fn main() -> Result<()> {
             let context = Context { video: reference.bytes("context.video")?.to_vec(), audio: reference.bytes("context.audio")?.to_vec() };
             let transformer = Transformer::load(&gpu, &file, model, &context, 24.0, threads)?;
             println!(
-                "the transformer ready in {:.2} s (weights {:.2} s; {:.2} GB on the card)",
+                "the transformer ready in {:.2} s (weights {:.2} s; {:.2} GB, {} blocks of {:.2} GB streamed from the machine's memory)",
                 transformer.loading.ready.as_secs_f64(),
                 transformer.loading.weights.as_secs_f64(),
-                transformer.weights as f64 / 1e9
+                transformer.weights as f64 / 1e9,
+                transformer.streamed().0,
+                transformer.streamed().1 as f64 / 1e9
             );
             transformer.prepare(&[sigma])?;
             // `--deep file block`: the inputs of that block's video layers (`LTX_DEEP` of `ltx_ref.py`), token by token.

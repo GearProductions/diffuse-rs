@@ -72,7 +72,16 @@ impl<'a> Transformer<'a> {
             bound = bound.max(SingleBlock::klein(128, false).score_bound(&numbers("attention.norm_q.weight")?, &numbers("attention.norm_k.weight")?));
         }
         let (prompts, batch) = if adapter.is_some() { ([prompts[1], 0], 1) } else { (prompts, 2) };
-        let model = ZImage { prompts, img, batch, bounded: bound < SingleBlock::BOUNDED_UNDER, sampling: Some(steps), products };
+        let model = ZImage {
+            prompts,
+            img,
+            batch,
+            bounded: bound < SingleBlock::BOUNDED_UNDER,
+            sampling: Some(steps),
+            products,
+            int8_scores: products.int8_scores(),
+            second_layer: products.outliers(gpu.caps.coop_f8),
+        };
         let plan = model.plan();
         let prompt_calls = ZImage::prompt_calls(&plan);
         let step_flops = plan.calls[prompt_calls..].iter().map(|c| c.flops).sum();

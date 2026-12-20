@@ -124,6 +124,18 @@ impl Products {
         if self == Products::I8 { Eight::Ints } else { Eight::Floats }
     }
 
+    /// For a product whose inputs have a few channels far larger than the rest (a gated MLP's second layer): with one
+    /// scale a token, integers lose most of their precision there (Z-Image's pass: 11 times bf16's error, 5.4 times
+    /// with that layer in 8-bit floats; docs/BENCH.md, 20 December), so among integer products it is in 8-bit floats
+    /// where the card has them (`f8`), else in bf16.
+    pub fn outliers(self, f8: bool) -> Products {
+        match self {
+            Products::I8 if f8 => Products::F8,
+            Products::I8 => Products::Bf16,
+            other => other,
+        }
+    }
+
     /// In 8-bit integers the attentions' scores are too (`SingleBlock::int8_scores`): on Klein's pass against the
     /// reference they add under 1 % to the 8-bit products' error (docs/BENCH.md, 20 December).
     pub fn int8_scores(self) -> bool {
@@ -160,6 +172,8 @@ pub fn product(
         return;
     }
     let (eight, (codes, code_scales)) = (products.eight(), packed);
+    // (Weights in 8-bit floats are named so, to be packed as floats beside a model's integers: `load::packed_f8`.)
+    let name = &if eight == Eight::Floats { format!("{name}.f8") } else { name.to_string() };
     let weights = p.find(&format!("{name}.codes")).unwrap_or_else(|| {
         let i = p.buffer(&format!("{name}.codes"), outs as u64 * g.k as u64, Kind::Input);
         p.buffers[i].parts = parts.to_vec();

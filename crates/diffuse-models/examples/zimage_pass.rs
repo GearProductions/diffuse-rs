@@ -2,7 +2,8 @@
 //! a whole guided sampling, as the reference file holds:
 //! `cargo run --release -p diffuse-models --example zimage_pass -- <transformer shards...> <reference.safetensors>
 //! [--reps 3] [--threads 8] [--i8 | --f8]` (`--i8`: the blocks' large products and the attentions' scores in 8-bit
-//! integers, from Ampere on; `--f8`: the products in 8-bit floats, from Ada on; their error is said, not judged).
+//! integers, from Ampere on, `--bf16-scores` keeping the scores in bf16; `--f8`: the products in 8-bit floats, from Ada
+//! on; their error is said, and judged against the result's size, not bf16's).
 //!
 //! The reference file is written by `scripts/reference/zimage_ref.py`: the latents, the two prompts' states, and
 //! the result in bf16 as diffusers computes it and in f32. The weight files are the transformer's shards (the
@@ -76,6 +77,9 @@ fn main() -> Result<()> {
         let (q, k) = (bf16s(tensor(&format!("{block}.attention.norm_q.weight"))?), bf16s(tensor(&format!("{block}.attention.norm_k.weight"))?));
         bound = bound.max(SingleBlock::klein(128, false).score_bound(&q, &k));
     }
+    // Opened first: the products' walks are written for this card as the plan is made (`Gpu::rolled_walks`), and
+    // whether it has 8-bit floats says how the MLP's second layer is held with integer products.
+    let gpu = Gpu::open()?;
     let z = ZImage {
         prompts: [prompts[0], prompts[1]],
         img: rows * cols,
@@ -83,9 +87,9 @@ fn main() -> Result<()> {
         bounded: bound < SingleBlock::BOUNDED_UNDER,
         sampling: sampling.then_some(steps),
         products,
+        int8_scores: products.int8_scores() && !flag("--bf16-scores"),
+        second_layer: products.outliers(gpu.caps.coop_f8),
     };
-    // Opened first: the products' walks are written for this card as the plan is made (`Gpu::rolled_walks`).
-    let gpu = Gpu::open()?;
     println!("{} (driver {}; uneven walks rolled: {})", gpu.caps.name, gpu.caps.driver, gpu.caps.rolled_walks);
     let plan = z.plan();
     let flops = plan.flops();
@@ -101,7 +105,13 @@ fn main() -> Result<()> {
         flops / 1e12
     );
     println!("{} kernels compiled for {} runs ({prompt_calls} of them once a prompt)", plan.kernels.len(), plan.calls.len());
-    println!("products: {products:?}; memory: {} MB of weights, {} MB written", held >> 20, written >> 20);
+    println!(
+        "products: {products:?} (the MLP's second layer {:?}), scores from bytes: {}; memory: {} MB of weights, {} MB written",
+        z.second_layer,
+        z.int8_scores,
+        held >> 20,
+        written >> 20
+    );
     let loaded = gpu.load(plan)?;
     println!("buffers: {:.2} s; kernels: {:.2} s", loaded.allocating.as_secs_f64(), loaded.compiling.as_secs_f64());
 
@@ -160,7 +170,7 @@ fn main() -> Result<()> {
             );
             if products.f8() {
                 println!("8 bits: {:.1} times bf16's error", us / them);
-                println!("{}", if us.is_finite() && us < 0.25 * rms(&exact) && ours == again { "right" } else { "WRONG" });
+                println!("{}", if us.is_finite() && us <= 2.0 * them && ours == again { "right" } else { "WRONG" });
             } else {
                 println!("{}", if us.is_finite() && us <= 1.25 * them && ours == again { "right" } else { "WRONG" });
             }

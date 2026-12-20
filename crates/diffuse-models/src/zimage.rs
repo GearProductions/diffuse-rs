@@ -42,6 +42,11 @@ pub struct ZImage {
     /// The blocks' large products in bf16, or in 8 bits: their weights are then inputs named `{name}.codes` and
     /// `{name}.scales`, packed as they load (`load::packed_f8`).
     pub products: Products,
+    /// With 8-bit integer products: the attentions' scores from the queries' and keys' bytes too.
+    pub int8_scores: bool,
+    /// The MLP's second layer, whose inputs have outlying channels: as `products` but in floats or bf16 where they
+    /// are integers (`Products::outliers`).
+    pub second_layer: Products,
 }
 
 /// A block's place: the rows its norms and products run over, and each pass's attention.
@@ -178,7 +183,7 @@ impl ZImage {
         } else {
             (0, 0)
         };
-        let (qk_codes, q_code_scales, k_code_scales) = if self.products.int8_scores() {
+        let (qk_codes, q_code_scales, k_code_scales) = if self.int8_scores {
             let heads = (all + slack) as u64 * Self::HEADS as u64 * 4;
             let codes = p.buffer("qk.codes", (all + slack) as u64 * 3 * w as u64, Kind::Scratch);
             let (q, k) = (p.buffer("qk.query_scales", heads, Kind::Scratch), p.buffer("qk.key_scales", heads, Kind::Scratch));
@@ -353,7 +358,7 @@ impl ZImage {
         let g = Gemm::new(count, 3 * w, w, bf, tile);
         let label = format!("{name}: queries, keys, values");
         self.product(p, b, label, g, &of("attention.qkv"), &parts, (b.normed, at(w)), &[(b.qkv, at(3 * w))], flops(&g));
-        let int8 = self.products.int8_scores();
+        let int8 = self.int8_scores;
         let bytes_at = |row: u32| row as u64 * 3 * w as u64;
         let scales_at = |row: u32| row as u64 * heads as u64 * 4;
         let qk = QkRope {
@@ -437,7 +442,8 @@ impl ZImage {
         self.product(p, b, label, g, &of("feed_forward.w13"), &parts, (b.normed, at(w)), &[(b.hidden, at(hidden))], 2.0 * flops(&g));
         let g = Gemm::new(count, w, hidden, bf, tile);
         let (label, weights) = (format!("{name}: second layer"), of("feed_forward.w2.weight"));
-        self.product(p, b, label, g, &weights, std::slice::from_ref(&weights), (b.hidden, at(hidden)), &[(b.projected, at(w))], flops(&g));
+        let (input, rest) = ((b.hidden, at(hidden)), [(b.projected, at(w))]);
+        flux2::product(p, self.second_layer, (b.codes, b.code_scales), label, g, &weights, std::slice::from_ref(&weights), input, &rest, flops(&g));
         closing(p, "second norm, gate and sum", "ffn_norm2.weight", 3 * w, mid, from);
     }
 
@@ -635,7 +641,16 @@ mod tests {
 
     #[test]
     fn z_image_s_transformer_is_laid_out_whole() {
-        let z = ZImage { prompts: [9, 40], img: 4096, batch: 2, bounded: false, sampling: Some(50), products: Products::Bf16 };
+        let z = ZImage {
+            prompts: [9, 40],
+            img: 4096,
+            batch: 2,
+            bounded: false,
+            sampling: Some(50),
+            products: Products::Bf16,
+            int8_scores: false,
+            second_layer: Products::Bf16,
+        };
         assert_eq!((z.caption(0), z.caption(1), z.txt()), (32, 64, 128));
         let plan = z.plan();
         // The weights: every tensor of the published file but the timestep's layers (read on the CPU), the
@@ -659,7 +674,10 @@ mod tests {
         // In 8 bits: the blocks' four products' weights are inputs of a byte a number (and a float a row), the rest
         // of the weights as in bf16; the attentions' scores from bytes in integers.
         for products in [Products::I8, Products::F8] {
-            let eight = ZImage { products, ..z }.plan();
+            let eight = ZImage { products, int8_scores: products.int8_scores(), second_layer: products.outliers(true), ..z }.plan();
+            // The second layers in 8-bit floats, among integers or with the rest.
+            let floats = eight.buffers.iter().filter(|b| b.name.ends_with(".f8.codes")).count();
+            assert_eq!(floats, if products == Products::I8 { 34 } else { 34 * 4 });
             let codes: u64 = eight.buffers.iter().filter(|b| b.kind == Kind::Input && b.name.ends_with(".codes")).map(|b| b.bytes).sum();
             let rows: u64 = eight.buffers.iter().filter(|b| b.kind == Kind::Input && b.name.ends_with(".scales")).map(|b| b.bytes / 4).sum();
             let w = 3840u64;

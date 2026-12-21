@@ -25,9 +25,13 @@ remote() {
         ssh "${ssh_opts[@]}" "$DIFFUSE_REMOTE" "$1"
     fi
 }
+# (Cargo builds again what is newer than the last build, and a file keeps its date here: one that another working tree sent
+# last, and this one has older, would stay the other's. Those that differ from the last tree sent get today's date; all of
+# them where the last tree was sent before this was so.)
+dated="if [ -f $root/src/.sent ]; then diff -rq $root/src $root/src.new | sed -n 's|^Files .* and \\(.*\\) differ\$|\\1|p; s|^Only in \\($root/src.new[^:]*\\): |\\1/|p' | tr '\\n' '\\0' | xargs -0 -r -I@ find @ -exec touch -c {} +; else find $root/src.new -type f -exec touch {} +; fi; touch $root/src.new/.sent"
 git ls-files -z --cached --others --exclude-standard |
     tar czf - --null -T - |
-    remote "mkdir -p $root/src.new && tar xzf - -C $root/src.new && rm -rf $root/src.old && { [ ! -d $root/src ] || mv $root/src $root/src.old; } && mv $root/src.new $root/src"
+    remote "rm -rf $root/src.new && mkdir -p $root/src.new && tar xzf - -C $root/src.new && { $dated; } && rm -rf $root/src.old && { [ ! -d $root/src ] || mv $root/src $root/src.old; } && mv $root/src.new $root/src"
 quoted=""
 for a in "$@"; do quoted+=" $(printf '%q' "$a")"; done
 remote "cd $root/src && CARGO_TARGET_DIR=$root/target cargo$quoted"

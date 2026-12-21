@@ -45,6 +45,11 @@ pub struct Move {
     pub ends: bool,
 }
 
+/// A level this near the picture is its end: the second-order samplers step to it straight, as they do to 0. (Ideogram's
+/// schedule ends at 0.00055: over a step of so many noise levels' logarithms they would weigh one prediction 8 times and
+/// take away the one before 7 times.)
+const END: f64 = 1e-3;
+
 /// `(e^z - 1) / z`.
 fn phi1(z: f64) -> f64 {
     if z.abs() < 1e-10 { 1.0 } else { z.exp_m1() / z }
@@ -122,7 +127,7 @@ impl Sampler {
                     if to == 0.0 {
                         return whole(from);
                     }
-                    if i == 0 {
+                    if i == 0 || to < END {
                         return euler(from, to);
                     }
                     let h = (from / to).ln();
@@ -136,6 +141,9 @@ impl Sampler {
                 let step = |(from, to): (f64, f64)| {
                     if to == 0.0 {
                         return vec![whole(from)];
+                    }
+                    if to < END {
+                        return vec![euler(from, to)];
                     }
                     let (h, middle) = ((from / to).ln(), (from * to).sqrt());
                     let second = h * phi2(-h) / 0.5;
@@ -280,6 +288,18 @@ mod tests {
                 let far = got.iter().zip(want).map(|(a, b)| (*a as f64 - b).abs()).fold(0.0, f64::max);
                 assert!(far < 1e-6, "{sampler:?} over {} levels: {got:?}, not {want:?}", levels.len());
             }
+        }
+    }
+
+    #[test]
+    fn a_schedule_that_ends_a_hair_over_nothing_ends_as_one_that_ends_there() {
+        for (name, sampler) in Sampler::ALL {
+            let (to_none, to_hair) = (sampler.moves(&[0.9, 0.6, 0.2, 0.0]), sampler.moves(&[0.9, 0.6, 0.2, 0.00055]));
+            assert_eq!(to_none.len(), to_hair.len(), "{name}");
+            let (a, b) = (to_none[to_none.len() - 1], to_hair[to_hair.len() - 1]);
+            // (The third order's own weights are 1.2 and -0.2; what must not be is large ones that cancel.)
+            let most = if sampler == Sampler::ErSde { 0.25 } else { 0.02 };
+            assert!(a.pictures.iter().zip(b.pictures).all(|(a, b)| (a - b).abs() < most), "{name}: {a:?}, {b:?}");
         }
     }
 

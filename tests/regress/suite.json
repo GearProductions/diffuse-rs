@@ -382,6 +382,44 @@
    }
   },
   {
+   "name": "ltx-images",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "LTX"
+   ],
+   "timeout": 1500,
+   "run": "$BIN/examples/ltx_check.exe images $LTX/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors $LTX/vae/ltx-2.5-video-vae-bf16.safetensors $REFS/fox_images.safetensors 8",
+   "errors": {
+    "picture in place": "picture 0, .*: ([\\d.]+) of rms apart",
+    "picture before the clip": "picture 1, .*: ([\\d.]+) of rms apart",
+    "video": "  video prediction: ([\\d.]+) of rms apart",
+    "audio": "  audio prediction: ([\\d.]+) of rms apart"
+   },
+   "times": {
+    "pass ms": "a pass: \\d+ ms the first time, (\\d+) ms after"
+   }
+  },
+  {
+   "name": "ltx-iclora-small-guide",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "LTX"
+   ],
+   "timeout": 1500,
+   "run": "$BIN/examples/ltx_check.exe iclora $LTX/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors $LTX/loras/ltx-2.5-22b-ic-lora-pixel-spatial-upscaler-x2-1.0.safetensors $REFS/upscaler_ref.safetensors 0",
+   "errors": {
+    "video": "video prediction \\(rms [\\d.]+\\): ([\\d.]+) apart",
+    "audio": "audio prediction \\(rms [\\d.]+\\): ([\\d.]+) apart"
+   },
+   "times": {
+    "pass ms": "a pass: \\d+ ms the first time, (\\d+) ms after"
+   }
+  },
+  {
    "name": "ltx-sound",
    "machines": [
     "turing"

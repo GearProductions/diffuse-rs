@@ -87,6 +87,13 @@ pub struct Lora {
     pub rank: u32,
 }
 
+impl Lora {
+    /// The rank its factors are held at on the card: a whole number of the products' tiles of 64, the rest zeros.
+    pub fn held(rank: u32) -> u32 {
+        rank.next_multiple_of(64)
+    }
+}
+
 /// Which buffers' bindings each step moves, and by how many bytes a step.
 pub struct Shifts {
     pub names: Vec<&'static str>,
@@ -797,7 +804,8 @@ mod tests {
         // In bf16, a product the LoRA has a part of cannot be merged into `wide` from its file's weights.
         let bare = std::panic::catch_unwind(|| Transformer { group: 0, ..t }.plan());
         assert!(bare.is_err());
-        let whole = Lora { layers: &["transformer_blocks.3.ff.net.2"], rank: 128 };
+        assert_eq!([1, 32, 64, 128, 200].map(Lora::held), [64, 64, 64, 128, 256]);
+        let whole = Lora { layers: &["transformer_blocks.3.ff.net.2"], rank: Lora::held(32) };
         let plan = Transformer { group: 0, lora: whole, ..t }.plan();
         assert_eq!(plan.calls.iter().filter(|c| c.label.ends_with("the LoRA's")).count(), 1);
     }

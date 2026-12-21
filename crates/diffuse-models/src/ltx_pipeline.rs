@@ -210,7 +210,7 @@ impl LoraWeights {
         }
         ensure!(!layers.is_empty(), "{} holds no LoRA of LTX's transformer (no diffusion_model.*.lora_A.weight)", path.display());
         let layers: &'static [&'static str] = Box::leak(layers.into_boxed_slice());
-        Ok(LoraWeights { file, strength, lora: Lora { layers, rank: rank as u32 }, smaller, slower })
+        Ok(LoraWeights { file, strength, lora: Lora { layers, rank: Lora::held(rank as u32) }, smaller, slower })
     }
 }
 
@@ -281,10 +281,16 @@ impl<'a> Transformer<'a> {
         for name in names {
             let layer = name.trim_end_matches(".lora_b");
             let b = floats(&format!("diffusion_model.{layer}.lora_B.weight"))?;
-            gpu.fill(held, &name, &b.iter().flat_map(|v| bf16(v * lora.strength)).collect::<Vec<u8>>())?;
+            // (The plan's rank is the LoRA's or, for its products' tiles, a few more: zeros.)
             let a = floats(&format!("diffusion_model.{layer}.lora_A.weight"))?;
-            let k = a.len() / r;
-            let mut t = vec![0u8; a.len() * 2];
+            let own = lora.file.get(&format!("diffusion_model.{layer}.lora_A.weight")).context("a LoRA's layer")?.shape[0] as usize;
+            let mut t = vec![0u8; b.len() / own * r * 2];
+            for (i, v) in b.iter().enumerate() {
+                t[(i / own * r + i % own) * 2..][..2].copy_from_slice(&bf16(v * lora.strength));
+            }
+            gpu.fill(held, &name, &t)?;
+            let k = a.len() / own;
+            let mut t = vec![0u8; k * r * 2];
             for (i, v) in a.iter().enumerate() {
                 let (row, col) = (i / k, i % k);
                 t[(col * r + row) * 2..][..2].copy_from_slice(&bf16(*v));

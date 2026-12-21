@@ -21,12 +21,13 @@ An RTX 5090 (570 W, driver 620.70.06):
 | | diffuse-rs | ComfyUI |
 |---|---:|---:|
 | bf16, 8 steps | **3.90 s** (485 ms a step) | 4.40 s |
-| bf16, with the decoding | **3.96 s** | 4.56 s |
+| bf16, sampling and decoding | 3.96 s | 4.56 s, writing the file too |
 | 8 bits, 8 steps | **1.73 s** (215 ms, `--products i8`), 2.34 s (`f8`) | 2.61 s (`fp8_e4m3fn_fast`) |
-| 8 bits, with the decoding | **1.79 s** (`i8`), 2.40 s (`f8`) | 2.79 s |
+| 8 bits, sampling and decoding | 1.79 s (`i8`), 2.40 s (`f8`) | 2.79 s, writing the file too |
 
-The card's most used through the command: 28.6 GB in bf16, 16.5 GB in `f8`, 13.5 GB in `i8`. (The steps' times are ComfyUI's own
-rate, 1.82 and 3.06 steps a second.)
+The card's most used through the command: 28.6 GB in bf16, 16.5 GB in `f8`, 13.5 GB in `i8`. ComfyUI's sampling time is
+its own rate, 1.82 and 3.06 steps a second; its whole run also writes the picture's file, which ours leaves out, so the sampling is
+the comparison to read.
 
 An RTX PRO 5000 Blackwell 48 GB (300 W; driver 580.196.07), **held back by its machine**: the driver reported "HW power brake
 slowdown" active, and had for 7.7 days, so it ran at a fraction of its speed. Both programs ran under it, but these times say

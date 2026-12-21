@@ -19,8 +19,8 @@
   "error 2": 0.02554,
   "error 3": 0.00516,
   "error 4": 0.02439,
-  "time small picture ms": 373.1,
-  "time small picture ms 2": 2154.8
+  "time small picture ms": 371.8,
+  "time small picture ms 2": 2138.5
  },
  "flux3-pass": {
   "error 1": 0.01887,
@@ -68,7 +68,7 @@
   "error 3": 0.00856,
   "error 4": 0.0113,
   "error 5": 0.02186,
-  "time controlled step ms": 1591.2
+  "time controlled step ms": 1577.0
  },
  "inputs-vae": {
   "error 1": 0.01237,
@@ -148,14 +148,14 @@
   "error prediction 8": 0.0626,
   "error prediction 9": 0.0078,
   "error temporal upscaler": 0.0577,
-  "time pass ms": 806.0,
-  "time pass ms 2": 807.0,
-  "time pass ms 3": 3560.0,
-  "time pass ms 4": 3459.0,
-  "time pass ms 5": 2757.0,
-  "time pass ms 6": 2700.0,
-  "time pass ms 7": 3631.0,
-  "time pass ms 8": 3652.0
+  "time pass ms": 797.0,
+  "time pass ms 2": 797.0,
+  "time pass ms 3": 3267.0,
+  "time pass ms 4": 3099.0,
+  "time pass ms 5": 2553.0,
+  "time pass ms 6": 2431.0,
+  "time pass ms 7": 3272.0,
+  "time pass ms 8": 3279.0
  },
  "ltx-floats": {
   "error floats": 1.2406
@@ -177,7 +177,7 @@
   "error encoder": 0.0788,
   "error from the sound": 0.0787,
   "error spectrogram": 0.0,
-  "time tokens ms": 291.0
+  "time tokens ms": 217.0
  },
  "ltx-pass": {
   "error audio": 0.01438,
@@ -188,14 +188,14 @@
   "error bytes held": 0.0,
   "error bytes held 2": 0.0,
   "error bytes held 3": 0.0,
-  "time stop ms": 845.0,
-  "time stop ms 2": 2326.0,
-  "time stop ms 3": 1276.0
+  "time stop ms": 794.0,
+  "time stop ms 2": 2074.0,
+  "time stop ms 3": 1207.0
  },
  "ltx-retake": {
   "error audio": 0.019,
   "error video": 0.0318,
-  "time pass ms": 1920.0
+  "time pass ms": 1867.0
  },
  "ltx-sound": {
   "score SNR dB": 16.1,
@@ -203,7 +203,7 @@
  },
  "ltx-sound-alone": {
   "error audio": 0.0099,
-  "time pass ms": 104.0
+  "time pass ms": 101.0
  },
  "ltx-states": {
   "error state": 0.0,

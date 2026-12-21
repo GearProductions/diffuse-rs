@@ -161,8 +161,8 @@ impl Gpu {
 
     /// Another plan of the same model in place of `old` (a window of another length, say), keeping the buffers
     /// `keep` says to whose name, size and kind are the same in both, with what they hold: the weights are not read
-    /// again. The others are made anew (and those the new plan names as zeros cleared), the old ones not kept
-    /// freed. On a failure, what was made and `old` are freed.
+    /// again. The old ones not kept are freed, then the others made anew (and those the new plan names as zeros
+    /// cleared): the card never holds both plans' at once. On a failure, what was made and `old` are freed.
     pub fn replan(&self, old: Loaded, plan: Plan, keep: impl Fn(&diffuse_spirv::plan::Space) -> bool) -> Result<Loaded> {
         self.dispatchable(&plan)?;
         let Loaded { plan: old_plan, buffers: old_buffers, pipelines: old_pipelines, stream: old_stream, .. } = old;
@@ -179,6 +179,17 @@ impl Gpu {
             None => (Some(Vec::new()), None),
         };
         let mut spare: Vec<Option<Buffer>> = old_buffers.into_iter().map(Some).collect();
+        let mut taken: Vec<Option<Buffer>> = plan
+            .buffers
+            .iter()
+            .map(|space| {
+                let same = old_plan.buffers.iter().position(|b| b.name == space.name && b.bytes == space.bytes && b.kind == space.kind);
+                same.filter(|_| keep(space)).and_then(|j| spare[j].take())
+            })
+            .collect();
+        for buffer in spare.into_iter().flatten() {
+            self.free(buffer);
+        }
         let mut loaded =
             Loaded { plan, buffers: Vec::new(), pipelines: Vec::new(), allocating: Duration::ZERO, compiling: Duration::ZERO, stream: None };
         let mut slots_left = old_slots;
@@ -190,8 +201,7 @@ impl Gpu {
             let start = Instant::now();
             let mut fresh = Vec::new();
             for (i, space) in loaded.plan.buffers.iter().enumerate() {
-                let same = old_plan.buffers.iter().position(|b| b.name == space.name && b.bytes == space.bytes && b.kind == space.kind);
-                match same.filter(|_| keep(space)).and_then(|j| spare[j].take()) {
+                match taken[i].take() {
                     Some(buffer) => loaded.buffers.push(buffer),
                     None => {
                         ensure!(space.bytes <= self.caps.max_binding, "{} is {} MB: more than one binding covers", space.name, space.bytes >> 20);
@@ -218,7 +228,7 @@ impl Gpu {
             let _ = self.keep_kernels();
             Ok(())
         })();
-        for buffer in spare.into_iter().flatten().chain(slots_left.into_iter().flatten().flatten()) {
+        for buffer in taken.into_iter().flatten().chain(slots_left.into_iter().flatten().flatten()) {
             self.free(buffer);
         }
         match made {

@@ -231,6 +231,11 @@ impl<'a> Transformer<'a> {
         let (sent, packed) = load::packed(gpu, &held, files, model.group, threads)?;
         let turns: Vec<u8> = model.turns().iter().flat_map(|v| v.to_le_bytes()).collect();
         gpu.fill(&held, "turns", &turns)?;
+        if model.zero_picture {
+            // (The noise's tokens at the step's level, the picture's at none.)
+            let level = |row: u32| u32::from(row >= model.noise_tokens());
+            gpu.fill(&held, "levels", &(0..model.image_tokens()).flat_map(|row| level(row).to_le_bytes()).collect::<Vec<u8>>())?;
+        }
         let loading = Loading { ready: start.elapsed(), compiling: held.compiling, weights: filled.took };
         Ok(Transformer { held, model, loading, weights: filled.bytes + sent, packed })
     }

@@ -99,6 +99,18 @@
  "lora-zimage": {
   "error 1": 0.544594
  },
+ "ltx-iclora-small-guide": {
+  "error audio": 0.01553,
+  "error video": 0.05945,
+  "time pass ms": 2499.0
+ },
+ "ltx-images": {
+  "error audio": 0.0107,
+  "error picture before the clip": 0.0084,
+  "error picture in place": 0.0108,
+  "error video": 0.0229,
+  "time pass ms": 2381.0
+ },
  "ltx-pass": {
   "error audio": 0.01438,
   "error video": 0.03861,

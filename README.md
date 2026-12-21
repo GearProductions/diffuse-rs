@@ -18,7 +18,7 @@ and LTX-2.5 with stereo sound. The comparisons below use NVIDIA GPUs.
 | Ideogram 4.6 dev | `diffuse image --model ideogram` | 28 s | 264 s | **9.4x** | Non-commercial; commercial use under US$1M revenue only |
 | Kandinsky ImageSR 2.0 | `diffuse upscale` | 11.1 s | 79 s | **7.1x** | MIT |
 | ACE Music V1 Flash, by [ACE Music](https://acemusic.ai) | `diffuse music` | 21 to 26 s, 3.0 GB | 68 to 74 s, 9.6 GB | **2.6x** | ACE Music community licence |
-| LTX-2.5: video with sound, IC-LoRAs, SDR to HDR, tiled | `diffuse video`, `diffuse hdr` | 98 s | 203 s\* | **2.1x** | LTX-2.x Community (free under US$10M revenue) |
+| LTX-2.5: video with sound, from pictures at any frame, LoRAs and IC-LoRAs, SDR to HDR, tiled | `diffuse video`, `diffuse hdr` | 98 s | 203 s\* | **2.1x** | LTX-2.x Community (free under US$10M revenue) |
 | Qwen-Image-Edit 2511 and 2509 | `diffuse edit` | 76 s | 1041 s\* | **13.7x** | Apache-2.0 |
 | FLUX 3 Image Klein (one pass) | transformer only (examples) | 714 ms | 6341 ms | **8.9x** | FLUX Kommunity (free under US$5M revenue) |
 

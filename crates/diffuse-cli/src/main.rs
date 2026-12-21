@@ -26,7 +26,8 @@
 //!                                          weights at 4 bits as its makers' runtime runs it, or at 16 as published
 //!   diffuse video "a prompt" -o clip.avi [--size 768x512] [--frames 121] [--fps 24] [--seed 1] [--group 128]
 //!                 [--tile 768x512] [--tile-overlap 384x256] [--tile-frames 49] [--frame-overlap 24]
-//!                 [--lora ic-lora.safetensors] [--lora-strength 1] [--guide clip.mp4] [--guide-strength 1]
+//!                 [--lora file.safetensors[:STRENGTH]]... [--guide clip.mp4] [--guide-strength 1]
+//!                 [--image picture.png@FRAME[:STRENGTH][:replace|:guide]]... [--image-crf 18]
 //!                 [--stages 2|1] [--stage1-steps 8] [--stage2-steps 3] [--models <folder>] [--threads 8]
 //!                                          a clip and its sound with LTX-2.5 (distilled, two stages): its
 //!                                          published files (`Lightricks/LTX-2.5`), under the LTX-2 Community
@@ -34,11 +35,15 @@
 //!                                          WebM by ffmpeg, when it is on the PATH. `--tile` samples the
 //!                                          second stage in windows of so many pixels, `--tile-frames` both
 //!                                          stages in windows of so many frames, fused at every step.
-//!                                          `--lora` adds a LoRA of the transformer; with `--guide`, an IC-LoRA
-//!                                          makes the clip from that video (read by ffmpeg, scaled to cover the
+//!                                          `--lora` adds LoRAs, as many as wanted; with `--guide`, the first is
+//!                                          an IC-LoRA that makes the clip from that video (read by ffmpeg, scaled to cover the
 //!                                          size and cropped), seen by the first stage and, when the windows
 //!                                          split the picture, by the second; `--stages 1` samples once at the
-//!                                          size, from noise (Refine-Details' recipe)
+//!                                          size, from noise (Refine-Details' recipe). `--image` makes it
+//!                                          from pictures, as many as wanted: one at frame 0 is its first
+//!                                          frame, one at any other frame (`@60`), time (`@2.5s`) or its end
+//!                                          (`@last`) guides it there, one before its start (`@-1s`) is a
+//!                                          reference it follows without showing it
 //!   diffuse hdr clip.mp4 -o clip_hdr.mp4 [--input-colorspace srgb_gamma|srgb] [--exr-colorspace acescg|acescct|
 //!                 srgb_linear] [--exr-depth 16|32] [--frames 385] [--seed 10] [--group 128] [--tile 1024x576]
 //!                 [--tile-overlap 512x288] [--tile-frames 49] [--frame-overlap 24] [--models <folder>] [--threads 8]
@@ -68,6 +73,7 @@ use diffuse_models::kandinsky_sr::KandinskySr;
 use diffuse_models::kandinsky_sr_pipeline::Upscaler;
 use diffuse_models::klein;
 use diffuse_models::lora::{self, Lora};
+use diffuse_models::ltx_pipeline::LoraWeights;
 use diffuse_models::qwen3::Qwen3;
 use diffuse_models::zimage_pipeline;
 use diffuse_vk::Gpu;
@@ -180,7 +186,8 @@ diffuse edit picture.png \"an instruction\" -o edited.png [--model 2511|2509] [-
 diffuse music \"a caption\" -o song.wav [--lyrics lyrics.txt|\"the lyrics\"] [--seconds 60] [--bpm 120] [--key \"C major\"] [--time-signature 4] [--language en] [--seed 1] [--lm-bits 4|16] [--models <folder>]
 diffuse video \"a prompt\" -o clip.avi|clip.mp4 [--size 768x512] [--frames 121] [--fps 24] [--seed 1] [--group 128|32] [--models <folder>]
               [--tile 768x512] [--tile-overlap 384x256] [--tile-frames 49] [--frame-overlap 24]
-              [--lora ic-lora.safetensors] [--lora-strength 1] [--guide clip.mp4] [--guide-strength 1] [--stages 2|1] [--stage1-steps 8] [--stage2-steps 3]
+              [--lora file.safetensors[:STRENGTH]]... [--guide clip.mp4] [--guide-strength 1]
+              [--image picture.png@FRAME[:STRENGTH][:replace|:guide]]... [--image-crf 18] [--stages 2|1] [--stage1-steps 8] [--stage2-steps 3]
 diffuse hdr clip.mp4 -o clip_hdr.mp4 [--input-colorspace srgb_gamma|srgb] [--exr-colorspace acescg|acescct|srgb_linear] [--exr-depth 16|32] [--frames 385] [--seed 10]
             [--group 128|32] [--tile 1024x576] [--tile-overlap 512x288] [--tile-frames 49] [--frame-overlap 24] [--models <folder>]
 diffuse models [--models <folder>]
@@ -607,13 +614,23 @@ fn ideogram(
     Ok(())
 }
 
-/// A PNG as three bytes a pixel (red, green, blue): grey is made colour, a palette looked up, 16 bits cut to 8, and
-/// an alpha channel dropped (as the reference's `convert("RGB")`). Its colour profile, if it has one, is not applied.
+/// A PNG or a JPEG as three bytes a pixel (red, green, blue): grey is made colour, a palette looked up, 16 bits cut
+/// to 8, and an alpha channel dropped (as the reference's `convert("RGB")`). Its colour profile, if it has one, is
+/// not applied.
 fn picture(path: &Path) -> Result<(Vec<u8>, u32, u32)> {
-    let file = std::fs::File::open(path).with_context(|| format!("{} cannot be read", path.display()))?;
-    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    let file = std::fs::read(path).with_context(|| format!("{} cannot be read", path.display()))?;
+    if file.starts_with(&[0xff, 0xd8]) {
+        let options =
+            zune_jpeg::zune_core::options::DecoderOptions::default().jpeg_set_out_colorspace(zune_jpeg::zune_core::colorspace::ColorSpace::RGB);
+        let mut decoder = zune_jpeg::JpegDecoder::new_with_options(zune_jpeg::zune_core::bytestream::ZCursor::new(&file), options);
+        let rgb = decoder.decode().map_err(|e| anyhow::anyhow!("{}: {e:?}", path.display()))?;
+        let (width, height) = decoder.dimensions().context("a JPEG's size")?;
+        ensure!(rgb.len() == width * height * 3, "{}: {} bytes of a {width}x{height} JPEG", path.display(), rgb.len());
+        return Ok((rgb, width as u32, height as u32));
+    }
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(file));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().with_context(|| format!("{} is not a PNG", path.display()))?;
+    let mut reader = decoder.read_info().with_context(|| format!("{} is not a PNG or a JPEG", path.display()))?;
     let mut bytes = vec![0u8; reader.output_buffer_size().context("a picture too large to hold")?];
     let info = reader.next_frame(&mut bytes)?;
     let channels = match info.color_type {
@@ -631,6 +648,78 @@ fn picture(path: &Path) -> Result<(Vec<u8>, u32, u32)> {
         })
         .collect();
     Ok((rgb, info.width, info.height))
+}
+
+/// A picture through H.264 at a quality `crf` and back (ffmpeg's libx264), as LTX's makers prepare one: the model was
+/// trained on frames of videos, and moves a picture as clean as a photograph less. `None` without ffmpeg.
+fn recompressed(rgb: &[u8], width: u32, height: u32, crf: u32) -> Result<Option<(Vec<u8>, u32, u32)>> {
+    use std::process::{Command, Stdio};
+    // (Its video has even sides: the last odd row or column is left out.)
+    let (even_w, even_h) = (width / 2 * 2, height / 2 * 2);
+    let run = |args: &[&str], input: &[u8]| -> Result<Option<Vec<u8>>> {
+        let started = Command::new("ffmpeg").args(["-loglevel", "error"]).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn();
+        let mut child = match started {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            started => started.context("ffmpeg did not start")?,
+        };
+        let mut stdin = child.stdin.take().context("ffmpeg's input")?;
+        // (Written beside the reading, or both ends could wait on a full pipe.)
+        let output = std::thread::scope(|scope| {
+            scope.spawn(move || std::io::Write::write_all(&mut stdin, input));
+            child.wait_with_output()
+        })?;
+        ensure!(output.status.success(), "ffmpeg could not compress a picture of {width}x{height}");
+        Ok(Some(output.stdout))
+    };
+    let (size, crop, crf) = (format!("{width}x{height}"), format!("crop={even_w}:{even_h}:0:0"), crf.to_string());
+    #[rustfmt::skip]
+    let encode = [
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &size, "-r", "1", "-i", "-", "-vf", &crop, "-c:v", "libx264", "-crf", &crf,
+        "-preset", "veryfast", "-pix_fmt", "yuv420p", "-f", "h264", "-",
+    ];
+    let Some(video) = run(&encode, rgb)? else { return Ok(None) };
+    let decoded = run(&["-f", "h264", "-i", "-", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], &video)?.unwrap_or_default();
+    ensure!(decoded.len() == (even_w * even_h * 3) as usize, "ffmpeg gave {} bytes of a {even_w}x{even_h} picture", decoded.len());
+    Ok(Some((decoded, even_w, even_h)))
+}
+
+/// Where a picture goes in a clip, from `--image`'s words.
+#[derive(Debug, PartialEq)]
+struct Placed {
+    path: PathBuf,
+    frame: i32,
+    strength: f32,
+    /// In place of the frame, else a guide.
+    place: bool,
+}
+
+/// `picture.png[@FRAME[:STRENGTH][:replace|:guide]]`: a frame of the clip (`0`), or a time (`-1.0s`), or `last`; before
+/// the clip's start when negative. Without a frame, the clip's first. Frame 0 is held in place unless said
+/// otherwise, any other a guide.
+fn placed(text: &str, frames: u32, fps: f32) -> Result<Placed> {
+    // (A path may hold an `@` of its own: only what reads as a frame after the last one is one.)
+    let frame_of = |word: &str| -> Option<i32> {
+        match word.strip_suffix('s') {
+            _ if word == "last" => Some(frames as i32 - 1),
+            Some(seconds) => seconds.parse::<f32>().ok().filter(|s| s.is_finite()).map(|s| (s * fps).round() as i32),
+            None => word.parse().ok(),
+        }
+    };
+    let split = text.rsplit_once('@').and_then(|(path, at)| {
+        let mut words = at.split(':');
+        Some((path, frame_of(words.next()?)?, words.collect::<Vec<_>>()))
+    });
+    let (path, frame, rest) = split.unwrap_or((text, 0, Vec::new()));
+    let (mut strength, mut place) = (1.0f32, frame == 0);
+    for word in rest {
+        match word {
+            "replace" => place = true,
+            "guide" => place = false,
+            _ => strength = word.parse().ok().with_context(|| format!("--image {text}: {word} is not a strength, \"replace\" or \"guide\""))?,
+        }
+    }
+    ensure!((0.0..=1.0).contains(&strength), "--image {text}: a strength is from 0 to 1");
+    Ok(Placed { path: PathBuf::from(path), frame, strength, place })
 }
 
 fn upscale(words: &Words) -> Result<()> {
@@ -868,9 +957,10 @@ fn video(words: &Words) -> Result<()> {
         "--tile-frames",
         "--frame-overlap",
         "--lora",
-        "--lora-strength",
         "--guide",
         "--guide-strength",
+        "--image",
+        "--image-crf",
         "--stages",
         "--stage1-steps",
         "--stage2-steps",
@@ -912,35 +1002,48 @@ fn video(words: &Words) -> Result<()> {
     let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64 % (1 << 32)).unwrap_or(1);
     let stages: u32 = words.number("--stages", 2)?;
     ensure!(stages == 1 || stages == 2, "--stages is 1 or 2, not {stages}");
-    let lora = match words.option(&["--lora"]) {
-        Some(path) => {
-            ensure!(Path::new(path).is_file(), "the LoRA {path} is not a file");
-            Some((PathBuf::from(path), words.number("--lora-strength", 1.0f32)?))
-        }
-        None => None,
-    };
+    // (With a guide, the first LoRA is the IC-LoRA made for it, on where the guide is seen; the others, or all, are
+    // merged into the weights.)
+    let mut loras = words.loras()?;
     let frames: u32 = words.number("--frames", 121)?;
     let guide = match words.option(&["--guide"]) {
         Some(path) => {
-            ensure!(lora.is_some(), "a guide video goes with the IC-LoRA trained on it: --lora");
-            let full = guide_frames(path, width, height, frames)?;
+            ensure!(!loras.is_empty(), "a guide video goes with the IC-LoRA trained on it: --lora");
+            let Lora { path: lora, strength } = loras.remove(0);
+            let lora = LoraWeights::open(&lora, strength)?;
+            let (w, h) = (width / lora.smaller, height / lora.smaller);
+            let full = guide_frames(path, w, h, frames)?;
             // (The first stage of two runs at half the size, and sees the guide there.)
-            let half = if stages == 2 { Some(guide_frames(path, width / 2, height / 2, frames)?) } else { None };
-            Some(diffuse_models::ltx_pipeline::Guide { frames: full, half, strength: words.number("--guide-strength", 1.0f32)? })
+            let half = if stages == 2 { Some(guide_frames(path, w / 2, h / 2, frames)?) } else { None };
+            Some(diffuse_models::ltx_pipeline::Guide { lora, frames: full, half, strength: words.number("--guide-strength", 1.0f32)? })
         }
         None => None,
     };
+    let fps: f32 = words.number("--fps", 24.0)?;
+    let crf: u32 = words.number("--image-crf", 18)?;
+    let mut images = Vec::new();
+    for (_, text) in words.options.iter().filter(|(name, _)| name == "--image") {
+        let Placed { path, frame, strength, place } = placed(text, frames, fps)?;
+        let (mut rgb, mut width, mut height) = picture(&path)?;
+        if crf != 0 {
+            match recompressed(&rgb, width, height, crf)? {
+                Some(compressed) => (rgb, width, height) = compressed,
+                None => eprintln!("ffmpeg is not on the PATH: the pictures are used as they are, not compressed as the model's makers do"),
+            }
+        }
+        images.push(diffuse_models::ltx_pipeline::Still { rgb, width, height, frame, place, strength });
+    }
     let request = diffuse_models::ltx_pipeline::Request {
         prompt: words.plain[1].clone(),
         width,
         height,
         frames,
-        fps: words.number("--fps", 24.0)?,
+        fps,
         seed: words.number("--seed", clock)?,
         group: words.number("--group", diffuse_models::ltx_transformer::Transformer::GROUP)?,
         tiling,
-        lora,
         guide,
+        images,
         one_stage: stages == 1,
     };
     ensure!([32, 64, 128].contains(&request.group), "--group is 32, 64 or 128, not {}", request.group);
@@ -955,6 +1058,7 @@ fn video(words: &Words) -> Result<()> {
         ensure!(words.option(&["--group"]).is_none(), "--group is for packing BF16 weights only");
         eprintln!("Approximate LTX-2.5 with prepacked 4-bit affine weights, groups of 64");
     }
+    said(&loras, &lora::merge(&mut files[1..2], &loras)?);
     let files: [WeightFile; 5] = files.try_into().map_err(|_| anyhow::anyhow!("five files"))?;
     writable(out)?;
     let gpu = Gpu::open()?;
@@ -962,10 +1066,15 @@ fn video(words: &Words) -> Result<()> {
         "LTX-2.5 distilled (the LTX-2 Community License), {}x{}, {} frames at {} a second, seed {}, on {} (driver {})",
         request.width, request.height, request.frames, request.fps, request.seed, gpu.caps.name, gpu.caps.driver
     );
-    if let Some((path, strength)) = &request.lora {
-        let guided =
-            request.guide.as_ref().map_or(String::new(), |g| format!(", guided by {} at {}", words.option(&["--guide"]).unwrap_or(""), g.strength));
-        eprintln!("with the LoRA {} at {strength}{guided}", path.display());
+    if let Some(guide) = &request.guide {
+        let (path, smaller) = (guide.lora.file.path().display(), guide.lora.smaller);
+        let size = if smaller > 1 { format!(", {smaller} times smaller") } else { String::new() };
+        let name = words.option(&["--guide"]).unwrap_or("");
+        eprintln!("with the IC-LoRA {path} at {}, guided by {name} at {}{size}", guide.lora.strength, guide.strength);
+    }
+    for image in &request.images {
+        let how = if image.place { "in place of" } else { "as a guide at" };
+        eprintln!("with a picture of {}x{} {how} frame {}, strength {}", image.width, image.height, image.frame, image.strength);
     }
     let start = Instant::now();
     let steps = [words.number("--stage1-steps", 8usize)?, words.number("--stage2-steps", 3usize)?];
@@ -1351,6 +1460,21 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_s_place_in_a_clip_is_a_frame_a_time_or_the_end() {
+        let of = |text: &str| placed(text, 121, 24.0).unwrap();
+        let at = |path: &str, frame: i32, strength: f32, place: bool| Placed { path: PathBuf::from(path), frame, strength, place };
+        assert_eq!(of("a.png"), at("a.png", 0, 1.0, true));
+        assert_eq!(of("C:\\a@b\\c.png"), at("C:\\a@b\\c.png", 0, 1.0, true));
+        assert_eq!(of("a.png@0:0.8"), at("a.png", 0, 0.8, true));
+        assert_eq!(of("a.png@0:guide"), at("a.png", 0, 1.0, false));
+        assert_eq!(of("a.png@-24"), at("a.png", -24, 1.0, false));
+        assert_eq!(of("a.png@-1s:0.5"), at("a.png", -24, 0.5, false));
+        assert_eq!(of("a.png@last"), at("a.png", 120, 1.0, false));
+        assert_eq!(of("a.png@41:1:replace"), at("a.png", 41, 1.0, true));
+        assert!(placed("a.png@3:1.5", 121, 24.0).is_err() && placed("a.png@3:held", 121, 24.0).is_err());
+    }
 
     #[test]
     fn a_command_s_words_and_options() {

@@ -5,6 +5,7 @@ use crate::gemma4::Gemma4;
 use crate::klein::{Held, Loading};
 use crate::load;
 use crate::ltx::{Connector, PromptPath};
+use crate::ltx_tokens::{Scene, TOKEN, Tokens};
 use crate::ltx_transformer::{Lora, Transformer as Layout};
 use crate::ltx_video::{Upsampler as UpsamplerPlan, VideoDecoder, VideoEncoder};
 use crate::tiles::{Grid, Span};
@@ -162,40 +163,39 @@ pub struct Transformer<'a> {
     pub weights: u64,
     /// The first frame's learnt vector (`keyframes_abs_pos_embedding`), for another size's `start.video`.
     keyframe: Vec<u8>,
-    fps: f32,
     /// Where the 8-bit weights' load went.
     pub packed: Packed,
     affine: crate::affine::Affine,
-    /// The latent frame of the video the turns and `start.video` on the card are for (the first of a tile).
-    first: std::cell::Cell<u32>,
-    /// With a reference video, how strongly it holds (`VideoConditionByReferenceLatent`'s strength): its tokens'
-    /// timestep is the step's times `1 - strength`. 1 by default, the makers' (`video_conditioning`'s).
-    pub guide_strength: f32,
+    /// The stage's tokens and tiles, and the tile whose places are on the card.
+    pub scene: Scene,
+    tile: std::cell::Cell<Option<usize>>,
 }
 
-/// A LoRA of LTX-2.5's transformer (an IC-LoRA's, or any other), at a strength: its file, and its layers and rank
-/// as the transformer's plan takes them. Its factors are `diffusion_model.{layer}.lora_A.weight` (rank x inputs)
-/// and `.lora_B.weight` (outputs x rank), added as `strength B A`, without a scale for the rank or an alpha
+/// An IC-LoRA of LTX-2.5's transformer at a strength: its file, and its layers and rank as the transformer's plan
+/// takes them, for the stages that see its guide and not the others. (A LoRA for every stage is merged into the
+/// weights as they load: `lora::merge`.) Its factors are `diffusion_model.{layer}.lora_A.weight` (rank x inputs) and
+/// `.lora_B.weight` (outputs x rank), added as `strength B A`, without a scale for the rank or an alpha
 /// (`ltx-core`'s `loader/lora.py`).
 pub struct LoraWeights {
     pub file: WeightFile,
     pub strength: f32,
     pub lora: Lora,
+    /// How many times smaller than the video on each side the guide it was trained on is, and how many times fewer
+    /// frames a second it has (`reference_downscale_factor`, `reference_temporal_scale_factor`).
+    pub smaller: u32,
+    pub slower: u32,
 }
 
 impl LoraWeights {
     pub fn open(path: &std::path::Path, strength: f32) -> Result<LoraWeights> {
         let file = WeightFile::open(path)?;
-        // (An IC-LoRA trained on a reference smaller than the video, or slower, places its tokens otherwise.)
-        for key in ["reference_downscale_factor", "reference_temporal_scale_factor"] {
-            let factor = file.metadata().get(key).map(|v| v.trim().parse::<f64>()).transpose().with_context(|| format!("{key} is not a number"))?;
-            ensure!(
-                factor.is_none_or(|f| f == 1.0),
-                "{}: a reference at {key} {} is not supported yet, only 1",
-                path.display(),
-                factor.unwrap_or(1.0)
-            );
-        }
+        let factor = |key: &str| -> Result<u32> {
+            let Some(text) = file.metadata().get(key) else { return Ok(1) };
+            let factor: f64 = text.trim().parse().with_context(|| format!("{}: {key} is {text}", path.display()))?;
+            ensure!((1.0..=16.0).contains(&factor) && factor.fract() == 0.0, "{}: {key} is {text}, a whole number is expected", path.display());
+            Ok(factor as u32)
+        };
+        let (smaller, slower) = (factor("reference_downscale_factor")?, factor("reference_temporal_scale_factor")?);
         let mut layers = Vec::new();
         let mut rank = 0;
         for t in file.tensors() {
@@ -210,17 +210,17 @@ impl LoraWeights {
         }
         ensure!(!layers.is_empty(), "{} holds no LoRA of LTX's transformer (no diffusion_model.*.lora_A.weight)", path.display());
         let layers: &'static [&'static str] = Box::leak(layers.into_boxed_slice());
-        Ok(LoraWeights { file, strength, lora: Lora { layers, rank: rank as u32 } })
+        Ok(LoraWeights { file, strength, lora: Lora { layers, rank: Lora::held(rank as u32) }, smaller, slower })
     }
 }
 
 pub use crate::load::Packed;
 
 impl<'a> Transformer<'a> {
-    /// The transformer of `file` (the published bf16 one; in 8 bits as `model` says, packed here), with a prompt's
-    /// context, for video at `fps` frames a second.
-    pub fn load(gpu: &'a Gpu, file: &WeightFile, model: Layout, context: &Context, fps: f32, threads: usize) -> Result<Self> {
-        Self::load_staged(gpu, file, model, &[], context, fps, threads)
+    /// The transformer of `file` (the published bf16 one; in 8 bits as `like` says, packed here), with a prompt's
+    /// context, laid out for `scene`.
+    pub fn load(gpu: &'a Gpu, file: &WeightFile, scene: Scene, like: Layout, context: &Context, threads: usize) -> Result<Self> {
+        Self::load_staged(gpu, file, scene, like, &[], context, threads)
     }
 
     /// The same, to be laid out for the `later` stages too (`restage`): blocks the card cannot hold with the rest,
@@ -228,13 +228,14 @@ impl<'a> Transformer<'a> {
     pub fn load_staged(
         gpu: &'a Gpu,
         file: &WeightFile,
-        model: Layout,
+        scene: Scene,
+        like: Layout,
         later: &[Layout],
         context: &Context,
-        fps: f32,
         threads: usize,
     ) -> Result<Self> {
         let start = Instant::now();
+        let model = scene.layout(like);
         let affine = crate::affine::Affine::from_file(file)?;
         ensure!(!affine.used() || model.lora.rank == 0, "Q4 does not support LoRA merging");
         let laid = |model: Layout| if affine.used() { Layout { group: 0, ..model } } else { model };
@@ -248,21 +249,17 @@ impl<'a> Transformer<'a> {
         let (sent, packed) = load::packed(gpu, &held, std::slice::from_ref(file), model.group, threads)?;
         weights += sent;
 
-        let to_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-        let [video, cross, audio] = model.turns(fps);
-        gpu.fill(&held, "turns.video", &to_bytes(&video))?;
-        gpu.fill(&held, "turns.video_cross", &to_bytes(&cross))?;
         let keyframe = file.bytes("model.diffusion_model.keyframes_abs_pos_embedding")?.to_vec();
-        gpu.fill(&held, "start.video", &model.video_start(&keyframe))?;
-        gpu.fill(&held, "counts", &model.counts())?;
         gpu.fill(&held, "context.video", &context.video)?;
         // (Without audio its buffers are read by no call.)
         if model.audio != 0 {
-            gpu.fill(&held, "turns.audio", &to_bytes(&audio))?;
             gpu.fill(&held, "context.audio", &context.audio)?;
         }
         let loading = Loading { ready: start.elapsed(), compiling: held.compiling, weights: filled.took };
-        Ok(Transformer { held, model, loading, weights, keyframe, fps, packed, affine, first: std::cell::Cell::new(0), guide_strength: 1.0 })
+        let made = Transformer { held, model, loading, weights, keyframe, packed, affine, scene, tile: std::cell::Cell::new(None) };
+        made.sound()?;
+        made.at(0)?;
+        Ok(made)
     }
 
     /// How many of its blocks are streamed from the machine's memory, and their bytes.
@@ -276,8 +273,7 @@ impl<'a> Transformer<'a> {
         let (gpu, held) = (self.held.gpu, &*self.held);
         let floats = |name: &str| -> Result<Vec<f32>> {
             let t = lora.file.get(name).with_context(|| format!("the LoRA has no tensor named {name}"))?;
-            ensure!(t.dtype == diffuse_weights::Dtype::BF16, "{name} is {}, a LoRA of bf16 is expected", t.dtype.name());
-            Ok(lora.file.bytes(name)?.as_chunks::<2>().0.iter().map(|b| crate::flux2::from_bf16(u16::from_le_bytes(*b))).collect())
+            diffuse_weights::to_floats(&t.dtype, lora.file.bytes(name)?).with_context(|| name.to_string())
         };
         let bf16 = |v: f32| crate::flux2::to_bf16(v).to_le_bytes();
         let r = lora.lora.rank as usize;
@@ -285,10 +281,16 @@ impl<'a> Transformer<'a> {
         for name in names {
             let layer = name.trim_end_matches(".lora_b");
             let b = floats(&format!("diffusion_model.{layer}.lora_B.weight"))?;
-            gpu.fill(held, &name, &b.iter().flat_map(|v| bf16(v * lora.strength)).collect::<Vec<u8>>())?;
+            // (The plan's rank is the LoRA's or, for its products' tiles, a few more: zeros.)
             let a = floats(&format!("diffusion_model.{layer}.lora_A.weight"))?;
-            let k = a.len() / r;
-            let mut t = vec![0u8; a.len() * 2];
+            let own = lora.file.get(&format!("diffusion_model.{layer}.lora_A.weight")).context("a LoRA's layer")?.shape[0] as usize;
+            let mut t = vec![0u8; b.len() / own * r * 2];
+            for (i, v) in b.iter().enumerate() {
+                t[(i / own * r + i % own) * 2..][..2].copy_from_slice(&bf16(v * lora.strength));
+            }
+            gpu.fill(held, &name, &t)?;
+            let k = a.len() / own;
+            let mut t = vec![0u8; k * r * 2];
             for (i, v) in a.iter().enumerate() {
                 let (row, col) = (i / k, i % k);
                 t[(col * r + row) * 2..][..2].copy_from_slice(&bf16(*v));
@@ -298,9 +300,10 @@ impl<'a> Transformer<'a> {
         Ok(())
     }
 
-    /// The same transformer laid out for another size (the second stage's), its weights and the prompt's context
+    /// The same transformer laid out for another scene (the second stage's), its weights and the prompt's context
     /// kept on the card: what depends on the size is made again.
-    pub fn restage(&mut self, model: Layout) -> Result<()> {
+    pub fn restage(&mut self, scene: Scene, like: Layout) -> Result<()> {
+        let model = scene.layout(like);
         ensure!(model.group == self.model.group && model.exact == self.model.exact, "a stage of the same weights");
         let keep = |space: &diffuse_spirv::plan::Space| {
             space.kind == Kind::Weight
@@ -310,48 +313,57 @@ impl<'a> Transformer<'a> {
         ensure!(model.lora.rank == 0 || model.lora.layers == self.model.lora.layers, "a stage with a LoRA follows one with the same LoRA");
         let layout = if self.affine.used() { Layout { group: 0, ..model } } else { model };
         self.held.replan(self.affine.plan(layout.plan())?, keep)?;
-        let (gpu, held) = (self.held.gpu, &*self.held);
-        let to_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-        let [video, cross, audio] = model.turns(self.fps);
-        gpu.fill(held, "turns.video", &to_bytes(&video))?;
-        gpu.fill(held, "turns.video_cross", &to_bytes(&cross))?;
-        if model.audio != 0 {
-            gpu.fill(held, "turns.audio", &to_bytes(&audio))?;
-        }
-        gpu.fill(held, "start.video", &model.video_start(&self.keyframe))?;
-        gpu.fill(held, "counts", &model.counts())?;
-        self.model = model;
-        self.first.set(0);
-        Ok(())
+        (self.model, self.scene) = (model, scene);
+        self.tile.set(None);
+        self.sound()?;
+        self.at(0)
     }
 
-    /// Places the passes that follow on a tile of the video whose first frame is latent frame `first`: its tokens'
-    /// turns and the first frame's vector, made again only when the tile's frames change.
-    pub fn at(&self, first: u32) -> Result<()> {
-        if self.first.get() == first {
+    /// The sound's places and masks onto the card, once a stage.
+    fn sound(&self) -> Result<()> {
+        let (gpu, held, m) = (self.held.gpu, &*self.held, self.model);
+        if m.audio == 0 {
             return Ok(());
         }
-        let (gpu, held, m) = (self.held.gpu, &*self.held, self.model);
-        let to_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-        let [video, cross, _] = m.turns_at(first, self.fps);
-        gpu.fill(held, "turns.video", &to_bytes(&video))?;
-        gpu.fill(held, "turns.video_cross", &to_bytes(&cross))?;
-        gpu.fill(held, "start.video", &m.video_start_at(first, &self.keyframe))?;
-        self.first.set(first);
+        let window = self.scene.sound.windows(&Grid::whole(self.scene.sound.grid)).swap_remove(0);
+        gpu.fill(held, "turns.audio", &bytes_of(&m.audio_turns(&window.places)))?;
+        if m.masks[1] > 1 {
+            gpu.fill(held, "levels.audio", &Layout::token_levels(m.audio_rows(), &window.level))?;
+        }
         Ok(())
     }
 
-    /// The timestep's vectors for a stage's noise levels (at most `model.steps`): run once before its passes. With a
-    /// reference, its tokens' levels too (each the step's times `1 - guide_strength`).
+    /// Places the passes that follow on tile `tile` of the scene: its tokens' turns and masks, the vector of the
+    /// frames that stand alone and how many tokens there are, sent again only when they are not the card's.
+    pub fn at(&self, tile: usize) -> Result<()> {
+        let tile = self.scene.same[tile];
+        if self.tile.get() == Some(tile) {
+            return Ok(());
+        }
+        let (gpu, held, m, window) = (self.held.gpu, &*self.held, self.model, &self.scene.windows[tile]);
+        let [turns, cross] = m.video_turns(&window.places);
+        gpu.fill(held, "turns.video", &bytes_of(&turns))?;
+        gpu.fill(held, "turns.video_cross", &bytes_of(&cross))?;
+        gpu.fill(held, "start.video", &m.video_start(&window.marked, &self.keyframe))?;
+        gpu.fill(held, "counts", &m.counts(window.extra.len() as u32))?;
+        if m.masks[0] > 1 {
+            gpu.fill(held, "levels.video", &Layout::token_levels(m.video_rows(), &window.level))?;
+        }
+        self.tile.set(Some(tile));
+        Ok(())
+    }
+
+    /// The timestep's vectors for a stage's noise levels (at most `model.steps`), times each mask its tokens have:
+    /// run once before its passes.
     pub fn prepare(&self, sigmas: &[f32]) -> Result<()> {
         ensure!(sigmas.len() <= self.model.steps as usize, "the transformer is laid out for {} steps", self.model.steps);
         let (gpu, loaded) = (self.held.gpu, &*self.held);
-        let mut levels = sigmas.to_vec();
-        if self.model.reference {
-            levels.resize(self.model.steps as usize, 0.0);
-            levels.extend(sigmas.iter().map(|s| s * (1.0 - self.guide_strength)));
+        let mut steps = sigmas.to_vec();
+        steps.resize(self.model.steps as usize, 0.0);
+        for (name, tokens) in [("time.video", &self.scene.video), ("time.audio", &self.scene.sound)] {
+            let levels: Vec<f32> = tokens.levels().iter().flat_map(|mask| steps.iter().map(move |s| s * mask)).collect();
+            gpu.fill(loaded, name, &Layout::time_input(&levels))?;
         }
-        gpu.fill(loaded, "time.input", &Layout::time_input(&levels))?;
         gpu.run_plan(loaded, 0..self.model.preparing(), 1)?;
         Ok(())
     }
@@ -526,15 +538,15 @@ impl<'a> Transformer<'a> {
         self.held.plan.calls.get(self.model.preparing() + index).map(|c| c.label.clone()).unwrap_or_default()
     }
 
-    /// One pass at step `step` of the prepared levels: the velocities of the video's and the audio's latents
-    /// (tokens x 128 bf16 each), and the time on the card. With a reference, `video` is the video's tokens then the
-    /// reference's, and the velocities are the video's.
+    /// One pass at step `step` of the prepared levels, on the tile `at` placed it on: the velocities of the latents
+    /// `video` (the tile's own tokens, then those appended that it keeps) and `audio` (tokens x 128 bf16 each), and
+    /// the time on the card.
     pub fn pass(&self, step: usize, video: &[u8], audio: &[u8]) -> Result<(Vec<u8>, Vec<u8>, std::time::Duration)> {
         let (gpu, loaded) = (self.held.gpu, &*self.held);
         let m = self.model;
         let row = 128 * 2;
         ensure!(
-            video.len() == m.sequence() as usize * row && audio.len() == m.audio as usize * row,
+            (m.video_tokens()..=m.sequence()).contains(&((video.len() / row) as u32)) && audio.len() == m.audio as usize * row,
             "latents of the size the transformer is laid out for"
         );
         let pad = |x: &[u8], rows: u32| {
@@ -550,7 +562,7 @@ impl<'a> Transformer<'a> {
         let by: Vec<(&str, u64)> = shifts.names.iter().zip(shifts.bytes).map(|(n, b)| (*n, b * step as u64)).collect();
         let took = gpu.run_plan_shifted(loaded, m.preparing()..loaded.plan.calls.len(), 1, &by)?;
         let mut v = gpu.read(loaded, "velocity.video")?;
-        v.truncate(m.video_tokens() as usize * row);
+        v.truncate(video.len());
         let a = if m.audio == 0 {
             Vec::new()
         } else {
@@ -586,14 +598,6 @@ impl<'a> Encoder<'a> {
         self.encode_pixels(&self.model.pixels_of(rgb)?)
     }
 
-    /// `encode` of frames read as `source` says: bytes as they are, or bytes in an HDR working space.
-    fn encode_as(&self, rgb: &[u8], source: Option<crate::hdr::Source>) -> Result<(Vec<u8>, std::time::Duration)> {
-        match source {
-            None => self.encode(rgb),
-            Some(source) => self.encode_pixels(&self.model.pixels_of_values(&crate::hdr::working_frames(source, rgb))?),
-        }
-    }
-
     fn encode_pixels(&self, pixels: &[u8]) -> Result<(Vec<u8>, std::time::Duration)> {
         let (gpu, loaded) = (self.held.gpu, &*self.held);
         gpu.fill(loaded, "pixels", pixels)?;
@@ -607,20 +611,31 @@ impl<'a> Encoder<'a> {
     /// (in time fading in from 0, `compute_trapezoidal_mask_1d(..., True)`; in space not), added up in floats and
     /// divided by the weights' sum. With one tile, `encode`'s latent.
     pub fn encode_tiled(&self, rgb: &[u8], tiles: &Grid) -> Result<(Vec<u8>, std::time::Duration)> {
-        self.encode_tiled_as(rgb, tiles, None)
+        self.encode_tiled_as(rgb, tiles, &|rgb| self.model.pixels_of(rgb))
     }
 
     /// `encode_tiled` of SDR frames in an HDR working space (ACEScct, as the makers' HDR pipeline encodes its
     /// reference), each tile's pixels made from its bytes as it is encoded, so the frames are never all floats.
     pub fn encode_tiled_working(&self, rgb: &[u8], tiles: &Grid, source: crate::hdr::Source) -> Result<(Vec<u8>, std::time::Duration)> {
-        self.encode_tiled_as(rgb, tiles, Some(source))
+        self.encode_tiled_as(rgb, tiles, &|rgb| self.model.pixels_of_values(&crate::hdr::working_frames(source, rgb)))
     }
 
-    fn encode_tiled_as(&self, rgb: &[u8], tiles: &Grid, source: Option<crate::hdr::Source>) -> Result<(Vec<u8>, std::time::Duration)> {
+    /// `encode_tiled` of frames of values from 0 to 1.
+    pub fn encode_tiled_values(&self, values: &[f32], tiles: &Grid) -> Result<(Vec<u8>, std::time::Duration)> {
+        self.encode_tiled_as(values, tiles, &|values| self.model.pixels_of_values(values))
+    }
+
+    /// `encode_tiled` of frames of any numbers, `pixels` the encoder's of a tile's.
+    fn encode_tiled_as<T: Copy + Default>(
+        &self,
+        rgb: &[T],
+        tiles: &Grid,
+        pixels: &dyn Fn(&[T]) -> Result<Vec<u8>>,
+    ) -> Result<(Vec<u8>, std::time::Duration)> {
         let m = self.model;
         ensure!(tiles.tile() == [m.frames, m.rows, m.cols], "the encoder is laid out for the tiles");
         if tiles.tiles().len() == 1 {
-            return self.encode_as(rgb, source);
+            return self.encode_pixels(&pixels(rgb)?);
         }
         let [f, r, c] = tiles.shape.map(|v| v as usize);
         let (height, width) = (32 * r, 32 * c);
@@ -642,7 +657,7 @@ impl<'a> Encoder<'a> {
         use crate::flux2::{from_bf16, to_bf16};
         let mut sum = vec![0f32; f * r * c * LATENT];
         let mut took = std::time::Duration::ZERO;
-        let mut crop = vec![0u8; pf * ph * pw * 3];
+        let mut crop = vec![T::default(); pf * ph * pw * 3];
         for tile in tiles.tiles() {
             let [f0, r0, c0] = tiles.start(tile).map(|v| v as usize);
             let (t0, y0, x0) = (8 * f0, 32 * r0, 32 * c0);
@@ -653,7 +668,7 @@ impl<'a> Encoder<'a> {
                     crop[to..to + pw * 3].copy_from_slice(&rgb[from..from + pw * 3]);
                 }
             }
-            let (latent, t) = self.encode_as(&crop, source)?;
+            let (latent, t) = self.encode_pixels(&pixels(&crop)?)?;
             took += t;
             let [wf, wr, wc] = [0, 1, 2].map(|a| &masks[a][tile[a]]);
             let (tr, tc) = (m.rows as usize, m.cols as usize);
@@ -1082,6 +1097,16 @@ impl Noise for Gaussian {
     }
 }
 
+/// Floats as bytes.
+fn bytes_of(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+/// Floats rounded to bf16, as bytes.
+fn rounded(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|&v| crate::flux2::to_bf16(v).to_le_bytes()).collect()
+}
+
 /// bf16 bytes as floats.
 fn floats(bytes: &[u8]) -> impl Iterator<Item = f32> + '_ {
     bytes.as_chunks::<2>().0.iter().map(|b| crate::flux2::from_bf16(u16::from_le_bytes(*b)))
@@ -1119,80 +1144,91 @@ pub fn ancestral(latent: &[u8], denoised: &[u8], sigma: f32, next: f32, noise: &
         .collect()
 }
 
-/// The denoised latents of one step at level `sigma`, made tile by tile over `tiles` (the transformer laid out for
-/// one tile): each tile's video weighted by its blend masks and added up, the audio's averaged over the tiles, as
-/// every tile sees all of it (`TiledDiffusionModel`); in floats, then rounded to bf16. With one tile, the pass's own
-/// denoised latents. With a guide (a reference video's latent, the video's size), each tile's tokens are followed by
-/// the guide's of the same cells, clean.
-pub fn denoised(
-    transformer: &Transformer,
-    tiles: &Grid,
-    step: usize,
-    sigma: f32,
-    video: &[u8],
-    audio: &[u8],
-    guide: Option<&[u8]>,
-) -> Result<(Vec<u8>, Vec<u8>, std::time::Duration)> {
-    let row = 128 * 2;
-    let all = tiles.tiles();
+/// The denoised latents of one step at level `sigma`, made tile by tile over the scene's tiles: each tile's video
+/// weighted by its blend masks and added up, the audio's averaged over the tiles, as every tile sees all of it, and
+/// an appended token's over the tiles that keep it (`TiledDiffusionModel`); in floats, then rounded to bf16. With one
+/// tile, the pass's own denoised latents. `video` is the video's tokens then the appended ones.
+pub fn denoised(transformer: &Transformer, step: usize, sigma: f32, video: &[u8], audio: &[u8]) -> Result<(Vec<u8>, Vec<u8>, std::time::Duration)> {
+    let scene = &transformer.scene;
+    let (row, own) = (TOKEN, scene.video.own());
+    let (levels, given) = (scene.video.levels(), &scene.sound.mask);
+    let all = scene.tiles.tiles();
     let (mut sum_v, mut sum_a) = (vec![0f32; video.len() / 2], vec![0f32; audio.len() / 2]);
+    let mut kept = vec![0f32; scene.video.len() - own];
     let mut took = std::time::Duration::ZERO;
-    for &tile in &all {
-        transformer.at(tiles.start(tile)[0])?;
-        let mut latent = tiles.gather(video, row, tile);
-        let own = latent.len();
-        if let Some(guide) = guide {
-            latent.extend(tiles.gather(guide, row, tile));
+    for (i, (&tile, window)) in all.iter().zip(&scene.windows).enumerate() {
+        transformer.at(i)?;
+        let mut latent = scene.tiles.gather(video, row, tile);
+        let mine = latent.len() / 2;
+        for &t in &window.extra {
+            latent.extend_from_slice(&video[(own + t as usize) * row..][..row]);
         }
         let (v, a, t) = transformer.pass(step, &latent, audio)?;
         took += t;
-        tiles.add(&mut sum_v, 128, tile, &floats(&Layout::denoised(&latent[..own], &v, sigma)).collect::<Vec<_>>());
-        for (s, d) in sum_a.iter_mut().zip(floats(&Layout::denoised(audio, &a, sigma))) {
+        let made: Vec<f32> = floats(&Layout::denoised(&latent, &v, |t| sigma * levels[window.level[t] as usize])).collect();
+        scene.tiles.add(&mut sum_v[..own * 128], 128, tile, &made[..mine]);
+        for (&t, values) in window.extra.iter().zip(made[mine..].chunks(128)) {
+            kept[t as usize] += 1.0;
+            for (s, d) in sum_v[(own + t as usize) * 128..].iter_mut().zip(values) {
+                *s += d;
+            }
+        }
+        for (s, d) in sum_a.iter_mut().zip(floats(&Layout::denoised(audio, &a, |t| sigma * given[t]))) {
             *s += d;
         }
     }
+    for (n, values) in kept.iter().zip(sum_v[own * 128..].chunks_mut(128)).filter(|(n, _)| **n > 1.0) {
+        values.iter_mut().for_each(|v| *v /= n);
+    }
     let n = all.len() as f32;
-    let bf16 = |v: f32| crate::flux2::to_bf16(v).to_le_bytes();
-    Ok((sum_v.into_iter().flat_map(bf16).collect(), sum_a.into_iter().flat_map(|v| bf16(v / n)).collect(), took))
+    sum_a.iter_mut().for_each(|v| *v /= n);
+    Ok((rounded(&sum_v), rounded(&sum_a), took))
 }
 
-/// A stage of the sampler from `video` and `audio` (tokens x 128 bf16, already noised to the first level): each
-/// level the denoised latents (a pass a tile of `tiles`), an ancestral step to the next level; the last level's
-/// denoised latents. Logs each step through `log`. With a guide, every pass sees it (`denoised`).
-#[allow(clippy::too_many_arguments)]
+/// A stage of the sampler over the transformer's scene, from `video` and `audio` (their tokens x 128 bf16, already
+/// noised to the first level: `Tokens::noised`): each level the denoised latents (a pass a tile), an ancestral step
+/// to the next level; the last level's denoised latents. After each of the two, a token is as clean as its mask
+/// says. Logs each step through `log`.
 pub fn stage(
     transformer: &Transformer,
-    tiles: &Grid,
     sigmas: &[f32],
     mut video: Vec<u8>,
     mut audio: Vec<u8>,
-    guide: Option<&[u8]>,
     noise: &mut dyn Noise,
     log: &mut dyn FnMut(String),
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     let steps = sigmas.len() - 1;
-    let m = transformer.model;
-    ensure!(tiles.tile() == [m.frames, m.rows, m.cols], "the transformer is laid out for the tiles");
+    let scene = &transformer.scene;
+    ensure!(video.len() == scene.video.len() * TOKEN && audio.len() == scene.sound.len() * TOKEN, "latents of the scene's tokens");
     transformer.prepare(&sigmas[..steps])?;
-    let count = tiles.tiles().len();
+    let count = scene.windows.len();
+    let held = |tokens: &Tokens, values: Vec<u8>| {
+        if tokens.mask.iter().all(|&m| m == 1.0) {
+            return values;
+        }
+        let mut values: Vec<f32> = floats(&values).collect();
+        tokens.held(&mut values);
+        rounded(&values)
+    };
     for (i, pair) in sigmas.windows(2).enumerate() {
         let (sigma, next) = (pair[0], pair[1]);
-        let (dv, da, took) = denoised(transformer, tiles, i, sigma, &video, &audio, guide)?;
+        let (dv, da, took) = denoised(transformer, i, sigma, &video, &audio)?;
+        let (dv, da) = (held(&scene.video, dv), held(&scene.sound, da));
         let tiled = if count > 1 { format!(" ({count} tiles)") } else { String::new() };
         log(format!("step {}/{steps} at {sigma}: {:.0} ms{tiled}", i + 1, took.as_secs_f64() * 1e3));
         if next == 0.0 {
             return Ok((dv, da));
         }
         let (nv, na) = (noise.draw(video.len() / 2), noise.draw(audio.len() / 2));
-        video = ancestral(&video, &dv, sigma, next, &nv);
-        audio = ancestral(&audio, &da, sigma, next, &na);
+        video = held(&scene.video, ancestral(&video, &dv, sigma, next, &nv));
+        audio = held(&scene.sound, ancestral(&audio, &da, sigma, next, &na));
     }
     Ok((video, audio))
 }
 
 /// What to make: a prompt, the video's size (sides multiples of 64, frames one more than a multiple of 8), its
 /// frames a second, and the seed of its noise.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Request {
     pub prompt: String,
     pub width: u32,
@@ -1205,23 +1241,156 @@ pub struct Request {
     pub group: u32,
     /// How the sampling is tiled; none by default.
     pub tiling: Tiling,
-    /// A LoRA of the transformer, and its strength.
-    pub lora: Option<(std::path::PathBuf, f32)>,
-    /// An IC-LoRA's guide video (with `lora`).
+    /// An IC-LoRA and the video that guides it, seen by the stages that `stages` says.
     pub guide: Option<Guide>,
+    /// Pictures the video is made from, seen by every stage.
+    pub images: Vec<Still>,
     /// One stage at the size, the first stage's 8 levels from noise (as the makers run Refine-Details), rather than
     /// two.
     pub one_stage: bool,
 }
 
-/// An IC-LoRA's guide: the video it is conditioned on, as frames of RGB bytes at the video's size (`width x height`,
-/// `frames` of them) and, for a first stage at half the size that sees it, at half the size; and how strongly it
-/// holds (1 by default).
-#[derive(Clone)]
+/// An IC-LoRA's guide: the LoRA, and the video it is conditioned on as frames of RGB bytes (`frames` of the clip, each
+/// `width x height` over what the LoRA asks, `LoraWeights::smaller`) and, for a first stage at half the size that
+/// sees it, at half of that; and how strongly it holds (1 by default).
 pub struct Guide {
+    pub lora: LoraWeights,
     pub frames: Vec<u8>,
     pub half: Option<Vec<u8>>,
     pub strength: f32,
+}
+
+impl Guide {
+    /// Its latent among a video's tokens, for a stage at half the size or at the size. (A slower guide has the
+    /// clip's first frame, then one in every `slower`: `temporal_subsample`.)
+    fn put(&self, gpu: &Gpu, vae: &WeightFile, half: bool, video: &mut Tokens, fps: f32) -> Result<()> {
+        let (smaller, slower) = (self.lora.smaller, self.lora.slower);
+        let [f, r, c] = video.grid;
+        let grid = [(f - 1) / slower + 1, r / smaller, c / smaller];
+        let frames = if half { self.half.as_deref().context("the guide at half the size")? } else { &self.frames };
+        let frame = frames.len() / (8 * (f - 1) + 1) as usize;
+        let kept: Vec<u8>;
+        let frames = if slower == 1 {
+            frames
+        } else {
+            let from = std::iter::once(0).chain((1..=8 * (f - 1)).step_by(slower as usize));
+            kept = from.flat_map(|t| &frames[t as usize * frame..][..frame]).copied().collect();
+            &kept
+        };
+        let (encoder, tiles) = encoder_for(gpu, vae, grid)?;
+        video.reference(&encoder.encode_tiled(frames, &tiles)?.0, grid, self.strength, (smaller, slower), fps)
+    }
+}
+
+/// The video encoder for a latent of a size: whole where it fits the decoder's tiles, else in them (a whole 1080p
+/// clip would not fit the card).
+fn encoder_for<'a>(gpu: &'a Gpu, vae: &WeightFile, shape: [u32; 3]) -> Result<(Encoder<'a>, Grid)> {
+    let tiles = Grid::new(shape, DECODE_TILE, DECODE_OVERLAP)?;
+    let [frames, rows, cols] = tiles.tile();
+    Ok((Encoder::load(gpu, vae, VideoEncoder { frames, rows, cols })?, tiles))
+}
+
+/// A picture that conditions the video: its RGB bytes at its own size, scaled to cover each stage's and cropped to
+/// its middle.
+#[derive(Clone)]
+pub struct Still {
+    pub rgb: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    /// The video's frame it is at. A guide's may be before the video (negative) or past its end.
+    pub frame: i32,
+    /// Held in place of the frame, so that the video passes through it (frame 0, or one more than a multiple of 8);
+    /// or shown beside the video as a guide.
+    pub place: bool,
+    /// How much of it is kept: 1 as it is, less lets the model change it.
+    pub strength: f32,
+}
+
+impl std::fmt::Debug for Still {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let how = if self.place { "in place of" } else { "a guide at" };
+        write!(f, "Still {{ {} x {}, {how} frame {}, strength {} }}", self.width, self.height, self.frame, self.strength)
+    }
+}
+
+impl Still {
+    /// The latent frame one held in place replaces: the first latent frame is frame 0 alone, the next frames 1 to 8.
+    pub fn latent_frame(&self) -> Option<u32> {
+        match self.frame {
+            0 => Some(0),
+            f if f > 0 && f % 8 == 1 => Some((f as u32 - 1) / 8 + 1),
+            _ => None,
+        }
+    }
+
+    /// Its latent among a video's tokens: in place of its frame, or a guide after them.
+    pub fn put(&self, video: &mut Tokens, latent: &[u8], fps: f32) -> Result<()> {
+        match self.latent_frame().filter(|_| self.place) {
+            Some(frame) => video.replace(frame, latent, self.strength),
+            None => video.guide(latent, self.frame, self.strength, fps),
+        }
+    }
+
+    fn check(&self, frames: u32) -> Result<()> {
+        ensure!(self.width >= 2 && self.height >= 2 && self.rgb.len() == (self.width * self.height * 3) as usize, "a picture of its own size");
+        ensure!((0.0..=1.0).contains(&self.strength), "a picture's strength is from 0 to 1, not {}", self.strength);
+        if self.place {
+            ensure!(
+                self.latent_frame().is_some_and(|f| f < (frames - 1) / 8 + 1),
+                "a picture takes the place of frame 0, or of one that is one more than a multiple of 8, inside the video: frame {} can only be a guide",
+                self.frame
+            );
+        }
+        Ok(())
+    }
+
+    /// Its values from 0 to 1 at `width x height`, scaled to cover it and cropped to the middle as the makers do
+    /// (`resize_and_center_crop`: bilinear, between the four nearest pixels). A picture twice the size or more is
+    /// first halved, by the mean of each 2 x 2, for the bilinear to skip none of its pixels.
+    pub fn fitted(&self, width: u32, height: u32) -> Vec<f32> {
+        let (mut w, mut h) = (self.width as usize, self.height as usize);
+        let (to_w, to_h) = (width as usize, height as usize);
+        let mut from: Vec<f32> = self.rgb.iter().map(|&v| v as f32).collect();
+        while w >= 2 * to_w && h >= 2 * to_h {
+            let (hw, hh) = (w / 2, h / 2);
+            let mut half = Vec::with_capacity(hw * hh * 3);
+            for y in 0..hh {
+                for x in 0..hw {
+                    for c in 0..3 {
+                        let at = |dy: usize, dx: usize| from[((2 * y + dy) * w + 2 * x + dx) * 3 + c];
+                        half.push((at(0, 0) + at(0, 1) + at(1, 0) + at(1, 1)) / 4.0);
+                    }
+                }
+            }
+            (from, w, h) = (half, hw, hh);
+        }
+        let scale = (to_h as f64 / h as f64).max(to_w as f64 / w as f64);
+        let (new_w, new_h) = ((w as f64 * scale).ceil() as usize, (h as f64 * scale).ceil() as usize);
+        let (left, top) = ((new_w - to_w) / 2, (new_h - to_h) / 2);
+        // Each output's two source cells and the second's share (`align_corners=False`).
+        let axis = |to: usize, first: usize, new: usize, old: usize| -> Vec<(usize, usize, f32)> {
+            let ratio = old as f32 / new as f32;
+            (first..first + to)
+                .map(|i| {
+                    let x = ((i as f32 + 0.5) * ratio - 0.5).max(0.0);
+                    let cell = (x as usize).min(old - 1);
+                    (cell, (cell + 1).min(old - 1), x - cell as f32)
+                })
+                .collect()
+        };
+        let (across, down) = (axis(to_w, left, new_w, w), axis(to_h, top, new_h, h));
+        let mut out = Vec::with_capacity(to_w * to_h * 3);
+        for &(y0, y1, ty) in &down {
+            for &(x0, x1, tx) in &across {
+                for c in 0..3 {
+                    let at = |y: usize, x: usize| from[(y * w + x) * 3 + c];
+                    let row = |y: usize| at(y, x0) * (1.0 - tx) + at(y, x1) * tx;
+                    out.push((row(y0) * (1.0 - ty) + row(y1) * ty) / 255.0);
+                }
+            }
+        }
+        out
+    }
 }
 
 impl std::fmt::Debug for Guide {
@@ -1291,19 +1460,10 @@ impl Request {
         (self.frames as f64 / self.fps as f64 * 25.0).round_ties_even() as u32
     }
 
-    /// The first stage's transformer layout (half the size), with its steps.
-    fn first(&self) -> Layout {
-        Layout {
-            frames: (self.frames - 1) / 8 + 1,
-            rows: self.height / 64,
-            cols: self.width / 64,
-            audio: self.audio_tokens(),
-            steps: STAGE1.len() as u32 - 1,
-            group: self.group,
-            exact: &[],
-            reference: false,
-            lora: Lora::default(),
-        }
+    /// The video's latent frames, rows and columns, at the size or at half of it.
+    fn shape(&self, half: bool) -> [u32; 3] {
+        let cell = if half { 64 } else { 32 };
+        [(self.frames - 1) / 8 + 1, self.height / cell, self.width / cell]
     }
 
     /// Whether the windows split the picture (not only the frames).
@@ -1311,8 +1471,8 @@ impl Request {
         self.tiling.width != 0 || self.tiling.height != 0
     }
 
-    /// The stages: for each, whether it is at half the size, its levels, and whether it runs with the guide (with
-    /// a guide, the LoRA only there). The makers' IC-LoRA recipes (`ic_lora.py`): the first stage with the guide,
+    /// The stages: for each, whether it is at half the size, its levels, and whether it runs with the guide and its
+    /// LoRA. The makers' IC-LoRA recipes (`ic_lora.py`): the first stage with the guide,
     /// the second without (`DEFAULT_IC_LORA_STAGES`), or with it too when the windows split the picture
     /// (`spatial_tiled_ic_lora_stages`: a window of the second stage would otherwise make its own picture); or one
     /// stage at the size.
@@ -1334,12 +1494,19 @@ impl Request {
         ensure!(self.frames % 8 == 1, "the frames are one more than a multiple of 8 (49, 97, 121...): {} is not", self.frames);
         ensure!(self.fps > 0.0 && self.audio_tokens() >= 1, "at least a twenty-fifth of a second");
         if let Some(guide) = &self.guide {
-            ensure!(self.lora.is_some(), "a guide video goes with the IC-LoRA trained on it");
-            let bytes = (self.width * self.height * 3 * self.frames) as usize;
-            ensure!(guide.frames.len() == bytes, "the guide's frames are the video's size");
+            let (smaller, slower) = (guide.lora.smaller, guide.lora.slower);
             let half = self.stages().iter().any(|(half, _, guided)| *half && *guided);
+            let least = 32 * smaller * if half { 2 } else { 1 };
+            ensure!(
+                self.width.is_multiple_of(least) && self.height.is_multiple_of(least) && ((self.frames - 1) / 8).is_multiple_of(slower),
+                "this IC-LoRA's guide is {smaller} times smaller and {slower} times slower than the clip: sides that are multiples of {least} and frames one more than a multiple of {} are needed",
+                8 * slower
+            );
+            let bytes = (self.width / smaller * (self.height / smaller) * 3) as usize * self.frames as usize;
+            ensure!(guide.frames.len() == bytes, "the guide's frames are of the size its LoRA asks");
             ensure!(!half || guide.half.as_ref().is_some_and(|h| h.len() == bytes / 4), "the guide at half the size, for the first stage");
         }
+        self.images.iter().try_for_each(|image| image.check(self.frames))?;
         self.tiling.check()
     }
 }
@@ -1355,12 +1522,19 @@ pub struct Clip {
     pub sound: [Vec<f32>; 2],
 }
 
+/// A scene's latents noised to a stage's first level, from the video's and the sound's own if there are any.
+fn noised(scene: &Scene, latents: [Option<&[u8]>; 2], level: f32, noise: &mut dyn Noise) -> (Vec<u8>, Vec<u8>) {
+    let [nv, na] = [&scene.video, &scene.sound].map(|t| noise.draw(t.len() * 128));
+    (scene.video.noised(latents[0], &nv, level), scene.sound.noised(latents[1], &na, level))
+}
+
 /// LTX-2.5's distilled two-stage pipeline (`DistilledPipeline`): the prompt read by Gemma 4 and the connectors; the
 /// video and its sound sampled at half the size (8 levels), the video's latent upsampled and both noised again
 /// and sampled at the size (3 levels); both decoded. `files` are the text encoder's, the transformer's, the
 /// upsampler's, the video autoencoder's and the audio autoencoder's. Each part is on the card only while it runs.
-/// The noise is this engine's (`Gaussian`), so a seed's video is not the makers' for that seed. With a LoRA and a
-/// guide, the makers' IC-LoRA pipeline (`ICLoraPipeline`, `Request::stages`); `one_stage` samples once at the size.
+/// The noise is this engine's (`Gaussian`), so a seed's video is not the makers' for that seed. With a guide, the
+/// makers' IC-LoRA pipeline (`ICLoraPipeline`, `Request::stages`); `one_stage` samples once at the size. LoRAs for
+/// every stage are merged into the transformer's file first (`lora::merge`).
 pub fn make(gpu: &Gpu, files: &[WeightFile; 5], request: &Request, threads: usize, log: &mut dyn FnMut(String)) -> Result<Clip> {
     make_with_steps(gpu, files, request, threads, [8, 3], log)
 }
@@ -1423,68 +1597,65 @@ pub fn make_with_steps(
     let streaming = if streamed > 0 { format!(", {streamed} of the encoder's layers streamed from the machine's memory") } else { String::new() };
     log(format!("the prompt ({} tokens) read in {:.1} s{streaming}", ids.len(), start.elapsed().as_secs_f64()));
 
-    // The guide's latents, before the transformer is on the card: at each size a stage that sees it runs at.
     let mut stages: Vec<(bool, &[f32], bool)> = request.stages();
     stages[0].1 = &coarse;
     if stages.len() == 2 {
         stages[1].1 = refine;
     }
-    let whole = request.first();
-    let half_shape = [whole.frames, whole.rows, whole.cols];
-    let full_shape = [whole.frames, 2 * whole.rows, 2 * whole.cols];
-    let mut guides: [Option<Vec<u8>>; 2] = [None, None];
-    if let Some(guide) = &request.guide {
-        let start = Instant::now();
-        for (half, _, guided) in &stages {
-            let (at, frames, shape) = if *half { (0, guide.half.as_deref(), half_shape) } else { (1, Some(&guide.frames[..]), full_shape) };
-            if !guided || guides[at].is_some() {
-                continue;
+    // What each stage's passes see, before the transformer is on the card: the pictures' and the guide's latents at
+    // the size it runs at, and its tiles. (At half the size, the frames' windows only unless the guide is seen: then
+    // the windows' size in latent cells, as the makers tile both stages in pixels of the stage's own size.)
+    let sound = request.audio_tokens();
+    let start = Instant::now();
+    let mut scenes = Vec::new();
+    for (half, _, guided) in &stages {
+        let shape = request.shape(*half);
+        let mut video = Tokens::video(shape, request.fps);
+        if !request.images.is_empty() {
+            let [_, rows, cols] = shape;
+            let (encoder, tiles) = encoder_for(gpu, &files[3], [1, rows, cols])?;
+            for image in &request.images {
+                let latent = encoder.encode_tiled_values(&image.fitted(32 * cols, 32 * rows), &tiles)?.0;
+                image.put(&mut video, &latent, request.fps)?;
             }
-            let frames = frames.context("the guide at half the size")?;
-            // (Whole where it fits the decoder's tiles, else in them: a whole 1080p clip would not fit the card.)
-            let tiles = Grid::new(shape, DECODE_TILE, DECODE_OVERLAP)?;
-            let [f, r, c] = tiles.tile();
-            let encoder = Encoder::load(gpu, &files[3], VideoEncoder { frames: f, rows: r, cols: c })?;
-            guides[at] = Some(encoder.encode_tiled(frames, &tiles)?.0);
         }
-        log(format!("the guide encoded in {:.1} s", start.elapsed().as_secs_f64()));
+        if let Some(guide) = request.guide.as_ref().filter(|_| *guided) {
+            guide.put(gpu, &files[3], *half, &mut video, request.fps)?;
+        }
+        let tiles = if *half && !(*guided && request.spatial()) { request.tiling.first(shape)? } else { request.tiling.second(shape)? };
+        scenes.push(Scene::new(video, Tokens::sound(sound), tiles)?);
     }
-    let lora = request.lora.as_ref().map(|(path, strength)| LoraWeights::open(path, *strength)).transpose()?;
+    let seen = match (request.images.len(), request.guide.is_some()) {
+        (0, false) => None,
+        (0, true) => Some("the guide".to_string()),
+        (n, guided) => Some(format!("{n} picture{}{}", if n > 1 { "s" } else { "" }, if guided { " and the guide" } else { "" })),
+    };
+    if let Some(seen) = seen {
+        log(format!("{seen} encoded in {:.1} s", start.elapsed().as_secs_f64()));
+    }
 
     let start = Instant::now();
-    // Each stage's tiles: at half the size, the frames' windows only unless the guide is seen (then the windows'
-    // size in latent cells, as the makers tile both stages in pixels of the stage's own size).
-    let tiles: Vec<Grid> = stages
-        .iter()
-        .map(|(half, _, guided)| match (*half, *guided && request.spatial()) {
-            (true, false) => request.tiling.first(half_shape),
-            (true, true) => request.tiling.second(half_shape),
-            (false, _) => request.tiling.second(full_shape),
-        })
-        .collect::<Result<_>>()?;
     let layout = |i: usize| {
-        let [frames, rows, cols] = tiles[i].tile();
         let (_, sigmas, guided) = stages[i];
-        // (With a guide, the LoRA only where it is seen; a LoRA alone on every stage.)
-        let lora_on = lora.is_some() && (guided || request.guide.is_none());
-        let lora = if lora_on { lora.as_ref().map(|l| l.lora).unwrap_or_default() } else { Lora::default() };
-        Layout { frames, rows, cols, steps: sigmas.len() as u32 - 1, reference: guided, lora, ..whole }
+        let lora = request.guide.as_ref().filter(|_| guided).map(|g| g.lora.lora).unwrap_or_default();
+        Layout { lora, ..Layout::of(sigmas.len() as u32 - 1, request.group) }
     };
-    for (i, grid) in tiles.iter().enumerate() {
-        let n = grid.tiles().len();
+    for (i, scene) in scenes.iter().enumerate() {
+        let n = scene.windows.len();
         if n > 1 {
-            let [f, r, c] = grid.tile();
+            let [f, r, c] = scene.tiles.tile();
             // (A latent cell is 64 pixels of the video at half the size, 32 at the size.)
             let px = if stages[i].0 { 64 } else { 32 };
             log(format!("stage {}: {n} tiles of {} frames, {} x {} pixels", i + 1, 8 * (f - 1) + 1, px * c, px * r));
         }
     }
-    let later: Vec<Layout> = (1..stages.len()).map(layout).collect();
-    let mut transformer = Transformer::load_staged(gpu, &files[1], layout(0), &later, &context, request.fps, threads)?;
-    if let (Some(lora), true) = (&lora, layout(0).lora.rank != 0) {
-        transformer.lora(lora)?;
+    let later: Vec<Layout> = (1..stages.len()).map(|i| scenes[i].layout(layout(i))).collect();
+    let mut scenes = scenes.into_iter();
+    let first_scene = scenes.next().context("a stage")?;
+    let mut transformer = Transformer::load_staged(gpu, &files[1], first_scene, layout(0), &later, &context, threads)?;
+    if let Some(guide) = request.guide.as_ref().filter(|_| stages[0].2) {
+        transformer.lora(&guide.lora)?;
     }
-    transformer.guide_strength = request.guide.as_ref().map_or(1.0, |g| g.strength);
     if transformer.affine.used() {
         log(format!(
             "the transformer ready in {:.1} s ({:.1} GB of weights, affine Q4)",
@@ -1509,42 +1680,31 @@ pub fn make_with_steps(
     }
     // The makers' two generators: the first stage's, then the second's.
     let mut noise = Gaussian::new(request.seed.wrapping_add(10_000));
-    let first_shape = if stages[0].0 { half_shape } else { full_shape };
-    let (tokens, audio_numbers) = (first_shape.iter().product::<u32>() as usize * 128, whole.audio as usize * 128);
-    // (Noised to level 1 from nothing: the noise itself.)
-    let (video, audio) = (noise.draw(tokens), noise.draw(audio_numbers));
-    let guide = |i: usize| if stages[i].2 { guides[usize::from(!stages[i].0)].as_deref() } else { None };
+    let (video, audio) = noised(&transformer.scene, [None, None], stages[0].1[0], &mut noise);
+    let [frames, rows, cols] = request.shape(true);
     let ((mut video, mut audio), up) = prepare_during(
-        || stage(&transformer, &tiles[0], stages[0].1, video, audio, guide(0), &mut noise, log),
-        || {
-            stages
-                .get(1)
-                .map(|_| {
-                    let model = UpsamplerPlan { frames: whole.frames, rows: whole.rows, cols: whole.cols };
-                    Upsampler::load(gpu, &files[2], &files[3], model)
-                })
-                .transpose()
-        },
+        || stage(&transformer, stages[0].1, video, audio, &mut noise, log),
+        || stages.get(1).map(|_| Upsampler::load(gpu, &files[2], &files[3], UpsamplerPlan { frames, rows, cols })).transpose(),
     )?;
-    if let Some(up) = up {
-        let upsampled = up.upsample(&video)?.0;
+    if let (Some(up), Some(scene)) = (up, scenes.next()) {
+        let upsampled = up.upsample(&video[..transformer.scene.video.own() * TOKEN])?.0;
         drop(up);
-        transformer.restage(layout(1))?;
+        transformer.restage(scene, layout(1))?;
         let mut noise = Gaussian::new(request.seed.wrapping_add(20_000));
-        let (nv, na) = (noise.draw(upsampled.len() / 2), noise.draw(audio.len() / 2));
-        let (v, a) = (renoised(&upsampled, &nv, refine[0]), renoised(&audio, &na, refine[0]));
-        (video, audio) = stage(&transformer, &tiles[1], refine, v, a, guide(1), &mut noise, log)?;
+        let (v, a) = noised(&transformer.scene, [Some(&upsampled), Some(&audio)], refine[0], &mut noise);
+        (video, audio) = stage(&transformer, refine, v, a, &mut noise, log)?;
     }
+    video.truncate(transformer.scene.video.own() * TOKEN);
     drop(transformer);
     log(format!("sampled in {:.1} s", start.elapsed().as_secs_f64()));
 
     let start = Instant::now();
-    let shape = full_shape;
+    let shape = request.shape(false);
     let tiles = Grid::new(shape, DECODE_TILE, DECODE_OVERLAP)?;
     let [frames, rows, cols] = tiles.tile();
     let ((frames, _), decoder) = prepare_during(
         || Decoder::load(gpu, &files[3], VideoDecoder { frames, rows, cols })?.decode_tiled(&video, &tiles),
-        || SoundDecoder::load(gpu, &files[4], crate::ltx_audio::AudioDecoder::new(whole.audio), threads),
+        || SoundDecoder::load(gpu, &files[4], crate::ltx_audio::AudioDecoder::new(sound), threads),
     )?;
     let sound = decoder.decode(&audio)?;
     let n = tiles.tiles().len();
@@ -1617,24 +1777,28 @@ pub fn make_hdr(
 
     let start = Instant::now();
     let lora = LoraWeights::open(&request.lora, 1.0)?;
+    ensure!((lora.smaller, lora.slower) == (1, 1), "an HDR IC-LoRA's guide is the video itself");
     let tiles = request.tiling.second(shape)?;
     let [frames, rows, cols] = tiles.tile();
-    let layout =
-        Layout { frames, rows, cols, audio: 0, steps: STAGE1.len() as u32 - 1, group: request.group, exact: &[], reference: true, lora: lora.lora };
     let n = tiles.tiles().len();
     if n > 1 {
         log(format!("{n} tiles of {} frames, {} x {} pixels", 8 * (frames - 1) + 1, 32 * cols, 32 * rows));
     }
     // (`_conditioning_fps`: the transformer's clock at most 30 a second.)
     let clock = if request.fps > 30.0 { 30.0 } else { request.fps };
-    let transformer = Transformer::load(gpu, &files[0], layout, &context, clock, threads)?;
+    let mut video = Tokens::video(shape, clock);
+    video.reference(&guide, shape, 1.0, (1, 1), clock)?;
+    let own = video.own() * TOKEN;
+    let layout = Layout { lora: lora.lora, ..Layout::of(STAGE1.len() as u32 - 1, request.group) };
+    let transformer = Transformer::load(gpu, &files[0], Scene::new(video, Tokens::sound(0), tiles)?, layout, &context, threads)?;
     transformer.lora(&lora)?;
     log(format!("the transformer ready in {:.1} s ({:.1} GB on the card)", start.elapsed().as_secs_f64(), transformer.weights as f64 / 1e9));
 
     let start = Instant::now();
     let mut noise = Gaussian::new(request.seed.wrapping_add(10_000));
-    let video = noise.draw(shape.iter().product::<u32>() as usize * 128);
-    let (video, _) = stage(&transformer, &tiles, &STAGE1, video, Vec::new(), Some(&guide), &mut noise, log)?;
+    let (video, audio) = noised(&transformer.scene, [None, None], STAGE1[0], &mut noise);
+    let (mut video, _) = stage(&transformer, &STAGE1, video, audio, &mut noise, log)?;
+    video.truncate(own);
     drop(transformer);
     log(format!("sampled in {:.1} s", start.elapsed().as_secs_f64()));
 
@@ -1679,8 +1843,8 @@ mod tests {
             seed: 1,
             group: Layout::GROUP,
             tiling: Tiling::default(),
-            lora: None,
             guide: None,
+            images: Vec::new(),
             one_stage: false,
         }
     }
@@ -1689,12 +1853,29 @@ mod tests {
     fn a_request_s_sizes_are_the_makers() {
         // The reference's run: 49 frames at 24 a second, 51 audio tokens; 121 frames, 126.
         assert_eq!((request(768, 512, 49).audio_tokens(), request(768, 512, 121).audio_tokens()), (51, 126));
-        let first = request(768, 512, 49).first();
-        assert_eq!((first.frames, first.rows, first.cols, first.steps), (7, 8, 12, 8));
+        assert_eq!((request(768, 512, 49).shape(true), request(768, 512, 49).shape(false)), ([7, 8, 12], [7, 16, 24]));
         assert!(request(768, 512, 49).check().is_ok() && request(1024, 576, 121).check().is_ok());
         for wrong in [request(760, 512, 49), request(768, 512, 48), request(64, 512, 49)] {
             assert!(wrong.check().is_err(), "{wrong:?}");
         }
+    }
+
+    #[test]
+    fn a_picture_is_scaled_to_cover_and_cropped_and_takes_only_a_latent_frame_s_place() {
+        let still = |frame: i32, place: bool| Still { rgb: vec![0; 4 * 2 * 3], width: 4, height: 2, frame, place, strength: 1.0 };
+        let fits =
+            [(0, true, true), (41, true, true), (49, true, false), (40, true, false), (-24, false, true), (-1, true, false), (60, false, true)];
+        for (frame, place, fits) in fits {
+            assert_eq!(still(frame, place).check(49).is_ok(), fits, "{frame} {place}");
+        }
+        assert_eq!((still(0, true).latent_frame(), still(41, true).latent_frame()), (Some(0), Some(6)));
+        // 4 x 2 to 2 x 2: the middle two columns as they are. To 8 x 4: `interpolate`'s bilinear, twice the size.
+        let ramp = Still { rgb: (0..8).flat_map(|i| [(i % 4) * 10u8, 0, 255]).collect(), ..still(0, true) };
+        let red = |v: Vec<f32>| -> Vec<f32> { v.chunks(3).map(|p| (p[0] * 255.0 * 100.0).round() / 100.0).collect() };
+        assert_eq!(red(ramp.fitted(2, 2)), [10.0, 20.0, 10.0, 20.0]);
+        assert_eq!(red(ramp.fitted(8, 4))[..8], [0.0, 2.5, 7.5, 12.5, 17.5, 22.5, 27.5, 30.0]);
+        // Twice the size or more is halved first.
+        assert_eq!(red(ramp.fitted(2, 1)), [5.0, 25.0]);
     }
 
     #[test]

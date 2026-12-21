@@ -859,9 +859,9 @@ pub struct Modulate {
     pub elem: Elem,
     pub norm: NormBy,
     pub eps: f32,
-    /// Tokens from the first number on read their scale and shift the second number of numbers further (LTX's
-    /// reference tokens, whose timestep is not the generated tokens').
-    pub split: Option<(u32, u32)>,
+    /// One more buffer, the last: each token's level (an integer), its scale and shift that many times this number of
+    /// numbers further (tokens at timesteps of their own: a reference's, a kept frame's).
+    pub levels: Option<u32>,
 }
 
 impl Modulate {
@@ -876,9 +876,14 @@ impl Modulate {
         let scale = kb.storage(n.elem, true);
         let shift = kb.storage(n.elem, true);
         let out = kb.storage(n.elem, false);
+        let levels = n.levels.map(|apart| (kb.storage(Elem::U32, true), apart));
         let (token, me) = (kb.workgroup_id(0), kb.local_index());
         let (width, step) = (kb.cu(n.width), kb.cu(THREADS));
         let base = kb.mul(token, width);
+        let vectors = levels.map(|(levels, apart)| {
+            let (level, apart) = (kb.load_u32(levels, token), kb.cu(apart));
+            kb.mul(level, apart)
+        });
         let f32t = kb.ty(Elem::F32);
         let (zero, one, count, eps) = (kb.cf(0.0), kb.cf(1.0), kb.cf(n.width as f32), kb.cf(n.eps));
         // The mean (a layer norm), then the root mean square about it.
@@ -928,15 +933,7 @@ impl Modulate {
                 let normed = kb.fmul(centred, by);
                 kb.round_bf16(normed)
             };
-            let i = match n.split {
-                Some((from, apart)) => {
-                    let (from, apart, none) = (kb.cu(from), kb.cu(apart), kb.cu(0));
-                    let later = kb.uge(token, from);
-                    let by = kb.uselect(later, apart, none);
-                    kb.add(i, by)
-                }
-                None => i,
-            };
+            let i = vectors.map_or(i, |first| kb.add(first, i));
             let (sc, sh) = (kb.load(scale, i), kb.load(shift, i));
             let times = kb.fadd(one, sc);
             let times = kb.round_bf16(times);

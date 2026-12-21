@@ -41,8 +41,8 @@
 //!                 [--image picture.png@FRAME[:STRENGTH][:replace|:guide]]... [--image-crf 18]
 //!                 [--dev plain|fine] [--steps 30] [--guidance 3] [--sound-guidance 7] [--negative "what to avoid"]
 //!                 [--chunk 97] [--carry 25] [--extend clip.mp4] [--sound voice.wav]
-//!                 [--retake clip.mp4 --from 1.5 --to 3 [--keep picture|sound]]
-//!                 [--stages 2|1] [--stage1-steps 8] [--stage2-steps 3] [--models <folder>] [--threads 8]
+//!                 [--retake clip.mp4 --from 1.5 --to 3 [--keep picture|sound]] [--dfr 1|2|4]
+//!                 [--stages 2|1|3] [--stage1-steps 8] [--stage2-steps 3] [--models <folder>] [--threads 8]
 //!                                          a clip and its sound with LTX-2.5 (distilled, two stages): its
 //!                                          published files (`Lightricks/LTX-2.5`), under the LTX-2 Community
 //!                                          License. An AVI is written here (uncompressed); an MP4, MOV, MKV or
@@ -62,7 +62,10 @@
 //!                                          `--carry` of the one before; `--extend` goes on from an existing
 //!                                          clip (`--frames`: how many are added); `--sound` makes the clip go
 //!                                          with a sound; `--retake` makes a part of an existing clip again,
-//!                                          its pictures, its sound (`--keep` the other as it is) or both
+//!                                          its pictures, its sound (`--keep` the other as it is) or both.
+//!                                          `--dfr` is the makers' slower way for more detail (DFR), at so many
+//!                                          times the frames a second; with `--stages 3`, its last pass doubles
+//!                                          the size
 //!   diffuse sound "a prompt" -o sound.wav [--seconds 5] [--seed 1] [--lora file.safetensors[:STRENGTH]]...
 //!                 [--group 128] [--models <folder>] [--threads 8]
 //!                                          a sound without a video, with LTX-2.5's audio half
@@ -99,6 +102,7 @@ use diffuse_models::klein;
 use diffuse_models::krea2;
 use diffuse_models::krea2_pipeline;
 use diffuse_models::lora::{self, Lora};
+use diffuse_models::ltx_dfr::{self, Dfr};
 use diffuse_models::ltx_pipeline::{LoraWeights, Retake, Stereo, Taken};
 use diffuse_models::qwen3::Qwen3;
 use diffuse_models::sampler::{self, Kept, Sampler};
@@ -220,6 +224,12 @@ const LTX: [(&str, &str); 5] = [
 const LTX_DEV: [(&str, &str); 2] =
     [("dev transformer", "ltx-2.5-22b-dev-transformer-bf16.safetensors"), ("distilled LoRA", "ltx-2.5-22b-distilled-lora-450-bf16.safetensors")];
 
+/// What DFR has of its own (`--dfr`): the LoRA of its second stage and its last pass, and the upscaler of its rounds.
+const LTX_DFR: [(&str, &str); 2] = [
+    ("detailing LoRA", "ltx-2.5-22b-ic-lora-pixel-spatial-upscaler-x2-1.0.safetensors"),
+    ("temporal upscaler", "ltx-2.5-latent-temporal-upscaler-x2-bf16-1.0.safetensors"),
+];
+
 /// The HDR pipeline's files: LTX-2.5's transformer and video autoencoder, the SDR-to-HDR IC-LoRA and its context
 /// (Lightricks/LTX-2.5-22b-IC-LoRA-SDR-To-HDR as published).
 const HDR: [(&str, &str); 4] = [
@@ -250,6 +260,7 @@ diffuse video \"a prompt\" -o clip.avi|clip.mp4 [--size 768x512] [--frames 121] 
               [--image picture.png@FRAME[:STRENGTH][:replace|:guide]]... [--image-crf 18] [--stages 2|1] [--stage1-steps 8] [--stage2-steps 3]
               [--dev plain|fine] [--steps 30] [--guidance 3] [--sound-guidance 7] [--negative \"what to avoid\"]
               [--chunk 97] [--carry 25] [--extend clip.mp4] [--sound voice.wav] [--retake clip.mp4 --from 1.5 --to 3 [--keep picture|sound]]
+              [--dfr 1|2|4 [--stages 2|3]]
 diffuse sound \"a prompt\" -o sound.wav [--seconds 5] [--seed 1] [--lora file.safetensors[:STRENGTH]]... [--group 128|32] [--models <folder>]
 diffuse hdr clip.mp4 -o clip_hdr.mp4 [--input-colorspace srgb_gamma|srgb] [--exr-colorspace acescg|acescct|srgb_linear] [--exr-depth 16|32] [--frames 385] [--seed 10]
             [--group 128|32] [--tile 1024x576] [--tile-overlap 512x288] [--tile-frames 49] [--frame-overlap 24] [--models <folder>]
@@ -1319,6 +1330,7 @@ fn video(words: &Words) -> Result<()> {
         "--steps",
         "--guidance",
         "--sound-guidance",
+        "--dfr",
         "--extend",
         "--sound",
         "--retake",
@@ -1357,7 +1369,17 @@ fn video(words: &Words) -> Result<()> {
         ensure!(retaken.is_some() || words.option(&[name]).is_none(), "{name} goes with --retake");
     }
     let stages: u32 = words.number("--stages", if retaken.is_some() { 1 } else { 2 })?;
-    ensure!(stages == 1 || stages == 2, "--stages is 1 or 2, not {stages}");
+    let dfr: Option<u32> = words.option(&["--dfr"]).map(str::parse).transpose().context("--dfr is 1, 2 or 4")?;
+    if let Some(times) = dfr {
+        ensure!([1, 2, 4].contains(&times), "--dfr is how many times the frames a second: 1, 2 or 4, not {times}");
+        ensure!(stages == 2 || stages == 3, "--dfr is made in 2 stages, or in 3 with a last one at twice the size");
+        let not = ["--tile", "--tile-frames", "--guide", "--chunk", "--extend", "--retake", "--sound", "--dev", "--stage1-steps", "--stage2-steps"];
+        for name in not {
+            ensure!(words.option(&[name]).is_none(), "--dfr goes without {name}");
+        }
+    } else {
+        ensure!(stages == 1 || stages == 2, "--stages is 1 or 2 (3 with --dfr), not {stages}");
+    }
     ensure!(retaken.is_none() || stages == 1, "--retake is made in one stage");
     // (An existing clip's size and rate are what goes on from it, or is made again in it, has.)
     let existing = extended.or(retaken).map(|path| probed(path).map(|p| (path, p))).transpose()?;
@@ -1525,6 +1547,16 @@ fn video(words: &Words) -> Result<()> {
             loras = with(0.25);
         }
     }
+    let more = match dfr {
+        Some(times) => {
+            let open = |(what, name): (&str, &str)| {
+                find_in(&folders, name).with_context(|| format!("LTX-2.5's {what} ({name}) is not under {}", shown(&folders)))
+            };
+            let temporal = if times > 1 { Some(WeightFile::open(&open(LTX_DFR[1])?)?) } else { None };
+            Some((LoraWeights::open(&open(LTX_DFR[0])?, ltx_dfr::DETAILING)?, temporal))
+        }
+        None => None,
+    };
     said(&loras, &lora::merge(&mut files[1..2], &loras)?);
     let files: [WeightFile; 5] = files.try_into().map_err(|_| anyhow::anyhow!("five files"))?;
     writable(out)?;
@@ -1573,7 +1605,27 @@ fn video(words: &Words) -> Result<()> {
     }
     let start = Instant::now();
     let steps = [words.number("--stage1-steps", 8usize)?, words.number("--stage2-steps", 3usize)?];
-    let mut made = diffuse_models::ltx_pipeline::make_with_steps(&gpu, &files, &request, threads, steps, &mut |line| eprintln!("{line}"))?;
+    let mut log = |line| eprintln!("{line}");
+    let mut made = match (dfr, &more) {
+        (Some(times), Some((detail, temporal))) => {
+            let request = Dfr {
+                prompt: request.prompt,
+                width,
+                height,
+                frames,
+                fps,
+                seed: request.seed,
+                group: request.group,
+                images: request.images,
+                rounds: times.ilog2(),
+                larger: stages == 3,
+            };
+            let (count, rate) = request.result();
+            eprintln!("by DFR: {count} frames at {rate} a second");
+            ltx_dfr::make(&gpu, &files, temporal.as_ref(), detail, &request, threads, &mut log)?
+        }
+        _ => diffuse_models::ltx_pipeline::make_with_steps(&gpu, &files, &request, threads, steps, &mut log)?,
+    };
     // (The existing clip's own frames and sound, up to those it went on from.)
     if let (Some((mut all, sound)), true) = (clip, kept > 0) {
         all.truncate(bytes(kept));

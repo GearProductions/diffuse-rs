@@ -283,7 +283,7 @@ impl<'a> Transformer<'a> {
     }
 
     /// Says what it took to be ready.
-    fn told(&self, took: std::time::Duration, log: &mut dyn FnMut(String)) {
+    pub(crate) fn told(&self, took: std::time::Duration, log: &mut dyn FnMut(String)) {
         let (took, size) = (took.as_secs_f64(), self.weights as f64 / 1e9);
         if self.affine.used() {
             return log(format!("the transformer ready in {took:.1} s ({size:.1} GB of weights, affine Q4)"));
@@ -336,7 +336,8 @@ impl<'a> Transformer<'a> {
     }
 
     /// The same transformer laid out for another scene (the second stage's), its weights and the prompt's context
-    /// kept on the card: what depends on the size is made again.
+    /// kept on the card: what depends on the size is made again. A LoRA the last stage did not have is to be given
+    /// (`lora`) before the passes.
     pub fn restage(&mut self, scene: Scene, like: Layout) -> Result<()> {
         let model = scene.layout(like);
         ensure!(model.group == self.model.group && model.exact == self.model.exact, "a stage of the same weights");
@@ -353,7 +354,8 @@ impl<'a> Transformer<'a> {
                 || [".codes", ".scales", ".lora_a", ".lora_b"].iter().any(|e| space.name.ends_with(e))
                 || space.name.starts_with("context.")
         };
-        ensure!(model.lora.rank == 0 || model.lora.layers == self.model.lora.layers, "a stage with a LoRA follows one with the same LoRA");
+        let (new, old) = (model.lora, self.model.lora);
+        ensure!(new.rank == 0 || old.rank == 0 || new.layers == old.layers, "a stage with a LoRA follows one with the same LoRA");
         let layout = if self.affine.used() { Layout { group: 0, ..model } } else { model };
         self.held.replan(self.affine.plan(layout.plan())?, keep)?;
         (self.model, self.scene) = (model, scene);
@@ -922,7 +924,8 @@ impl<'a> Upsampler<'a> {
         Ok(Upsampler { held, model, loading })
     }
 
-    /// A latent twice as many pixels (`frames x 2 rows x 2 cols` tokens), and the time on the card.
+    /// A latent of twice as many pixels (`frames x 2 rows x 2 cols` tokens) or frames (`2 frames - 1`), and the time on
+    /// the card.
     pub fn upsample(&self, latent: &[u8]) -> Result<(Vec<u8>, std::time::Duration)> {
         let (gpu, loaded) = (self.held.gpu, &*self.held);
         gpu.fill(loaded, "latent", latent)?;
@@ -1201,10 +1204,10 @@ pub fn renoised(latent: &[u8], noise: &[u8], level: f32) -> Vec<u8> {
         .collect()
 }
 
-/// One ancestral Euler step (eta 1) from level `sigma` to `next` (not 0): `ltx-core`'s `EulerAncestralDiffusionStep`
+/// One ancestral Euler step, `eta` of its noise made anew, from level `sigma` to `next` (not 0): `ltx-core`'s `EulerAncestralDiffusionStep`
 /// in floats, rounded to bf16.
-pub fn ancestral(latent: &[u8], denoised: &[u8], sigma: f32, next: f32, noise: &[u8]) -> Vec<u8> {
-    let ratio = 1.0 + (next / sigma - 1.0);
+pub fn ancestral(latent: &[u8], denoised: &[u8], sigma: f32, next: f32, eta: f32, noise: &[u8]) -> Vec<u8> {
+    let ratio = 1.0 + (next / sigma - 1.0) * eta;
     let down = next * ratio;
     let down_ratio = down / sigma;
     let (alpha_next, alpha_down) = (1.0 - next, 1.0 - down);
@@ -1357,8 +1360,8 @@ pub fn denoised_by(
 /// How a stage goes from one level to the next.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Way {
-    /// Ancestral Euler steps, noise added again at each: the distilled model's.
-    Ancestral,
+    /// Ancestral Euler steps, noise added again at each, all of what a step can (1) or a part: the distilled model's.
+    Ancestral(f32),
     /// Euler steps without noise: the dev model's.
     Euler,
     /// Second-order steps of two passes each (`res_2s`), with noise: the makers' for the dev model at its best.
@@ -1373,7 +1376,7 @@ pub struct Sampling {
 }
 
 impl Sampling {
-    pub const DISTILLED: Sampling = Sampling { way: Way::Ancestral, guidance: None };
+    pub const DISTILLED: Sampling = Sampling { way: Way::Ancestral(1.0), guidance: None };
 
     /// The least level a second-order step goes to, for its logarithm; the last pass takes the rest away.
     const LEAST: f32 = 0.0011;
@@ -1534,14 +1537,14 @@ fn walked(
         let Some(&next) = levels.get(i + 1) else {
             return Ok((dv, da));
         };
-        if way == Way::Euler {
+        let Way::Ancestral(eta) = way else {
             video = euler(&video, &dv, sigma, next);
             audio = euler(&audio, &da, sigma, next);
             continue;
-        }
+        };
         let (nv, na) = (noise.draw(video.len() / 2), noise.draw(audio.len() / 2));
-        video = held(of_video, ancestral(&video, &dv, sigma, next, &nv));
-        audio = held(of_sound, ancestral(&audio, &da, sigma, next, &na));
+        video = held(of_video, ancestral(&video, &dv, sigma, next, eta, &nv));
+        audio = held(of_sound, ancestral(&audio, &da, sigma, next, eta, &na));
     }
     Ok((video, audio))
 }
@@ -1740,7 +1743,7 @@ impl Guide {
 
 /// The video encoder for a latent of a size: whole where it fits the decoder's tiles, else in them (a whole 1080p
 /// clip would not fit the card).
-fn encoder_for<'a>(gpu: &'a Gpu, vae: &WeightFile, shape: [u32; 3]) -> Result<(Encoder<'a>, Grid)> {
+pub(crate) fn encoder_for<'a>(gpu: &'a Gpu, vae: &WeightFile, shape: [u32; 3]) -> Result<(Encoder<'a>, Grid)> {
     let tiles = Grid::new(shape, DECODE_TILE, DECODE_OVERLAP)?;
     let [frames, rows, cols] = tiles.tile();
     Ok((Encoder::load(gpu, vae, VideoEncoder { frames, rows, cols })?, tiles))
@@ -1789,7 +1792,7 @@ impl Still {
         }
     }
 
-    fn check(&self, frames: u32) -> Result<()> {
+    pub(crate) fn check(&self, frames: u32) -> Result<()> {
         ensure!(self.width >= 2 && self.height >= 2 && self.rgb.len() == (self.width * self.height * 3) as usize, "a picture of its own size");
         ensure!((0.0..=1.0).contains(&self.strength), "a picture's strength is from 0 to 1, not {}", self.strength);
         if self.place {
@@ -2043,7 +2046,7 @@ pub struct Clip {
 }
 
 /// A scene's latents noised to a stage's first level, from the video's and the sound's own if there are any.
-fn noised(scene: &Scene, latents: [Option<&[u8]>; 2], level: f32, noise: &mut dyn Noise) -> (Vec<u8>, Vec<u8>) {
+pub(crate) fn noised(scene: &Scene, latents: [Option<&[u8]>; 2], level: f32, noise: &mut dyn Noise) -> (Vec<u8>, Vec<u8>) {
     let [nv, na] = [&scene.video, &scene.sound].map(|t| noise.draw(t.len() * 128));
     (scene.video.noised(latents[0], &nv, level), scene.sound.noised(latents[1], &na, level))
 }
@@ -2087,7 +2090,7 @@ fn prepare_during<A, B>(run: impl FnOnce() -> Result<A>, prepare: impl FnOnce() 
 
 /// The prompt as the transformer reads it: its tokens through Gemma 4, then the connectors (which read the text
 /// encoder's file and the transformer's, `files`).
-fn read_prompt(gpu: &Gpu, files: &[WeightFile], prompt: &str, threads: usize, log: &mut dyn FnMut(String)) -> Result<Context> {
+pub(crate) fn read_prompt(gpu: &Gpu, files: &[WeightFile], prompt: &str, threads: usize, log: &mut dyn FnMut(String)) -> Result<Context> {
     let start = Instant::now();
     let ids = Gemma4::ids(&tokenizer(&files[0])?, prompt);
     let encoder = TextEncoder::load(gpu, &files[0], ids.len() as u32, threads)?;
@@ -2128,7 +2131,7 @@ fn halved(rgb: &[u8], width: usize, height: usize) -> Vec<u8> {
 }
 
 /// A sound cut to the samples (48 kHz) of `frames` of a video, silence after its end.
-fn lasting(mut sound: Stereo, frames: u32, fps: f32) -> Stereo {
+pub(crate) fn lasting(mut sound: Stereo, frames: u32, fps: f32) -> Stereo {
     let samples = (frames as f64 / fps as f64 * 48_000.0).round_ties_even() as usize;
     sound.iter_mut().for_each(|side| side.resize(samples, 0.0));
     sound
@@ -2339,7 +2342,7 @@ pub fn make_with_steps(
             if upsampler.as_ref().is_none_or(|u| u.1 != shape) {
                 drop(upsampler.take());
                 let [frames, rows, cols] = shape;
-                upsampler = Some((Upsampler::load(gpu, &files[2], &files[3], UpsamplerPlan { frames, rows, cols })?, shape));
+                upsampler = Some((Upsampler::load(gpu, &files[2], &files[3], UpsamplerPlan { frames, rows, cols, time: false })?, shape));
             }
             *video = upsampler.as_ref().context("the upsampler")?.0.upsample(video)?.0;
         }
@@ -2384,7 +2387,7 @@ pub fn make_with_steps(
                 || sampled(transformer, &run.how, &run.sigmas, video, audio, &mut noise, log),
                 || {
                     let [frames, rows, cols] = shape;
-                    next.then(|| Upsampler::load(gpu, &files[2], &files[3], UpsamplerPlan { frames, rows, cols })).transpose()
+                    next.then(|| Upsampler::load(gpu, &files[2], &files[3], UpsamplerPlan { frames, rows, cols, time: false })).transpose()
                 },
             )?;
             upsampler = up.map(|u| (u, shape));

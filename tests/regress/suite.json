@@ -602,6 +602,25 @@
    "slower": 0.5
   },
   {
+   "name": "ltx-dfr",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "LTX"
+   ],
+   "run": "$BIN/examples/ltx_check.exe dfr $LTX/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors $LTX/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors $LTX/latent_upscale_models/ltx-2.5-latent-temporal-upscaler-x2-bf16-1.0.safetensors $LTX/vae/ltx-2.5-video-vae-conv-bf16.safetensors $LTX/loras/ltx-2.5-22b-ic-lora-pixel-spatial-upscaler-x2-1.0.safetensors $REFS/dfr_ref.safetensors",
+   "timeout": 1800,
+   "errors": {
+    "prediction": "step \\d+ \\w+ prediction: ([\\d.]+) of rms apart",
+    "given": "what is given: ([\\d.]+) of rms apart",
+    "temporal upscaler": "the temporal upscaler .*: ([\\d.]+) of rms apart"
+   },
+   "times": {
+    "pass ms": "step \\d+, sigma [\\d.]+: \\d+ tokens in (\\d+) ms"
+   }
+  },
+  {
    "name": "ltx-guided",
    "machines": [
     "blackwell"

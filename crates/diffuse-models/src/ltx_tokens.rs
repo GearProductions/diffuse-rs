@@ -137,6 +137,20 @@ impl Tokens {
         self.append(latent, places, strength)
     }
 
+    /// Appends keyframes to be made beside the clip, each one frame of the video, at `frames`
+    /// (`VideoGeneratedKeyframeSlots`): marked, as the clip's first latent frame is.
+    pub fn slots(&mut self, frames: &[u32], fps: f32) -> Result<()> {
+        ensure!(!frames.is_empty() && frames.is_sorted_by(|a, b| a < b), "keyframes in order, one at least");
+        ensure!(frames[frames.len() - 1] <= 8 * (self.grid[0] - 1), "a keyframe past the clip's end");
+        let nothing = vec![0; (self.grid[1] * self.grid[2]) as usize * TOKEN];
+        for &frame in frames {
+            let first = self.len();
+            self.guide(&nothing, frame as i32, 0.0, fps)?;
+            self.marked[first..].fill(true);
+        }
+        Ok(())
+    }
+
     /// Appends an IC-LoRA's reference video, a latent of `grid` frames, rows and columns: `smaller` times smaller
     /// than the clip on each side, `slower` times fewer frames a second, as its LoRA was trained.
     pub fn reference(&mut self, latent: &[u8], grid: [u32; 3], strength: f32, scale: (u32, u32), fps: f32) -> Result<()> {
@@ -219,8 +233,8 @@ impl Tokens {
             .collect()
     }
 
-    /// The tokens noised to `level`, by `noise` (a number for each of theirs): from `latent` (the clip's own; none:
-    /// from nothing), then each token back to its clean latent by what is kept of it (`GaussianNoiser`).
+    /// The tokens noised to `level`, by `noise` (a number for each of theirs): from `latent` (the clip's own, and the
+    /// appended ones' as far as it goes; from nothing after it), then each token back to its clean latent by what is kept of it (`GaussianNoiser`).
     pub fn noised(&self, latent: Option<&[u8]>, noise: &[u8], level: f32) -> Vec<u8> {
         let zero = [0u8; 2];
         let mut out = Vec::with_capacity(noise.len());
@@ -368,6 +382,18 @@ mod tests {
         t.held(&mut values);
         assert_eq!((values[0], values[2 * CHANNELS], values[4 * CHANNELS]), (3.0, 9.0, 6.0));
         assert!(t.replace(1, &latent(4, 0.0), 1.0).is_err());
+    }
+
+    #[test]
+    fn a_keyframe_to_make_is_one_frame_marked_and_denoised_from_what_it_is_given() {
+        let mut t = Tokens::video([3, 1, 1], 24.0);
+        t.slots(&[8, 16], 24.0).unwrap();
+        let w = &t.windows(&Grid::whole([3, 1, 1]))[0];
+        assert_eq!((w.marked.clone(), t.levels()), (vec![true, false, false, true, true], vec![1.0]));
+        assert!((w.places[4][0] - 16.5 / 24.0 / 20.0).abs() < 1e-7);
+        let x = t.noised(Some(&[latent(3, 0.0), latent(2, 8.0)].concat()), &latent(5, 0.0), 0.25);
+        assert_eq!(number([x[4 * TOKEN], x[4 * TOKEN + 1]]), 6.0);
+        assert!(t.slots(&[24], 24.0).is_err() && t.slots(&[16, 8], 24.0).is_err());
     }
 
     #[test]

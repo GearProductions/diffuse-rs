@@ -252,26 +252,29 @@ pub fn byte(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0) as u8
 }
 
-/// The latent upsampler for a latent of `frames x rows x cols`: the same frames, twice the rows and columns.
+/// The latent upsampler for a latent of `frames x rows x cols`: the same frames, twice the rows and columns; or, for
+/// `time`, twice the frames less the first (which is one frame of the video) and the same rows and columns, by the
+/// temporal upscaler (`ltx-2.5-latent-temporal-upscaler-x2-bf16-1.0.safetensors`): half the channels, and a
+/// convolution over the frames too where the other's is frame by frame.
 #[derive(Clone, Copy, Debug)]
 pub struct Upsampler {
     pub frames: u32,
     pub rows: u32,
     pub cols: u32,
+    pub time: bool,
 }
 
 impl Upsampler {
-    const WIDTH: u32 = 1024;
     const BLOCKS: u32 = 4;
 
     /// The plan. Given before a run: `latent` (`frames x rows x cols` tokens of 128 bf16, normalised). The result
-    /// is `upsampled`: `frames x 2 rows x 2 cols` tokens, normalised. The statistics are the video autoencoder's
-    /// (`statistics`, from its file).
+    /// is `upsampled`: `frames x 2 rows x 2 cols` tokens (or `2 frames - 1 x rows x cols`), normalised. The statistics
+    /// are the video autoencoder's (`statistics`, from its file).
     pub fn plan(&self) -> Plan {
         let mut b = Build { p: Plan::new() };
-        let w = Self::WIDTH;
+        let (w, time, space) = if self.time { (512, 2, 1) } else { (1024, 1, 2) };
         let v0 = Video::new(self.frames, self.rows, self.cols);
-        let v1 = v0.spread(1, 2, 0);
+        let v1 = v0.spread(time, space, time - 1);
         let tokens = (v0.frames * v0.image.height * v0.image.width) as u64;
         let latent = b.p.buffer("latent", tokens * LATENT as u64 * 2, Kind::Input);
         let stats = b.p.weights("statistics", &STATS.map(String::from), 2 * LATENT as u64 * 2);
@@ -296,9 +299,9 @@ impl Upsampler {
             }
         };
         blocks(&mut b, "res_blocks", v0);
-        // Frame by frame, 3 x 3 to 4096 channels, shuffled into 2 x 2 pixels.
-        b.conv("upsampler.0", v0, 1, w, 4 * w, s, h, None);
-        let shuffle = DepthToSpace { video: v0, channels: w, time: 1, space: 2, dropped: 0, elem: BF };
+        // Frame by frame, 3 x 3 to 4096 channels, shuffled into 2 x 2 pixels; or over 3 frames, into 2 frames.
+        b.conv("upsampler.0", v0, if self.time { 3 } else { 1 }, w, time * space * space * w, s, h, None);
+        let shuffle = DepthToSpace { video: v0, channels: w, time, space, dropped: time - 1, elem: BF };
         b.grow(s, v1.bytes(w, BF));
         b.p.call("upsampler: pixel shuffle", shuffle.kernel(), shuffle.groups(), &[(h, 0), (s, 0)], 0.0);
         let ends = FillEnds { video: v1, channels: w, ends: Ends::Zeros, elem: BF };
@@ -306,7 +309,7 @@ impl Upsampler {
         blocks(&mut b, "post_upsample_res_blocks", v1);
         b.conv("final_conv", v1, 3, w, LATENT, s, h, None);
         let out = VideoOut { video: v1, channels: LATENT, normalize: true, elem: BF };
-        let upsampled = b.p.buffer("upsampled", 4 * tokens * LATENT as u64 * 2, Kind::Output);
+        let upsampled = b.p.buffer("upsampled", (v1.frames * v1.image.height * v1.image.width) as u64 * LATENT as u64 * 2, Kind::Output);
         b.p.call("latents out", out.kernel(), out.groups(), &[(h, 0), (stats, 0), (upsampled, 0)], 0.0);
         b.p
     }
@@ -612,7 +615,7 @@ mod tests {
 
     #[test]
     fn the_upsampler_doubles_the_pixels() {
-        let u = Upsampler { frames: 7, rows: 8, cols: 12 };
+        let u = Upsampler { frames: 7, rows: 8, cols: 12, time: false };
         let plan = u.plan();
         let out = plan.buffers.iter().find(|b| b.name == "upsampled").unwrap();
         assert_eq!(out.bytes, 7 * 16 * 24 * 128 * 2);

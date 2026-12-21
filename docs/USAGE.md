@@ -322,6 +322,26 @@ files of `Lightricks/LTX-2.5` are needed: `diffusion_models/ltx-2.5-22b-dev-tran
 `--image`, `--lora`, `--sound`, `--chunk`, `--extend` and, with `--dev plain`, `--retake` go with it; `--guide` and the 4-bit
 pack do not.
 
+### More detail, more frames a second: DFR
+
+```
+diffuse video "A fox runs through snow at sunset" -o fox.mp4 --dfr 1 --models <folder>
+diffuse video "A fox runs through snow at sunset" -o fox.mp4 --dfr 2 --models <folder>
+diffuse video "A fox runs through snow at sunset" -o fox.mp4 --dfr 2 --stages 3 --size 1920x1280 --models <folder>
+```
+
+`--dfr` makes the clip as its makers' `DFRPipeline` does, with the distilled model. Pictures of the clip about a second
+apart are made with it, each on its own (its keyframes), and the later stages follow them. The second stage has the
+makers' detailing LoRA and sees the first one's result. `--dfr 2` then doubles the frames a second, and `--dfr 4` doubles
+them twice: `--frames` and `--fps` are the clip's before that, so 73 frames at 24 a second become 145 at 48. With
+`--stages 3`, a last pass makes the clip at twice the size of the stages before it: `--size` is the size that comes out.
+
+Two more files of Lightricks' are needed: `loras/ltx-2.5-22b-ic-lora-pixel-spatial-upscaler-x2-1.0.safetensors`
+(`Lightricks/LTX-2.5-22b-IC-LoRA-Pixel-Spatial-Upscaler`) and, for `--dfr 2` and `4`,
+`latent_upscale_models/ltx-2.5-latent-temporal-upscaler-x2-bf16-1.0.safetensors` (`Lightricks/LTX-2.5`).
+
+`--image` and `--lora` go with it. `--guide`, `--dev`, `--tile`, `--chunk`, `--extend`, `--retake` and `--sound` do not.
+
 ### LoRAs of LTX-2.5
 
 `--lora file[:strength]`, as many as wanted: each is merged into the transformer's weights as they load, for every

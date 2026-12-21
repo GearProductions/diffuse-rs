@@ -872,10 +872,85 @@ def guided(folder: str, prompt_file: str, out: str, fine: str = "") -> None:
     save_file(saved, out)
 
 
+def dfr(folder: str, prompt_file: str, out: str, height: str, width: str, frames: str, rounds: str = "1") -> None:
+    """Their `DFRPipeline` (seed 10, the Pixel-Spatial-Upscaler as its detailing LoRA, the diffusion autoencoder) with
+    `rounds` temporal upscalings. Saved: calls 0 and 6 (the first stage), 8 and 10 (the second), and the first two of
+    each of the first round's tiles (`recorded`, each with `.marked`: the tokens given the keyframes' vector); each
+    stage's latent and generated keyframes (`s1`, `s2`, `t1`..., `.keyframes`, `.positions`) and `s1.sound`; the temporal upscaler's first
+    input and output (`temporal.in`, `temporal.out`); the `frames` and the `sound`."""
+    from ltx_core.loader import LTXV_LORA_COMFY_RENAMING_MAP, LoraPathStrengthAndSDOps
+    from ltx_pipelines import dfr_pipeline
+    from ltx_pipelines.utils import denoisers
+    from ltx_pipelines.utils.types import OffloadMode
+
+    windows_host_buffers()
+    saved: dict[str, torch.Tensor] = {}
+    steps = (0, 6, 8, 10, 11, 12, 15, 16)
+    recorded(saved, steps)
+    calls, real = [0], denoisers.SimpleDenoiser.__call__
+
+    def denoise(self, transformer, video_state, *args, **kwargs):
+        if calls[0] in steps and video_state.keyframes_mask is not None:
+            saved[f"step.{calls[0]}.video.marked"] = video_state.keyframes_mask[0].reshape(-1).float().cpu().contiguous().clone()
+        calls[0] += 1
+        return real(self, transformer, video_state, *args, **kwargs)
+
+    denoisers.SimpleDenoiser.__call__ = denoise
+    m = folder.rstrip("/")
+    paths = split(folder)
+    paths = type(paths).from_split(
+        transformer_path=paths.transformer(), text_encoder_path=f"{m}/text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors",
+        video_vae_path=f"{m}/vae/ltx-2.5-video-vae-bf16.safetensors", audio_vae_path=f"{m}/vae/ltx-2.5-audio-vae-bf16.safetensors",
+    )
+    upscaler = f"{m}/latent_upscale_models/ltx-2.5-latent"
+    pipeline = dfr_pipeline.DFRPipeline(
+        model_paths=paths,
+        spatial_upsampler_path=f"{upscaler}-spatial-upscaler-x2-bf16-1.0.safetensors",
+        temporal_upsampler_path=f"{upscaler}-temporal-upscaler-x2-bf16-1.0.safetensors",
+        loras=[],
+        detailing_lora=[LoraPathStrengthAndSDOps(f"{m}/loras/ltx-2.5-22b-ic-lora-pixel-spatial-upscaler-x2-1.0.safetensors", 1.0, LTXV_LORA_COMFY_RENAMING_MAP)],
+        offload_mode=OffloadMode.DISK if LEAN else OffloadMode.CPU,
+    )
+
+    def sink(name, *, latent, keyframes, positions, **shape):
+        saved[name] = latent[0].detach().cpu().contiguous().clone()
+        saved[f"{name}.keyframes"] = keyframes[0].detach().cpu().contiguous().clone()
+        saved[f"{name}.positions"] = torch.tensor([float(p) for p in positions])
+
+    pipeline._stage_latent_sink = sink
+    first = dfr_pipeline.denoise_stage1
+
+    def stage1(**kwargs):
+        result = first(**kwargs)
+        sink("s1", latent=result.video_state.latent, keyframes=torch.cat(list(result.keyframes.values()), dim=2), positions=list(result.keyframes))
+        saved["s1.sound"] = result.audio_state.latent[0].detach().cpu().contiguous().clone()
+        return result
+
+    dfr_pipeline.denoise_stage1 = stage1
+    upsample = pipeline.temporal_upsampler
+
+    def temporal(latent):
+        result = upsample(latent)
+        if "temporal.in" not in saved:
+            saved["temporal.in"], saved["temporal.out"] = (v[0].detach().cpu().contiguous().clone() for v in (latent, result))
+        return result
+
+    pipeline.temporal_upsampler = temporal
+    begun = time.time()
+    with torch.inference_mode():
+        result = pipeline(open(prompt_file, encoding="utf-8").read(), 10, int(height), int(width), 24.0, [], num_frames=int(frames), temporal_upscalings=int(rounds))
+        saved["frames"] = torch.cat([chunk.to("cpu") for chunk in result.video]).contiguous()
+    saved["sound"] = result.audio.waveform.float().cpu().contiguous()
+    print(f"the pipeline: {time.time() - begun:.1f} s, {calls[0]} calls")
+    for name, tensor in saved.items():
+        print(name, tuple(tensor.shape), tensor.dtype)
+    save_file(saved, out)
+
+
 if __name__ == "__main__":
     mode, *args = sys.argv[1:]
     if "--tile" in args:
         i = args.index("--tile")
         TILE = [int(v) for v in args[i + 1].split(",")]
         del args[i : i + 2]
-    {"states": states, "video": video, "exact": exact, "audio": audio, "encode": encode, "iclora": iclora, "images": images, "hdr": hdr, "listen": listen, "retake": retake, "sound": sound, "guided": guided}[mode](*args)
+    {"states": states, "video": video, "exact": exact, "audio": audio, "encode": encode, "iclora": iclora, "images": images, "hdr": hdr, "listen": listen, "retake": retake, "sound": sound, "guided": guided, "dfr": dfr}[mode](*args)

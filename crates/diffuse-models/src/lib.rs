@@ -23,6 +23,7 @@ pub mod lora;
 pub mod ltx;
 pub mod ltx_audio;
 pub mod ltx_chunks;
+pub mod ltx_dfr;
 pub mod ltx_listen;
 pub mod ltx_pipeline;
 pub mod ltx_tokens;

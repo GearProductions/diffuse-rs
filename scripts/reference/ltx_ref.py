@@ -701,10 +701,115 @@ def listen(folder: str, sound: str, seconds: str, out: str) -> None:
     save_file(saved, out)
 
 
+def recorded(saved: dict, steps: tuple[int, ...]) -> None:
+    """Has every later run keep its prompt's context (`context.video`, `context.audio`) and, of the transformer's calls
+    `steps`, both modalities' tokens: `step.{n}.{video|audio}` (as given), `.clean`, `.mask`, `.positions`, `.x0`, and
+    `step.{n}.sigma`. A modality the run has not is left out."""
+    from ltx_pipelines.utils import denoisers
+    from ltx_pipelines.utils.blocks import prompt_encoder
+
+    def keep(name: str, tensor: torch.Tensor) -> None:
+        saved[name] = tensor.detach().to("cpu").contiguous().clone()
+
+    real_prompt = prompt_encoder.PromptEncoder.__call__
+
+    def prompt_call(self, prompts, **kwargs):
+        result = real_prompt(self, prompts, **kwargs)
+        for name in ("video", "audio"):
+            if getattr(result[0], f"{name}_encoding") is not None:
+                keep(f"context.{name}", getattr(result[0], f"{name}_encoding")[0])
+        return result
+
+    prompt_encoder.PromptEncoder.__call__ = prompt_call
+    calls = [0]
+    real_denoise = denoisers.SimpleDenoiser.__call__
+
+    def denoise(self, transformer, video_state, audio_state, sigmas, step_index, *args, **kwargs):
+        n = calls[0]
+        result = real_denoise(self, transformer, video_state, audio_state, sigmas, step_index, *args, **kwargs)
+        for name, state, made in (("video", video_state, result.video), ("audio", audio_state, result.audio)):
+            if n in steps and state is not None:
+                keep(f"step.{n}.{name}", state.latent[0])
+                keep(f"step.{n}.{name}.clean", state.clean_latent[0])
+                keep(f"step.{n}.{name}.mask", state.denoise_mask.tensor[0].reshape(-1).float())
+                keep(f"step.{n}.{name}.positions", state.positions[0].float())
+                keep(f"step.{n}.{name}.x0", made.denoised[0])
+        if n in steps:
+            keep(f"step.{n}.sigma", sigmas[step_index].reshape(1).float())
+        calls[0] += 1
+        print(f"step {n}: sigma {float(sigmas[step_index]):.6f}", flush=True)
+        return result
+
+    denoisers.SimpleDenoiser.__call__ = denoise
+
+
+def split(folder: str):
+    from ltx_pipelines.utils.model_paths import ModelPaths
+
+    m = folder.rstrip("/")
+    return ModelPaths.from_split(
+        transformer_path=f"{m}/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors",
+        text_encoder_path=f"{m}/text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors",
+        video_vae_path=f"{m}/vae/ltx-2.5-video-vae-conv-bf16.safetensors",
+        audio_vae_path=f"{m}/vae/ltx-2.5-audio-vae-bf16.safetensors",
+    )
+
+
+def retake(folder: str, prompt_file: str, clip: str, start: str, end: str, what: str, out: str) -> None:
+    """Their retake (`RetakePipeline`, distilled, seed 10) of a clip from `start` to `end` seconds, of its `both`, its
+    `video` (the sound kept: the frozen modality) or its `audio`. Saved: calls 0 and 6 (`recorded`), the frames, the
+    sound."""
+    from ltx_pipelines.retake import RetakePipeline
+    from ltx_pipelines.utils.types import OffloadMode
+
+    windows_host_buffers()
+    saved: dict[str, torch.Tensor] = {}
+    recorded(saved, (0, 6))
+    pipeline = RetakePipeline(model_paths=split(folder), loras=[], distilled=True, offload_mode=OffloadMode.DISK if LEAN else OffloadMode.CPU)
+    begun = time.time()
+    with torch.inference_mode():
+        result = pipeline(
+            clip, open(prompt_file, encoding="utf-8").read(), float(start), float(end), 10, regenerate_video=what != "audio", regenerate_audio=what != "video"
+        )
+        saved["frames"] = torch.cat([chunk.to("cpu") for chunk in result.video]).contiguous()
+    saved["sound"] = result.audio.waveform.float().cpu().contiguous()
+    print(f"the pipeline: {time.time() - begun:.1f} s")
+    save_file(saved, out)
+
+
+def sound(folder: str, prompt_file: str, seconds: str, out: str) -> None:
+    """Their sound without a video (`T2AOneStagePipeline`'s parts, on the distilled levels without guidance, seed 10).
+    Saved: calls 0 and 6 (`recorded`), the `sound`."""
+    from ltx_core.components.noisers import GaussianNoiser
+    from ltx_core.types import AudioLatentShape
+    from ltx_pipelines.t2a_one_stage import T2AOneStagePipeline
+    from ltx_pipelines.utils import SimpleDenoiser
+    from ltx_pipelines.utils.constants import DISTILLED_SIGMAS
+    from ltx_pipelines.utils.types import ModalitySpec, OffloadMode, VideoAudio
+
+    windows_host_buffers()
+    saved: dict[str, torch.Tensor] = {}
+    recorded(saved, (0, 6))
+    pipeline = T2AOneStagePipeline(model_paths=split(folder), loras=(), offload_mode=OffloadMode.DISK if LEAN else OffloadMode.CPU)
+    with torch.inference_mode():
+        context = pipeline.prompt_encoder([open(prompt_file, encoding="utf-8").read()])[0].audio_encoding
+        shape = AudioLatentShape.from_duration(batch=1, duration=float(seconds)).to_torch_shape()
+        _, state = pipeline.stage(
+            denoiser=SimpleDenoiser(),
+            sigmas=DISTILLED_SIGMAS.to(dtype=torch.float32, device=pipeline.device),
+            noiser=GaussianNoiser(generator=torch.Generator(device=pipeline.device).manual_seed(10)),
+            modalities=VideoAudio(
+                audio=ModalitySpec(latent=torch.zeros(*shape, device=pipeline.device, dtype=pipeline.dtype), conditioning_fps=24.0, context=context)
+            ),
+        )
+        saved["sound"] = pipeline.audio_decoder(state.latent).waveform.float().cpu().contiguous()
+    save_file(saved, out)
+
+
 if __name__ == "__main__":
     mode, *args = sys.argv[1:]
     if "--tile" in args:
         i = args.index("--tile")
         TILE = [int(v) for v in args[i + 1].split(",")]
         del args[i : i + 2]
-    {"states": states, "video": video, "exact": exact, "audio": audio, "encode": encode, "iclora": iclora, "images": images, "hdr": hdr, "listen": listen}[mode](*args)
+    {"states": states, "video": video, "exact": exact, "audio": audio, "encode": encode, "iclora": iclora, "images": images, "hdr": hdr, "listen": listen, "retake": retake, "sound": sound}[mode](*args)

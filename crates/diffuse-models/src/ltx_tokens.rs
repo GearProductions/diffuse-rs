@@ -99,6 +99,25 @@ impl Tokens {
         Ok(())
     }
 
+    /// Gives the clip's own latent, to be kept but where a token's time meets `span` (seconds): made again there
+    /// (`TemporalRegionMask`).
+    pub fn retake(&mut self, latent: &[u8], span: [f32; 2]) -> Result<()> {
+        let own = self.own();
+        ensure!(latent.len() == own * TOKEN, "a latent of {} bytes for the clip's {own} tokens", latent.len());
+        self.clean[..latent.len()].copy_from_slice(latent);
+        for (mask, place) in self.mask.iter_mut().zip(&self.places).take(own) {
+            *mask = if place[0][1] > span[0] && place[0][0] < span[1] { 1.0 } else { 0.0 };
+        }
+        Ok(())
+    }
+
+    /// Gives the clip's own latent, all of it kept: the other modality is made to go with it.
+    pub fn freeze(&mut self, latent: &[u8]) -> Result<()> {
+        self.retake(latent, [f32::INFINITY, f32::NEG_INFINITY])?;
+        self.frozen = true;
+        Ok(())
+    }
+
     fn append(&mut self, latent: &[u8], places: Vec<Place>, strength: f32) -> Result<()> {
         ensure!(latent.len() == places.len() * TOKEN, "a latent of {} bytes for {} tokens", latent.len(), places.len());
         // (The makers hold an appended latent's mask in the latent's own type.)
@@ -120,20 +139,36 @@ impl Tokens {
 
     /// Appends an IC-LoRA's reference video, a latent of `grid` frames, rows and columns: `smaller` times smaller
     /// than the clip on each side, `slower` times fewer frames a second, as its LoRA was trained.
-    pub fn reference(&mut self, latent: &[u8], grid: [u32; 3], strength: f32, (smaller, slower): (u32, u32), fps: f32) -> Result<()> {
+    pub fn reference(&mut self, latent: &[u8], grid: [u32; 3], strength: f32, scale: (u32, u32), fps: f32) -> Result<()> {
+        self.reference_after(0, latent, grid, strength, scale, fps)
+    }
+
+    /// The same without its first `skipped` frames, each where it would be with them: a chunk's, whose start is
+    /// given.
+    pub fn reference_after(
+        &mut self,
+        skipped: u32,
+        latent: &[u8],
+        grid: [u32; 3],
+        strength: f32,
+        (smaller, slower): (u32, u32),
+        fps: f32,
+    ) -> Result<()> {
         let rate = fps / slower as f32;
         // (A slower reference's last frame ends with the clip's: moved back by its first frame's excess.)
         let time = |v: i64| {
             let t = v.max(0) as f32 / rate;
             if slower == 1 { t } else { (t - (slower - 1) as f32 * (1.0 / fps)).max(0.0) }
         };
+        ensure!(skipped < grid[0], "a guide longer than the chunk's given start");
         let places = cells(grid)
+            .filter(|[f, ..]| *f >= skipped)
             .map(|[f, r, c]| {
                 let first = 8 * f as i64;
                 [[time(first + 1 - 8), time(first + 1)], pixels(r, smaller), pixels(c, smaller)]
             })
             .collect();
-        self.append(latent, places, strength)
+        self.append(&latent[(skipped * grid[1] * grid[2]) as usize * TOKEN..], places, strength)
     }
 
     /// The masks the tokens have, the stream's own first (1, or 0 for one that is given): a stage's timesteps are
@@ -238,9 +273,15 @@ impl Scene {
         Scene::new(Tokens::video(grid, fps), Tokens::sound(sound), Grid::whole(grid)).expect("one tile of the video")
     }
 
+    /// A sound alone.
+    pub fn sound(sound: Tokens) -> Scene {
+        let nothing = Window { extra: Vec::new(), places: Vec::new(), marked: Vec::new(), level: Vec::new() };
+        Scene { video: Tokens::video([0, 1, 1], 1.0), sound, tiles: Grid::whole([1; 3]), windows: vec![nothing], same: vec![0] }
+    }
+
     /// `like` laid out for this scene's sizes and masks.
     pub fn layout(&self, like: Transformer) -> Transformer {
-        let [frames, rows, cols] = self.tiles.tile();
+        let [frames, rows, cols] = if self.video.is_empty() { [0; 3] } else { self.tiles.tile() };
         let extra = self.windows.iter().map(|w| w.extra.len()).max().unwrap_or(0) as u32;
         let masks = [&self.video, &self.sound].map(|t| t.levels().len() as u32);
         Transformer { frames, rows, cols, extra, masks, audio: self.sound.grid[0], ..like }
@@ -343,6 +384,27 @@ mod tests {
         // With nothing appended, a tile across sees what the first does; one later in time does not.
         let scene = Scene::new(Tokens::video([4, 1, 4], 24.0), Tokens::sound(1), Grid::new([4, 1, 4], [2, 1, 2], [0; 3]).unwrap()).unwrap();
         assert_eq!(scene.same, [0, 0, 2, 2]);
+    }
+
+    #[test]
+    fn a_retake_makes_again_the_tokens_whose_time_meets_the_span() {
+        // At 24 frames a second, latent frames 0 to 3 span frames 0, 1 to 8, 9 to 16 and 17 to 24.
+        let mut t = Tokens::video([4, 1, 1], 24.0);
+        t.retake(&latent(4, 2.0), [0.5, 0.7]).unwrap();
+        assert_eq!((t.mask.clone(), t.levels()), (vec![0.0, 0.0, 1.0, 0.0], vec![1.0, 0.0]));
+        assert_eq!(number([t.clean[0], t.clean[1]]), 2.0);
+        t.freeze(&latent(4, 2.0)).unwrap();
+        assert_eq!((t.mask.clone(), t.levels()), (vec![0.0; 4], vec![0.0]));
+        assert!(t.retake(&latent(3, 2.0), [0.0, 1.0]).is_err());
+    }
+
+    #[test]
+    fn a_chunk_s_guide_starts_after_what_the_chunk_is_given() {
+        let mut whole = Tokens::video([3, 1, 1], 24.0);
+        whole.reference(&latent(3, 0.0), [3, 1, 1], 1.0, (1, 1), 24.0).unwrap();
+        let mut late = Tokens::video([3, 1, 1], 24.0);
+        late.reference_after(2, &latent(3, 0.0), [3, 1, 1], 1.0, (1, 1), 24.0).unwrap();
+        assert_eq!((late.len(), late.places[3], late.clean.len()), (4, whole.places[5], 4 * TOKEN));
     }
 
     #[test]

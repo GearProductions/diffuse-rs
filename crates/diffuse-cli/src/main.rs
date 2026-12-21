@@ -28,6 +28,8 @@
 //!                 [--tile 768x512] [--tile-overlap 384x256] [--tile-frames 49] [--frame-overlap 24]
 //!                 [--lora file.safetensors[:STRENGTH]]... [--guide clip.mp4] [--guide-strength 1]
 //!                 [--image picture.png@FRAME[:STRENGTH][:replace|:guide]]... [--image-crf 18]
+//!                 [--chunk 97] [--carry 25] [--extend clip.mp4] [--sound voice.wav]
+//!                 [--retake clip.mp4 --from 1.5 --to 3 [--keep picture|sound]]
 //!                 [--stages 2|1] [--stage1-steps 8] [--stage2-steps 3] [--models <folder>] [--threads 8]
 //!                                          a clip and its sound with LTX-2.5 (distilled, two stages): its
 //!                                          published files (`Lightricks/LTX-2.5`), under the LTX-2 Community
@@ -43,7 +45,15 @@
 //!                                          from pictures, as many as wanted: one at frame 0 is its first
 //!                                          frame, one at any other frame (`@60`), time (`@2.5s`) or its end
 //!                                          (`@last`) guides it there, one before its start (`@-1s`) is a
-//!                                          reference it follows without showing it
+//!                                          reference it follows without showing it. `--chunk` makes a long
+//!                                          clip in chunks of so many frames, each going on from the last
+//!                                          `--carry` of the one before; `--extend` goes on from an existing
+//!                                          clip (`--frames`: how many are added); `--sound` makes the clip go
+//!                                          with a sound; `--retake` makes a part of an existing clip again,
+//!                                          its pictures, its sound (`--keep` the other as it is) or both
+//!   diffuse sound "a prompt" -o sound.wav [--seconds 5] [--seed 1] [--lora file.safetensors[:STRENGTH]]...
+//!                 [--group 128] [--models <folder>] [--threads 8]
+//!                                          a sound without a video, with LTX-2.5's audio half
 //!   diffuse hdr clip.mp4 -o clip_hdr.mp4 [--input-colorspace srgb_gamma|srgb] [--exr-colorspace acescg|acescct|
 //!                 srgb_linear] [--exr-depth 16|32] [--frames 385] [--seed 10] [--group 128] [--tile 1024x576]
 //!                 [--tile-overlap 512x288] [--tile-frames 49] [--frame-overlap 24] [--models <folder>] [--threads 8]
@@ -73,7 +83,7 @@ use diffuse_models::kandinsky_sr::KandinskySr;
 use diffuse_models::kandinsky_sr_pipeline::Upscaler;
 use diffuse_models::klein;
 use diffuse_models::lora::{self, Lora};
-use diffuse_models::ltx_pipeline::LoraWeights;
+use diffuse_models::ltx_pipeline::{LoraWeights, Retake, Stereo, Taken};
 use diffuse_models::qwen3::Qwen3;
 use diffuse_models::zimage_pipeline;
 use diffuse_vk::Gpu;
@@ -188,6 +198,8 @@ diffuse video \"a prompt\" -o clip.avi|clip.mp4 [--size 768x512] [--frames 121] 
               [--tile 768x512] [--tile-overlap 384x256] [--tile-frames 49] [--frame-overlap 24]
               [--lora file.safetensors[:STRENGTH]]... [--guide clip.mp4] [--guide-strength 1]
               [--image picture.png@FRAME[:STRENGTH][:replace|:guide]]... [--image-crf 18] [--stages 2|1] [--stage1-steps 8] [--stage2-steps 3]
+              [--chunk 97] [--carry 25] [--extend clip.mp4] [--sound voice.wav] [--retake clip.mp4 --from 1.5 --to 3 [--keep picture|sound]]
+diffuse sound \"a prompt\" -o sound.wav [--seconds 5] [--seed 1] [--lora file.safetensors[:STRENGTH]]... [--group 128|32] [--models <folder>]
 diffuse hdr clip.mp4 -o clip_hdr.mp4 [--input-colorspace srgb_gamma|srgb] [--exr-colorspace acescg|acescct|srgb_linear] [--exr-depth 16|32] [--frames 385] [--seed 10]
             [--group 128|32] [--tile 1024x576] [--tile-overlap 512x288] [--tile-frames 49] [--frame-overlap 24] [--models <folder>]
 diffuse models [--models <folder>]
@@ -964,6 +976,14 @@ fn video(words: &Words) -> Result<()> {
         "--stages",
         "--stage1-steps",
         "--stage2-steps",
+        "--chunk",
+        "--carry",
+        "--extend",
+        "--sound",
+        "--retake",
+        "--from",
+        "--to",
+        "--keep",
         "--models",
         "--threads",
     ])?;
@@ -989,7 +1009,24 @@ fn video(words: &Words) -> Result<()> {
             })
             .transpose()
     };
-    let (width, height) = sides("--size")?.unwrap_or((768, 512));
+    let [extended, retaken, heard] = ["--extend", "--retake", "--sound"].map(|name| words.option(&[name]));
+    ensure!([extended, retaken].iter().flatten().count() < 2, "--extend goes on from a clip and --retake makes a part of one again: one of them");
+    ensure!(retaken.is_none() || heard.is_none(), "--retake keeps or makes the clip's own sound: without --sound");
+    for name in ["--from", "--to", "--keep"] {
+        ensure!(retaken.is_some() || words.option(&[name]).is_none(), "{name} goes with --retake");
+    }
+    let stages: u32 = words.number("--stages", if retaken.is_some() { 1 } else { 2 })?;
+    ensure!(stages == 1 || stages == 2, "--stages is 1 or 2, not {stages}");
+    ensure!(retaken.is_none() || stages == 1, "--retake is made in one stage");
+    // (An existing clip's size and rate are what goes on from it, or is made again in it, has.)
+    let existing = extended.or(retaken).map(|path| probed(path).map(|p| (path, p))).transpose()?;
+    let own = existing.map(|(_, (w, h, ..))| {
+        let cell = if stages == 1 { 32 } else { 64 };
+        (w / cell * cell, h / cell * cell)
+    });
+    let (width, height) = sides("--size")?.or(own).unwrap_or((768, 512));
+    ensure!(width > 0 && height > 0, "a clip of at least 128 x 128");
+    let fps: f32 = words.number("--fps", existing.map_or(24.0, |(_, (_, _, fps, _))| fps))?;
     // The sampling in windows: `--tile` of the video's pixels (the second stage's), `--tile-frames` of its frames
     // (both stages'), each sharing half by default.
     let (tile_width, tile_height) = sides("--tile")?.unwrap_or((0, 0));
@@ -1000,14 +1037,66 @@ fn video(words: &Words) -> Result<()> {
     }
     tiling.overlap[2] = words.number("--frame-overlap", tiling.overlap[2])?;
     let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64 % (1 << 32)).unwrap_or(1);
-    let stages: u32 = words.number("--stages", 2)?;
-    ensure!(stages == 1 || stages == 2, "--stages is 1 or 2, not {stages}");
     // (With a guide, the first LoRA is the IC-LoRA made for it, on where the guide is seen; the others, or all, are
     // merged into the weights.)
     let mut loras = words.loras()?;
-    let frames: u32 = words.number("--frames", 121)?;
+    let carry: u32 = words.number("--carry", 25)?;
+    // The existing clip's frames and sound, and the sound to go with, all of them.
+    let clip = existing.map(|(path, _)| Ok::<_, anyhow::Error>((every_frame(path, width, height)?, sound_of(path)?))).transpose()?;
+    let count = clip.as_ref().map_or(0, |(frames, _)| frames.len() / (width * height * 3) as usize) as u32;
+    let heard = heard.map(|path| sound_of(path)?.with_context(|| format!("{path} has no sound"))).transpose()?;
+    // (A length a clip can have, at most so many frames.)
+    let whole = |frames: u32| frames.saturating_sub(1) / 8 * 8 + 1;
+    let frames: u32 = match (extended, retaken, &heard) {
+        (Some(path), ..) => {
+            let added: u32 = words.number("--frames", 96)?;
+            ensure!(added > 0 && added.is_multiple_of(8), "--frames is how many are added to the clip, a multiple of 8: {added} is not");
+            ensure!(carry % 8 == 1 && carry >= 17, "--carry is 17 frames or more, one more than a multiple of 8: {carry} is not");
+            ensure!(count >= carry, "{path} has {count} frames: fewer than the {carry} that what is added goes on from (--carry)");
+            carry + added
+        }
+        (_, Some(path), _) => {
+            ensure!(words.option(&["--frames"]).is_none(), "a retake is as long as its clip: without --frames");
+            ensure!(count >= 9, "{path} has {count} frames: too few");
+            whole(count)
+        }
+        (.., Some(sound)) => words.number("--frames", whole((sound[0].len() as f64 / 48_000.0 * fps as f64) as u32).max(9))?,
+        _ => words.number("--frames", 121)?,
+    };
+    if retaken.is_some() && frames < count {
+        eprintln!("the clip's last {} frames are left out: its length is one more than a multiple of 8", count - frames);
+    }
+    // (What comes before what is made: the clip's frames but those it goes on from.)
+    let kept = if extended.is_some() { count - carry } else { 0 };
+    let samples = |frames: u32| (frames as f64 / fps as f64 * 48_000.0).round_ties_even() as usize;
+    let cut = |sound: &Stereo, from: u32, to: u32| {
+        [0, 1].map(|side| {
+            let mut part: Vec<f32> = sound[side].iter().skip(samples(from)).take(samples(to) - samples(from)).copied().collect();
+            part.resize(samples(to) - samples(from), 0.0);
+            part
+        })
+    };
+    let bytes = |frames: u32| frames as usize * (width * height * 3) as usize;
+    let taken = |from: u32, to: u32| {
+        clip.as_ref().map(|(all, sound)| Taken { frames: all[bytes(from)..bytes(to)].to_vec(), sound: sound.as_ref().map(|s| cut(s, from, to)) })
+    };
+    let before = if extended.is_some() { taken(kept, count) } else { None };
+    let retake = match retaken {
+        Some(_) => {
+            let (from, to) = (words.number("--from", 0.0f32)?, words.number("--to", f32::MAX)?);
+            let (video, sound) = match words.option(&["--keep"]) {
+                None => (true, true),
+                Some("sound") => (true, false),
+                Some("picture" | "pictures") => (false, true),
+                Some(other) => bail!("--keep is picture or sound, not {other}"),
+            };
+            taken(0, frames).map(|source| Retake { source, span: [from, to], video, sound })
+        }
+        None => None,
+    };
     let guide = match words.option(&["--guide"]) {
         Some(path) => {
+            ensure!(existing.is_none(), "--extend and --retake go without --guide");
             ensure!(!loras.is_empty(), "a guide video goes with the IC-LoRA trained on it: --lora");
             let Lora { path: lora, strength } = loras.remove(0);
             let lora = LoraWeights::open(&lora, strength)?;
@@ -1019,11 +1108,13 @@ fn video(words: &Words) -> Result<()> {
         }
         None => None,
     };
-    let fps: f32 = words.number("--fps", 24.0)?;
     let crf: u32 = words.number("--image-crf", 18)?;
     let mut images = Vec::new();
     for (_, text) in words.options.iter().filter(|(name, _)| name == "--image") {
-        let Placed { path, frame, strength, place } = placed(text, frames, fps)?;
+        // (In a clip that goes on from another, counted from the first frame added.)
+        let first = before.as_ref().map_or(0, |_| carry);
+        let Placed { path, frame, strength, place } = placed(text, frames - first, fps)?;
+        let frame = frame + first as i32;
         let (mut rgb, mut width, mut height) = picture(&path)?;
         if crf != 0 {
             match recompressed(&rgb, width, height, crf)? {
@@ -1045,6 +1136,11 @@ fn video(words: &Words) -> Result<()> {
         guide,
         images,
         one_stage: stages == 1,
+        chunk: words.number("--chunk", 0)?,
+        carry,
+        before,
+        retake,
+        heard,
     };
     ensure!([32, 64, 128].contains(&request.group), "--group is 32, 64 or 128, not {}", request.group);
     let threads: usize = words.number("--threads", 8)?;
@@ -1076,9 +1172,39 @@ fn video(words: &Words) -> Result<()> {
         let how = if image.place { "in place of" } else { "as a guide at" };
         eprintln!("with a picture of {}x{} {how} frame {}, strength {}", image.width, image.height, image.frame, image.strength);
     }
+    if let Some(retake) = &request.retake {
+        let what = if !retake.video {
+            "sound"
+        } else if !retake.sound {
+            "pictures"
+        } else {
+            "pictures and sound"
+        };
+        let to = retake.span[1].min(frames as f32 / fps);
+        eprintln!("the {what} of {} made again from {} s to {to:.2} s", retaken.unwrap_or(""), retake.span[0]);
+    }
+    if let Some(path) = extended {
+        eprintln!("going on from {path}: {} frames added to its {count}", frames - carry);
+    }
+    if let Some(path) = words.option(&["--sound"]) {
+        eprintln!("made to go with {path}");
+    }
+    let chunks = request.chunks()?.len();
+    if chunks > 1 {
+        eprintln!("in {chunks} chunks of at most {} frames, sharing {carry}", request.chunk);
+    }
     let start = Instant::now();
     let steps = [words.number("--stage1-steps", 8usize)?, words.number("--stage2-steps", 3usize)?];
-    let clip = diffuse_models::ltx_pipeline::make_with_steps(&gpu, &files, &request, threads, steps, &mut |line| eprintln!("{line}"))?;
+    let mut made = diffuse_models::ltx_pipeline::make_with_steps(&gpu, &files, &request, threads, steps, &mut |line| eprintln!("{line}"))?;
+    // (The existing clip's own frames and sound, up to those it went on from.)
+    if let (Some((mut all, sound)), true) = (clip, kept > 0) {
+        all.truncate(bytes(kept));
+        all.append(&mut made.frames);
+        let mut start = cut(&sound.unwrap_or_default(), 0, kept);
+        start.iter_mut().zip(&mut made.sound).for_each(|(all, new)| all.append(new));
+        (made.frames, made.sound, made.count) = (all, start, kept + made.count);
+    }
+    let clip = made;
     let bytes = avi::avi(&clip.frames, clip.width, clip.height, clip.count, clip.fps, &clip.sound, 48_000);
     // Written beside the clip, then renamed (or encoded) over it.
     let partial = PathBuf::from(format!("{out}.partial.avi"));
@@ -1362,17 +1488,117 @@ fn hdr(words: &Words) -> Result<()> {
 /// A guide video's first `frames` frames as RGB bytes of `width x height`, read by ffmpeg as the makers prepare one
 /// (`resize_and_center_crop`): scaled to cover the size (lanczos, as Refine-Details' card asks), then its middle.
 fn guide_frames(path: &str, width: u32, height: u32, frames: u32) -> Result<Vec<u8>> {
-    ensure!(Path::new(path).is_file(), "the guide {path} is not a file");
+    let read = read_frames(path, width, height, Some(frames))?;
+    let got = read.len() / (width * height * 3) as usize;
+    ensure!(got >= frames as usize, "{path} has {got} frames, the clip {frames}");
+    Ok(read)
+}
+
+/// All of a video's frames, the same way.
+fn every_frame(path: &str, width: u32, height: u32) -> Result<Vec<u8>> {
+    read_frames(path, width, height, None)
+}
+
+fn read_frames(path: &str, width: u32, height: u32, frames: Option<u32>) -> Result<Vec<u8>> {
+    ensure!(Path::new(path).is_file(), "{path} is not a file");
     let scale = format!("scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,crop={width}:{height}");
-    let output = std::process::Command::new("ffmpeg")
-        .args(["-loglevel", "error", "-i", path, "-frames:v", &frames.to_string(), "-vf", &scale, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+    let mut command = std::process::Command::new("ffmpeg");
+    command.args(["-loglevel", "error", "-i", path]);
+    if let Some(frames) = frames {
+        command.args(["-frames:v", &frames.to_string()]);
+    }
+    let output = command
+        .args(["-vf", &scale, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
         .stderr(std::process::Stdio::inherit())
         .output()
-        .context("ffmpeg reads the guide video and is not on the PATH")?;
+        .context("ffmpeg reads the video and is not on the PATH")?;
     ensure!(output.status.success(), "ffmpeg could not read {path}");
-    let got = output.stdout.len() / (width * height * 3) as usize;
-    ensure!(got >= frames as usize, "{path} has {got} frames, the clip {frames}");
     Ok(output.stdout)
+}
+
+/// A file's sound, left and right at 48 kHz (one side twice if it has one), read by ffmpeg; none if it has none.
+fn sound_of(path: &str) -> Result<Option<Stereo>> {
+    ensure!(Path::new(path).is_file(), "{path} is not a file");
+    let streams = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=index", "-of", "csv=p=0", path])
+        .output()
+        .context("ffprobe reads the sound and is not on the PATH")?;
+    ensure!(streams.status.success(), "ffprobe could not read {path}");
+    if streams.stdout.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    let output = std::process::Command::new("ffmpeg")
+        .args(["-loglevel", "error", "-i", path, "-map", "0:a:0", "-ac", "2", "-ar", "48000", "-f", "f32le", "-"])
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .context("ffmpeg reads the sound and is not on the PATH")?;
+    ensure!(output.status.success(), "ffmpeg could not read the sound of {path}");
+    let mut sound = Stereo::default();
+    for both in output.stdout.as_chunks::<8>().0 {
+        let [a, b, c, d, e, f, g, h] = *both;
+        sound[0].push(f32::from_le_bytes([a, b, c, d]));
+        sound[1].push(f32::from_le_bytes([e, f, g, h]));
+    }
+    Ok((!sound[0].is_empty()).then_some(sound))
+}
+
+/// `diffuse sound`: a sound without a video.
+fn sound(words: &Words) -> Result<()> {
+    words.only(&["-o", "--out", "--seconds", "--seed", "--lora", "--group", "--models", "--threads"])?;
+    ensure!(words.plain.len() == 2, "one prompt, in quotes\n{USAGE}");
+    let out = words.option(&["-o", "--out"]).context("say where to write the sound: -o sound.wav")?;
+    let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64 % (1 << 32)).unwrap_or(1);
+    let request = diffuse_models::ltx_pipeline::SoundRequest {
+        prompt: words.plain[1].clone(),
+        seconds: words.number("--seconds", 5.0)?,
+        seed: words.number("--seed", clock)?,
+        group: words.number("--group", diffuse_models::ltx_transformer::Transformer::GROUP)?,
+    };
+    ensure!([32, 64, 128].contains(&request.group), "--group is 32, 64 or 128, not {}", request.group);
+    let threads: usize = words.number("--threads", 8)?;
+    let (folders, loras) = (words.models()?, words.loras()?);
+    let all = video_files(&folders);
+    let mut files = Vec::new();
+    for (what, name) in [all[0], all[1], all[4]] {
+        let path = find_in(&folders, name).with_context(|| format!("LTX-2.5's {what} ({name}) is not under {}", shown(&folders)))?;
+        files.push(WeightFile::open(&path).with_context(|| format!("{} cannot be read", path.display()))?);
+    }
+    said(&loras, &lora::merge(&mut files[1..2], &loras)?);
+    let files: [WeightFile; 3] = files.try_into().map_err(|_| anyhow::anyhow!("three files"))?;
+    writable(out)?;
+    let gpu = Gpu::open()?;
+    eprintln!(
+        "LTX-2.5 distilled, its sound alone (the LTX-2 Community License), {} s, seed {}, on {} (driver {})",
+        request.seconds, request.seed, gpu.caps.name, gpu.caps.driver
+    );
+    let start = Instant::now();
+    let sound = diffuse_models::ltx_pipeline::make_sound(&gpu, &files, &request, threads, &mut |line| eprintln!("{line}"))?;
+    let partial = PathBuf::from(format!("{out}.partial"));
+    std::fs::write(&partial, wav(&sound)).with_context(|| format!("{} cannot be written", partial.display()))?;
+    std::fs::rename(&partial, out).with_context(|| format!("{out} cannot be written"))?;
+    eprintln!("{out}: {:.2} s of 48 kHz stereo, 24-bit, in {:.1} s", sound[0].len() as f64 / 48_000.0, start.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// A WAV file of a sound, 48 kHz, 24 bits.
+fn wav(sound: &Stereo) -> Vec<u8> {
+    let bytes = sound[0].len() as u32 * 6;
+    let mut out = Vec::with_capacity(44 + bytes as usize);
+    out.extend(b"RIFF");
+    out.extend((36 + bytes).to_le_bytes());
+    out.extend(b"WAVEfmt ");
+    out.extend(16u32.to_le_bytes());
+    out.extend([1u16, 2].map(u16::to_le_bytes).as_flattened());
+    out.extend([48_000u32, 288_000].map(u32::to_le_bytes).as_flattened());
+    out.extend([6u16, 24].map(u16::to_le_bytes).as_flattened());
+    out.extend(b"data");
+    out.extend(bytes.to_le_bytes());
+    for (l, r) in sound[0].iter().zip(&sound[1]) {
+        for v in [l, r] {
+            out.extend(&((v.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32).to_le_bytes()[..3]);
+        }
+    }
+    out
 }
 
 fn models(words: &Words) -> Result<()> {
@@ -1443,6 +1669,7 @@ fn main() -> Result<()> {
         Some("edit") => edit(&words),
         Some("music") => music(&words),
         Some("video") => video(&words),
+        Some("sound") => sound(&words),
         Some("hdr") => hdr(&words),
         Some("--version" | "version") => {
             println!(
@@ -1485,6 +1712,13 @@ mod tests {
         assert!(words.only(&["-o", "--steps"]).is_ok() && words.only(&["-o"]).is_err());
         assert!(Words::read(&["image".to_string(), "--steps".to_string()]).is_err());
         assert!(words.number::<u32>("-o", 1).is_err());
+    }
+
+    #[test]
+    fn a_sound_is_written_as_a_wav() {
+        let bytes = wav(&[vec![0.0, 1.0], vec![-1.0, 0.5]]);
+        assert_eq!((bytes.len(), &bytes[..4], &bytes[36..40], bytes[40]), (56, b"RIFF".as_slice(), b"data".as_slice(), 12));
+        assert_eq!((&bytes[44..47], &bytes[47..50], &bytes[50..53]), ([0u8; 3].as_slice(), [1, 0, 0x80].as_slice(), [0xff, 0xff, 0x7f].as_slice()));
     }
 
     #[test]

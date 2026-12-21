@@ -54,9 +54,9 @@ const MODULATION: u32 = 18;
 const BLOCK_ROWS: u32 = 16;
 
 /// The transformer laid out for one size of video and audio, and a stage of so many steps.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Transformer {
-    /// The video's latent: frames, rows and columns (the pixels' over 8, 32 and 32).
+    /// The video's latent: frames, rows and columns (the pixels' over 8, 32 and 32); no frames for audio alone.
     pub frames: u32,
     pub rows: u32,
     pub cols: u32,
@@ -81,7 +81,7 @@ pub struct Transformer {
 
 /// A LoRA's layers and rank, as the plan holds it: each layer's `B` (its outputs x rank, the strength folded in)
 /// and `A` transposed (its inputs x rank), both bf16, given before a run as `{layer}.lora_b` and `{layer}.lora_a`.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Lora {
     pub layers: &'static [&'static str],
     pub rank: u32,
@@ -134,9 +134,9 @@ impl Transformer {
         self.audio.next_multiple_of(128)
     }
 
-    /// The streams a block runs: the video's, and the audio's if there is audio.
-    pub fn streams(&self) -> usize {
-        if self.audio == 0 { 1 } else { 2 }
+    /// The streams a block runs: the video's (0) if there is a video, the audio's (1) if there is audio.
+    pub fn streams(&self) -> std::ops::Range<usize> {
+        usize::from(self.frames == 0)..if self.audio == 0 { 1 } else { 2 }
     }
 
     /// The plan's `turns.video` (self-attention, three axes over 4096) and `turns.video_cross` (time only, over
@@ -210,8 +210,12 @@ impl Transformer {
     /// How a step's pass reads its own rows of the modulation.
     pub fn shifts(&self) -> Shifts {
         let block = |w: u32| (Self::BLOCKS * BLOCK_ROWS * w) as u64 * 2;
-        let mut shifts = Shifts { names: vec!["ada.video", "ada.video_out"], bytes: vec![block(VIDEO), 2 * VIDEO as u64 * 2] };
-        if self.streams() == 2 {
+        let mut shifts = Shifts { names: Vec::new(), bytes: Vec::new() };
+        if self.streams().contains(&0) {
+            shifts.names.extend(["ada.video", "ada.video_out"]);
+            shifts.bytes.extend([block(VIDEO), 2 * VIDEO as u64 * 2]);
+        }
+        if self.streams().contains(&1) {
             shifts.names.extend(["ada.audio", "ada.audio_out"]);
             shifts.bytes.extend([block(AUDIO), 2 * AUDIO as u64 * 2]);
         }
@@ -221,22 +225,25 @@ impl Transformer {
     /// The calls that make the timestep's vectors for every step (run once a stage, before the passes); the rest
     /// of the plan is one pass.
     pub fn preparing(&self) -> usize {
-        // 8 modules of 3 products (2 without audio: the crossings' are not made), the stream's own with the
+        // 8 modules of 3 products (2 with one stream: the crossings' are not made), the stream's own with the
         // output's vector twice more; two tables' sums a stream.
-        let streams = self.streams();
+        let streams = self.streams().len();
         let modules = if streams == 2 { 8 * 3 } else { 2 * 3 };
         modules + streams * 2 + streams * 2
     }
 
     /// The multiply-adds of a pass, doubled (a LoRA's merges left out).
     pub fn flops(&self) -> f64 {
-        let (tv, ta, c) = (self.sequence() as f64, self.audio as f64, CONTEXT as f64);
+        let (tv, ta) = (self.sequence() as f64, self.audio as f64);
+        // (The prompt's, in each stream there is.)
+        let [cv, ca] = [0, 1].map(|s| if self.streams().contains(&s) { CONTEXT as f64 } else { 0.0 });
         let (v, a) = (VIDEO as f64, AUDIO as f64);
         // (The crossings' products, with audio.)
-        let crossing = if self.audio == 0 { 0.0 } else { v * a + a * v + v * a + 2.0 * a * v };
-        let video = tv * (4.0 * v * v + 2.0 * v * v + 2.0 * 4.0 * v * v + crossing) + c * 2.0 * v * v;
-        let audio = ta * (4.0 * a * a + 2.0 * a * a + 2.0 * 4.0 * a * a + a * a + a * a + 2.0 * a * a + a * v) + c * 2.0 * a * a;
-        let attention = 4.0 * (tv * tv * v + tv * c * v + ta * ta * a + ta * c * a + 2.0 * tv * ta * a);
+        let crossing = if self.streams().len() < 2 { 0.0 } else { v * a + a * v + v * a + 2.0 * a * v };
+        let video = tv * (4.0 * v * v + 2.0 * v * v + 2.0 * 4.0 * v * v + crossing) + cv * 2.0 * v * v;
+        let crossing = if self.streams().len() < 2 { 0.0 } else { a * a + a * a + 2.0 * a * a + a * v };
+        let audio = ta * (4.0 * a * a + 2.0 * a * a + 2.0 * 4.0 * a * a + crossing) + ca * 2.0 * a * a;
+        let attention = 4.0 * (tv * tv * v + tv * cv * v + ta * ta * a + ta * ca * a + 2.0 * tv * ta * a);
         Self::BLOCKS as f64 * (2.0 * (video + audio) + attention)
     }
 
@@ -248,9 +255,11 @@ impl Transformer {
     /// `latent.audio`. Each pass leaves `velocity.video` and `velocity.audio` (rows x 128 bf16). The
     /// first `preparing()` calls make the timestep's vectors; a pass runs the rest with `shifts()` times its step.
     pub fn plan(&self) -> Plan {
-        // (Without audio its buffers are a block of rows that no call reads.)
-        let (tv, ta) = (self.video_rows(), self.audio_rows().max(128));
+        // (Without one of the two its buffers are a block of rows that no call reads.)
+        let (tv, ta) = (self.video_rows().max(128), self.audio_rows().max(128));
         let streams = self.streams();
+        assert!(!streams.is_empty(), "a video, a sound or both");
+        let both = streams.len() == 2;
         assert!(self.levels() >= 1 && self.levels() <= 128, "1 to 128 levels a stage, each mask's included");
         let bf = Elem::Bf16;
         let tile = Tiling::workgroup(128, 128, 128, 64);
@@ -334,9 +343,9 @@ impl Transformer {
             ("av_ca_audio_scale_shift_adaln_single", 1, AUDIO, 4, 11, false),
             ("av_ca_v2a_gate_adaln_single", 1, AUDIO, 1, 15, false),
         ];
-        // (Without audio, the video's own two: its crossing's rows are not read.)
+        // (Of one stream alone, its own two: its crossing's rows are not read.)
         // (The crossings' gates are at the other stream's level.)
-        for (module, stream, w, rows, at, output) in modules.into_iter().filter(|m| streams == 2 || m.1 == 0 && !m.0.starts_with("av_ca")) {
+        for (module, stream, w, rows, at, output) in modules.into_iter().filter(|m| both || streams.contains(&m.1) && !m.0.starts_with("av_ca")) {
             let clock = if module.contains("gate") { 1 - stream } else { stream };
             let weight = |p: &mut Plan, part: &str, bytes: u64| p.buffer(&name(&format!("{module}.{part}")), bytes, Kind::Weight);
             let (w1, b1) = (
@@ -365,7 +374,7 @@ impl Transformer {
         // Each block's tables plus the step's vectors, for every step; the output's the same.
         let mut ada = [0usize; 2];
         let mut ada_out = [0usize; 2];
-        for (stream, (w, label)) in [(VIDEO, "video"), (AUDIO, "audio")].into_iter().enumerate().take(streams) {
+        for (stream, (w, label)) in [(VIDEO, "video"), (AUDIO, "audio")].into_iter().enumerate().filter(|(s, _)| streams.contains(s)) {
             let parts: Vec<String> = (0..Self::BLOCKS)
                 .flat_map(|b| {
                     let table = |t: &str| name(&format!("transformer_blocks.{b}.{t}"));
@@ -427,7 +436,7 @@ impl Transformer {
 
         // Into the streams: the latents' layer (and the first frame's place, on the video).
         let patchify = ["patchify_proj", "audio_patchify_proj"];
-        for s in 0..streams {
+        for s in streams.clone() {
             let (w, b) = (
                 p.buffer(&name(&format!("{}.weight", patchify[s])), size(width[s], CHANNELS), Kind::Weight),
                 p.buffer(&name(&format!("{}.bias", patchify[s])), size(1, width[s]), Kind::Weight),
@@ -489,7 +498,7 @@ impl Transformer {
             };
 
             // Each stream's self-attention, then its text cross-attention.
-            for s in 0..streams {
+            for s in streams.clone() {
                 let (w, t, d, l) = (width[s], rows_of[s], dim[s], label[s]);
                 let attn = if s == 0 { "attn1" } else { "audio_attn1" };
                 let turns = if s == 0 { turns_video } else { turns_audio };
@@ -606,7 +615,7 @@ impl Transformer {
 
             // Audio to video and video to audio, both from the streams as they are now. Each stream's inputs:
             // rows 11, 12 (scale, shift) as the audio-to-video side, rows 13, 14 as the video-to-audio side.
-            for s in 0..2 * (streams - 1) {
+            for s in streams.clone().filter(|_| both) {
                 let m = Modulate { levels: block_apart(s), ..modulate(NormBy::Rms, rows_of[s], width[s]) };
                 let binds = with_levels(s, vec![(stream[s], 0), (ada[s], ada_at(s, b, 11)), (ada[s], ada_at(s, b, 12)), (normed[s], 0)]);
                 p.call(format!("{b} {}: audio to video, norm", label[s]), m.kernel(), m.groups(), &binds, 0.0);
@@ -619,7 +628,7 @@ impl Transformer {
                 (0usize, 1usize, "audio_to_video_attn", normed[0], normed[1], turns_cross, turns_audio),
                 (1, 0, "video_to_audio_attn", normed2[1], normed2[0], turns_audio, turns_cross),
             ];
-            for (q, k, attn, q_in, kv_in, q_turns, k_turns) in crossings.into_iter().take(2 * (streams - 1)) {
+            for (q, k, attn, q_in, kv_in, q_turns, k_turns) in crossings.into_iter().filter(|_| both) {
                 let (tq, tk, l) = (rows_of[q], rows_of[k], label[q]);
                 let weights = product(
                     &mut p,
@@ -694,10 +703,10 @@ impl Transformer {
             }
 
             // Each stream's feed-forward (rows 3, 4 in, row 5 its gate), from the stream the crossing made (the
-            // stream itself without audio).
-            for s in 0..streams {
+            // stream itself where there is one alone).
+            for s in streams.clone() {
                 let (w, t, l) = (width[s], rows_of[s], label[s]);
-                let crossed = if streams == 2 { attended[s] } else { stream[s] };
+                let crossed = if both { attended[s] } else { stream[s] };
                 let ff = if s == 0 { "ff" } else { "audio_ff" };
                 let m = Modulate { levels: block_apart(s), ..modulate(NormBy::Rms, t, w) };
                 let binds = with_levels(s, vec![(crossed, 0), (ada[s], ada_at(s, b, 4)), (ada[s], ada_at(s, b, 3)), (normed[s], 0)]);
@@ -732,7 +741,7 @@ impl Transformer {
 
         // Out: a layer norm modulated by the output's rows (shift, then scale) and the last layer.
         let proj = ["proj_out", "audio_proj_out"];
-        for s in 0..streams {
+        for s in streams.clone() {
             let m = Modulate { levels: apart(s, 2 * width[s]), ..modulate(NormBy::Layer, rows_of[s], width[s]) };
             let binds = with_levels(s, vec![(stream[s], 0), (ada_out[s], row_bytes(s)), (ada_out[s], 0), (normed[s], 0)]);
             p.call(format!("{}: the last norm", label[s]), m.kernel(), m.groups(), &binds, 0.0);
@@ -771,6 +780,17 @@ fn padded(mut turns: Vec<f32>, rows: u32, width: u32) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sound_alone_reads_only_the_audio_s_weights() {
+        let t =
+            Transformer { frames: 0, rows: 0, cols: 0, extra: 0, masks: [1; 2], audio: 250, steps: 8, group: 128, exact: &[], lora: Lora::default() };
+        assert_eq!((t.streams(), t.shifts().names), (1..2, vec!["ada.audio", "ada.audio_out"]));
+        let plan = t.plan();
+        let read: Vec<&str> = plan.buffers.iter().filter(|b| b.kind == Kind::Weight || !b.parts.is_empty()).map(|b| b.name.as_str()).collect();
+        assert!(!read.is_empty() && read.iter().all(|n| n.contains("audio")), "{read:?}");
+        assert!(plan.calls.iter().all(|c| !c.label.contains("video")));
+    }
 
     fn laid(extra: u32, masks: [u32; 2], lora: Lora) -> Transformer {
         Transformer { frames: 2, rows: 3, cols: 5, extra, masks, audio: 7, steps: 8, group: Transformer::GROUP, exact: &[], lora }

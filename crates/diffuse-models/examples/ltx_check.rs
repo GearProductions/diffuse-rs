@@ -22,6 +22,11 @@
 //! `... -- images <transformer> <video vae> <images.safetensors> <step>`
 //!     the pictures of `ltx_ref.py images` as this engine scales and encodes them, their tokens' places and masks,
 //!     and one pass with them on the latents the reference gave it at that step, each against the reference's
+//! `... -- given <transformer> <reference.safetensors> <step> [--from S --to S] [--keep video|sound]`
+//!     a retake (`ltx_ref.py retake`) or a sound without a video (`ltx_ref.py sound`): the tokens' places and masks as
+//!     this engine lays them, and one pass on the latents the reference gave it at that step, against the reference's
+//! `... -- listen <audio vae> <listen.safetensors>`
+//!     a sound resampled, its spectrogram and its latent tokens, against `ltx_ref.py listen`'s
 //! `... -- encode <video vae> <frames .rgb> <frames> <height> <width> <encode.safetensors>`
 //!     the video encoder on raw frames (`ltx_ref.py encode`'s) against the reference's encodes in float32 and bf16
 //! `... -- hdr-encode <video vae> <frames .rgb> <frames> <height> <width> <hdr.safetensors>`
@@ -77,6 +82,24 @@ fn same_tokens(scene: &Scene, reference: &WeightFile, step: usize) -> Result<()>
     let ours = &scene.windows[0].places;
     let far = (0..n).flat_map(|t| (0..3).map(move |a| (t, a))).map(|(t, a)| (ours[t][a] - theirs(a, t)).abs()).fold(0f32, f32::max);
     println!("{n} tokens: masks {masks:.1e} apart at most, places {far:.1e}");
+    ensure!(masks < 1e-3 && far < 1e-6, "the tokens are not the reference's");
+    Ok(())
+}
+
+/// Whether tokens are at the places and masks of the reference's `prefix` (`step.0.video`).
+fn same_places(label: &str, tokens: &Tokens, reference: &WeightFile, prefix: &str) -> Result<()> {
+    let floats = |name: &str| -> Result<Vec<f32>> {
+        Ok(reference.bytes(&format!("{prefix}.{name}"))?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
+    };
+    let (mask, places, n) = (floats("mask")?, floats("positions")?, tokens.len());
+    let axes = places.len() / (2 * n);
+    ensure!(mask.len() == n && places.len() == 2 * axes * n, "{n} tokens here, {} in the reference", mask.len());
+    let masks = tokens.mask.iter().zip(&mask).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    let theirs = |a: usize, t: usize| (places[(a * n + t) * 2] + places[(a * n + t) * 2 + 1]) / 2.0 / [20.0, 2048.0, 2048.0][a];
+    let ours = &tokens.windows(&Grid::whole(tokens.grid))[0].places;
+    let far = (0..n).flat_map(|t| (0..axes).map(move |a| (t, a))).map(|(t, a)| (ours[t][a] - theirs(a, t)).abs()).fold(0f32, f32::max);
+    let made = mask.iter().filter(|m| **m > 0.0).count();
+    println!("{label}: {n} tokens, {made} made; masks {masks:.1e} apart at most, places {far:.1e}");
     ensure!(masks < 1e-3 && far < 1e-6, "the tokens are not the reference's");
     Ok(())
 }
@@ -721,14 +744,14 @@ fn main() -> Result<()> {
                 let whole = Grid::whole([1, shape[1], shape[2]]);
                 let latent = encoder.encode_tiled_values(&still.fitted(32 * shape[2], 32 * shape[1]), &whole)?.0;
                 let per = (shape[1] * shape[2]) as usize;
-                let first = if place { still.latent_frame().context("a frame a picture can take")? as usize * per } else { after };
+                let first = if place { Still::latent_frame(frame).context("a frame a picture can take")? as usize * per } else { after };
                 compare(
                     &format!("picture {i}, frame {frame} at {strength}{}", if place { ", in place" } else { "" }),
                     &latent,
                     &clean[first * 256..][..per * 256],
                 );
                 // (The reference's own latents from here on, to measure the pass alone.)
-                still.put(&mut tokens, &clean[first * 256..][..per * 256], 24.0)?;
+                still.put(&mut tokens, &clean[first * 256..][..per * 256], frame, 24.0)?;
                 after += if place { 0 } else { per };
             }
             drop(encoder);
@@ -748,6 +771,58 @@ fn main() -> Result<()> {
             );
             compare("all its tokens' prediction", &v, reference.bytes(&format!("step.{step}.video_x0"))?);
             compare("audio prediction", &a, reference.bytes(&format!("step.{step}.audio_x0"))?);
+        }
+        "given" => {
+            let (file, reference) = (WeightFile::open(&args[1])?, WeightFile::open(&args[2])?);
+            let step: usize = args[3].parse()?;
+            let word = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1));
+            let seconds = |name: &str| -> Result<f32> { word(name).map_or(Ok(0.0), |v| Ok(v.parse()?)) };
+            let (span, keep) = ([seconds("--from")?, seconds("--to")?], word("--keep").map(String::as_str));
+            let bytes = |name: &str| reference.bytes(&format!("step.{step}.{name}"));
+            let sigma = f32::from_le_bytes(bytes("sigma")?.try_into()?);
+            let audio = bytes("audio")?;
+            let mut sound = Tokens::sound((audio.len() / 256) as u32);
+            let (scene, video, context) = if reference.get(&format!("step.{step}.video")).is_some() {
+                // (The reference's run: 768 x 512, 49 frames at 24 a second.)
+                let mut video = Tokens::video([7, 16, 24], 24.0);
+                if keep == Some("video") {
+                    video.freeze(bytes("video.clean")?)?
+                } else {
+                    video.retake(bytes("video.clean")?, span)?
+                }
+                if keep == Some("sound") {
+                    sound.freeze(bytes("audio.clean")?)?
+                } else {
+                    sound.retake(bytes("audio.clean")?, span)?
+                }
+                same_places("video", &video, &reference, &format!("step.{step}.video"))?;
+                let grid = Grid::whole(video.grid);
+                (Scene::new(video, sound, grid)?, bytes("video")?, reference.bytes("context.video")?.to_vec())
+            } else {
+                (Scene::sound(sound), &[][..], vec![0; 1024 * 4096 * 2])
+            };
+            same_places("sound", &scene.sound, &reference, &format!("step.{step}.audio"))?;
+            let gpu = Gpu::open()?;
+            println!("{} (driver {}); sigma {sigma}", gpu.caps.name, gpu.caps.driver);
+            let context = Context { video: context, audio: reference.bytes("context.audio")?.to_vec() };
+            let transformer = Transformer::load(&gpu, &file, scene, Layout::of(1, Layout::GROUP), &context, threads)?;
+            println!("{:.1} GB of weights in {:.1} s", transformer.weights as f64 / 1e9, transformer.loading.ready.as_secs_f64());
+            transformer.prepare(&[sigma])?;
+            let (v, a, first) = denoised(&transformer, 0, sigma, video, audio)?;
+            let took = (0..2).map(|_| denoised(&transformer, 0, sigma, video, audio).map(|r| r.2)).collect::<Result<Vec<_>>>()?.into_iter().min();
+            println!("a pass: {:.0} ms the first time, {:.0} ms after", first.as_secs_f64() * 1e3, took.unwrap_or(first).as_secs_f64() * 1e3);
+            // (Of the tokens made: the others are kept as given.)
+            let made = |tokens: &Tokens, latent: &[u8]| -> Vec<u8> {
+                latent.chunks(256).zip(&tokens.mask).filter(|(_, m)| **m > 0.0).flat_map(|(t, _)| t.iter().copied()).collect()
+            };
+            for (label, tokens, ours, key) in
+                [("video", &transformer.scene.video, &v, "video.x0"), ("audio", &transformer.scene.sound, &a, "audio.x0")]
+            {
+                let ours = made(tokens, ours);
+                if !ours.is_empty() {
+                    compare(&format!("{label} prediction"), &ours, &made(tokens, bytes(key)?));
+                }
+            }
         }
         "pass" => {
             let (file, reference) = (WeightFile::open(&args[1])?, WeightFile::open(&args[2])?);

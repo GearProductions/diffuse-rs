@@ -160,7 +160,9 @@ impl Window {
             w(&format!("mad.lo.u32 %r16, %r16, {}, %r17;\nmul.lo.u32 %r16, %r16, {};", p.cols, p.kv_stride * 2));
             w(&format!("and.b32 %r18, %r13, 7;\nshl.b32 %r17, %r18, 4;\nadd.u32 %r16, %r16, %r17;\nmad.lo.u32 %r16, %r4, {}, %r16;", DIM * 2));
             w(&format!("setp.lt.u32 %p0, %r13, 8;\nselp.b32 %r17, {}, {}, %p0;\nadd.u32 %go{i}, %r16, %r17;", p.k_at * 2, p.v_at * 2));
-            w(&format!("mad.lo.u32 %r17, %r14, {tw}, %r15;\nand.b32 %r17, %r17, 7;\nxor.b32 %r17, %r17, %r18;\nand.b32 %r18, %r13, 8;\nor.b32 %r17, %r17, %r18;"));
+            w(&format!(
+                "mad.lo.u32 %r17, %r14, {tw}, %r15;\nand.b32 %r17, %r17, 7;\nxor.b32 %r17, %r17, %r18;\nand.b32 %r18, %r13, 8;\nor.b32 %r17, %r17, %r18;"
+            ));
             w(&format!("shl.b32 %r17, %r17, 4;\nshl.b32 %so{i}, %r12, 8;\nadd.u32 %so{i}, %so{i}, %r17;"));
         }
         // The keys a lane reads of each sixteen, from the tile's first key: of `K`, lane % 8 and 8 more for lanes 16 on;
@@ -177,7 +179,9 @@ impl Window {
         // The lane's two queries of a tile of 4 x 2 x 2: `lane / 4` and 8 further, at the same row and column, two frames
         // apart. %r20 the first's frame of the group, %r21 and %r22 its row and column of the tile, %r23 its first two
         // numbers of each eight.
-        w("shr.u32 %r20, %r2, 4;\nshr.u32 %r21, %r2, 3;\nand.b32 %r21, %r21, 1;\nshr.u32 %r22, %r2, 2;\nand.b32 %r22, %r22, 1;\nand.b32 %r23, %r2, 3;\nshl.b32 %r23, %r23, 1;");
+        w(
+            "shr.u32 %r20, %r2, 4;\nshr.u32 %r21, %r2, 3;\nand.b32 %r21, %r21, 1;\nshr.u32 %r22, %r2, 2;\nand.b32 %r22, %r22, 1;\nand.b32 %r23, %r2, 3;\nshl.b32 %r23, %r23, 1;",
+        );
         for n in 0..per_warp {
             // %r24 and %r25 the tile's first row and column in the volume, %r26 and %r27 where its keys start.
             w(&format!("mad.lo.u32 %r11, %r1, {per_warp}, {n};\nshr.u32 %r12, %r11, 2;\nshl.b32 %r12, %r12, 1;\nadd.u32 %r24, %r5, %r12;"));
@@ -191,26 +195,43 @@ impl Window {
             w(&format!("mad.lo.u32 %r12, %r12, {tw}, %r13;\nadd.u32 %r12, %r12, %r2;\nand.b32 %r12, %r12, 7;"));
             for kk in 0..4 {
                 let i = n * 4 + kk;
-                w(&format!("shr.u32 %r13, %r2, 3;\nand.b32 %r13, %r13, 1;\nadd.u32 %r13, %r13, {};\nxor.b32 %r13, %r13, %r12;\nshl.b32 %xk{i}, %r13, 4;", 2 * kk));
-                w(&format!("shr.u32 %r13, %r2, 4;\nadd.u32 %r13, %r13, {};\nxor.b32 %r13, %r13, %r12;\nshl.b32 %xv{i}, %r13, 4;\nadd.u32 %xv{i}, %xv{i}, {};", 2 * kk, DIM * 2));
+                w(&format!(
+                    "shr.u32 %r13, %r2, 3;\nand.b32 %r13, %r13, 1;\nadd.u32 %r13, %r13, {};\nxor.b32 %r13, %r13, %r12;\nshl.b32 %xk{i}, %r13, 4;",
+                    2 * kk
+                ));
+                w(&format!(
+                    "shr.u32 %r13, %r2, 4;\nadd.u32 %r13, %r13, {};\nxor.b32 %r13, %r13, %r12;\nshl.b32 %xv{i}, %r13, 4;\nadd.u32 %xv{i}, %xv{i}, {};",
+                    2 * kk,
+                    DIM * 2
+                ));
             }
             // The lane's queries' row and column, %r28 and %r29; whether there are such.
-            w(&format!("add.u32 %r28, %r24, %r21;\nadd.u32 %r29, %r25, %r22;\nsetp.lt.u32 %p1, %r28, {};\nsetp.lt.u32 %p2, %r29, {};\nand.pred %p1, %p1, %p2;", p.rows, p.cols));
+            w(&format!(
+                "add.u32 %r28, %r24, %r21;\nadd.u32 %r29, %r25, %r22;\nsetp.lt.u32 %p1, %r28, {};\nsetp.lt.u32 %p2, %r29, {};\nand.pred %p1, %p1, %p2;",
+                p.rows, p.cols
+            ));
             w(&format!("min.u32 %r28, %r28, {};\nmin.u32 %r29, %r29, {};", p.rows - 1, p.cols - 1));
             // Which of the tile's keys a frame are in the queries' window: a bit a key, `th` rows of `tw`. The rows' bits
             // in %r30, the columns' in %r31: the window's, and those inside the frame.
             for (bits, at, base, len, k, full) in [("%r30", "%r28", "%r26", p.rows, kh, p.kh), ("%r31", "%r29", "%r27", p.cols, kw, p.kw)] {
                 start(&mut w, "%r11", at, len, k, full);
                 w(&format!("sub.s32 %r11, %r11, {base};\nmov.u32 %r12, {};\nshl.b32 {bits}, %r12, %r11;", (1u64 << k) as u32 - 1));
-                w(&format!("neg.s32 %r11, {base};\nmax.s32 %r11, %r11, 0;\nmov.u32 %r12, -1;\nshl.b32 %r12, %r12, %r11;\nand.b32 {bits}, {bits}, %r12;"));
-                w(&format!("sub.s32 %r11, {len}, {base};\nmin.s32 %r11, %r11, 31;\nmov.u32 %r12, 1;\nshl.b32 %r12, %r12, %r11;\nsub.u32 %r12, %r12, 1;\nand.b32 {bits}, {bits}, %r12;"));
+                w(&format!(
+                    "neg.s32 %r11, {base};\nmax.s32 %r11, %r11, 0;\nmov.u32 %r12, -1;\nshl.b32 %r12, %r12, %r11;\nand.b32 {bits}, {bits}, %r12;"
+                ));
+                w(&format!(
+                    "sub.s32 %r11, {len}, {base};\nmin.s32 %r11, %r11, 31;\nmov.u32 %r12, 1;\nshl.b32 %r12, %r12, %r11;\nsub.u32 %r12, %r12, 1;\nand.b32 {bits}, {bits}, %r12;"
+                ));
             }
             for i in 0..words {
                 w(&format!("mov.u32 %m{}, 0;", n * words + i));
             }
             for r in 0..th {
                 let (word, bit) = (r * tw / 32, r * tw % 32);
-                w(&format!("bfe.s32 %r11, %r30, {r}, 1;\nand.b32 %r11, %r11, %r31;\nshl.b32 %r12, %r11, {bit};\nor.b32 %m{0}, %m{0}, %r12;", n * words + word));
+                w(&format!(
+                    "bfe.s32 %r11, %r30, {r}, 1;\nand.b32 %r11, %r11, %r31;\nshl.b32 %r12, %r11, {bit};\nor.b32 %m{0}, %m{0}, %r12;",
+                    n * words + word
+                ));
                 if bit + tw > 32 {
                     let next = n * words + word + 1;
                     w(&format!("shr.u32 %r12, %r11, {};\nor.b32 %m{next}, %m{next}, %r12;", 32 - bit));
@@ -223,20 +244,40 @@ impl Window {
             // The two queries' numbers, their results' places, their shifts.
             for half in 0..2 {
                 let ok = 2 * n + half;
-                w(&format!("add.u32 %r11, %r20, {};\nmul.wide.u32 %rd6, %r11, 4;\nadd.u64 %rd6, %rd6, %rd2;\nld.global.u32 %r12, [%rd6];\nld.global.u32 %r13, [%rd6+{}];", 2 * half, QT * 4));
-                w(&format!("setp.ne.u32 %p2, %r12, {NONE};\nand.pred %ok{ok}, %p1, %p2;\nselp.b32 %r12, %r12, 0, %p2;\nselp.b32 %r13, %r13, 0, %p2;"));
-                w(&format!("mad.lo.u32 %r14, %r28, {}, %r29;\nmad.lo.u32 %r12, %r12, {}, %r14;\nmad.lo.u32 %r13, %r13, {}, %r14;", p.cols, p.rows * p.cols, p.rows * p.cols));
+                w(&format!(
+                    "add.u32 %r11, %r20, {};\nmul.wide.u32 %rd6, %r11, 4;\nadd.u64 %rd6, %rd6, %rd2;\nld.global.u32 %r12, [%rd6];\nld.global.u32 %r13, [%rd6+{}];",
+                    2 * half,
+                    QT * 4
+                ));
+                w(&format!(
+                    "setp.ne.u32 %p2, %r12, {NONE};\nand.pred %ok{ok}, %p1, %p2;\nselp.b32 %r12, %r12, 0, %p2;\nselp.b32 %r13, %r13, 0, %p2;"
+                ));
+                w(&format!(
+                    "mad.lo.u32 %r14, %r28, {}, %r29;\nmad.lo.u32 %r12, %r12, {}, %r14;\nmad.lo.u32 %r13, %r13, {}, %r14;",
+                    p.cols,
+                    p.rows * p.cols,
+                    p.rows * p.cols
+                ));
                 w(&format!("mul.wide.u32 %rd7, %r12, {};\nadd.u64 %rd7, %rd7, %rd0;", p.q_stride * 2));
-                w(&format!("mad.lo.u32 %r15, %r4, {DIM}, %r23;\nadd.u32 %r15, %r15, {};\nmul.wide.u32 %rd8, %r15, 2;\nadd.u64 %rd7, %rd7, %rd8;", p.q_at));
+                w(&format!(
+                    "mad.lo.u32 %r15, %r4, {DIM}, %r23;\nadd.u32 %r15, %r15, {};\nmul.wide.u32 %rd8, %r15, 2;\nadd.u64 %rd7, %rd7, %rd8;",
+                    p.q_at
+                ));
                 for kk in 0..4 {
                     for eight in 0..2 {
                         w(&format!("ld.global.b32 %fq{}, [%rd7+{}];", n * 16 + kk * 4 + eight * 2 + half, (kk * 16 + eight * 8) * 2));
                     }
                 }
                 w(&format!("mul.wide.u32 %rd7, %r13, {};\nadd.u64 %rd7, %rd7, %rd3;", p.out_stride * 2));
-                w(&format!("mad.lo.u32 %r15, %r4, {DIM}, %r23;\nadd.u32 %r15, %r15, {};\nmul.wide.u32 %rd8, %r15, 2;\nadd.u64 %oa{ok}, %rd7, %rd8;", p.out_at));
+                w(&format!(
+                    "mad.lo.u32 %r15, %r4, {DIM}, %r23;\nadd.u32 %r15, %r15, {};\nmul.wide.u32 %rd8, %r15, 2;\nadd.u64 %oa{ok}, %rd7, %rd8;",
+                    p.out_at
+                ));
                 if p.shifts {
-                    w(&format!("mul.wide.u32 %rd7, %r12, {};\nadd.u64 %rd7, %rd7, %rd4;\nmul.wide.u32 %rd8, %r4, 4;\nadd.u64 %rd7, %rd7, %rd8;\nld.global.f32 %lo{ok}, [%rd7];", p.heads * 4));
+                    w(&format!(
+                        "mul.wide.u32 %rd7, %r12, {};\nadd.u64 %rd7, %rd7, %rd4;\nmul.wide.u32 %rd8, %r4, 4;\nadd.u64 %rd7, %rd7, %rd8;\nld.global.f32 %lo{ok}, [%rd7];",
+                        p.heads * 4
+                    ));
                 }
                 w(&format!("mov.f32 %sum{ok}, 0f00000000;"));
             }
@@ -247,10 +288,15 @@ impl Window {
         // A key frame's copies: that of the table's entry %r40 into the stage at %r41, when there is one.
         let frame_bytes = p.rows as u64 * p.cols as u64 * p.kv_stride as u64 * 2;
         let copies = |w: &mut dyn FnMut(&str)| {
-            w(&format!("setp.lt.u32 %p3, %r40, %r42;\nmul.wide.u32 %rd9, %r40, 8;\nadd.u64 %rd9, %rd9, %rd2;\nmov.u32 %r43, 0;\n@%p3 ld.global.u32 %r43, [%rd9+{}];", HEAD * 4));
+            w(&format!(
+                "setp.lt.u32 %p3, %r40, %r42;\nmul.wide.u32 %rd9, %r40, 8;\nadd.u64 %rd9, %rd9, %rd2;\nmov.u32 %r43, 0;\n@%p3 ld.global.u32 %r43, [%rd9+{}];",
+                HEAD * 4
+            ));
             w(&format!("cvt.u64.u32 %rd10, %r43;\nmul.lo.u64 %rd10, %rd10, {frame_bytes};\nadd.u64 %rd10, %rd10, %rd1;"));
             for i in 0..pieces {
-                w(&format!("cvt.u64.u32 %rd11, %go{i};\nadd.u64 %rd11, %rd11, %rd10;\nadd.u32 %r44, %r41, %so{i};\n@%p3 cp.async.cg.shared.global [%r44], [%rd11], 16;"));
+                w(&format!(
+                    "cvt.u64.u32 %rd11, %go{i};\nadd.u64 %rd11, %rd11, %rd10;\nadd.u32 %r44, %r41, %so{i};\n@%p3 cp.async.cg.shared.global [%r44], [%rd11], 16;"
+                ));
             }
             w("cp.async.commit_group;");
         };
@@ -283,11 +329,21 @@ impl Window {
                 }
                 w(&format!("add.u32 %r50, %r49, %kr{g};"));
                 for kk in 0..4 {
-                    w(&format!("add.u32 %r51, %r50, %xk{};\nldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%fk0, %fk1, %fk2, %fk3}}, [%r51];", n * 4 + kk));
+                    w(&format!(
+                        "add.u32 %r51, %r50, %xk{};\nldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%fk0, %fk1, %fk2, %fk3}}, [%r51];",
+                        n * 4 + kk
+                    ));
                     let a = n * 16 + kk * 4;
                     for j in 0..2 {
                         let c = [j * 4, j * 4 + 1, j * 4 + 2, j * 4 + 3].map(|i| format!("%s{i}")).join(", ");
-                        w(&format!("{mma} {{{c}}}, {{%fq{a}, %fq{}, %fq{}, %fq{}}}, {{%fk{}, %fk{}}}, {{{c}}};", a + 1, a + 2, a + 3, 2 * j, 2 * j + 1));
+                        w(&format!(
+                            "{mma} {{{c}}}, {{%fq{a}, %fq{}, %fq{}, %fq{}}}, {{%fk{}, %fk{}}}, {{{c}}};",
+                            a + 1,
+                            a + 2,
+                            a + 3,
+                            2 * j,
+                            2 * j + 1
+                        ));
                     }
                 }
                 // The weights: `2^score`, no bits where the query does not see the key.
@@ -301,7 +357,10 @@ impl Window {
                     if p.shifts {
                         w(&format!("sub.f32 %s{i}, %s{i}, %lo{};", 2 * n + half));
                     }
-                    w(&format!("ex2.approx.ftz.f32 %s{i}, %s{i};\nmov.b32 %b{i}, %s{i};\nlop3.b32 %b{i}, %b{i}, %mk{key}, %r{}, 0x80;\nmov.b32 %s{i}, %b{i};", 47 + half));
+                    w(&format!(
+                        "ex2.approx.ftz.f32 %s{i}, %s{i};\nmov.b32 %b{i}, %s{i};\nlop3.b32 %b{i}, %b{i}, %mk{key}, %r{}, 0x80;\nmov.b32 %s{i}, %b{i};",
+                        47 + half
+                    ));
                     w(&format!("add.f32 %sum{0}, %sum{0}, %s{i};", 2 * n + half));
                 }
                 for i in 0..4 {
@@ -309,7 +368,10 @@ impl Window {
                 }
                 w(&format!("add.u32 %r50, %r49, %vr{g};"));
                 for kk in 0..4 {
-                    w(&format!("add.u32 %r51, %r50, %xv{};\nldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{%fv0, %fv1, %fv2, %fv3}}, [%r51];", n * 4 + kk));
+                    w(&format!(
+                        "add.u32 %r51, %r50, %xv{};\nldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{%fv0, %fv1, %fv2, %fv3}}, [%r51];",
+                        n * 4 + kk
+                    ));
                     for j in 0..2 {
                         let at = n * 32 + (kk * 2 + j) * 4;
                         let c = [at, at + 1, at + 2, at + 3].map(|i| format!("%o{i}")).join(", ");
@@ -329,7 +391,9 @@ impl Window {
             for half in 0..2 {
                 let ok = 2 * n + half;
                 for d in [1, 2] {
-                    w(&format!("mov.b32 %b0, %sum{ok};\nshfl.sync.bfly.b32 %b1, %b0, {d}, 31, 0xffffffff;\nmov.b32 %t0, %b1;\nadd.f32 %sum{ok}, %sum{ok}, %t0;"));
+                    w(&format!(
+                        "mov.b32 %b0, %sum{ok};\nshfl.sync.bfly.b32 %b1, %b0, {d}, 31, 0xffffffff;\nmov.b32 %t0, %b1;\nadd.f32 %sum{ok}, %sum{ok}, %t0;"
+                    ));
                 }
                 // (No weight at all, every score too low for a float, gives zeros, not 0 / 0.)
                 w(&format!("max.f32 %t1, %sum{ok}, 0f00800000;\ndiv.full.f32 %t1, 0f3F800000, %t1;"));

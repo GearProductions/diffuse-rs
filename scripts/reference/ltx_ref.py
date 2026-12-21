@@ -947,16 +947,18 @@ def dfr(folder: str, prompt_file: str, out: str, height: str, width: str, frames
     save_file(saved, out)
 
 
-def decode(folder: str, dfr_file: str, out: str) -> None:
+def decode(folder: str, dfr_file: str, out: str, mode: str = "combined_compile") -> None:
     """The diffusion decoder (`DiffusionVideoDecoder`, untiled) on pieces of a `dfr` dump's `t1`, in float32: `large`
     (5 x 8 x 10 latent cells, wider than every window) and `small` (1 x 3 x 4, padded to the windows), each without
     keyframes and (`.keys`) with those of `t1.keyframes`. Saved for each: the `latent`, the `noise` (and `noise.keys`,
     the keyframes'), what each stage and the blocks 0, 3 and 7 make (`stage.1`..`stage.4`, `block.N`; `.keys` of the
     keyframes; tokens in frames, rows, columns), the `pixels` in -1..1, and `pixels.bf16`, a bf16 run's on that noise.
     The layers' results are saved in bf16. `clip` is the whole `t1` in bf16: latent, noise and pixels only (as bytes), and
-    `clip.tiled` its pixels by their pipelines' tiling, on noise of its own."""
-    from ltx_core.model.video_vae import diffusion_video_decoder as dvd
+    `clip.tiled` its pixels by their pipelines' tiling, on noise of its own. Their `combined_compile` way unless `mode`
+    says otherwise, not compiled (`TORCHDYNAMO_DISABLE=1`): the `chunked` ones attend in four slabs of columns whose
+    outer borders are padded with copies, "a deliberate approximation" of the model at the clip's left and right."""
     from ltx_core.model.video_vae.keyframes import DecodeKeyframes
+    from ltx_core.model.video_vae.transformer import DiffVAEMode
     from ltx_pipelines.utils.blocks.video_decoder import VideoDecoder
     from ltx_pipelines.utils.helpers import tiling_config_for_vae
     from safetensors.torch import load_file
@@ -985,7 +987,7 @@ def decode(folder: str, dfr_file: str, out: str) -> None:
 
     with torch.inference_mode():
         for dtype in (torch.float32, torch.bfloat16):
-            decoder = VideoDecoder(vae, dtype, device)._prepared_builder().build(device=device, dtype=dtype).eval()
+            decoder = VideoDecoder(vae, dtype, device, diffvae_optimization=DiffVAEMode(mode))._prepared_builder().build(device=device, dtype=dtype).eval()
             block = decoder.diff_blocks[0]
             print(type(decoder).__name__, type(block).__name__, type(block.attn.attention_function).__name__, "x0 steps", decoder.default_inference_timesteps.tolist())
             print("least latent", decoder.stage_min_tile_sizes, "least stage-4 tile", decoder.tile_min_sizes, "halos", decoder.tile_halos)
@@ -1014,8 +1016,10 @@ def decode(folder: str, dfr_file: str, out: str) -> None:
                 return result, stream
 
             decoder.forward_stage_4, decoder.forward_stage_4_with_keyframes = stage4, stage4_keys
+            names = ["forward_x_ctx" if hasattr(decoder.diff_blocks[0], "forward_x_ctx") else "forward_combined"]
+            names.append(f"{names[0]}_with_keyframes")
             for i in (0, 3, 7):
-                one, two = decoder.diff_blocks[i].forward_x_ctx, decoder.diff_blocks[i].forward_x_ctx_with_keyframes
+                one, two = [getattr(decoder.diff_blocks[i], name) for name in names]
 
                 def plain(*args, one=one, i=i, **kwargs):
                     result = one(*args, **kwargs)
@@ -1028,11 +1032,12 @@ def decode(folder: str, dfr_file: str, out: str) -> None:
                     note(f"block.{i}.keys", keys)
                     return result, keys
 
-                decoder.diff_blocks[i].forward_x_ctx, decoder.diff_blocks[i].forward_x_ctx_with_keyframes = plain, joint
+                for name, call in zip(names, (plain, joint)):
+                    setattr(decoder.diff_blocks[i], name, call)
             for name in cases:
                 for keys in (False, True):
                     label = f"{name}.with" if keys else name
-                    keep = {} if dtype == torch.float32 else None
+                    keep = {}
                     noises.clear()
                     torch.randn = randn
                     z = cases[name][None].to(device, dtype)
@@ -1043,7 +1048,9 @@ def decode(folder: str, dfr_file: str, out: str) -> None:
                         pixels = torch.cat(list(decoder._decode_pixels(z)), dim=2)
                     torch.randn = real_randn
                     pixels = pixels[0].float().cpu().contiguous()
-                    if keep is None:
+                    if dtype == torch.bfloat16:
+                        apart = lambda a, b: ((a.float() - b.float()).pow(2).mean().sqrt() / b.float().pow(2).mean().sqrt()).item()
+                        print(label, "bf16 layer by layer:", {k: round(apart(v, saved[f"{label}.{k}"]), 5) for k, v in keep.items()})
                         exact = saved[f"{label}.pixels"]
                         print(f"{label}: bf16 {((pixels - exact).pow(2).mean().sqrt() / exact.pow(2).mean().sqrt()).item():.4f} of rms from f32")
                         saved[f"{label}.pixels.bf16"] = pixels

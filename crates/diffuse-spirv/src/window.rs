@@ -463,10 +463,77 @@ impl Turn {
     }
 }
 
+/// A volume's tokens normed by their root mean square, times a factor a number, plus a shift a number with `shift`:
+/// the opening of each half of a block. Dispatched by column, row and frame. Buffers: the tokens, the factors then the
+/// shifts (floats, `width` of each), the result.
+#[derive(Clone, Copy, Debug)]
+pub struct Normed {
+    pub frames: u32,
+    pub rows: u32,
+    pub cols: u32,
+    pub width: u32,
+    pub shift: bool,
+    pub eps: f32,
+}
+
+impl Normed {
+    pub fn groups(&self) -> [u32; 3] {
+        [self.cols, self.rows, self.frames]
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        assert!(n.width.is_multiple_of(THREADS), "a thread holds its share of a row: {n:?}");
+        let mut kb = Kb::new(THREADS);
+        let x = kb.storage(Elem::Bf16, true);
+        let affine = kb.storage(Elem::F32, true);
+        let out = kb.storage(Elem::Bf16, false);
+        let (w, h, f, me) = (kb.workgroup_id(0), kb.workgroup_id(1), kb.workgroup_id(2), kb.local_index());
+        let (rows, cols, width) = (kb.cu(n.rows), kb.cu(n.cols), kb.cu(n.width));
+        let token = kb.mul(f, rows);
+        let token = kb.add(token, h);
+        let token = kb.mul(token, cols);
+        let token = kb.add(token, w);
+        let base = kb.mul(token, width);
+        // (All of a thread's reads are issued before the first is used.)
+        let places: Vec<(u32, u32)> = (0..n.width / THREADS)
+            .map(|i| {
+                let i = kb.cu(i * THREADS);
+                let mine = kb.add(me, i);
+                (kb.add(base, mine), mine)
+            })
+            .collect();
+        let values: Vec<u32> = places.iter().map(|(at, _)| kb.load(x, *at)).collect();
+        let mut sum = kb.cf(0.0);
+        for v in &values {
+            let square = kb.fmul(*v, *v);
+            sum = kb.fadd(sum, square);
+        }
+        let all = kb.subgroup_add(sum);
+        let (count, eps) = (kb.cf(1.0 / n.width as f32), kb.cf(n.eps));
+        let mean = kb.fmul(all, count);
+        let mean = kb.fadd(mean, eps);
+        let by = kb.inv_sqrt(mean);
+        for (v, (at, mine)) in values.iter().zip(&places) {
+            let factor = kb.load(affine, *mine);
+            let v = kb.fmul(*v, by);
+            let mut v = kb.fmul(v, factor);
+            if n.shift {
+                let of = kb.add(*mine, width);
+                let shift = kb.load(affine, of);
+                v = kb.fadd(v, shift);
+            }
+            kb.store(out, *at, v);
+        }
+        kb.finish()
+    }
+}
+
 /// Channels spread into frames, rows and columns: a token's `time * space * space * channels` numbers, channel after
 /// channel (of each, the frames, then the rows, then the columns), become as many tokens of `channels`, less the first
-/// `dropped` frames. With `plus`, added to a start of the result's shape. Dispatched by source column, row and frame.
-/// Buffers: the wide tokens, the start when `plus`, the result.
+/// `dropped` frames. With `plus`, added to a start of the result's shape. With `planes` each source frame stands
+/// alone: of its `time` frames the last is kept. Dispatched by source column, row and frame. Buffers: the wide tokens,
+/// the start when `plus`, the result.
 #[derive(Clone, Copy, Debug)]
 pub struct Spread {
     pub frames: u32,
@@ -477,6 +544,7 @@ pub struct Spread {
     pub space: u32,
     pub dropped: u32,
     pub plus: bool,
+    pub planes: bool,
 }
 
 impl Spread {
@@ -502,7 +570,11 @@ impl Spread {
         let (n_parts, step, channels) = (kb.cu(parts), kb.cu(THREADS), kb.cu(d.channels));
         for i in 0..parts {
             let (t, y, x) = (i / (d.space * d.space), (i / d.space) % d.space, i % d.space);
-            let (time, n_t, dropped) = (kb.cu(d.time), kb.cu(t), kb.cu(d.dropped));
+            if d.planes && t + 1 != d.time {
+                continue;
+            }
+            let (time, t, dropped) = if d.planes { (1, 0, 0) } else { (d.time, t, d.dropped) };
+            let (time, n_t, dropped) = (kb.cu(time), kb.cu(t), kb.cu(dropped));
             let frame = kb.mul(f, time);
             let frame = kb.add(frame, n_t);
             let kept = kb.uge(frame, dropped);

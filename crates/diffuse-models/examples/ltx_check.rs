@@ -1079,6 +1079,104 @@ fn main() -> Result<()> {
                 }
             }
         }
+        // diffusion <vae> <reference> [case ..]: the diffusion decoder layer by layer against `ltx_ref.py decode`'s.
+        "diffusion" => {
+            use diffuse_models::flux2::to_bf16;
+            use diffuse_models::ltx_diffusion_vae::{Whole, noise_patches};
+            let (file, reference) = (WeightFile::open(&args[1])?, WeightFile::open(&args[2])?);
+            let gpu = Gpu::open()?;
+            println!("{} (driver {})", gpu.caps.name, gpu.caps.driver);
+            let all = ["large", "large.with", "small", "small.with", "clip", "clip.with"].map(String::from).to_vec();
+            for case in if args.len() > 3 { args[3..].to_vec() } else { all } {
+                let base = if case.starts_with("clip") { "clip" } else { case.as_str() };
+                let with = case.ends_with(".with");
+                let numbers = |name: &str| -> Result<(Vec<f32>, Vec<usize>)> {
+                    let t = reference.get(name).with_context(|| format!("no {name}"))?;
+                    Ok((diffuse_weights::to_floats(&t.dtype, reference.bytes(name)?)?, t.shape.iter().map(|&v| v as usize).collect()))
+                };
+                // (Channels first there, tokens here.)
+                let tokens = |name: &str| -> Result<(Vec<u8>, [u32; 3])> {
+                    let (v, s) = numbers(name)?;
+                    let cells = s[1] * s[2] * s[3];
+                    let out = (0..cells).flat_map(|i| (0..s[0]).map(move |c| c * cells + i)).flat_map(|at| to_bf16(v[at]).to_le_bytes()).collect();
+                    Ok((out, [s[1] as u32, s[2] as u32, s[3] as u32]))
+                };
+                let (latent, shape) = tokens(&format!("{base}.latent"))?;
+                let (keys, places) = if with {
+                    (tokens(&format!("{base}.keys"))?.0, numbers(&format!("{base}.positions"))?.0.iter().map(|&v| v as u32).collect())
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                let decoder = Whole::load(&gpu, &file, shape, &places, true)?;
+                let patches = |name: &str| -> Result<Vec<u8>> {
+                    let (v, s) = numbers(name)?;
+                    Ok(noise_patches(&v, s[1], s[2], s[3]))
+                };
+                decoder.noise(&patches(&format!("{case}.noise"))?, &if with { patches(&format!("{case}.noise.keys"))? } else { Vec::new() })?;
+                decoder.give(&latent, &keys)?;
+                println!(
+                    "{case}: {shape:?}, keyframes {places:?}; {} calls, {:.2} GB, ready in {:.2} s",
+                    decoder.plan().calls.len(),
+                    decoder.bytes() as f64 / 1e9,
+                    decoder.loading.ready.as_secs_f64()
+                );
+                let mut at = 0;
+                for mark in &decoder.marks {
+                    let name = format!("{case}.{}", mark.name);
+                    if reference.get(&name).is_none() {
+                        continue;
+                    }
+                    let (want, shape) = numbers(&name)?;
+                    // (The fourth stage's: with its last layer in the makers' `combined` way, without in the `chunked` one.)
+                    if !shape.iter().map(|&v| v as u32).eq(mark.shape) {
+                        println!("  {:14} is {shape:?} there, {:?} here", mark.name, mark.shape);
+                        continue;
+                    }
+                    decoder.run(at..mark.calls)?;
+                    at = mark.calls;
+                    let ours = bf16s(&decoder.read(mark)?);
+                    let (d, worst) = apart(&ours, &want);
+                    println!("  {:14} {:.5} of rms, worst {worst:.3} (rms {:.3})", mark.name, d / rms(&want), rms(&want));
+                    if let Some(folder) = std::env::var_os("DIFFUSE_DUMP") {
+                        std::fs::write(std::path::Path::new(&folder).join(&name), decoder.read(mark)?)?;
+                    }
+                    // (`DIFFUSE_EXACT=1`: what comes next begins from their numbers, so that each stretch's own error shows.)
+                    if std::env::var_os("DIFFUSE_EXACT").is_some() {
+                        let bytes: Vec<u8> = want.iter().flat_map(|v| to_bf16(*v).to_le_bytes()).collect();
+                        decoder.write(mark, &bytes)?;
+                    }
+                }
+                let end = decoder.plan().calls.len();
+                decoder.run(at..end)?;
+                let ours = decoder.frames()?;
+                let bytes = |name: &str| -> Result<Vec<u8>> {
+                    let t = reference.get(name).with_context(|| format!("no {name}"))?;
+                    if t.dtype == diffuse_weights::Dtype::U8 {
+                        return Ok(reference.bytes(name)?.to_vec());
+                    }
+                    let (v, s) = numbers(name)?;
+                    let cells = s[1] * s[2] * s[3];
+                    Ok((0..cells)
+                        .flat_map(|i| (0..3).map(move |c| c * cells + i))
+                        .map(|at| ((v[at] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8)
+                        .collect())
+                };
+                let psnr = |a: &[u8], b: &[u8]| {
+                    let sum: f64 = a.iter().zip(b).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum();
+                    10.0 * (255f64.powi(2) * a.len() as f64 / sum.max(1e-9)).log10()
+                };
+                let theirs = bytes(&format!("{case}.pixels"))?;
+                ensure!(ours.len() == theirs.len(), "{} bytes here, {} there", ours.len(), theirs.len());
+                print!("  the frames: {:.1} dB from theirs", psnr(&ours, &theirs));
+                for other in ["pixels.bf16", "tiled"] {
+                    if let Ok(other_bytes) = bytes(&format!("{case}.{other}")) {
+                        print!("; their {other}: {:.1} dB", psnr(&other_bytes, &theirs));
+                    }
+                }
+                let times: Vec<f64> = (0..3).map(|_| decoder.run(0..end).map(|t| t.as_secs_f64())).collect::<Result<_>>()?;
+                println!("; {:.3} s on the card", times.into_iter().fold(f64::MAX, f64::min));
+            }
+        }
         "upsample" | "decode" => {
             // The reference's latents are channels first (`[128][frames][rows][cols]`); the plans take tokens.
             let tokens = |bytes: &[u8], shape: &[u64]| -> Vec<u8> {

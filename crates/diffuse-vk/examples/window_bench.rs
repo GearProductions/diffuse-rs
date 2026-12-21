@@ -113,11 +113,17 @@ fn main() -> Result<()> {
     let mut times: Vec<f64> = (0..5).map(|_| gpu.run(&step, reps).map(|t| t.as_secs_f64() / reps as f64)).collect::<Result<_>>()?;
     times.sort_by(f64::total_cmp);
     let flops = window.flops(frames, kt);
-    println!("{frames} x {rows} x {cols} queries, {heads} heads, windows of {kt} x {kh} x {kw}: {:.2} ms, {:.1} TFLOPS of the windows' own", times[2] * 1e3, flops / times[2] / 1e12);
+    println!(
+        "{frames} x {rows} x {cols} queries, {heads} heads, windows of {kt} x {kh} x {kw}: {:.2} ms, {:.1} TFLOPS of the windows' own",
+        times[2] * 1e3,
+        flops / times[2] / 1e12
+    );
 
     let out = gpu.download(&buffers[3], 0, out_bytes)?;
     let value = |v: &[half::bf16], at: usize| v[at].to_f64();
-    let from = |i: u32, len: u32, k: u32| -> i64 { if cut { i as i64 - (k / 2) as i64 } else { (i as i64 - (k / 2) as i64).clamp(0, (len - k.min(len)) as i64) } };
+    let from = |i: u32, len: u32, k: u32| -> i64 {
+        if cut { i as i64 - (k / 2) as i64 } else { (i as i64 - (k / 2) as i64).clamp(0, (len - k.min(len)) as i64) }
+    };
     let (mut off, mut size, mut worst) = (0f64, 0f64, 0f64);
     let mut places: Vec<(u32, u32, u32)> = vec![(0, 0, 0), (frames - 1, rows - 1, cols - 1), (0, rows - 1, 0), (1 % frames, 5 % rows, cols - 1)];
     places.extend((0..60u32).map(|i| (i % frames, (i * 37) % rows, (i * 61) % cols)));

@@ -9,6 +9,7 @@ use crate::flux2_vae;
 use crate::load;
 use crate::qwen3::{Qwen3, Size};
 use crate::sampler::{self, Kept, Move};
+use crate::step_cache::StepCache;
 use anyhow::{Result, ensure};
 use diffuse_spirv::plan::{Kind, Plan};
 use diffuse_text::Tokenizer;
@@ -335,7 +336,8 @@ impl<'a> Transformer<'a> {
 
     /// The same by any sampler: `moves` (`Sampler::moves` of a schedule), of as many calls as the steps the
     /// transformer was laid out for or fewer. `fresh` draws a call's noise where the sampler asks for one, laid out
-    /// as the latents; `kept` is what is kept of a picture, if any.
+    /// as the latents; `kept` is what is kept of a picture, if any; `cache` skips the calls it can.
+    #[allow(clippy::too_many_arguments)]
     pub fn walk(
         &self,
         context: &[u8],
@@ -343,13 +345,15 @@ impl<'a> Transformer<'a> {
         moves: &[Move],
         guidance: Option<f32>,
         kept: Option<&Kept>,
+        mut cache: Option<&mut StepCache>,
         fresh: impl FnMut(usize) -> Vec<f32>,
     ) -> Result<Sampled> {
         let (start, levels) = (Instant::now(), moves.iter().map(|m| m.sigma).collect::<Vec<_>>());
         ensure!(!moves.is_empty() && moves.len() <= self.steps as usize, "the transformer is laid out for {} calls, not {}", self.steps, moves.len());
         self.given(context, noise, &levels, guidance)?;
-        let mut passes = Passes::new(&self.held, 0, Klein::VEC_STEP, (1.0, guidance.unwrap_or(0.0)))?;
-        let latents = sampler::walk(moves, noise.to_vec(), |call, x| passes.keeping(kept, call, moves[call].sigma, x), fresh)?;
+        let mut passes = Passes::new(&self.held, 0, &[("vec", Klein::VEC_STEP)], (1.0, guidance.unwrap_or(0.0)))?;
+        let velocity = |call: usize, x: &[f32]| passes.keeping(kept, cache.as_deref_mut(), call, moves[call].sigma, x);
+        let latents = sampler::walk(moves, noise.to_vec(), velocity, fresh)?;
         Ok(passes.sampled(latents, start, self.step_flops))
     }
 }
@@ -370,39 +374,46 @@ pub(crate) struct Passes<'a, 'b> {
     held: &'a Held<'b>,
     /// The first of a step's calls (the ones before are the prompt's).
     from: usize,
-    vec_step: u64,
+    /// What each call reads a part of its own of, and how far apart the parts are.
+    parts: &'static [(&'static str, u64)],
     each: Vec<Duration>,
     on_card: Vec<u64>,
 }
 
 impl<'a, 'b> Passes<'a, 'b> {
     /// `(along, guidance)`: a row of the plan's `steps`, 1 or -1 as the prediction is the velocity or its opposite.
-    pub(crate) fn new(held: &'a Held<'b>, from: usize, vec_step: u64, (along, guidance): (f32, f32)) -> Result<Self> {
+    pub(crate) fn new(held: &'a Held<'b>, from: usize, parts: &'static [(&'static str, u64)], (along, guidance): (f32, f32)) -> Result<Self> {
         let mut row = vec![0u8; held.plan.buffers.iter().find(|b| b.name == "steps").map_or(0, |b| b.bytes as usize)];
         ensure!(row.len() >= 8, "the plan has no step");
         row[..4].copy_from_slice(&along.to_le_bytes());
         row[4..8].copy_from_slice(&guidance.to_le_bytes());
         held.gpu.fill(held, "steps", &row)?;
-        Ok(Passes { held, from, vec_step, each: Vec::new(), on_card: Vec::new() })
+        Ok(Passes { held, from, parts, each: Vec::new(), on_card: Vec::new() })
     }
 
-    /// The velocity at the noise level of a call (its place in `vec`) of the latents `x`.
+    /// The velocity at the noise level of a call (its place in the parts) of the latents `x`.
     pub(crate) fn velocity(&mut self, call: usize, x: &[f32]) -> Result<Vec<f32>> {
         let (gpu, loaded) = (self.held.gpu, &**self.held);
         let mut bytes = vec![0u8; x.len() * 2];
         bytes.as_chunks_mut::<2>().0.iter_mut().zip(x).for_each(|(b, v)| *b = to_bf16(*v).to_le_bytes());
         gpu.upload(loaded.buffer("latents")?, 0, &bytes)?;
         gpu.fill(loaded, "state", &vec![0u8; x.len() * 4])?;
-        self.each.push(gpu.run_plan_shifted(loaded, self.from..loaded.plan.calls.len(), 1, &[("vec", call as u64 * self.vec_step)])?);
+        let shifts: Vec<_> = self.parts.iter().map(|(name, bytes)| (*name, call as u64 * bytes)).collect();
+        self.each.push(gpu.run_plan_shifted(loaded, self.from..loaded.plan.calls.len(), 1, &shifts)?);
         self.on_card.extend(gpu.on_card());
         Ok(gpu.read(loaded, "state")?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
     }
 
-    /// The same with what is `kept` of a picture, at the call's noise level.
-    pub(crate) fn keeping(&mut self, kept: Option<&Kept>, call: usize, level: f64, x: &[f32]) -> Result<Vec<f32>> {
+    /// The same with what is `kept` of a picture, at the call's noise level, and unless the `cache` skips it.
+    pub(crate) fn keeping(&mut self, kept: Option<&Kept>, cache: Option<&mut StepCache>, call: usize, level: f64, x: &[f32]) -> Result<Vec<f32>> {
+        let mut model = |x: &[f32]| self.velocity(call, x);
+        let model = |x: &[f32]| match cache {
+            Some(cache) => cache.velocity(x, model),
+            None => model(x),
+        };
         match kept {
-            Some(kept) => kept.velocity(level, x, |x| self.velocity(call, x)),
-            None => self.velocity(call, x),
+            Some(kept) => kept.velocity(level, x, model),
+            None => model(x),
         }
     }
 

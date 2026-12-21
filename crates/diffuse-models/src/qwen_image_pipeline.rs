@@ -8,6 +8,7 @@ use crate::load::{self, Packed};
 use crate::qwen_image::{CONTEXT, Modulation, QwenImage};
 use crate::qwen25vl::{self, Language, Vision};
 use crate::resample::{Filter, resize};
+use crate::step_cache::StepCache;
 use anyhow::{Context as _, Result, ensure};
 use diffuse_text::Tokenizer;
 use diffuse_vk::Gpu;
@@ -339,6 +340,9 @@ pub struct EditRequest<'a> {
     /// default the pipeline's, which grows with the size.
     pub shift: Option<f64>,
     pub sampler: crate::sampler::Sampler,
+    /// Steps whose result is expected to be what the last ones say it will be are skipped, up to this threshold
+    /// (`step_cache`); by default none.
+    pub cache: Option<f64>,
 }
 
 /// An edit's result: 8-bit red, green and blue, and what each stage took.
@@ -353,6 +357,8 @@ pub struct Edited {
     pub contexts: (Vec<u8>, Option<Vec<u8>>),
     /// What each LoRA changed.
     pub merged: Vec<crate::lora::Merged>,
+    /// The model's calls that were skipped, by their places.
+    pub skipped: Vec<usize>,
 }
 
 /// An edit of a picture with Qwen-Image-Edit (the model's folder as `diffusers` lays it out: `text_encoder`,
@@ -426,6 +432,7 @@ pub fn edit(gpu: &Gpu, folder: &Path, transformer: &Path, request: &EditRequest,
     };
     // (Each call's level, and 0 last.)
     let moves = request.sampler.moves(&levels.iter().map(|l| *l as f64).collect::<Vec<_>>());
+    let mut cache = request.cache.map(|threshold| StepCache::of(threshold, &moves)).transpose()?;
     let mut wanted: Vec<f32> = moves.iter().map(|m| m.sigma as f32).collect();
     wanted.push(0.0);
     let table = modulation(gpu, &files, &wanted, threads)?;
@@ -463,7 +470,7 @@ pub fn edit(gpu: &Gpu, folder: &Path, transformer: &Path, request: &EditRequest,
     let floats = |b: &[u8]| -> Vec<f32> { b.as_chunks::<2>().0.iter().map(|x| crate::flux2::from_bf16(u16::from_le_bytes(*x))).collect() };
     let picture_bytes = bf(&picture_tokens);
     let zero = moves.len();
-    let velocity = |call: usize, latents: &[f32]| -> Result<Vec<f32>> {
+    let passed = |call: usize, latents: &[f32]| -> Result<Vec<f32>> {
         let mods = QwenImage::mods(&table, call, zero);
         let mut given = bf(latents);
         given.extend_from_slice(&picture_bytes);
@@ -490,6 +497,10 @@ pub fn edit(gpu: &Gpu, folder: &Path, transformer: &Path, request: &EditRequest,
             None => cond,
         })
     };
+    let mut velocity = |call: usize, latents: &[f32]| match &mut cache {
+        Some(cache) => cache.velocity(latents, |latents| passed(call, latents)),
+        None => passed(call, latents),
+    };
     // (The mask at the result's size, by its pixels and by its tokens.)
     let mask = request.mask.map(|mask| {
         let bytes: Vec<u8> = mask.iter().flat_map(|m| [(m * 255.0).round() as u8; 3]).collect();
@@ -512,7 +523,8 @@ pub fn edit(gpu: &Gpu, folder: &Path, transformer: &Path, request: &EditRequest,
     } else {
         latents = crate::sampler::walk(&moves, latents, velocity, |call| crate::sampler::fresh(request.seed, call, numbers))?;
     }
-    let passes = moves.len() * if guided { 2 } else { 1 };
+    let skipped = cache.map_or(Vec::new(), |cache| cache.skipped().to_vec());
+    let passes = (moves.len() - skipped.len()) * if guided { 2 } else { 1 };
     stages.push((format!("{} steps ({passes} passes)", request.steps), begun.elapsed()));
     drop(transformer);
 
@@ -529,7 +541,7 @@ pub fn edit(gpu: &Gpu, folder: &Path, transformer: &Path, request: &EditRequest,
         Picture { rgb: resized, width: vw, height: vh }.under(&mut rgb, mask);
     }
     stages.push(("the result decoded".to_string(), begun.elapsed()));
-    Ok(Edited { rgb, width: ow, height: oh, stages, latents, contexts: (context, negative), merged })
+    Ok(Edited { rgb, width: ow, height: oh, stages, latents, contexts: (context, negative), merged, skipped })
 }
 
 #[cfg(test)]

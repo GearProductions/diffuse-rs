@@ -41,6 +41,7 @@ pub mod qwen_image_pipeline;
 pub mod qwen_vae;
 pub mod resample;
 pub mod sampler;
+pub mod step_cache;
 pub mod stream;
 pub mod tiles;
 pub mod zimage;

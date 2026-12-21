@@ -10,6 +10,7 @@ use crate::ltx_tokens::{Scene, TOKEN, Tokens};
 use crate::ltx_transformer::{Lora, Pass, Transformer as Layout};
 use crate::ltx_video::{Upsampler as UpsamplerPlan, VideoDecoder, VideoEncoder};
 use crate::progress::{self, Watch};
+use crate::step_cache::StepCache;
 use crate::tiles::{Grid, Span};
 use anyhow::{Context as _, Result, ensure};
 use diffuse_spirv::plan::Kind;
@@ -1410,10 +1411,12 @@ pub enum Way {
 pub struct Sampling {
     pub way: Way,
     pub guidance: Option<[Guidance; 2]>,
+    /// Steps skipped up to this threshold (`step_cache`), by Euler steps alone.
+    pub cache: Option<f64>,
 }
 
 impl Sampling {
-    pub const DISTILLED: Sampling = Sampling { way: Way::Ancestral(1.0), guidance: None };
+    pub const DISTILLED: Sampling = Sampling { way: Way::Ancestral(1.0), guidance: None, cache: None };
 
     /// The least level a second-order step goes to, for its logarithm; the last pass takes the rest away.
     const LEAST: f32 = 0.0011;
@@ -1509,11 +1512,40 @@ pub fn sampled(
     transformer.prepare(&levels)?;
     let count = scene.windows.len();
     let tiled = if count > 1 { format!(" ({count} tiles)") } else { String::new() };
-    let passes = |level: usize, video: &[u8], audio: &[u8], watch: &mut Watch| match &how.guidance {
+    let made = |level: usize, video: &[u8], audio: &[u8], watch: &mut Watch| match &how.guidance {
         Some(by) => guided_watched(transformer, by, level, levels[level], video, audio, watch),
         None => denoised_watched(transformer, Pass::Prompt, level, levels[level], video, audio, (0, 1), watch),
     };
+    ensure!(how.cache.is_none() || how.way == Way::Euler, "steps are not skipped where fresh noise is drawn");
+    let cache = how.cache.map(|threshold| StepCache::new(threshold, levels.len())).transpose()?.map(std::cell::RefCell::new);
+    let passes = |level: usize, video: &[u8], audio: &[u8], watch: &mut Watch| match &cache {
+        Some(cache) => cached(&mut cache.borrow_mut(), levels[level], [video, audio], |[video, audio]| made(level, video, audio, watch)),
+        None => made(level, video, audio, watch),
+    };
     walked(how.way, &levels, [&scene.video, &scene.sound], [video, audio], &passes, noise, &tiled, watch)
+}
+
+/// The denoised latents of the two streams, by `made` or, where the cache skips the step, from the last ones.
+fn cached(
+    cache: &mut StepCache,
+    sigma: f32,
+    latents: [&[u8]; 2],
+    made: impl FnOnce([&[u8]; 2]) -> Result<(Vec<u8>, Vec<u8>, std::time::Duration)>,
+) -> Result<(Vec<u8>, Vec<u8>, std::time::Duration)> {
+    let x = latents.map(|bytes| floats(bytes).collect::<Vec<f32>>());
+    let mut by_model = None;
+    // (The streams' velocities, `(latents - denoised) / sigma`: what a cache takes and gives.)
+    let velocities = cache.velocities([&x[0], &x[1]], || {
+        let (video, audio, took) = made(latents)?;
+        let velocity = |x: &[f32], denoised: &[u8]| x.iter().zip(floats(denoised)).map(|(x, d)| (x - d) / sigma).collect();
+        let velocities = [velocity(&x[0], &video), velocity(&x[1], &audio)];
+        by_model = Some((video, audio, took));
+        Ok(velocities)
+    })?;
+    Ok(by_model.unwrap_or_else(|| {
+        let [video, audio] = [0, 1].map(|s| rounded(&x[s].iter().zip(&velocities[s]).map(|(x, v)| x - sigma * v).collect::<Vec<f32>>()));
+        (video, audio, std::time::Duration::ZERO)
+    }))
 }
 
 /// What a step's passes make of the latents at the level of a place in the list: the denoised latents, and the time.
@@ -1574,7 +1606,8 @@ fn walked(
     let steps = levels.len();
     for (i, &sigma) in levels.iter().enumerate() {
         let (dv, da, took) = made(i, &video, &audio, watch)?;
-        watch.say(format!("step {}/{steps} at {sigma}: {:.0} ms{tiled}", i + 1, ms(took)));
+        let made = if took.is_zero() { "skipped".to_string() } else { format!("{:.0} ms{tiled}", ms(took)) };
+        watch.say(format!("step {}/{steps} at {sigma}: {made}", i + 1));
         let Some(&next) = levels.get(i + 1) else {
             return Ok((dv, da));
         };
@@ -1676,6 +1709,9 @@ pub struct Dev {
     pub steps: usize,
     /// Second-order steps, two passes each, in both stages.
     pub fine: bool,
+    /// The first stage's steps whose result is expected to be what the last ones say it will be are skipped, up to this
+    /// threshold (`step_cache`); none skipped when none. Not when `fine`.
+    pub cache: Option<f64>,
     /// The second stage's weights: the dev model's with the distilled LoRA merged into them.
     pub refiner: Option<WeightFile>,
 }
@@ -1708,11 +1744,13 @@ impl Dev {
     /// How each stage is sampled.
     fn sampling(&self, first: bool) -> Sampling {
         let way = if self.fine { Way::Second } else { Way::Euler };
-        Sampling { way, guidance: first.then_some(self.guidance) }
+        Sampling { way, guidance: first.then_some(self.guidance), cache: self.cache.filter(|_| first) }
     }
 
     fn check(&self, request: &Request) -> Result<()> {
         ensure!((1..=100).contains(&self.steps), "1 to 100 steps, not {}", self.steps);
+        ensure!(self.cache.is_none() || !self.fine, "steps are not skipped where fresh noise is drawn: not with the fine way");
+        self.cache.map(|threshold| StepCache::new(threshold, self.steps)).transpose()?;
         ensure!(request.guide.is_none(), "an IC-LoRA's guide is seen by the distilled model, not the dev model");
         ensure!(request.one_stage || self.refiner.is_some(), "the dev model's second stage has the distilled LoRA in its weights");
         Ok(())
@@ -2825,7 +2863,7 @@ mod tests {
         sound.clean = wave(2, f64::cos, 0.7);
         let sigmas = [1.0, 0.9, 0.7, 0.4, 0.0];
         let run = |way: Way| {
-            let levels = Sampling { way, guidance: None }.levels(&sigmas);
+            let levels = Sampling { way, guidance: None, cache: None }.levels(&sigmas);
             let half = |x: &[u8], level: usize| rounded(&floats(x).map(|v| v * (1.0 - levels[level]) * 0.5 + 0.25).collect::<Vec<_>>());
             let passes = |level: usize, v: &[u8], a: &[u8], _: &mut Watch| Ok((half(v, level), half(a, level), std::time::Duration::ZERO));
             let from = [wave(3, f64::sin, 0.3), wave(2, f64::sin, 0.7)];

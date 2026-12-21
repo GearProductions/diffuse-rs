@@ -11,6 +11,7 @@ use crate::load;
 use crate::parts::{self, Parted};
 use crate::qwen3::{Qwen3, Size};
 use crate::sampler::{self, Kept, Move};
+use crate::step_cache::StepCache;
 use anyhow::{Context, Result, ensure};
 use diffuse_spirv::plan::Kind;
 use diffuse_text::Tokenizer;
@@ -247,13 +248,14 @@ impl<'a> Transformer<'a> {
 
     /// The same by any sampler: `moves` (`Sampler::moves` of a `schedule`), of as many calls as the steps the
     /// transformer was laid out for or fewer. `fresh` draws a call's noise where the sampler asks for one, laid out
-    /// as the latents; `kept` is what is kept of a picture, if any.
+    /// as the latents; `kept` is what is kept of a picture, if any; `cache` skips the calls it can.
     pub fn walk(
         &self,
         states: &[Vec<u8>],
         noise: &[f32],
         moves: &[Move],
         kept: Option<&Kept>,
+        mut cache: Option<&mut StepCache>,
         fresh: impl FnMut(usize) -> Vec<f32>,
     ) -> Result<Sampled> {
         let (start, times) = (Instant::now(), moves.iter().map(|m| 1.0 - m.sigma).collect::<Vec<_>>());
@@ -261,8 +263,9 @@ impl<'a> Transformer<'a> {
         self.given(states, noise, &times)?;
         self.held.gpu.run_plan(&self.held, 0..self.prompt_calls, 1)?;
         // (The model's time runs towards the picture: its velocity is the opposite of the noise levels'.)
-        let mut passes = Passes::new(&self.held, self.prompt_calls, Ideogram::VEC_STEP, (-1.0, 1.0))?;
-        let latents = sampler::walk(moves, noise.to_vec(), |call, x| passes.keeping(kept, call, moves[call].sigma, x), fresh)?;
+        let mut passes = Passes::new(&self.held, self.prompt_calls, &[("vec", Ideogram::VEC_STEP)], (-1.0, 1.0))?;
+        let velocity = |call: usize, x: &[f32]| passes.keeping(kept, cache.as_deref_mut(), call, moves[call].sigma, x);
+        let latents = sampler::walk(moves, noise.to_vec(), velocity, fresh)?;
         Ok(passes.sampled(latents, start, self.step_flops))
     }
 

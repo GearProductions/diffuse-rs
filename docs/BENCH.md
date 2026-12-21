@@ -10,6 +10,35 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 21 December 2026: Kandinsky ImageSR 2.0 Flash
+
+A rented RTX 4090 (Linux, driver 580.82), bf16, x4 at creativity 4. The reference is the makers' package (1.2.0) from the
+same files, on the same card and day, each a median of settled runs. Its attention has three ways to run: NATTEN's kernels,
+its fastest, which had to be built from source (0.21.7), and PyTorch's own attention, which it falls back to
+without NATTEN.
+
+| Picture | diffuse-rs | Makers' code, with NATTEN | Makers' code, without |
+|---|---:|---:|---:|
+| 160 x 136 to 640 x 544 | 209 ms | **150 ms** | 224 ms |
+| 420 x 300 to 1680 x 1200 | 1153 ms | **1084 ms** | 1249 ms |
+| 512 x 512 to 2048 x 2048 | **2430 ms** | 2482 ms | 2803 ms |
+
+So the engine is behind the makers' fastest form on small pictures and level with it at 2048 x 2048. Its time includes
+bringing the picture back as bytes; the reference's ends with the picture on the card. At 2048 x 2048 the card works 2.08 s
+of the 2.43 (encoder 522 ms, transformer 629 ms at 113 TFLOPS, decoder 928 ms); the reference's parts take 506, 673 and
+1258 ms. 1024 x 1024 to 4096 x 4096 takes 9.4 s from the command (one run) with 11.5 GB of the card's memory in use, against
+9.8 s and 8.1 GB of the reference's own allocations.
+The 4B model (`diffuse upscale`): 17.6 s for the same picture, and 6.5 s against 2.9 s at 2048 x 2048.
+
+Errors against the makers' code in f32 (`flash_check`):
+
+| Picture | Velocity: diffuse-rs | PyTorch, bf16 | Picture: diffuse-rs | PyTorch, bf16 |
+|---|---:|---:|---:|---:|
+| 61 x 47 (padded) | 0.01007 | 0.01002 | 0.03296 | 0.03291 |
+| 160 x 136 | 0.00490 | 0.00552 | 0.02554 | 0.02528 |
+| 420 x 300 | 0.00516 | 0.00533 | 0.02439 | 0.02471 |
+| 512 x 512 | 0.00696 | 0.00718 | 0.01651 | 0.01666 |
+
 ## 21 December 2026, later: Krea 2 (Turbo's 8 steps in 14.4 s against ComfyUI's 15.5; in 8-bit floats 8.6 against 9.4)
 
 One rented RTX PRO 5000 Blackwell 48 GB (300 W; driver 580.196.07, Linux). The files of `Comfy-Org/Krea-2` at `588feaf9`,

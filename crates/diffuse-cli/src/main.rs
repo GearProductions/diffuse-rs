@@ -33,7 +33,7 @@
 //!
 //! With `--count 4` the pictures are of seeds 1 to 4, written as picture-1.png to picture-4.png: each model is
 //! loaded once for all of them.
-//!   diffuse upscale picture.png -o larger.png [--scale 4] [--creativity 4] [--models <folder>] [--threads 8]
+//!   diffuse upscale picture.png -o larger.png [--model 4b|flash] [--scale 4] [--creativity 4] [--models <folder>] [--threads 8]
 //!                                          a picture 1, 2 or 4 times larger (Kandinsky ImageSR 2.0; 1 corrects it)
 //!   diffuse music "a caption" -o song.wav [--lyrics lyrics.txt] [--seconds 60] [--bpm 120] [--key "C major"]
 //!                 [--time-signature 4] [--language en] [--seed 1] [--lm-bits 4|16] [--models <folder>] [--threads 8]
@@ -101,6 +101,7 @@ use diffuse_models::flux2_vae::Latents;
 use diffuse_models::ideogram;
 use diffuse_models::ideogram_pipeline;
 use diffuse_models::inputs::{self, Picture};
+use diffuse_models::kandinsky_flash;
 use diffuse_models::kandinsky_sr::KandinskySr;
 use diffuse_models::kandinsky_sr_pipeline::Upscaler;
 use diffuse_models::klein;
@@ -283,11 +284,17 @@ const UPSCALER: [(&str, &str); 2] = [
     ("autoencoder", "Kandinsky-ImageSR-2.0/vae/diffusion_pytorch_model.safetensors"),
 ];
 
+/// The small one's (kandinskylab/Kandinsky-ImageSR-2.0-Flash as published); its autoencoder is the same file.
+const FLASH: [(&str, &str); 2] = [
+    ("transformer", "Kandinsky-ImageSR-2.0-Flash/transformer/diffusion_pytorch_model.safetensors"),
+    ("autoencoder", "Kandinsky-ImageSR-2.0-Flash/vae/diffusion_pytorch_model.safetensors"),
+];
+
 const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram|krea2-turbo|krea2|moss|moss-base] [--size 1024x1024] [--steps 4] [--guidance 4] [--distill 2|4] [--seed 1] [--count 1] [--products bf16|i8|f8]
               [--lora style.safetensors[:0.8]]... [--sampler euler|euler-ancestral|lcm|er-sde|res-2s|res-2m] [--negative \"a prompt\"] [--sigmas 1,0.91]
               [--reference picture.png]... [--image picture.png [--strength 0.6] [--mask mask.png]]
               [--control pose.png [--control-strength 1] [--control-model <file>]]
-diffuse upscale picture.png -o larger.png [--scale 4] [--creativity 4] [--models <folder>]
+diffuse upscale picture.png -o larger.png [--model 4b|flash] [--scale 4] [--creativity 4] [--models <folder>]
 diffuse edit picture.png \"an instruction\" -o edited.png [--model 2511|2509] [--negative \" \"] [--steps 40] [--cfg 4] [--size 1024x1024] [--seed 1]
              [--lora turbo.safetensors[:1]]... [--shift 3] [--sampler euler|...] [--group 128|32] [--models <folder>]
              [--reference another.png]... [--mask mask.png]
@@ -1195,25 +1202,44 @@ fn placed(text: &str, frames: u32, fps: f32) -> Result<Placed> {
 }
 
 fn upscale(words: &Words) -> Result<()> {
-    words.only(&["-o", "--out", "--models", "--scale", "--creativity", "--threads"])?;
+    words.only(&["-o", "--out", "--model", "--models", "--scale", "--creativity", "--threads"])?;
     ensure!(words.plain.len() == 2, "one picture to upscale\n{USAGE}");
     let out = words.option(&["-o", "--out"]).context("say where to write the picture: -o larger.png")?;
     let (factor, level, threads): (u32, u32, usize) = (words.number("--scale", 4)?, words.number("--creativity", 4)?, words.number("--threads", 8)?);
     let t =
         KandinskySr::creativity(factor, level).with_context(|| format!("--scale is 1, 2 or 4 and --creativity 0 to 8, not {factor} and {level}"))?;
     let folders = words.models()?;
-    let paths = UPSCALER
-        .iter()
-        .map(|(what, name)| find_in(&folders, name).with_context(|| format!("the upscaler's {what} is not under {}: {name}", shown(&folders))))
-        .collect::<Result<Vec<_>>>()?;
+    let flash = match words.option(&["--model"]) {
+        None | Some("4b") => false,
+        Some("flash") => true,
+        Some(name) => bail!("--model is 4b or flash, not {name}"),
+    };
+    let found = |(what, name): &(&str, &str)| {
+        // (Flash's autoencoder is the 4B model's, byte for byte.)
+        let same = (flash && *what == "autoencoder").then(|| find_in(&folders, UPSCALER[1].1)).flatten();
+        find_in(&folders, name).or(same).with_context(|| format!("the upscaler's {what} is not under {}: {name}", shown(&folders)))
+    };
+    let paths = if flash { &FLASH } else { &UPSCALER }.iter().map(found).collect::<Result<Vec<_>>>()?;
     let (rgb, width, height) = picture(Path::new(&words.plain[1]))?;
     let file = Output::begin(Path::new(out))?;
     let (model, vae) = (WeightFile::open(&paths[0])?, WeightFile::open(&paths[1])?);
     let (start, gpu) = (Instant::now(), Gpu::open()?);
-    eprintln!("Kandinsky ImageSR 2.0, x{factor} at creativity {level} (t = {t}), on {} (driver {})", gpu.caps.name, gpu.caps.driver);
-    let upscaler = Upscaler::load(&gpu, &model, &vae, t, threads)?;
-    eprintln!("ready: {:.1} s", upscaler.loading.ready.as_secs_f64());
-    let up = upscaler.upscale(&rgb, width, height, factor)?;
+    eprintln!(
+        "Kandinsky ImageSR 2.0{}, x{factor} at creativity {level} (t = {t}), on {} (driver {})",
+        if flash { " Flash" } else { "" },
+        gpu.caps.name,
+        gpu.caps.driver
+    );
+    let ready = |loading: &klein::Loading| eprintln!("ready: {:.1} s", loading.ready.as_secs_f64());
+    let up = if flash {
+        let upscaler = kandinsky_flash::Upscaler::load(&gpu, &model, &vae, t, (width * factor, height * factor), threads)?;
+        ready(&upscaler.loading);
+        upscaler.upscale(&rgb, width, height, factor)?
+    } else {
+        let upscaler = Upscaler::load(&gpu, &model, &vae, t, threads)?;
+        ready(&upscaler.loading);
+        upscaler.upscale(&rgb, width, height, factor)?
+    };
     let p = up.on_card;
     eprintln!(
         "{width} x {height} to {} x {}: {} tiles in {:.1} s (on the card: encoder {:.1} s, transformer {:.1} s, decoder {:.1} s)",

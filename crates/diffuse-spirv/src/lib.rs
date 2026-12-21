@@ -13,6 +13,7 @@ pub mod gemm;
 pub mod gemv;
 pub mod image;
 pub mod line;
+pub mod nearby;
 pub mod plan;
 pub mod rows;
 pub mod video;

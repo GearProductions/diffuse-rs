@@ -29,9 +29,14 @@ impl Norm {
     }
 
     pub fn kernel(&self) -> Kernel {
+        self.kernel_of(self.elem)
+    }
+
+    /// The kernel for tokens held in another type than the result's (a stream kept in floats).
+    pub fn kernel_of(&self, tokens: Elem) -> Kernel {
         let n = *self;
         let mut kb = Kb::new(THREADS);
-        let x = kb.storage(n.elem, true);
+        let x = kb.storage(tokens, true);
         let mods = kb.storage(n.mods, true);
         let out = kb.storage(n.elem, false);
         let f32t = kb.ty(Elem::F32);
@@ -833,10 +838,15 @@ impl GateAdd {
     }
 
     pub fn kernel(&self) -> Kernel {
+        self.kernel_of(self.elem)
+    }
+
+    /// The kernel for an `a` of another type than the stream's.
+    pub fn kernel_of(&self, added: Elem) -> Kernel {
         let n = *self;
         let mut kb = Kb::new(THREADS);
         let x = kb.storage(n.elem, true);
-        let a = kb.storage(n.elem, true);
+        let a = kb.storage(added, true);
         let gates = kb.storage(n.gates, true);
         let bias = kb.storage(Elem::F32, true);
         let out = kb.storage(n.elem, false);
@@ -876,9 +886,14 @@ impl Copy {
     }
 
     pub fn kernel(&self) -> Kernel {
+        self.kernel_of(self.elem)
+    }
+
+    /// The kernel for rows of another type than what they are written in.
+    pub fn kernel_of(&self, rows: Elem) -> Kernel {
         let n = *self;
         let mut kb = Kb::new(THREADS);
-        let from = kb.storage(n.elem, true);
+        let from = kb.storage(rows, true);
         let out = kb.storage(n.elem, false);
         let (chunk, token, me) = (kb.workgroup_id(0), kb.workgroup_id(1), kb.local_index());
         let (per_group, run, width, one) = (kb.cu(THREADS * RUN), kb.cu(RUN), kb.cu(n.width), kb.cu(1));

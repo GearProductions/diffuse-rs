@@ -48,6 +48,9 @@
   (`QkRope::kernel_less_origin`), which a softmax does not see. Krea 2's first block has one, which in bf16 alone moves
   the velocity by a quarter of its size.
 - 8-bit scores for attentions whose heads share keys (`Attention::int8` with `kv_group`).
+- `diffuse upscale --model flash`: Kandinsky ImageSR 2.0 Flash (MIT), the one-step upscaler with 2B parameters, about twice
+  as fast as the 4B model. Its tokens attend to the 31 x 31 about them by a kernel of its own (`diffuse_spirv::nearby`),
+  so the transformer runs once over the whole picture. Checked against its makers' pipeline (`flash_check`).
 - Pictures as inputs of the image models: up to four references for FLUX.2 Klein and three pictures for Qwen-Image-Edit
   (`--reference`), image to image on every model (`--image`, `--strength`), inpainting (`--mask`, `diffuse edit --mask` too),
   and control pictures for Z-Image (`--control`, `alibaba-pai/Z-Image-Fun-Controlnet-Union-2.1`). Checked against ComfyUI and

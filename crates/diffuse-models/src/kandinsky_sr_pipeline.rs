@@ -59,12 +59,12 @@ pub struct Upscaled {
 }
 
 /// Three planes (red, green, blue) as one row after another of pixels of three numbers, and back.
-fn interleaved(planes: &[f32]) -> Vec<f32> {
+pub(crate) fn interleaved(planes: &[f32]) -> Vec<f32> {
     let n = planes.len() / 3;
     (0..3 * n).map(|i| planes[(i % 3) * n + i / 3]).collect()
 }
 
-fn planar(pixels: &[f32]) -> Vec<f32> {
+pub(crate) fn planar(pixels: &[f32]) -> Vec<f32> {
     let n = pixels.len() / 3;
     (0..3 * n).map(|i| pixels[(i % n) * 3 + i / n]).collect()
 }

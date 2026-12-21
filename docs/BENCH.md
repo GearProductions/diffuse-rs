@@ -84,11 +84,14 @@ What it costs, against the whole attention's clip of the same seed (the paper ha
 | A crowded night market, 121 frames | 22.5 dB, 0.720 | 21.9 dB, 0.701 |
 | The market, 241 frames | 23.3 dB, 0.739 | |
 
-- These say that the clip is another one, not that it is worse. In the frames looked at (two or fewer of each clip) the scene, the
-  framing and the people are the same and as sharp; what a hand holds, a sign's letters or a plant may differ. No one has
-  compared the clips side by side in motion.
-- The mean change from a frame to the next is not larger than the whole attention's (fox 7.4 and 7.0 against 9.2, market 8.7 and 8.5
-  against 9.0 of 255), so there is no added flicker; the fox moves a little less.
+- These say that the clip is another one, not that it is worse. Three pairs of 121 frames at 1920 x 1088, whole and at 1 (a fox, a
+  man talking, the market; made anew for this, the fox from another prompt), were reviewed blind by a model of another maker
+  (OpenAI's `gpt-6.3-astra`, in Codex), which looked at runs of consecutive frames and crops without knowing which was which, then again
+  with the order swapped. It found no real difference in either order for the fox. For the man it preferred the second clip shown both times,
+  whichever that was, and for the market the sparse one narrowly, then neither: no preference that holds.
+- What holds is that the sparse clip keeps a little more fine texture and that this texture is a little less steady. With the motion taken
+  out (optical flow), the part of the fine detail that changes from a frame to the next is 6 to 9 % larger: 0.70 against 0.66 for the fox, 0.46
+  against 0.42 for the man, 0.58 against 0.53 for the market. It shows, if at all, on snow, foliage and wet cloth in a fast pan.
 - The attention alone, 32,768 tokens of 32 heads of made-up numbers: 98.7 ms whole, 13.8 ms at 1, 12.6 ms at 1.3. With every block
   kept it is the whole attention's result to the last digit shown, and 0.0017 of rms from the same written out on the processor
   (`sparse_check`).

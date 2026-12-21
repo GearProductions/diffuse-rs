@@ -400,7 +400,8 @@ spread as a bell curve, `0` would keep half of the groups, `1` a sixth and `1.3`
 the whole attention's clip; past 1 little time is left to gain.
 
 It is off unless asked for, and it is an approximation: the clip is of the same scene, moves and framing, but details of it
-come out differently, as with another seed (docs/BENCH.md has the distances). The first stage, which lays the clip out, is
+come out differently, as with another seed, and fine texture shimmers slightly more in fast motion (docs/BENCH.md has the
+measures and a blind review). The first stage, which lays the clip out, is
 always whole, and so are stages of fewer than 4096 tokens, where there is nothing to gain. It goes with every mode of LTX-2.5,
 `--dfr` among them.
 

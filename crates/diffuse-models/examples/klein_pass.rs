@@ -76,7 +76,7 @@ fn main() -> Result<()> {
             |names: &[String]| -> Result<Vec<f32>> { Ok(names.iter().map(|n| weights.bytes(n).map(bf16s)).collect::<Result<Vec<_>>>()?.concat()) };
         bound = bound.max(SingleBlock::klein(128, false).score_bound(&all(&queries)?, &all(&keys)?));
     }
-    let model = Klein { txt, img, batch: 1, bounded: bound < SingleBlock::BOUNDED_UNDER, sampling: None, f8, eight, int8_scores };
+    let model = Klein { txt, img, refs: 0, batch: 1, bounded: bound < SingleBlock::BOUNDED_UNDER, sampling: None, f8, eight, int8_scores };
     // Opened first: the products' walks are written for this card as the plan is made (`Gpu::rolled_walks`).
     let gpu = Gpu::open()?;
     println!("{} (driver {})", gpu.caps.name, gpu.caps.driver);

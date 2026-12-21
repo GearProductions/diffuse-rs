@@ -23,6 +23,14 @@
   (`QkRope::kernel_less_origin`), which a softmax does not see. Krea 2's first block has one, which in bf16 alone moves
   the velocity by a quarter of its size.
 - 8-bit scores for attentions whose heads share keys (`Attention::int8` with `kv_group`).
+- Pictures as inputs of the image models: up to four references for FLUX.2 Klein and three pictures for Qwen-Image-Edit
+  (`--reference`), image to image on every model (`--image`, `--strength`), inpainting (`--mask`, `diffuse edit --mask` too),
+  and control pictures for Z-Image (`--control`, `alibaba-pai/Z-Image-Fun-Controlnet-Union-2.1`). Checked against ComfyUI and
+  diffusers (`inputs_check`, `qwen_check pictures`); FLUX.2's encoder is new.
+- Samplers for every image model (`diffuse image --sampler`, `diffuse edit --sampler`): `euler` (the default, unchanged),
+  `euler-ancestral`, `lcm`, `er-sde`, `res-2m` and `res-2s`, checked against ComfyUI's functions (`sampler_check`, against
+  `scripts/reference/sampler_ref.py`). Each is a table of weights made before the first step
+  (`diffuse_models::sampler`), which any model trained on straight paths can follow.
 - LoRAs on every image model (`diffuse image --lora file[:strength]`, `diffuse edit --lora`), any number at once: merged
   into the transformer's weights as they load, so a step costs nothing more and 8-bit products and streaming work
   as before. LoRA, LoKr, LoHa and whole differences, under the makers' names, diffusers' or kohya's; few-step ones

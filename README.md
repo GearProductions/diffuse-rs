@@ -30,6 +30,13 @@ CPU while the engine holds them in 8 bits. \*\*Measured against ComfyUI, samplin
 against bf16, 8-bit floats against its fastest 8-bit floats. Every model's parts match its makers' code number for number;
 [`docs/BENCH.md`](docs/BENCH.md) has every measurement and how it was taken.
 
+Pictures go in as well as prompts: up to four references for Klein and three for Qwen-Image-Edit, image to image and
+inpainting on every image model, and pose, depth or edge control for Z-Image
+([docs/USAGE.md](docs/USAGE.md#a-picture-from-pictures)).
+
+Every image model samples by Euler's steps, its makers' way, or by `--sampler euler-ancestral`, `lcm`, `er-sde`,
+`res-2m` or `res-2s`, checked against ComfyUI's own ([docs/USAGE.md](docs/USAGE.md#samplers)).
+
 ## Ahead of ComfyUI too
 
 ComfyUI is usually the fastest way to run these models under PyTorch. FLUX.2 Klein 4B distilled, 4 steps at

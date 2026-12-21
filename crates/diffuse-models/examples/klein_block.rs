@@ -90,8 +90,9 @@ fn main() -> Result<()> {
     let parts = block.parts();
     let pipelines = parts.iter().map(|p| gpu.pipeline(&p.kernel)).collect::<Result<Vec<_>>>()?;
     let bound_buffers: Vec<Vec<&Buffer>> = parts.iter().map(|p| p.buffers.iter().map(|s| &buffers[s]).collect()).collect();
-    let steps: Vec<Step> =
-        (0..parts.len()).map(|i| Step { pipeline: &pipelines[i], buffers: &bound_buffers[i], groups: parts[i].groups, offsets: &[] }).collect();
+    let steps: Vec<Step> = (0..parts.len())
+        .map(|i| Step { pipeline: &pipelines[i], buffers: &bound_buffers[i], groups: parts[i].groups, offsets: &[], beside: false })
+        .collect();
     gpu.run(&steps, 1)?;
     let ours = bf16s(&gpu.download(&buffers[&Slot::Output], 0, block.bytes(Slot::Output))?);
 

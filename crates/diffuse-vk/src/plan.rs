@@ -270,7 +270,13 @@ impl Gpu {
         let steps: Vec<Step> = calls
             .iter()
             .enumerate()
-            .map(|(i, c)| Step { pipeline: &loaded.pipelines[c.kernel], buffers: &bound[i], groups: c.groups, offsets: &offsets[i] })
+            .map(|(i, c)| Step {
+                pipeline: &loaded.pipelines[c.kernel],
+                buffers: &bound[i],
+                groups: c.groups,
+                offsets: &offsets[i],
+                beside: c.beside,
+            })
             .collect();
         self.repeated(&steps, &loaded.buffers[loaded.index(input)?], &loaded.buffers[loaded.index(output)?])
     }
@@ -285,7 +291,13 @@ impl Gpu {
         let steps: Vec<Step> = calls
             .iter()
             .enumerate()
-            .map(|(i, c)| Step { pipeline: &loaded.pipelines[c.kernel], buffers: &bound[i], groups: c.groups, offsets: &offsets[i] })
+            .map(|(i, c)| Step {
+                pipeline: &loaded.pipelines[c.kernel],
+                buffers: &bound[i],
+                groups: c.groups,
+                offsets: &offsets[i],
+                beside: c.beside,
+            })
             .collect();
         self.run(&steps, times)
     }
@@ -312,7 +324,13 @@ impl Gpu {
         let steps: Vec<Step> = calls
             .iter()
             .enumerate()
-            .map(|(i, c)| Step { pipeline: &loaded.pipelines[c.kernel], buffers: &bound[i], groups: c.groups, offsets: &offsets[i] })
+            .map(|(i, c)| Step {
+                pipeline: &loaded.pipelines[c.kernel],
+                buffers: &bound[i],
+                groups: c.groups,
+                offsets: &offsets[i],
+                beside: c.beside,
+            })
             .collect();
         match &loaded.stream {
             None => self.run(&steps, times),

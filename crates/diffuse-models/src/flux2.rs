@@ -161,6 +161,28 @@ pub fn product(
     rest: &[(usize, u64)],
     flops: f64,
 ) {
+    if products.f8() {
+        let pack = products.eight().pack(g.m, g.k);
+        p.call(format!("{label}: its input in 8 bits"), pack.kernel(), pack.groups(), &[input, (packed.0, 0), (packed.1, 0)], 0.0);
+    }
+    product_of_packed(p, products, [(packed.0, 0), (packed.1, 0)], label, g, name, parts, input, rest, flops);
+}
+
+/// The same product where its input in 8 bits is what `packed` already holds (its codes and its tokens' scales, each from a
+/// byte of a buffer): another product's of the same input just before.
+#[allow(clippy::too_many_arguments)]
+pub fn product_of_packed(
+    p: &mut Plan,
+    products: Products,
+    packed: [(usize, u64); 2],
+    label: String,
+    g: Gemm,
+    name: &str,
+    parts: &[String],
+    input: (usize, u64),
+    rest: &[(usize, u64)],
+    flops: f64,
+) {
     // The weights' rows: both halves of a gated pair.
     let outs = if g.pair == 0 { g.n } else { 2 * g.n };
     if !products.f8() {
@@ -171,7 +193,7 @@ pub fn product(
         p.call(label, g.kernel(), g.groups(), &binds, flops);
         return;
     }
-    let (eight, (codes, code_scales)) = (products.eight(), packed);
+    let (eight, [codes, code_scales]) = (products.eight(), packed);
     // (Weights in 8-bit floats are named so, to be packed as floats beside a model's integers: `load::packed_f8`.)
     let name = &if eight == Eight::Floats { format!("{name}.f8") } else { name.to_string() };
     let weights = p.find(&format!("{name}.codes")).unwrap_or_else(|| {
@@ -180,10 +202,8 @@ pub fn product(
         i
     });
     let scales = p.find(&format!("{name}.scales")).unwrap_or_else(|| p.buffer(&format!("{name}.scales"), outs as u64 * 4, Kind::Input));
-    let pack = eight.pack(g.m, g.k);
-    p.call(format!("{label}: its input in 8 bits"), pack.kernel(), pack.groups(), &[input, (codes, 0), (code_scales, 0)], 0.0);
     let g = Gemm { a: Elem::F8E4M3, w: Elem::F8E4M3, scales: true, row_scales: true, int8: eight.int8(), ..g };
-    let binds: Vec<_> = [(codes, 0), (weights, 0)].into_iter().chain(rest.iter().copied()).chain([(scales, 0), (code_scales, 0)]).collect();
+    let binds: Vec<_> = [codes, (weights, 0)].into_iter().chain(rest.iter().copied()).chain([(scales, 0), code_scales]).collect();
     p.call(label, g.kernel(), g.groups(), &binds, flops);
 }
 

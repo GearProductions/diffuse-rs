@@ -10,6 +10,57 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 21 December 2026, later still: FLUX 3 Image Klein, whole (on an RTX 5090, 16 steps in 3.02 s against ComfyUI's 2.96; in 8 bits 1.39 against 1.95)
+
+One rented RTX 5090 (570 W, driver 620.70.06, Linux). The makers' files for ComfyUI, `black-forest-labs/flux-3-image-klein-comfy` at
+`09192d1a`, in bf16. ComfyUI at `12bf1e3`, PyTorch 2.14.1+cu130, `scripts/reference/comfy/flux3_klein*.json` through `comfy_bench.py`, the
+runs after the first. 1024 x 1024.
+
+| | diffuse-rs, sampling | ComfyUI, sampling | diffuse-rs, with the decoding | ComfyUI, its whole run |
+|---|---:|---:|---:|---:|
+| 16 steps, bf16 | 3.02 s (187 ms a step) | **2.96 s** | 3.12 s | 3.36 s |
+| 16 steps, 8 bits | **1.39 s** (86 ms, `i8`), 1.96 s (`f8`) | 1.95 s (`fp8_e4m3fn_fast`) | 1.50 s (`i8`) | 2.15 s |
+| an edit of one 1024 x 1024 picture, bf16 | 6.70 s (417 ms) | | 6.80 s | 7.21 s |
+| the same, 8 bits | 3.30 s (205 ms, `i8`), 4.66 s (`f8`) | | 3.40 s (`i8`) | 4.64 s |
+| the base model, 50 guided steps, bf16 | 18.6 s (344 ms) | 19.2 s | 18.7 s | 19.7 s |
+| the same, 8 bits | 7.99 s (157 ms, `i8`), 13.6 s (`f8`) | | 8.1 s (`i8`) | 12.1 s |
+
+- ComfyUI's sampling is its own rate, given where it was read (5.41 and 8.21 steps a second; 2.61 for the base). Its whole run also
+  writes the picture's file, and for an edit may do more that ours has counted apart (reading the picture, 0.3 s), so the last two columns
+  flatter ours a little.
+- In bf16 the distilled model's sampling is 2 % behind ComfyUI's.
+- The base model's steps were not steady here: one to four of the 50 took 0.4 to 1.8 s in every bf16 and `f8` run, on the engine's side,
+  and in one `f8` edit four did. The totals above hold them; the cause was not found (a rented machine's other work, or ours).
+- The card's most used through the command: 13.5 GB in bf16, 9.2 in `f8`, 8.1 in `i8`; an edit 15.9, 11.0 and 9.7.
+- **Streaming.** Planned as for a 9 GB card, bf16 streams 13 of the blocks (3.2 GB): 189 ms a step, and an edit 19 (4.7 GB): 419 ms.
+  `i8` planned as for a 6 GB card streams 8 (1.0 GB): 87 ms. The pictures are the same bit for bit. The whole command's most used was
+  then 11.0, 11.9 and 7.4 GB, above the 9, 9 and 6 planned for. Which step holds it was not looked into, so this does not show that
+  cards that small run it.
+
+**What made it faster.** Calls that touch nothing of each other's now run without waiting for one another (`Plan::beside`): the MLP
+beside the queries, keys and values, a stream's norms, packings and last layers beside the other's; and the prompt's first 5 blocks beside
+the picture's (`Plan::alongside`). A pass went from 200.3 to 188.6 ms with the first and to 186.5 with the second (bf16), 88 to 82 ms in
+`i8` and 128 to 120 in `f8`.
+
+**Accuracy** (`flux3_check`, against `flux3_ref.py`: the makers' own code at `bfc8889a`, computed in f32 and as they run it in bf16), on
+an RTX PRO 5000 Blackwell:
+
+| rms from f32 | diffuse-rs, bf16 | f8 | i8 | the makers' code, bf16 |
+|---|---:|---:|---:|---:|
+| a pass (rms 1.045) | 0.0385 | 0.0765 | 0.0803 | 0.0335 |
+| a pass of the base model (1.032) | 0.0117 | 0.0240 | 0.0292 | 0.0139 |
+| a pass of an edit (0.994) | 0.0280 | 0.0626 | 0.0914 | 0.0309 |
+| the latents after 16 steps (0.864) | 0.0195 | 0.0913 | 0.1001 | 0.0281 |
+| an edit's (0.873) | 0.0255 | 0.256 | 0.107 | 0.0396 |
+| the base model's, after 50 (0.918) | 0.0416 | 0.126 | 0.125 | 0.0414 |
+
+On the RTX 5090 the same pass is 0.0332 off in bf16, 0.0646 in `f8` and 0.102 in `i8`, and the latents after 16 steps 0.0214 and 0.112
+(bf16, `i8`). The prompt's tokens are the makers' own, a reference picture's 0.0132 from their encoder's (rms 0.924), the
+schedule's times within 6e-8.
+
+**LoRAs.** Merged against ComfyUI's own merge (`lora_check`, 48 layers of the first 2 blocks): 0.1885 of what the LoRA adds, which is
+bf16's own rounding.
+
 ## 21 December 2026, later: Krea 2 (on an RTX 5090, Turbo's 8 steps in 3.90 s against ComfyUI's 4.40; in 8 bits 1.73 against 2.61)
 
 The files of `Comfy-Org/Krea-2` at `588feaf9`, in bf16. ComfyUI at `12bf1e3`, PyTorch 2.14.1+cu130,

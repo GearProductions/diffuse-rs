@@ -1,6 +1,6 @@
 //! Qwen3 as a text encoder, written from the published model (the `transformers` implementation and the weight
 //! files): the language model FLUX.2 Klein and Z-Image read their prompts through, and the text tower of
-//! Qwen3-VL-8B, Ideogram 4.6's, and of Qwen3-VL-4B, Krea 2's. Klein takes the tokens' states after layers 9, 18 and 27 of the 4B model's 36,
+//! Qwen3-VL-8B, Ideogram 4.6's, and of Qwen3-VL-4B, Krea 2's and FLUX 3 Klein's. Klein takes the tokens' states after layers 9, 18 and 27 of the 4B model's 36,
 //! Z-Image the state after layer 35, Ideogram 13 states of the 8B's 36 layers (`Qwen3::IDEOGRAM`); the plan runs as
 //! many layers as the last state read and loads no more: no embedding table (the prompt's rows are gathered on the
 //! CPU), no layers after it, no last norm.
@@ -38,7 +38,7 @@ pub struct Size {
 impl Size {
     /// Qwen3-4B: Klein's and Z-Image's.
     pub const QWEN3_4B: Size = Size { width: 2560, heads: 32, hidden: 9728, theta: 1_000_000.0, prefix: "model" };
-    /// The text tower of Qwen3-VL-4B-Instruct as ComfyUI's files name it: Krea 2's.
+    /// The text tower of Qwen3-VL-4B-Instruct as ComfyUI's files name it: Krea 2's and FLUX 3 Klein's.
     pub const QWEN3_VL_4B: Size = Size { width: 2560, heads: 32, hidden: 9728, theta: 5_000_000.0, prefix: "model.language_model" };
     /// The text tower of Qwen3-VL-8B-Instruct: Ideogram 4.6's.
     pub const QWEN3_VL_8B: Size = Size { width: 4096, heads: 32, hidden: 12288, theta: 5_000_000.0, prefix: "language_model" };
@@ -102,6 +102,8 @@ impl Qwen3 {
     pub const IDEOGRAM: &'static [u32] = &[1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 34, 36];
     /// Krea 2 reads 12 states of Qwen3-VL-4B: after every third layer from the 2nd to the 35th.
     pub const KREA: &'static [u32] = &[2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35];
+    /// FLUX 3 Klein reads 8 of Qwen3-VL-4B's: after every fourth layer.
+    pub const FLUX3: &'static [u32] = &[4, 8, 12, 16, 20, 24, 28, 32];
     /// The base of RoPE's frequencies.
     pub const THETA: f64 = 1_000_000.0;
 

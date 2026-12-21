@@ -21,7 +21,7 @@ and LTX-2.5 with stereo sound. The comparisons below use NVIDIA GPUs.
 | ACE Music V1 Flash, by [ACE Music](https://acemusic.ai) | `diffuse music` | 21 to 26 s, 3.0 GB | 68 to 74 s, 9.6 GB | **2.6x** | ACE Music community licence |
 | LTX-2.5: video with sound, IC-LoRAs, SDR to HDR, tiled | `diffuse video`, `diffuse hdr` | 98 s | 203 s\* | **2.1x** | LTX-2.x Community (free under US$10M revenue) |
 | Qwen-Image-Edit 2511 and 2509 | `diffuse edit` | 76 s | 1041 s\* | **13.7x** | Apache-2.0 |
-| FLUX 3 Image Klein (one pass) | transformer only (examples) | 714 ms | 6341 ms | **8.9x** | FLUX Kommunity (free under US$5M revenue) |
+| FLUX 3 Image Klein, 16 steps, and editing with it (RTX 5090) | `diffuse image --model flux3`, `diffuse edit --model flux3` | 3.0 s; 1.4 s in 8 bits | 3.0 s; 1.9 s (ComfyUI\*\*) | **1.0x; 1.4x** | FLUX Kommunity: commercial use under US$5M revenue only, content filters or review required |
 
 Times are on a Quadro RTX 6000 (Turing) unless noted, on the same machine and day as the reference, from the
 code each model's makers publish (diffusers where that is what they publish), in bf16. Turing has no bf16 tensor
@@ -61,7 +61,8 @@ Z-Image and Ideogram take `--products i8` too, which puts them on 12 GB cards: a
 
 On Blackwell the engine's own matrix products beat cuBLAS on every Klein layer (257 to 279 TFLOPS against 255 to
 271); on Turing they are still 12 % behind. On an RTX 5090 Krea 2 Turbo's 8 steps
-take 3.90 s against ComfyUI's 4.40, and 1.73 against 2.61 in 8 bits. The other models are not yet measured against ComfyUI.
+take 3.90 s against ComfyUI's 4.40, and 1.73 against 2.61 in 8 bits. FLUX 3 Image Klein's 16 steps take
+3.02 s against 2.96 (2 % behind), and 1.39 against 1.95 in 8 bits. The other models are not yet measured against ComfyUI.
 
 ## Quick start
 

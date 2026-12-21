@@ -80,6 +80,28 @@ licence:
 - You must say that a picture is made by AI where the law or a platform asks for it, and follow Krea's Acceptable Use Policy.
 - Krea may end the licence on 30 days' notice. `NOTICE` says what a distribution carries.
 
+`--model flux3` runs FLUX 3 Image Klein (16 steps, no guidance) and `--model flux3-base` its base model (50 steps, guidance
+4), from the makers' files for ComfyUI (`black-forest-labs/flux-3-image-klein-comfy`: `flux3-image-klein-bf16.safetensors` or
+`flux3-image-klein-base-bf16.safetensors`, `qwen3vl_4b_bf16.safetensors`, the same text encoder as Krea 2's, and
+`flux2-vae.safetensors`). Sides are multiples of 16; a prompt is read up to 4096 tokens. It is made for prompts that describe
+the whole picture: subject, setting, light, and any words to be written, in quotes. The makers' prompt upsampler, a model that
+turns a short prompt into such a caption, is not run. `diffuse edit --model flux3` changes pictures ([below](#a-picture-edited)).
+On an RTX 5090 it took at most 13.5 GB in bf16 and 8.1 GB with `--products i8` (15.9 and 9.7 GB for an edit at 1024 x 1024). Blocks
+that a smaller card cannot hold are streamed from the machine's memory, with the same picture: 11.0 GB at most in bf16 that way.
+No card under 12 GB has been tried.
+
+FLUX 3 Image Klein's weights are under the FLUX Kommunity License (`licenses/FLUX-Kommunity-License.txt`), not this engine's
+licence:
+
+- It is free for non-commercial use, and for commercial use only while your yearly revenue, affiliates included, is under
+  US$5M. Otherwise you need a licence from Black Forest Labs (https://bfl.ai/licensing).
+- For commercial use you must have content filters, or review the pictures for unlawful or infringing content before
+  anyone sees them. The engine adds no filter.
+- You must say that a picture was made or changed by AI where the law asks for it.
+- No military, surveillance or biometric use.
+- Neither the model nor its pictures may be used to improve another AI model that does what it does. `NOTICE` says what a
+  distribution carries.
+
 ### LoRAs
 
 ```
@@ -121,6 +143,18 @@ which only the `transformer` folder is needed beside 2511's. 40 steps by default
 away from `--negative` (a space), the result the picture's shape at about 1024 x 1024 or `--size`. The
 transformer's products are held in 8 bits (`--group 128`, or 32), so the 20B model takes 14.7 GB. The same is a
 library (`diffuse_models::qwen_image_pipeline::edit`). Both models are under the Apache License 2.0.
+
+With `--model flux3` (or `flux3-base`), FLUX 3 Image Klein edits, from one picture or up to ten:
+
+```
+diffuse edit photo.png "Make it a winter night with a green aurora in the sky, keep the house as it is" --model flux3 -o night.png
+diffuse edit person.png jacket.png "The person from the first image wearing the jacket from the second image, in a studio" --model flux3 -o worn.png
+```
+
+One picture alone is read at its size (up to 4 megapixels) and the result has that size; several are each fitted under one
+megapixel, and the result has the first one's shape, unless `--size` says otherwise. `--steps`, `--guidance` (base only),
+`--seed`, `--count`, `--products` and `--lora` are as for `diffuse image`. Its licence is not Apache's: the terms are
+[above](#a-picture).
 
 ## A song
 

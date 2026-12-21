@@ -4,6 +4,13 @@
 
 ### Features
 
+- FLUX 3 Image Klein (`diffuse image --model flux3`, 16 steps; `--model flux3-base`, 50 guided steps) and editing with it
+  (`diffuse edit a.png b.png "..." --model flux3`, up to ten pictures), from the makers' files for ComfyUI, with
+  `--products i8|f8`, `--lora` and streaming. On an RTX 5090 a 1024 x 1024 picture samples in 3.02 s in bf16 and 1.39 s in 8-bit
+  integers, against ComfyUI's 2.96 and 1.95 s (8-bit floats). Its weights are under the FLUX Kommunity License: commercial use
+  under US$5M of yearly revenue only, with content filters or a review of the pictures (`NOTICE` has all the terms).
+- Calls of a plan that touch nothing of each other's can run at the same time (`Plan::beside`, `Plan::alongside`): 7 % off a pass of
+  FLUX 3 Image Klein on an RTX 5090.
 - Krea 2 (`diffuse image --model krea2-turbo`, 8 steps; `--model krea2`, the Raw model, 52 guided steps), from the files
   ComfyUI uses, with `--products i8|f8`, `--lora` and streaming. On an RTX 5090 a 1024 x 1024 Turbo picture samples in 3.90 s in
   bf16 and 1.73 s in 8-bit integers, against ComfyUI's 4.40 and 2.61 s (8-bit floats), and in bf16 ends 2.4 times closer to

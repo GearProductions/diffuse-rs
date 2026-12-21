@@ -45,6 +45,8 @@ pub struct Step<'a> {
     /// Where in each buffer its binding starts, in bytes: a kernel given some rows of a buffer sees them as its
     /// first. Empty for the start of every buffer; else one for each buffer, multiples of `Caps::offset_align`.
     pub offsets: &'a [u64],
+    /// Whether the next dispatch may run at the same time: neither writes what the other reads or writes.
+    pub beside: bool,
 }
 
 impl Gpu {
@@ -659,10 +661,13 @@ impl Gpu {
         unsafe { self.submit(|cmd| self.record(cmd, steps)) }
     }
 
-    /// Records dispatches into a command buffer, each followed by a barrier: what a step wrote, the next may read.
+    /// Records dispatches into a command buffer, each followed by a barrier: what a step wrote, the next may read. Not
+    /// between two that may run at the same time (`Step::beside`), if both are of one kind (a barrier is of the kinds on its
+    /// two sides).
     pub(crate) unsafe fn record(&self, cmd: vk::CommandBuffer, steps: &[&Step]) {
         unsafe {
             for (i, s) in steps.iter().enumerate() {
+                let beside = s.beside && steps.get(i + 1).is_some_and(|next| next.pipeline.cuda.is_some() == s.pipeline.cuda.is_some());
                 if let Some((kernel, groups, threads, shared)) = &s.pipeline.cuda {
                     let params: Vec<u64> =
                         s.buffers.iter().enumerate().map(|(b, buffer)| buffer.address + s.offsets.get(b).copied().unwrap_or(0)).collect();
@@ -670,6 +675,9 @@ impl Gpu {
                         cmd,
                         &crate::CudaLaunch { kernel, groups: *groups, threads: [*threads, 1, 1], shared: *shared, params: &params },
                     );
+                    if !beside {
+                        self.cuda_barrier(cmd);
+                    }
                     continue;
                 }
                 self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, s.pipeline.pipeline);
@@ -691,7 +699,10 @@ impl Gpu {
                     .collect();
                 self.push.cmd_push_descriptor_set(cmd, vk::PipelineBindPoint::COMPUTE, s.pipeline.layout, 0, &writes);
                 self.device.cmd_dispatch(cmd, s.groups[0], s.groups[1], s.groups[2]);
-                // (Before a CUDA kernel, the barrier of one: `Gpu::record_cuda`.)
+                if beside {
+                    continue;
+                }
+                // (Before a CUDA kernel, the barrier of one.)
                 if steps.get(i + 1).is_some_and(|next| next.pipeline.cuda.is_some()) {
                     self.cuda_barrier(cmd);
                     continue;

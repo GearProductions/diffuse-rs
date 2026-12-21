@@ -8,6 +8,7 @@ pub mod ace_music;
 pub mod flux2;
 pub mod flux2_vae;
 pub mod flux3;
+pub mod flux3_pipeline;
 pub mod gemma4;
 pub mod hdr;
 pub mod ideogram;

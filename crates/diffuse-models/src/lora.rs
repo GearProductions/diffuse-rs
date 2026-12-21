@@ -323,7 +323,13 @@ fn aliases(own: &str, rows: usize) -> Vec<(String, Range<usize>, usize)> {
         all.extend([("norm_out.linear".to_string(), 0..half, half), ("norm_out.linear".to_string(), half..rows, 0)]);
         return all;
     }
-    if let Some(theirs) = krea2_name(own) {
+    if own == "final_layer.image.adaLN_modulation.1" {
+        // (FLUX 3's: the same two halves.)
+        let half = rows / 2;
+        all.extend([("norm_out.linear".to_string(), 0..half, half), ("norm_out.linear".to_string(), half..rows, 0)]);
+        return all;
+    }
+    if let Some(theirs) = krea2_name(own).or_else(|| flux3_name(own)) {
         whole(theirs);
         return all;
     }
@@ -358,6 +364,37 @@ fn aliases(own: &str, rows: usize) -> Vec<(String, Range<usize>, usize)> {
         }
     }
     all
+}
+
+/// A layer of FLUX 3 by its name in diffusers' files (and its trainers').
+fn flux3_name(own: &str) -> Option<String> {
+    let alone = [
+        ("time_in.in_layer", "timestep_embedder.linear_1"),
+        ("time_in.out_layer", "timestep_embedder.linear_2"),
+        ("ref_time_in.in_layer", "target_timestep_embedder.linear_1"),
+        ("ref_time_in.out_layer", "target_timestep_embedder.linear_2"),
+        ("final_layer.image.linear", "proj_out"),
+    ];
+    if let Some((_, theirs)) = alone.iter().find(|(ours, _)| *ours == own) {
+        return Some(theirs.to_string());
+    }
+    if let Some(kind) = own.strip_prefix("emb_in.") {
+        return Some(format!("x_embedders.{kind}"));
+    }
+    let kinds =
+        [("content_mode_blocks.", "mode_blocks."), ("txt_mode_blocks.", "txt_mode_blocks."), ("single_blocks.", "single_transformer_blocks.")];
+    let (kind, rest) = kinds.iter().find_map(|(ours, theirs)| own.strip_prefix(ours).map(|rest| (*theirs, rest)))?;
+    let (block, layer) = rest.rsplit_once('.')?;
+    let theirs = match layer {
+        "q_proj" => "attn.to_q",
+        "k_proj" => "attn.to_k",
+        "v_proj" => "attn.to_v",
+        "attn_out" => "attn.to_out.0",
+        "mlp_in" => "ff.linear_in",
+        "mlp_out" => "ff.linear_out",
+        _ => return None,
+    };
+    Some(format!("{kind}{block}.{theirs}"))
 }
 
 /// A layer of Krea 2 by its name in diffusers' files (and its trainers').
@@ -602,6 +639,18 @@ mod tests {
         }
         assert_eq!(floats(files[0].bytes("layers.0.o.weight").unwrap()), expected);
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn flux3_s_layers_go_by_diffusers_names() {
+        let theirs = |own: &str, rows: usize| aliases(own, rows);
+        assert_eq!(theirs("content_mode_blocks.image_cond.3.q_proj", 4), [("mode_blocks.image_cond.3.attn.to_q".into(), 0..4, 0)]);
+        assert_eq!(theirs("txt_mode_blocks.0.mlp_in", 4), [("txt_mode_blocks.0.ff.linear_in".into(), 0..4, 0)]);
+        assert_eq!(theirs("single_blocks.27.attn_out", 4), [("single_transformer_blocks.27.attn.to_out.0".into(), 0..4, 0)]);
+        assert_eq!(theirs("emb_in.image", 4), [("x_embedders.image".into(), 0..4, 0)]);
+        assert!(theirs("time_in.in_layer", 4).contains(&("timestep_embedder.linear_1".into(), 0..4, 0)));
+        let halves = theirs("final_layer.image.adaLN_modulation.1", 4);
+        assert_eq!(halves, [("norm_out.linear".into(), 0..2, 2), ("norm_out.linear".into(), 2..4, 0)]);
     }
 
     #[test]

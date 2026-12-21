@@ -120,7 +120,7 @@ impl Bench<'_> {
     }
     fn run(&self, kernel: &Kernel, groups: [u32; 3], buffers: &[&Buffer], offsets: &[u64]) -> Result<()> {
         let pipeline = self.gpu.pipeline(kernel)?;
-        self.gpu.run(&[Step { pipeline: &pipeline, buffers, groups, offsets }], 1)?;
+        self.gpu.run(&[Step { pipeline: &pipeline, buffers, groups, offsets, beside: false }], 1)?;
         self.gpu.free_pipeline(pipeline);
         Ok(())
     }

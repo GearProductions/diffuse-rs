@@ -234,6 +234,7 @@ fn merge(gpu: &Gpu, held: &Held<'_>, adapter: &WeightFile) -> Result<()> {
                     buffers: &[&a, &b, target, target],
                     groups: g.groups(),
                     offsets: &[0, 0, offset, offset],
+                    beside: false,
                 }],
                 1,
             )?;

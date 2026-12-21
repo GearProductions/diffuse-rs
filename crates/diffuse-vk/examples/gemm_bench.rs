@@ -262,13 +262,13 @@ fn main() -> Result<()> {
                 Some(sb) if group == 0 => vec![&a, weights, &c, sb],
                 _ => vec![&a, weights, &c],
             };
-            let product = Step { pipeline: &pipeline, buffers: &bufs, groups: g.groups(), offsets: &[] };
+            let product = Step { pipeline: &pipeline, buffers: &bufs, groups: g.groups(), offsets: &[], beside: false };
             let widened: Vec<&diffuse_vk::Buffer> = match &s_buf {
                 Some(sb) if group != 0 => vec![&w, sb, weights],
                 _ => vec![&w, weights],
             };
             let steps: Vec<Step> = match &widen_pipe {
-                Some(wp) => vec![Step { pipeline: wp, buffers: &widened, groups: widener.groups(), offsets: &[] }, product],
+                Some(wp) => vec![Step { pipeline: wp, buffers: &widened, groups: widener.groups(), offsets: &[], beside: false }, product],
                 None => vec![product],
             };
             gpu.run(&steps, 1)?;

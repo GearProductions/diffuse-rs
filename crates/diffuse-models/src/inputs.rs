@@ -6,6 +6,7 @@ use crate::flux2::{Klein, from_bf16, to_bf16};
 use crate::flux2_vae::{self, Decoder, Latents};
 use crate::ideogram::Ideogram;
 use crate::klein::Held;
+use crate::qwen_vae;
 use crate::resample::{Filter, resize};
 use crate::zimage::ZImage;
 use anyhow::{Context, Result, ensure};
@@ -109,6 +110,16 @@ pub fn squares(mask: &[f32], width: u32, side: u32) -> Vec<f32> {
 /// token's 128.
 pub fn token_mask(mask: &[f32], width: u32) -> Vec<f32> {
     squares(mask, width, 16).iter().flat_map(|m| std::iter::repeat_n(*m, Klein::LATENT as usize)).collect()
+}
+
+/// A mask laid out as Krea 2's tokens: each of 16 channels' four 8-pixel squares in turn.
+pub fn krea2_mask(mask: &[f32], width: u32) -> Vec<f32> {
+    let (squares, w) = (squares(mask, width, 8), width as usize / 8);
+    let token = |t: usize| {
+        let at = t / (w / 2) * 2 * w + t % (w / 2) * 2;
+        [squares[at], squares[at + 1], squares[at + w], squares[at + w + 1]].repeat(qwen_vae::LATENT as usize)
+    };
+    (0..squares.len() / 4).flat_map(token).collect()
 }
 
 /// A mask laid out as Z-Image's noise: 16 channels of 8-pixel squares.
@@ -286,6 +297,9 @@ mod tests {
         let mask = p.mask();
         assert_eq!((squares(&mask, 32, 16), squares(&mask, 32, 8)), (vec![0.0, 1.0], vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]));
         assert_eq!((token_mask(&mask, 32).len(), channel_mask(&mask, 32).len()), (256, 128));
+        // (Pixel (17, 3) is in the second token's first square: the first of each channel's four numbers.)
+        let krea2 = krea2_mask(&mask, 32);
+        assert_eq!((krea2.len(), &krea2[60..72]), (128, &[0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0][..]));
         let mut made = vec![200u8; 32 * 16 * 3];
         picture(32, 16).under(&mut made, &mask);
         assert_eq!((made[(3 * 32 + 17) * 3], &made[..6]), (200, &picture(32, 16).rgb[..6]));

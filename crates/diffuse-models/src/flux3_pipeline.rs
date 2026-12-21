@@ -17,6 +17,7 @@ use crate::load;
 use crate::qwen3::{Qwen3, Size};
 use crate::resample::{Filter, resize};
 use crate::sampler::{self, Kept, Move};
+use crate::step_cache::{self, StepCache};
 use anyhow::{Context, Result, ensure};
 use diffuse_spirv::plan::Kind;
 use diffuse_text::Tokenizer;
@@ -177,12 +178,6 @@ pub struct Sizes<'a> {
     pub prompts: &'a [u32],
 }
 
-/// The levels a transformer is loaded with for a sampler's calls: each call's, then the one the last lands on. (A model
-/// distilled to jump is told where a call lands: on the next call's level, as ComfyUI tells it the schedule's next.)
-pub fn called(moves: &[Move], schedule: &[f64]) -> Vec<f64> {
-    moves.iter().map(|m| m.sigma).chain(schedule.last().copied()).collect()
-}
-
 /// FLUX 3's transformer on the card, laid out for pictures and prompts of some sizes and a sampling's times.
 pub struct Transformer<'a> {
     held: Held<'a>,
@@ -199,7 +194,7 @@ pub struct Transformer<'a> {
 
 impl<'a> Transformer<'a> {
     /// From the transformer's file, for a sampling along `schedule` (`Klein3::schedule`), or for a `walk`, along its calls'
-    /// levels (`called`). With 8-bit `products` the
+    /// levels (`sampler::called`). With 8-bit `products` the
     /// blocks' large products are in 8 bits, their weights packed on the card as they load.
     pub fn load(gpu: &'a Gpu, files: &[WeightFile], sizes: Sizes, schedule: &[f64], products: Products, threads: usize) -> Result<Self> {
         ensure!(schedule.len() >= 2, "a sampling is at least one step");
@@ -363,8 +358,8 @@ impl<'a> Transformer<'a> {
     }
 
     /// The same by any sampler: `moves` (`Sampler::moves` of a schedule), the calls the transformer was loaded for
-    /// (`called`). `fresh` draws a call's noise where the sampler asks for one, laid out as the noise; `kept` is what is
-    /// kept of a picture, if any.
+    /// (`sampler::called`). `fresh` draws a call's noise where the sampler asks for one, laid out as the noise; `kept` is
+    /// what is kept of a picture, if any, and `cache` skips the calls it can.
     #[allow(clippy::too_many_arguments)]
     pub fn walk(
         &self,
@@ -374,6 +369,7 @@ impl<'a> Transformer<'a> {
         moves: &[Move],
         guidance: f32,
         kept: Option<&Kept>,
+        mut cache: Option<&mut StepCache>,
         fresh: impl FnMut(usize) -> Vec<f32>,
     ) -> Result<Sampled> {
         let (gpu, loaded, start) = (self.held.gpu, &*self.held, Instant::now());
@@ -396,10 +392,7 @@ impl<'a> Transformer<'a> {
             held.extend(gpu.on_card());
             Ok(gpu.read(loaded, "state")?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
         };
-        let one = |call: usize, x: &[f32]| match kept {
-            Some(kept) => kept.velocity(moves[call].sigma, x, |x| velocity(call, x)),
-            None => velocity(call, x),
-        };
+        let one = |call: usize, x: &[f32]| step_cache::velocity(kept, cache.as_deref_mut(), moves[call].sigma, x, |x| velocity(call, x));
         let latents = sampler::walk(moves, x.to_vec(), one, fresh)?;
         let on_card = before + each.iter().sum::<Duration>();
         Ok(Sampled { latents, took: start.elapsed(), on_card, flops: self.step_flops * each.len() as f64, held, steps: each })
@@ -441,16 +434,6 @@ fn halves(numbers: &[f32]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_call_lands_on_the_next_one_s_level() {
-        use crate::sampler::Sampler;
-        let schedule = [1.0, 0.64, 0.25, 0.0];
-        assert_eq!(called(&Sampler::Euler.moves(&schedule), &schedule), schedule);
-        // (Two calls a step, the second halfway in logarithm; the last step one.)
-        let calls = called(&Sampler::Res2s.moves(&schedule), &schedule);
-        assert!(calls.iter().zip([1.0, 0.8, 0.64, 0.4, 0.25, 0.0]).all(|(a, b)| (a - b).abs() < 1e-12) && calls.len() == 6, "{calls:?}");
-    }
 
     fn picture(width: u32, height: u32) -> Picture {
         Picture { rgb: (0..height * width).flat_map(|i| [(i % width) as u8, (i / width) as u8, 7]).collect(), width, height }

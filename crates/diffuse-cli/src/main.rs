@@ -639,8 +639,11 @@ fn image(words: &Words) -> Result<()> {
     );
     let sigmas = words.option(&["--sigmas"]).map(sigmas).transpose()?;
     ensure!(sigmas.is_none() || words.option(&["--steps"]).is_none(), "--sigmas gives a noise level a step: --steps is not given with it");
+    ensure!(sigmas.is_none() || words.option(&["--strength"]).is_none(), "--sigmas says where the sampling begins: --strength is not given with it");
+    let anew = sigmas.as_ref().is_some_and(|s| s[0] >= 1.0) && words.option(&["--image"]).is_some() && words.option(&["--mask"]).is_none();
+    ensure!(!anew, "--sigmas from 1 leaves nothing of --image: begin lower (--sigmas 0.8,0.5), or give a --mask");
     let cache = words.cache(sampler, sigmas.as_ref().map_or(steps, |s| s.len() as u32 - 1))?;
-    ensure!(cache.is_none() || model.family != Family::Flux3, "{CACHE} is not for FLUX 3 Klein, for now");
+    ensure!(cache.is_none() || model.family != Family::Flux3, "{CACHE} is not for FLUX 3 Klein until what it costs there is measured");
     let mut files = paths.iter().map(|path| opened(path)).collect::<Result<Vec<_>>>()?;
     let loras = words.loras()?;
     ensure!(loras.is_empty() || adapter.is_none(), "--distill is a LoRA of its own: give it as one of the --lora instead");
@@ -664,18 +667,20 @@ fn image(words: &Words) -> Result<()> {
         return ideogram(&gpu, &files, prompt, (rows, cols), how, &from, outs, start);
     }
     if let Family::Krea2(kind) = model.family {
-        ensure!(sampler == Sampler::Euler, "Krea 2 is sampled by euler only, for now");
-        return krea2(&gpu, &files, kind, prompt, (rows, cols), guidance, how, outs, start);
+        return krea2(&gpu, &files, kind, prompt, (rows, cols), guidance, how, &from, outs, start);
     }
     if model.family == Family::Flux3 {
         return flux3(&gpu, &files, prompt, &[], Some((rows, cols)), guidance, how, from, outs, start);
     }
     if model.family == Family::Moss {
-        ensure!(sampler == Sampler::Euler, "MOSS-Image is sampled by euler only, for now");
-        let sigmas = sigmas.unwrap_or_else(|| Moss::schedule(steps, Moss::SHIFT));
+        let floats = |sigmas: Vec<f32>| -> Vec<f64> { sigmas.iter().map(|s| *s as f64).collect() };
+        let schedule = match sigmas {
+            Some(sigmas) => floats(sigmas),
+            None => from.levels(steps, |steps| floats(Moss::schedule(steps, Moss::SHIFT)))?,
+        };
         let prompts = [words.option(&["--negative"]).unwrap_or(""), prompt];
         let guidance = guidance.filter(|g| *g != 1.0);
-        return moss(&gpu, &files, prompts, (rows, cols), sigmas, guidance, how, outs, start);
+        return moss(&gpu, &files, prompts, (rows, cols), schedule, guidance, how, &from, outs, start);
     }
     if model.family == Family::ZImage {
         return z_image(&gpu, &files, adapter.as_ref(), prompt, (rows, cols), guidance.unwrap_or(zimage_pipeline::GUIDANCE), how, &from, outs, start);
@@ -743,7 +748,6 @@ impl Given {
             ensure!((sizes.0, sizes.1) == (sizes.2, sizes.3), "the mask is {} x {}, the picture {} x {}", sizes.2, sizes.3, sizes.0, sizes.1);
         }
         let references = words.pictures("--reference")?;
-        ensure!(image.is_none() || !matches!(family, Family::Krea2(_) | Family::Moss), "--image is not for Krea 2 and MOSS-Image yet");
         ensure!(references.is_empty() || family == Family::Klein, "--reference is for klein and klein-base (and `diffuse edit`)");
         ensure!(references.len() <= 4, "Klein is made from at most 4 references");
         let (control, model) = (words.option(&["--control"]).map(read_picture).transpose()?, words.option(&["--control-model"]));
@@ -781,20 +785,25 @@ impl Given {
         if self.image.is_none() && self.control.is_none() {
             return Ok(from);
         }
-        let encoder = load(width, height)?;
         if let Some((image, strength, mask)) = self.image {
             let fitted = image.covering(width, height);
             let latents = match family {
-                Family::Klein | Family::Flux3 => encoder.klein(&fitted)?,
-                Family::ZImage => encoder.z_image(&fitted)?,
-                Family::Ideogram => encoder.ideogram(&fitted)?,
-                Family::Krea2(_) | Family::Moss => bail!("--image is not for Krea 2 and MOSS-Image yet"),
+                Family::Klein | Family::Flux3 | Family::Moss => load(width, height)?.klein(&fitted)?,
+                Family::ZImage => load(width, height)?.z_image(&fitted)?,
+                Family::Ideogram => load(width, height)?.ideogram(&fitted)?,
+                Family::Krea2(_) => krea2_pipeline::encoded(gpu, &files[2][0], &fitted)?,
             };
             let pixels = mask.map(|mask| mask.covering(width, height).mask());
-            let mask = pixels.as_ref().map(|m| if family == Family::ZImage { inputs::channel_mask(m, width) } else { inputs::token_mask(m, width) });
+            let laid_out = match family {
+                Family::ZImage => inputs::channel_mask,
+                Family::Krea2(_) => inputs::krea2_mask,
+                _ => inputs::token_mask,
+            };
+            let mask = pixels.as_ref().map(|m| laid_out(m, width));
             from.picture = Some(Begun { fitted, strength, latents, pixels, mask });
         }
         if let Some((control, path, strength)) = self.control {
+            let encoder = load(width, height)?;
             let file = zimage_pipeline::control(WeightFile::open(&path)?, strength)?;
             let inpaint = from.picture.as_ref().and_then(|p| Some((&p.fitted, p.pixels.as_deref()?)));
             from.control = Some(encoder.z_image_control(&file, control.map(|c| c.covering(width, height)).as_ref(), inpaint)?);
@@ -1046,9 +1055,10 @@ fn moss(
     files: &[Vec<WeightFile>],
     prompts: [&str; 2],
     (rows, cols): (u32, u32),
-    sigmas: Vec<f32>,
+    schedule: Vec<f64>,
     guidance: Option<f32>,
     how: Sampling,
+    from: &From,
     outs: Vec<Output>,
     start: Instant,
 ) -> Result<()> {
@@ -1067,8 +1077,9 @@ fn moss(
     let tokens = |i: usize| ids[i].len() as u32;
     let prompt = tokens(ids.len() - 1);
     eprintln!("the prompt read ({prompt} tokens): {:.1} s", start.elapsed().as_secs_f64());
-    let steps = sigmas.len() - 1;
-    let moves = how.sampler.moves(&sigmas.iter().map(|s| *s as f64).collect::<Vec<_>>());
+    let steps = schedule.len() - 1;
+    let moves = how.sampler.moves(&schedule);
+    let sigmas = sampler::called(&moves, &schedule).iter().map(|s| *s as f32).collect();
     let mut latents = Vec::new();
     {
         let negative = guidance.map(|_| tokens(0));
@@ -1081,9 +1092,11 @@ fn moss(
         for picture in 0..outs.len() as u64 {
             let noise = klein::noise(seed + picture, (rows * cols * Moss::LATENT) as usize);
             let (mut cache, guided) = (how.cache(&moves)?, guidance.unwrap_or(1.0));
-            let sampled = match &mut cache {
-                Some(cache) => transformer.walk(&states, &noise, &moves, guided, Some(cache), how.fresh(picture, noise.len()))?,
-                None => transformer.sample(&states, &noise, guided)?,
+            let sampled = if how.plain(from) {
+                transformer.sample(&states, &noise, guided)?
+            } else {
+                let (x, kept) = from.begun(schedule[0], &noise);
+                transformer.walk(&states, &x, &moves, guided, kept.as_ref(), cache.as_mut(), how.fresh(picture, noise.len()))?
             };
             let kind = if guidance.is_some() { "guided " } else { "" };
             let (took, slow) = (sampled.took.as_secs_f64(), sampled.slow_steps());
@@ -1093,7 +1106,7 @@ fn moss(
     }
     let decoder = klein::Decoder::load(gpu, &files[2][0], rows, cols)?;
     for (latents, out) in latents.iter().zip(outs) {
-        written(decoder.decode(latents)?, out)?;
+        written(from.finished(decoder.decode(latents)?), out)?;
     }
     eprintln!("{:.1} s in all", start.elapsed().as_secs_f64());
     Ok(())
@@ -1162,6 +1175,7 @@ fn krea2(
     (rows, cols): (u32, u32),
     guidance: Option<f32>,
     how: Sampling,
+    from: &From,
     outs: Vec<Output>,
     start: Instant,
 ) -> Result<()> {
@@ -1180,20 +1194,23 @@ fn krea2(
     eprintln!("the prompt read ({} tokens{parts}): {:.1} s", tokens[tokens.len() - 1], start.elapsed().as_secs_f64());
     let mut latents = Vec::new();
     {
-        let times = kind.times(steps, rows * cols);
+        let schedule = from.levels(steps, |steps| kind.times(steps, rows * cols).iter().map(|t| *t as f64).collect())?;
+        let moves = how.sampler.moves(&schedule);
+        let times: Vec<f32> = sampler::called(&moves, &schedule).iter().map(|t| *t as f32).collect();
         let transformer = krea2_pipeline::Transformer::load(gpu, &files[1], rows, cols, &tokens, &times, products, threads)?;
         let (blocks, bytes) = transformer.streamed();
         if blocks > 0 {
             eprintln!("{blocks} of the transformer's blocks, {:.1} GB, streamed from the machine's memory", bytes as f64 / 1e9);
         }
         eprintln!("the transformer ready: {:.1} s", transformer.loading.ready.as_secs_f64());
-        let moves = how.sampler.moves(&times.iter().map(|t| *t as f64).collect::<Vec<_>>());
         for picture in 0..outs.len() as u64 {
             let noise = klein::noise(seed + picture, (rows * cols * krea2::Krea2::LATENT) as usize);
             let (mut cache, guided) = (how.cache(&moves)?, guidance.unwrap_or(0.0));
-            let sampled = match &mut cache {
-                Some(cache) => transformer.walk(&states, &noise, &moves, guided, Some(cache), how.fresh(picture, noise.len()))?,
-                None => transformer.sample(&states, &noise, guided)?,
+            let sampled = if how.plain(from) {
+                transformer.sample(&states, &noise, guided)?
+            } else {
+                let (x, kept) = from.begun(schedule[0], &noise);
+                transformer.walk(&states, &x, &moves, guided, kept.as_ref(), cache.as_mut(), how.fresh(picture, noise.len()))?
             };
             let (took, slow) = (sampled.took.as_secs_f64(), sampled.slow_steps());
             eprintln!("seed {}: {steps} steps in {took:.2} s ({slow}){}", seed + picture, skipped(&cache));
@@ -1202,7 +1219,7 @@ fn krea2(
     }
     let decoder = krea2_pipeline::Decoder::load(gpu, &files[2][0], rows, cols)?;
     for (latents, out) in latents.iter().zip(outs) {
-        written(decoder.decode(latents)?, out)?;
+        written(from.finished(decoder.decode(latents)?), out)?;
     }
     eprintln!("{:.1} s in all", start.elapsed().as_secs_f64());
     Ok(())
@@ -1256,7 +1273,7 @@ fn flux3(
         let sizes = flux3_pipeline::Sizes { picture: (rows, cols), refs: &sizes, prompts: &tokens };
         let schedule = from.levels(steps, |steps| Klein3::schedule(steps, flux3::ALPHA))?;
         let moves = sampler.moves(&schedule);
-        let levels = flux3_pipeline::called(&moves, &schedule);
+        let levels = sampler::called(&moves, &schedule);
         let transformer = flux3_pipeline::Transformer::load(gpu, &files[1], sizes, &levels, products, threads)?;
         let (blocks, bytes) = transformer.streamed();
         if blocks > 0 {
@@ -1265,15 +1282,15 @@ fn flux3(
         eprintln!("the transformer ready: {:.1} s", transformer.loading.ready.as_secs_f64());
         for picture in 0..outs.len() as u64 {
             let noise = klein::noise(seed + picture, (rows * cols * Klein3::LATENT) as usize);
-            let guidance = guidance.unwrap_or(1.0);
-            let sampled = match sampler {
-                Sampler::Euler if from.picture.is_none() => transformer.sample(&contexts, &refs, &noise, guidance)?,
-                _ => {
-                    let (x, kept) = from.begun(schedule[0], &noise);
-                    transformer.walk(&contexts, &refs, &x, &moves, guidance, kept.as_ref(), how.fresh(picture, noise.len()))?
-                }
+            let (mut cache, guided) = (how.cache(&moves)?, guidance.unwrap_or(1.0));
+            let sampled = if how.plain(&from) {
+                transformer.sample(&contexts, &refs, &noise, guided)?
+            } else {
+                let (x, kept) = from.begun(schedule[0], &noise);
+                transformer.walk(&contexts, &refs, &x, &moves, guided, kept.as_ref(), cache.as_mut(), how.fresh(picture, noise.len()))?
             };
-            eprintln!("seed {}: {steps} steps in {:.2} s ({})", seed + picture, sampled.took.as_secs_f64(), sampled.slow_steps());
+            let (took, slow) = (sampled.took.as_secs_f64(), sampled.slow_steps());
+            eprintln!("seed {}: {steps} steps in {took:.2} s ({slow}){}", seed + picture, skipped(&cache));
             latents.push(sampled.latents);
         }
     }

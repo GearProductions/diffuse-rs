@@ -16,6 +16,12 @@
   under US$5M of yearly revenue only, with content filters or a review of the pictures (`NOTICE` has all the terms).
 - FLUX 3 Image Klein takes the samplers (`--sampler`), a picture to begin from (`--image`, `--strength`) and a mask (`--mask`, with
   `diffuse edit` too), checked against ComfyUI's (`flux3_check samplers`).
+- Krea 2 and MOSS-Image take the samplers, `--image`/`--strength` and `--mask`, through their host-side loop (`walk`, which
+  takes what is kept of a picture), and Krea 2's pictures are encoded by Qwen-Image's encoder (`krea2_pipeline::encoded`).
+  Not yet compared with ComfyUI's on a card: `krea2_check samplers` and `moss_check samplers` do it against
+  `scripts/reference/walk_ref.py`, and the suite's `krea2-samplers`, `krea2-raw-samplers` and `moss-samplers` run them once
+  a machine names `WALK_REFS`. FLUX 3 Klein's `walk` takes the step cache too; the command refuses `--cache` with it until
+  what it costs is measured.
 - Calls of a plan that touch nothing of each other's can run at the same time (`Plan::beside`, `Plan::alongside`): 7 % off a pass of
   FLUX 3 Image Klein on an RTX 5090.
 - Steps skipped (`--cache [threshold]`, on `diffuse image`, `diffuse edit` and `diffuse video --dev plain`; `StepCache` and

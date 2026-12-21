@@ -381,21 +381,12 @@ pub fn edit(gpu: &Gpu, folder: &Path, transformer: &Path, request: &EditRequest,
     ensure!(request.more.len() < QwenImage::PICTURES, "an edit reads at most {} pictures", QwenImage::PICTURES);
     ensure!(request.mask.is_none() || (ow, oh) == (vw, vh), "a mask keeps the picture's size: {vw} x {vh}");
     let resized = resize(request.picture, h, w, 3, vh, vw, Filter::Lanczos);
-    let encoded = |resized: &[u8], width: u32, height: u32| -> Result<Vec<f32>> {
-        let encoder = crate::qwen_vae::Encoder { height, width };
-        let held = Held::new(gpu, encoder.plan())?;
-        crate::qwen_vae::weights(gpu, &held, &vae_file)?;
-        let given: Vec<f32> = resized.iter().map(|v| *v as f32 / 127.5 - 1.0).collect();
-        gpu.fill(&held, "picture", &encoder.given(&given))?;
-        gpu.run_plan(&held, 0..held.plan.calls.len(), 1)?;
-        Ok(encoder.tokens(&gpu.read(&held, "latents")?))
-    };
-    let mut picture_tokens = encoded(&resized, vw, vh)?;
+    let mut picture_tokens = crate::qwen_vae::encoded(gpu, &vae_file, &resized, (vw, vh))?;
     let mut grids = [(vh / 16, vw / 16), (0, 0), (0, 0)];
     for (n, picture) in request.more.iter().enumerate() {
         let (vw, vh) = sized(PICTURE_AREA, picture.width, picture.height);
         let resized = resize(&picture.rgb, picture.height, picture.width, 3, vh, vw, Filter::Lanczos);
-        picture_tokens.extend(encoded(&resized, vw, vh)?);
+        picture_tokens.extend(crate::qwen_vae::encoded(gpu, &vae_file, &resized, (vw, vh))?);
         grids[n + 1] = (vh / 16, vw / 16);
     }
     let what = if request.more.is_empty() { "the picture" } else { "the pictures" };

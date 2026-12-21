@@ -1138,6 +1138,38 @@ fn main() -> Result<()> {
                 }
             }
         }
+        // decoders <diffusion vae> <conv vae> <reference> <folder>: the reference's clip by each decoder, the diffusion one
+        // with and without its keyframes: the times, and the frames written to the folder (`name.rgb`).
+        "decoders" => {
+            use diffuse_models::flux2::to_bf16;
+            use diffuse_models::ltx_pipeline::{DECODE_OVERLAP, DECODE_TILE};
+            let (file, conv, reference) = (WeightFile::open(&args[1])?, WeightFile::open(&args[2])?, WeightFile::open(&args[3])?);
+            let folder = std::path::Path::new(&args[4]);
+            let numbers = |name: &str| -> Result<(Vec<f32>, Vec<usize>)> {
+                let t = reference.get(name).with_context(|| format!("no {name}"))?;
+                Ok((diffuse_weights::to_floats(&t.dtype, reference.bytes(name)?)?, t.shape.iter().map(|&v| v as usize).collect()))
+            };
+            let tokens = |name: &str| -> Result<(Vec<u8>, [u32; 3])> {
+                let (v, s) = numbers(name)?;
+                let cells = s[1] * s[2] * s[3];
+                let out = (0..cells).flat_map(|i| (0..s[0]).map(move |c| c * cells + i)).flat_map(|at| to_bf16(v[at]).to_le_bytes()).collect();
+                Ok((out, [s[1] as u32, s[2] as u32, s[3] as u32]))
+            };
+            let ((latent, shape), (keys, _)) = (tokens("clip.latent")?, tokens("clip.keys")?);
+            let places: Vec<u32> = numbers("clip.positions")?.0.iter().map(|&v| v as u32).collect();
+            let gpu = Gpu::open()?;
+            for (name, places, keys) in [("diffusion", &[][..], &[][..]), ("diffusion.with", &places, &keys)] {
+                let decoder = diffuse_models::ltx_diffusion_vae::Decoder::load(&gpu, &file, shape, places)?;
+                let (frames, took) = decoder.decode(&latent, keys, 7)?;
+                println!("{name}: {:.3} s on the card", took.as_secs_f64());
+                std::fs::write(folder.join(format!("{name}.rgb")), frames)?;
+            }
+            let tiles = Grid::new(shape, DECODE_TILE, DECODE_OVERLAP)?;
+            let [frames, rows, cols] = tiles.tile();
+            let (frames, took) = Decoder::load(&gpu, &conv, VideoDecoder { frames, rows, cols })?.decode_tiled(&latent, &tiles)?;
+            println!("conv: {:.3} s on the card", took.as_secs_f64());
+            std::fs::write(folder.join("conv.rgb"), frames)?;
+        }
         // diffusion-tiles <vae> <reference> <case> <GB> [GB ..]: a clip decoded whole, then as a card of so many GB would
         // have to: each way's tiles, its time, and how far its frames are from the whole's and from the makers'.
         "diffusion-tiles" => {

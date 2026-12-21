@@ -78,6 +78,12 @@ fn tiling(rows: u32, outs: u32, ins: u32) -> Tiling {
     }
 }
 
+/// The tiles of the MLP's gated pair: half as many rows, as it holds the sums of both its products (a card's registers do not
+/// hold them for 128 x 128: 30 times slower in SPIR-V on an RTX 4090).
+fn pair_tiling(rows: u32) -> Tiling {
+    if rows >= 128 { Tiling::workgroup(128, 64, 128, 64) } else { tiling(rows, 64, 64) }
+}
+
 /// How a buffer that is no tensor of the file is made.
 #[derive(Clone, Debug)]
 enum Recipe {
@@ -367,11 +373,12 @@ impl Build {
         Gemm::new(m, n, k, BF, tiling(m, n, k))
     }
 
-    fn mark(&mut self, name: &str, v: &Volume) {
+    /// `planes`: the planes' result is there too.
+    fn mark(&mut self, name: &str, v: &Volume, planes: bool) {
         let shape = [v.chunks.iter().map(|c| c.1).sum(), v.rows, v.cols, v.width];
         let places = v.chunks.iter().zip(&v.slots).map(|(c, &s)| (self.b.plan.buffers[s].name.clone(), c.1 as u64 * v.frame())).collect();
         self.b.marks.push(Mark { name: name.into(), calls: self.b.plan.calls.len(), shape, places });
-        if self.planes > 0 {
+        if planes {
             let place = (self.b.plan.buffers[self.keys[0]].name.clone(), self.planes as u64 * v.frame());
             let shape = [self.planes, v.rows, v.cols, v.width];
             self.b.marks.push(Mark { name: format!("{name}.keys"), calls: self.b.plan.calls.len(), shape, places: vec![place] });
@@ -509,7 +516,7 @@ impl Build {
                 let place = at as u64 * frame;
                 b.product(
                     format!("{name}: {what}MLP up"),
-                    Gemm { pair: 4 * d, ..Self::gemm(m, 4 * d, d) }.cached(),
+                    Gemm { pair: 4 * d, ..Gemm::new(m, 4 * d, d, BF, pair_tiling(m)) }.cached(),
                     (normed, place),
                     pair,
                     None,
@@ -745,7 +752,7 @@ impl DiffusionDecoder {
         if matches!(self.part, Part::Tile { .. }) {
             v = b.volume(chunks(self.features(), CHUNK), 4 * self.rows, 4 * self.cols, STAGES[3].1);
             b.grow_planes(&v);
-            b.mark("features", &v);
+            b.mark("features", &v, planes > 0);
         } else {
             let frames = self.frames + GHOST;
             v = b.volume(chunks(frames, CHUNK), self.rows, self.cols, STAGES[0].1);
@@ -783,7 +790,7 @@ impl DiffusionDecoder {
                 self.stage(&mut b, stage, &mut v, &self.times(ratio, 0));
                 // (A layer that doubles the frames drops the first: a pair ends at an even frame, so a chunk does too.)
                 v = b.upsample(stage, v, frames, true, first_of(STAGES[stage].4 == 2));
-                b.mark(&format!("stage.{}", stage + 1), &v);
+                b.mark(&format!("stage.{}", stage + 1), &v, planes > 0);
             }
         }
         if self.part == Part::Front {
@@ -855,7 +862,7 @@ impl DiffusionDecoder {
         for block in 0..BLOCKS {
             let l = Layer { name: format!("decoder.diff_blocks.{block}"), kernel: WINDOW, block: Some(block), last: block + 1 == BLOCKS };
             b.block(&l, &mut x, &walk, turns, Some((context, context_frame)));
-            b.mark(&format!("block.{block}"), &x);
+            b.mark(&format!("block.{block}"), &x, planes > 0 && !l.last);
         }
 
         // The end: the norm, the layer to patches, and bytes (a tile's patches are blended first, elsewhere).

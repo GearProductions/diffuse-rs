@@ -251,7 +251,7 @@ impl Product {
             regs.push("%rd9");
         }
         if p.levels.is_some() {
-            regs.push("%rd10");
+            regs.push("%rd20");
         }
         for (i, r) in regs.iter().enumerate() {
             w(&format!("ld.param.u64 {r}, [p{i}];\ncvta.to.global.u64 {r}, {r};"));
@@ -504,7 +504,7 @@ impl Product {
             // registers of `%lg`: two neighbours an output's 8.
             for i in 0..2 * mi {
                 w(&format!(
-                    "add.u32 %r36, %r34, {};\nmin.u32 %r36, %r36, {};\nmul.wide.u32 %rd18, %r36, 4;\nadd.u64 %rd18, %rd18, %rd10;",
+                    "add.u32 %r36, %r34, {};\nmin.u32 %r36, %r36, {};\nmul.wide.u32 %rd18, %r36, 4;\nadd.u64 %rd18, %rd18, %rd20;",
                     i * 8,
                     p.m - 1
                 ));
@@ -687,6 +687,27 @@ mod tests {
         assert_eq!(text.matches("mma.sync").count(), 2 * 4 * 8);
         assert_eq!(text.matches("ldmatrix").count(), 3 * (4 + 4));
         assert_eq!((p.threads(), p.shared(), p.groups()), (256, 4 * 384 * 64, [4, 1, 1]));
+    }
+
+    #[test]
+    fn a_buffer_s_address_is_never_written_over() {
+        let plain = Product::new(256, 512, 1024);
+        let ends = [
+            plain,
+            Product { bias: true, scales: true, row_scales: true, f8: true, ..plain },
+            Product { start: true, bias: true, ..plain },
+            Product { gated: Some(0), levels: Some(4096), ..plain },
+        ];
+        for p in ends {
+            let text = p.ptx();
+            // (Each address is read from its parameter, then made one of the card's memory.)
+            let held: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("cvta.to.global.u64 ")?.split(',').next()).collect();
+            assert_eq!(held.len(), p.buffers() as usize);
+            for register in held {
+                let writes = text.lines().filter(|l| l.split_once(' ').is_some_and(|(_, to)| to.split(',').next() == Some(register))).count();
+                assert_eq!(writes, 2, "{register} is written over");
+            }
+        }
     }
 
     #[test]

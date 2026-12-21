@@ -1,10 +1,10 @@
 //! `diffuse`, the command.
 //!
-//!   diffuse image "a prompt" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram|krea2-turbo|krea2|moss|moss-base]
+//!   diffuse image "a prompt" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram|krea2-turbo|krea2|flux3|flux3-base|moss|moss-base]
 //!                 [--size 1024x1024] [--steps 4] [--guidance 4] [--distill 2|4] [--seed 1] [--count 1]
 //!                 [--products bf16|i8|f8] [--negative "a prompt"] [--sigmas 1,0.91] [--threads 8]
 //!
-//! `--products i8` (FLUX.2 Klein, Z-Image, Ideogram, Krea 2 and MOSS-Image, on NVIDIA's cards from Ampere on) runs the transformer's large products in 8-bit
+//! `--products i8` (FLUX.2 Klein, Z-Image, Ideogram, Krea 2, FLUX 3 Klein and MOSS-Image, on NVIDIA's cards from Ampere on) runs the transformer's large products in 8-bit
 //! integers, a scale for each row of weights and each token, and its attentions' scores too (queries and keys in
 //! bytes, a scale for each token's head): faster (GeForce cards multiply them four times as fast as bf16) and half the
 //! weights' memory, and approximate (a pass is some times further from the reference than in bf16; docs/BENCH.md says
@@ -21,6 +21,15 @@
 //! revenue is under US$1M; whoever runs it must have content filters in place, or review what it makes, against
 //! unlawful and prohibited pictures (this command has none of its own), say that a picture is made by AI where the law
 //! asks for it, and follow Krea's Acceptable Use Policy (NOTICE).
+//!
+//! FLUX 3 Image Klein (`--model flux3`, the distilled model's 16 steps, or `--model flux3-base`, 50 guided steps) is its
+//! makers' files for ComfyUI (`black-forest-labs/flux-3-image-klein-comfy`). It is made for prompts that describe the whole
+//! picture; its makers' prompt upsampler, which writes such a caption from a short one, is not run. Its weights are under the
+//! FLUX Kommunity License: free for non-commercial use, and for commercial use only by those whose yearly revenue, with
+//! their affiliates', is under US$5M; they must have content filters in place, or review what it makes before it is
+//! shown, against unlawful and infringing content (this command has none of its own), and say that a picture is made by AI
+//! where the law asks for it. No military, surveillance or biometric use, and neither the model nor its pictures may be
+//! used to improve another model that does what it does (NOTICE).
 //!
 //! `--reference` (Klein) shows the model pictures to make the image from; `--image` begins the sampling from one,
 //! `--strength` of the way to noise, and `--mask` (white: made anew) keeps the rest of it; `--control` (Z-Image)
@@ -101,6 +110,8 @@
 use anyhow::{Context, Result, bail, ensure};
 use diffuse_models::flux2::{Klein, Products};
 use diffuse_models::flux2_vae::Latents;
+use diffuse_models::flux3::{self, Klein3};
+use diffuse_models::flux3_pipeline;
 use diffuse_models::ideogram;
 use diffuse_models::ideogram_pipeline;
 use diffuse_models::inputs::{self, Picture};
@@ -145,11 +156,12 @@ enum Family {
     ZImage,
     Ideogram,
     Krea2(krea2_pipeline::Variant),
+    Flux3,
     Moss,
 }
 
 /// The fastest first: it is the one run when no `--model` is given and its files are there.
-const MODELS: [Model; 8] = [
+const MODELS: [Model; 10] = [
     Model {
         name: "klein",
         title: "FLUX.2 Klein 4B",
@@ -221,6 +233,32 @@ const MODELS: [Model; 8] = [
         ],
         steps: krea2::RAW_STEPS,
         guidance: Some(krea2::RAW_GUIDANCE),
+    },
+    // (black-forest-labs/flux-3-image-klein-comfy as published: Qwen3-VL-4B, the same tensors as Krea 2's, and FLUX.2's
+    // autoencoder.)
+    Model {
+        name: "flux3",
+        title: "FLUX 3 Image Klein",
+        family: Family::Flux3,
+        files: [
+            ("text encoder", "qwen3vl_4b_bf16.safetensors"),
+            ("transformer", "flux3-image-klein-bf16.safetensors"),
+            ("autoencoder", "flux2-vae.safetensors"),
+        ],
+        steps: flux3::STEPS,
+        guidance: None,
+    },
+    Model {
+        name: "flux3-base",
+        title: "FLUX 3 Image Klein (base)",
+        family: Family::Flux3,
+        files: [
+            ("text encoder", "qwen3vl_4b_bf16.safetensors"),
+            ("transformer", "flux3-image-klein-base-bf16.safetensors"),
+            ("autoencoder", "flux2-vae.safetensors"),
+        ],
+        steps: flux3::BASE_STEPS,
+        guidance: Some(flux3::BASE_GUIDANCE),
     },
     // (OpenMOSS-Team/MOSS-Image-SFT and -Base, as ComfyUI's files or their makers' folders: their text encoder is
     // Qwen3.5 9B's text tower, their autoencoder FLUX.2's with its small decoder.)
@@ -296,7 +334,7 @@ const FLASH: [(&str, &str); 2] = [
     ("autoencoder", "Kandinsky-ImageSR-2.0-Flash/vae/diffusion_pytorch_model.safetensors"),
 ];
 
-const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram|krea2-turbo|krea2|moss|moss-base] [--size 1024x1024] [--steps 4] [--guidance 4] [--distill 2|4] [--seed 1] [--count 1] [--products bf16|i8|f8]
+const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram|krea2-turbo|krea2|flux3|flux3-base|moss|moss-base] [--size 1024x1024] [--steps 4] [--guidance 4] [--distill 2|4] [--seed 1] [--count 1] [--products bf16|i8|f8]
               [--lora style.safetensors[:0.8]]... [--sampler euler|euler-ancestral|lcm|er-sde|res-2s|res-2m] [--negative \"a prompt\"] [--sigmas 1,0.91]
               [--reference picture.png]... [--image picture.png [--strength 0.6] [--mask mask.png]]
               [--control pose.png [--control-strength 1] [--control-model <file>]]
@@ -304,6 +342,8 @@ diffuse upscale picture.png -o larger.png [--model 4b|flash] [--scale 4] [--crea
 diffuse edit picture.png \"an instruction\" -o edited.png [--model 2511|2509] [--negative \" \"] [--steps 40] [--cfg 4] [--size 1024x1024] [--seed 1]
              [--lora turbo.safetensors[:1]]... [--shift 3] [--sampler euler|...] [--group 128|32] [--models <folder>]
              [--reference another.png]... [--mask mask.png]
+diffuse edit picture.png [more.png]... \"an instruction\" -o edited.png --model flux3|flux3-base [--steps 16] [--guidance 4] [--size 1024x1024] [--seed 1] [--count 1]
+             [--products bf16|i8|f8] [--lora style.safetensors[:1]]... [--sampler euler|...] [--mask mask.png] [--models <folder>]
 diffuse music \"a caption\" -o song.wav [--lyrics lyrics.txt|\"the lyrics\"] [--seconds 60] [--bpm 120] [--key \"C major\"] [--time-signature 4] [--language en] [--seed 1] [--lm-bits 4|16] [--models <folder>]
 diffuse video \"a prompt\" -o clip.avi|clip.mp4 [--size 768x512] [--frames 121] [--fps 24] [--seed 1] [--group 128|32] [--models <folder>]
               [--tile 768x512] [--tile-overlap 384x256] [--tile-frames 49] [--frame-overlap 24]
@@ -324,6 +364,10 @@ Krea 2 is licensed under the Krea 2 Community License Agreement. For more inform
   Commercial use only under US$1M of yearly revenue (the whole company's); you must filter or review what it makes for unlawful
   and prohibited content (this command does not), say that pictures are made by AI where the law asks, and follow Krea's
   Acceptable Use Policy.
+FLUX 3 Image Klein's weights are licensed by Black Forest Labs Inc. under the FLUX Kommunity License. Copyright Black Forest Labs Inc.
+  Commercial use only under US$5M of yearly revenue (with affiliates), and then you must filter or review what it makes for
+  unlawful and infringing content (this command does not) and say that pictures are made by AI where the law asks. No
+  military, surveillance or biometric use; neither the model nor its pictures may improve another model of its kind.
 LTX-2.5's weights are under the LTX-2 Community License (Lightricks): free under US$10M of yearly revenue.";
 
 impl Model {
@@ -435,6 +479,19 @@ impl Words {
         self.option(&["--sampler"]).map_or(Ok(Sampler::Euler), Sampler::named)
     }
     /// Refuses an option the command does not know, by name.
+    /// `--products`: how the transformer's large products multiply.
+    fn products(&self) -> Result<Products> {
+        let products = match self.option(&["--products"]).unwrap_or("bf16") {
+            "bf16" => Products::Bf16,
+            "i8" => Products::I8,
+            "f8" => Products::F8,
+            other => bail!("--products is bf16, i8 or f8, not {other}"),
+        };
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        ensure!(!products.f8(), "8-bit image products require NVIDIA kernels. Use --products bf16 on Apple Silicon.");
+        Ok(products)
+    }
+
     fn only(&self, known: &[&str]) -> Result<()> {
         match self.options.iter().find(|(name, _)| !known.contains(&name.as_str())) {
             Some((name, _)) => bail!("{name} is not an option of this command\n{USAGE}"),
@@ -540,25 +597,19 @@ fn image(words: &Words) -> Result<()> {
     let sampler = words.sampler()?;
     let count: u32 = words.number("--count", 1)?;
     ensure!(steps >= 1 && count >= 1, "at least one step and one picture");
-    let products = match words.option(&["--products"]).unwrap_or("bf16") {
-        "bf16" => Products::Bf16,
-        "i8" => Products::I8,
-        "f8" => Products::F8,
-        other => bail!("--products is bf16, i8 or f8, not {other}"),
-    };
+    let products = words.products()?;
     let f8 = products.f8();
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    ensure!(!f8, "8-bit image products require NVIDIA kernels. Use --products bf16 on Apple Silicon.");
     ensure!(
-        !f8 || model.name.starts_with("klein") || matches!(model.family, Family::ZImage | Family::Ideogram | Family::Krea2(_) | Family::Moss),
-        "8-bit products are for FLUX.2 Klein, Z-Image, Ideogram, Krea 2 and MOSS-Image"
+        !f8 || model.name.starts_with("klein")
+            || matches!(model.family, Family::ZImage | Family::Ideogram | Family::Krea2(_) | Family::Flux3 | Family::Moss),
+        "8-bit products are for FLUX.2 Klein, Z-Image, Ideogram, Krea 2, FLUX 3 Klein and MOSS-Image"
     );
     let guidance = match model.guidance {
         Some(theirs) => Some(words.number("--guidance", theirs)?),
         None => {
             ensure!(
                 words.option(&["--guidance"]).is_none(),
-                "{} samples without guidance: --guidance is for klein-base, z-image, krea2 and moss",
+                "{} samples without guidance: --guidance is for klein-base, z-image, krea2, flux3-base and moss",
                 model.title
             );
             None
@@ -595,6 +646,9 @@ fn image(words: &Words) -> Result<()> {
     if let Family::Krea2(kind) = model.family {
         ensure!(sampler == Sampler::Euler, "Krea 2 is sampled by euler only, for now");
         return krea2(&gpu, &files, kind, prompt, (rows, cols), (steps, guidance), (seed, threads, products), outs, start);
+    }
+    if model.family == Family::Flux3 {
+        return flux3(&gpu, &files, prompt, &[], Some((rows, cols)), guidance, how, from, outs, start);
     }
     if model.family == Family::Moss {
         ensure!(sampler == Sampler::Euler, "MOSS-Image is sampled by euler only, for now");
@@ -710,7 +764,7 @@ impl Given {
         if let Some((image, strength, mask)) = self.image {
             let fitted = image.covering(width, height);
             let latents = match family {
-                Family::Klein => encoder.klein(&fitted)?,
+                Family::Klein | Family::Flux3 => encoder.klein(&fitted)?,
                 Family::ZImage => encoder.z_image(&fitted)?,
                 Family::Ideogram => encoder.ideogram(&fitted)?,
                 Family::Krea2(_) | Family::Moss => bail!("--image is not for Krea 2 and MOSS-Image yet"),
@@ -1093,6 +1147,148 @@ fn krea2(
     Ok(())
 }
 
+/// FLUX 3 Klein's pictures of a prompt, or of an instruction and the pictures it is about (`given`): of `size` (rows and
+/// columns of tokens), or where it is not said, of the first picture's, cut back to it if it was padded. `from`: what the
+/// sampling begins from and keeps, if anything.
+#[allow(clippy::too_many_arguments)]
+fn flux3(
+    gpu: &Gpu,
+    files: &[Vec<WeightFile>],
+    prompt: &str,
+    given: &[Picture],
+    size: Option<(u32, u32)>,
+    guidance: Option<f32>,
+    how: Sampling,
+    from: From,
+    outs: Vec<Output>,
+    start: Instant,
+) -> Result<()> {
+    let (token, Sampling { steps, sampler, seed, threads, products }) = (flux3_pipeline::TOKEN, how);
+    let (references, inside) = flux3_pipeline::prepared(given)?;
+    let sizes: Vec<(u32, u32)> = references.iter().map(|r| (r.height / token, r.width / token)).collect();
+    let (rows, cols) = size.or(sizes.first().copied()).context("no size, and no picture to take it from")?;
+    let inside = inside.filter(|_| size.is_none());
+    let jumps = files[1].iter().any(|f| f.get("ref_time_in.in_layer.weight").is_some());
+    // A guided step's two passes: the empty prompt's first, then the prompt's. (Guided by 1, the prompt's is the step.)
+    let guidance = guidance.filter(|g| *g != 1.0 && !jumps);
+    let prompts: &[&str] = if guidance.is_some() { &["", prompt] } else { &[prompt] };
+    let ids = prompts.iter().map(|prompt| flux3_pipeline::ids(prompt)).collect::<Result<Vec<_>>>()?;
+    let encoder = flux3_pipeline::text_encoder(gpu, &files[0][0], ids.iter().map(Vec::len).max().unwrap_or(0), threads)?;
+    let contexts = ids.iter().map(|ids| flux3_pipeline::context(&encoder, ids)).collect::<Result<Vec<_>>>()?;
+    let parts = match encoder.parts() {
+        1 => String::new(),
+        n => format!(", the encoder in {n} parts"),
+    };
+    drop(encoder);
+    eprintln!("the prompt read ({} tokens{parts}): {:.1} s", ids[ids.len() - 1].len(), start.elapsed().as_secs_f64());
+    let refs = if references.is_empty() {
+        Vec::new()
+    } else {
+        let (refs, took) = flux3_pipeline::encoded(gpu, &files[2][0], &references)?;
+        let pictures: Vec<String> = references.iter().map(|r| format!("{} x {}", r.width, r.height)).collect();
+        eprintln!("the pictures read ({}): {:.1} s", pictures.join(", "), took.as_secs_f64());
+        refs
+    };
+    let mut latents = Vec::new();
+    {
+        let tokens: Vec<u32> = contexts.iter().map(|context| flux3_pipeline::tokens(context)).collect();
+        let sizes = flux3_pipeline::Sizes { picture: (rows, cols), refs: &sizes, prompts: &tokens };
+        let schedule = from.levels(steps, |steps| Klein3::schedule(steps, flux3::ALPHA))?;
+        let moves = sampler.moves(&schedule);
+        let levels = flux3_pipeline::called(&moves, &schedule);
+        let transformer = flux3_pipeline::Transformer::load(gpu, &files[1], sizes, &levels, products, threads)?;
+        let (blocks, bytes) = transformer.streamed();
+        if blocks > 0 {
+            eprintln!("{blocks} of the transformer's blocks, {:.1} GB, streamed from the machine's memory", bytes as f64 / 1e9);
+        }
+        eprintln!("the transformer ready: {:.1} s", transformer.loading.ready.as_secs_f64());
+        for picture in 0..outs.len() as u64 {
+            let noise = klein::noise(seed + picture, (rows * cols * Klein3::LATENT) as usize);
+            let guidance = guidance.unwrap_or(1.0);
+            let sampled = match sampler {
+                Sampler::Euler if from.picture.is_none() => transformer.sample(&contexts, &refs, &noise, guidance)?,
+                _ => {
+                    let (x, kept) = from.begun(schedule[0], &noise);
+                    transformer.walk(&contexts, &refs, &x, &moves, guidance, kept.as_ref(), how.fresh(picture, noise.len()))?
+                }
+            };
+            eprintln!("seed {}: {steps} steps in {:.2} s ({})", seed + picture, sampled.took.as_secs_f64(), sampled.slow_steps());
+            latents.push(sampled.latents);
+        }
+    }
+    let decoder = klein::Decoder::load(gpu, &files[2][0], rows, cols)?;
+    for (latents, out) in latents.iter().zip(outs) {
+        let mut decoded = from.finished(decoder.decode(latents)?);
+        if let Some(inside) = inside {
+            let cut = flux3_pipeline::cut(&Picture { rgb: decoded.rgb, width: decoded.width, height: decoded.height }, inside);
+            (decoded.rgb, decoded.width, decoded.height, decoded.numbers) = (cut.rgb, cut.width, cut.height, Vec::new());
+        }
+        written(decoded, out)?;
+    }
+    eprintln!("{:.1} s in all", start.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// `diffuse edit` with FLUX 3 Klein: one picture or several, then the instruction.
+fn flux3_edit(words: &Words, model: &str) -> Result<()> {
+    words.only(&[
+        "-o",
+        "--out",
+        "--model",
+        "--steps",
+        "--guidance",
+        "--size",
+        "--seed",
+        "--count",
+        "--products",
+        "--models",
+        "--threads",
+        "--lora",
+        "--sampler",
+        "--mask",
+    ])?;
+    ensure!(words.plain.len() >= 3, "a picture or several, then an instruction\n{USAGE}");
+    let out = words.option(&["-o", "--out"]).context("say where to write the picture: -o edited.png")?;
+    let (model, paths) = Model::chosen(Some(model), &words.models()?)?;
+    let (steps, seed, count, threads): (u32, u64, u32, usize) =
+        (words.number("--steps", model.steps)?, words.number("--seed", 1)?, words.number("--count", 1)?, words.number("--threads", 8)?);
+    ensure!(steps >= 1 && count >= 1, "at least one step and one picture");
+    ensure!(model.guidance.is_some() || words.option(&["--guidance"]).is_none(), "{} samples without guidance", model.title);
+    let guidance = model.guidance.map(|theirs| words.number("--guidance", theirs)).transpose()?;
+    let (size, products) = (words.option(&["--size"]).map(size).transpose()?, words.products()?);
+    let size = size.map(|(width, height)| (height / flux3_pipeline::TOKEN, width / flux3_pipeline::TOKEN));
+    let (pictures, prompt) = (&words.plain[1..words.plain.len() - 1], &words.plain[words.plain.len() - 1]);
+    let pictures = pictures.iter().map(|path| read_picture(path));
+    let pictures = pictures.collect::<Result<Vec<_>>>()?;
+    let (sampler, mask) = (words.sampler()?, words.option(&["--mask"]).map(read_picture).transpose()?);
+    if let Some(mask) = &mask {
+        let of = (pictures[0].width, pictures[0].height);
+        ensure!((mask.width, mask.height) == of, "the mask is {} x {}, the picture {} x {}", mask.width, mask.height, of.0, of.1);
+        ensure!(size.is_none(), "a mask keeps the picture's size: not with --size");
+    }
+    let mut files = paths.iter().map(|path| opened(path)).collect::<Result<Vec<_>>>()?;
+    let loras = words.loras()?;
+    said(&loras, &lora::merge(&mut files[1], &loras)?);
+    let outs = numbered(out, count).iter().map(|path| Output::begin(path)).collect::<Result<Vec<_>>>()?;
+    let (start, gpu) = (Instant::now(), Gpu::open()?);
+    let by = if sampler == Sampler::Euler { String::new() } else { format!(" by {}", sampler.name()) };
+    eprintln!("{}{by}, on {} (driver {})", model.title, gpu.caps.name, gpu.caps.driver);
+    // (The mask is laid over the picture's reference as that is prepared: the result is made from noise and keeps the rest.)
+    let mut from = From { picture: None, references: (Vec::new(), Vec::new()), control: None };
+    if let Some(mask) = mask {
+        let first = |one: &Picture| -> Result<Picture> {
+            let all: Vec<Picture> = std::iter::once(one).chain(&pictures[1..]).cloned().collect();
+            Ok(flux3_pipeline::prepared(&all)?.0.swap_remove(0))
+        };
+        let (fitted, pixels) = (first(&pictures[0])?, first(&mask)?.mask());
+        let (latents, _) = flux3_pipeline::encoded(&gpu, &files[2][0], std::slice::from_ref(&fitted))?;
+        let mask = Some(inputs::token_mask(&pixels, fitted.width));
+        from.picture = Some(Begun { fitted, strength: 1.0, latents, pixels: Some(pixels), mask });
+    }
+    let how = Sampling { steps, sampler, seed, threads, products };
+    flux3(&gpu, &files, prompt, &pictures, size, guidance, how, from, outs, start)
+}
+
 /// A PNG or a JPEG as three bytes a pixel (red, green, blue): grey is made colour, a palette looked up, 16 bits cut
 /// to 8, and an alpha channel dropped (as the reference's `convert("RGB")`). Its colour profile, if it has one, is
 /// not applied.
@@ -1272,13 +1468,16 @@ fn qwen_edit_folders(folders: &[PathBuf], which: &str) -> Result<(PathBuf, PathB
     let base = find_in(folders, &format!("{}/text_encoder", QWEN_EDIT[0]))
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .with_context(|| format!("{} is not under {}", QWEN_EDIT[0], shown(folders)))?;
-    let name = QWEN_EDIT.iter().find(|n| n.ends_with(which)).with_context(|| format!("--model is 2511 or 2509, not {which}"))?;
+    let name = QWEN_EDIT.iter().find(|n| n.ends_with(which)).with_context(|| format!("--model is 2511, 2509, flux3 or flux3-base, not {which}"))?;
     let transformer =
         find_in(folders, &format!("{name}/transformer")).with_context(|| format!("{name}'s transformer is not under {}", shown(folders)))?;
     Ok((base, transformer))
 }
 
 fn edit(words: &Words) -> Result<()> {
+    if let Some(model @ ("flux3" | "flux3-base")) = words.option(&["--model"]) {
+        return flux3_edit(words, model);
+    }
     words.only(&[
         "-o",
         "--out",
@@ -2254,7 +2453,7 @@ fn models(words: &Words) -> Result<()> {
             None => println!("  {what:<13} missing: {name}"),
         }
     }
-    println!("edit (Qwen-Image-Edit 2511 and 2509, Apache-2.0)");
+    println!("edit (Qwen-Image-Edit 2511 and 2509, Apache-2.0; or FLUX 3 Image Klein above)");
     for name in QWEN_EDIT {
         match find_in(&folders, &format!("{name}/transformer")) {
             Some(path) => println!("  {name:<21} {}", path.display()),

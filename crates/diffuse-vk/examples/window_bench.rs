@@ -104,7 +104,7 @@ fn main() -> Result<()> {
     println!("compiled in {:.1} s", start.elapsed().as_secs_f64());
     let bound: Vec<_> = buffers.iter().collect();
     let offsets = vec![0u64; bound.len()];
-    let step = [Step { pipeline: &pipeline, buffers: &bound, groups: attention.groups(), offsets: &offsets }];
+    let step = [Step { pipeline: &pipeline, buffers: &bound, groups: attention.groups(), offsets: &offsets, beside: false }];
     gpu.run(&step, 1)?;
     let begun = std::time::Instant::now();
     while begun.elapsed().as_secs_f64() < 1.0 {

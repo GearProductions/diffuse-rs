@@ -69,7 +69,7 @@ its makers count it, which is ComfyUI's cfg 4.5), from the files ComfyUI uses (`
 Raw is the model to train on, Turbo the one for pictures; Raw with the makers' Turbo LoRA (`--lora
 krea2_turbo_lora_rank_64_bf16.safetensors --steps 8 --guidance 0`) samples in 8 steps too. Sides are multiples of 16; a prompt
 is read up to 512 tokens. The transformer is 25 GB in bf16, 13 GB with `--products f8` and 16 GB with `i8`, and streams what the
-card cannot hold: in bf16 it runs on a 16 GB card and in 8 bits on a 12 GB one, at the same speed.
+card cannot hold: in bf16 it fits a 16 GB card and in 8 bits a 12 GB one.
 
 Krea 2's weights are under the Krea 2 Community License Agreement (https://krea.ai/krea-2-licensing), not this engine's
 licence:
@@ -79,6 +79,28 @@ licence:
   adds none.
 - You must say that a picture is made by AI where the law or a platform asks for it, and follow Krea's Acceptable Use Policy.
 - Krea may end the licence on 30 days' notice. `NOTICE` says what a distribution carries.
+
+`--model flux3` runs FLUX 3 Image Klein (16 steps, no guidance) and `--model flux3-base` its base model (50 steps, guidance
+4), from the makers' files for ComfyUI (`black-forest-labs/flux-3-image-klein-comfy`: `flux3-image-klein-bf16.safetensors` or
+`flux3-image-klein-base-bf16.safetensors`, `qwen3vl_4b_bf16.safetensors`, the same text encoder as Krea 2's, and
+`flux2-vae.safetensors`). Sides are multiples of 16; a prompt is read up to 4096 tokens. It is made for prompts that describe
+the whole picture: subject, setting, light, and any words to be written, in quotes. The makers' prompt upsampler, a model that
+turns a short prompt into such a caption, is not run. `diffuse edit --model flux3` changes pictures ([below](#a-picture-edited)).
+On an RTX 5090 it took at most 13.5 GB in bf16 and 8.1 GB with `--products i8` (15.9 and 9.7 GB for an edit at 1024 x 1024). Blocks
+that a smaller card cannot hold are streamed from the machine's memory, with the same picture: 11.0 GB at most in bf16 that way.
+No card under 12 GB has been tried.
+
+FLUX 3 Image Klein's weights are under the FLUX Kommunity License (`licenses/FLUX-Kommunity-License.txt`), not this engine's
+licence:
+
+- It is free for non-commercial use, and for commercial use only while your yearly revenue, affiliates included, is under
+  US$5M. Otherwise you need a licence from Black Forest Labs (https://bfl.ai/licensing).
+- For commercial use you must have content filters, or review the pictures for unlawful or infringing content before
+  anyone sees them. The engine adds no filter.
+- You must say that a picture was made or changed by AI where the law asks for it.
+- No military, surveillance or biometric use.
+- Neither the model nor its pictures may be used to improve another AI model that does what it does. `NOTICE` says what a
+  distribution carries.
 
 `--model moss` runs MOSS-Image SFT (5B, Apache-2.0) and `--model moss-base` the model before its instruction tuning, 50
 steps with guidance 3 by default. The files are ComfyUI's (`moss_image_sft_bf16.safetensors` or
@@ -118,7 +140,7 @@ A LoRA has its own licence, and its model's.
 
 ### Samplers
 
-`--sampler`, on every image model and `diffuse edit`, chooses how the steps go from the noise to the picture:
+`--sampler`, on every image model but Krea 2 and MOSS-Image, and with `diffuse edit`, chooses how the steps go from the noise to the picture:
 
 | Name | What it does | Model calls a step |
 |---|---|---|
@@ -134,6 +156,9 @@ A LoRA has its own licence, and its model's.
 They are ComfyUI's samplers of the same names, number for number from the same noise (`res-2s` is RES4LYF's, without its
 added noise). The noise itself is this engine's, so a seed is not the same picture as in ComfyUI. The names are taken
 with `_` too.
+
+FLUX 3 Klein distilled is told at each call which noise level it lands on, the next call's, as ComfyUI tells it; its makers
+sample it by `euler`. `res-2s` with it was not compared with another program's.
 
 ## A picture from pictures
 
@@ -153,14 +178,14 @@ an instruction or a description. Each is shrunk to 1024 x 1024 pixels' worth at 
 an RTX 4090 a step takes 2 times as long with one at 1024 x 768 and 2.6 times with a second at 640 x 512. `diffuse edit`
 takes them too, two beside the picture edited, which the prompt calls picture 1, picture 2 and picture 3.
 
-**A start** (`--image`, every model): the sampling begins from the picture, noised, in place of noise alone. `--strength` is
+**A start** (`--image`, every model but Krea 2 and MOSS-Image): the sampling begins from the picture, noised, in place of noise alone. `--strength` is
 how far from it the result may go, over 0 and up to 1 (0.6 by default): the end of a longer schedule is run, always in as many
 steps as asked (ComfyUI's `denoise`). Klein in its 4 steps changes a picture's style little this way; a reference does it better.
 
 **A mask** (`--mask`, with `--image`, or with `diffuse edit`): a picture of the same size, white where the result is made anew,
 black where the picture is kept, greys in between. The pixels under black are the picture's own, not decoded again.
 `--strength` is then 1 unless said. A model shown only its own noise blends poorly at the edges; two ways blend well:
-with Klein, give the same picture as a `--reference` as well; with Z-Image, add
+with Klein, give the same picture as a `--reference` as well; with FLUX 3 Klein, use `diffuse edit --mask`; with Z-Image, add
 `--control-model Z-Image-Fun-Controlnet-Union-2.1.safetensors`, which was trained to inpaint.
 
 **A control** (`--control`, `z-image`): the result follows a control picture, made beforehand by a tool of your own: a pose, a
@@ -202,6 +227,19 @@ away from `--negative` (a space), the result the picture's shape at about 1024 x
 two more pictures and `--mask` limits the edit to a part ([A picture from pictures](#a-picture-from-pictures)). The
 transformer's products are held in 8 bits (`--group 128`, or 32), so the 20B model takes 14.7 GB. The same is a
 library (`diffuse_models::qwen_image_pipeline::edit`). Both models are under the Apache License 2.0.
+
+With `--model flux3` (or `flux3-base`), FLUX 3 Image Klein edits, from one picture or up to ten:
+
+```
+diffuse edit photo.png "Make it a winter night with a green aurora in the sky, keep the house as it is" --model flux3 -o night.png
+diffuse edit person.png jacket.png "The person from the first image wearing the jacket from the second image, in a studio" --model flux3 -o worn.png
+```
+
+One picture alone is read at its size (up to 4 megapixels) and the result has that size; several are each fitted under one
+megapixel, and the result has the first one's shape, unless `--size` says otherwise. `--steps`, `--guidance` (base only),
+`--seed`, `--count`, `--products`, `--lora` and `--sampler` are as for `diffuse image`. `--mask` limits the edit to a part of the first
+picture, of whose size it is (not with `--size`). Its licence is not Apache's: the terms are
+[above](#a-picture).
 
 ## A song
 

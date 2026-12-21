@@ -14,10 +14,6 @@
   "error f32": 0.02852,
   "time step ms": 7.79
  },
- "flux3-pass": {
-  "error 1": 0.01887,
-  "time pass ms": 729.42
- },
  "ideogram-pass": {
   "error velocity": 0.01736,
   "time pass ms": 340.0

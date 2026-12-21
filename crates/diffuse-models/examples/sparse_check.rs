@@ -106,7 +106,7 @@ impl Card<'_> {
         let mut took = vec![f64::MAX; 4];
         for _ in 0..3 {
             for i in 0..4 {
-                let step = Step { pipeline: &pipelines[i], buffers: binds[i], groups: groups[i], offsets: &[] };
+                let step = Step { pipeline: &pipelines[i], buffers: binds[i], groups: groups[i], offsets: &[], beside: false };
                 took[i] = took[i].min(gpu.run(&[step], 1)?.as_secs_f64() * 1e3);
             }
         }
@@ -155,7 +155,7 @@ impl Card<'_> {
         let mut took = f64::MAX;
         for _ in 0..3 {
             let buffers = [&self.input, &self.input, &self.input, &self.out, &self.counts];
-            let step = Step { pipeline: &pipeline, buffers: &buffers, groups: a.groups(), offsets: &[] };
+            let step = Step { pipeline: &pipeline, buffers: &buffers, groups: a.groups(), offsets: &[], beside: false };
             took = took.min(self.gpu.run(&[step], 1)?.as_secs_f64() * 1e3);
         }
         self.gpu.free_pipeline(pipeline);

@@ -920,17 +920,143 @@
    }
   },
   {
-   "name": "flux3-pass",
+   "name": "flux3-states",
    "machines": [
+    "blackwell",
     "turing"
    ],
    "needs": [
-    "FLUX3"
+    "FLUX3_COMFY"
    ],
-   "run": "$BIN/examples/klein3_pass.exe $FLUX3 $REFS/klein3_real_flow_64.safetensors",
+   "run": "$BIN/examples/flux3_check.exe states $FLUX3_COMFY/text_encoders/qwen3vl_4b_bf16.safetensors $REFS/flux3/states.safetensors 'A close-up photograph of a red fox standing in fresh snow at sunrise. The fox faces the camera with alert ears and amber eyes, its thick orange fur dusted with snowflakes. Soft golden light comes from the left, the background is a blurred line of dark pine trees under a pale pink sky. A small wooden sign beside it reads \"NORTH TRAIL\" in white painted letters.' | sed 's/^the tokenizer: OTHER/WRONG tokenizer: OTHER/'",
+   "errors": {
+    "state": "^exact state \\d \\(rms\\s+[\\d.]+\\): ([\\d.]+) apart",
+    "padding": "^exact state .*its padding \\(rms\\s+[\\d.]+\\): ([\\d.]+)"
+   },
    "times": {
-    "pass ms": "the pass: ([\\d.]+) ms settled"
+    "prompt ms": "the first time, (\\d+) ms after"
+   },
+   "slower": 0.15
+  },
+  {
+   "name": "flux3-pass",
+   "machines": [
+    "blackwell",
+    "turing"
+   ],
+   "needs": [
+    "FLUX3_COMFY"
+   ],
+   "run": "$BIN/examples/flux3_check.exe pass $FLUX3_COMFY/diffusion_models/flux3-image-klein-bf16.safetensors $REFS/flux3/states.safetensors $REFS/flux3/pass.safetensors",
+   "errors": {
+    "velocity": "velocity \\(rms [\\d.]+\\): diffuse-rs ([\\d.]+)"
+   },
+   "times": {
+    "pass ms": "([\\d.]+) ms settled"
    }
+  },
+  {
+   "name": "flux3-pass-i8",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "FLUX3_COMFY"
+   ],
+   "run": "$BIN/examples/flux3_check.exe pass $FLUX3_COMFY/diffusion_models/flux3-image-klein-bf16.safetensors $REFS/flux3/states.safetensors $REFS/flux3/pass.safetensors --i8",
+   "errors": {
+    "velocity": "velocity \\(rms [\\d.]+\\): diffuse-rs ([\\d.]+)"
+   },
+   "times": {
+    "pass ms": "([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "flux3-pass-f8",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "FLUX3_COMFY"
+   ],
+   "run": "$BIN/examples/flux3_check.exe pass $FLUX3_COMFY/diffusion_models/flux3-image-klein-bf16.safetensors $REFS/flux3/states.safetensors $REFS/flux3/pass.safetensors --f8",
+   "errors": {
+    "velocity": "velocity \\(rms [\\d.]+\\): diffuse-rs ([\\d.]+)"
+   },
+   "times": {
+    "pass ms": "([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "flux3-base-pass",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "FLUX3_COMFY"
+   ],
+   "run": "$BIN/examples/flux3_check.exe pass $FLUX3_COMFY/diffusion_models/flux3-image-klein-base-bf16.safetensors $REFS/flux3/states.safetensors $REFS/flux3/pass_base.safetensors",
+   "errors": {
+    "velocity": "velocity \\(rms [\\d.]+\\): diffuse-rs ([\\d.]+)"
+   },
+   "times": {
+    "pass ms": "([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "flux3-edit-pass",
+   "machines": [
+    "blackwell",
+    "turing"
+   ],
+   "needs": [
+    "FLUX3_COMFY"
+   ],
+   "run": "$BIN/examples/flux3_check.exe pass $FLUX3_COMFY/diffusion_models/flux3-image-klein-bf16.safetensors $REFS/flux3/states_edit.safetensors $REFS/flux3/pass_edit.safetensors $FLUX3_COMFY/vae/flux2-vae.safetensors",
+   "errors": {
+    "velocity": "velocity \\(rms [\\d.]+\\): diffuse-rs ([\\d.]+)",
+    "references": "tokens \\(rms [\\d.]+\\): ([\\d.]+) apart"
+   },
+   "times": {
+    "pass ms": "([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "flux3-picture",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "FLUX3_COMFY"
+   ],
+   "run": "$BIN/examples/flux3_check.exe picture $FLUX3_COMFY/diffusion_models/flux3-image-klein-bf16.safetensors $REFS/flux3/states.safetensors $REFS/flux3/picture.safetensors $FLUX3_COMFY/vae/flux2-vae.safetensors",
+   "errors": {
+    "latents": "final latents \\(rms [\\d.]+\\): diffuse-rs ([\\d.]+)",
+    "decoded": "latents decoded here ([\\d.]+)"
+   },
+   "times": {
+    "sampling s": "steps in ([\\d.]+) s"
+   }
+  },
+  {
+   "name": "flux3-samplers",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "FLUX3_COMFY"
+   ],
+   "run": "$BIN/examples/flux3_check.exe samplers $FLUX3_COMFY/diffusion_models/flux3-image-klein-bf16.safetensors $REFS/flux3/states.safetensors $REFS/flux3/samplers.safetensors"
+  },
+  {
+   "name": "flux3-image-streamed",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "FLUX3_COMFY"
+   ],
+   "run": "rm -rf regress/out && mkdir -p regress/out\nfor gb in 200 9; do DIFFUSE_MEMORY=$gb DIFFUSE_MODELS=$FLUX3_COMFY $BIN/diffuse.exe image \"A red fox asleep on a mossy stone wall at dawn\" --model flux3 --size 768x512 --seed 1 -o regress/out/flux3-$gb.png; done\ncd regress/out && cmp flux3-200.png flux3-9.png || echo 'WRONG: the streamed picture is not the whole one'\nsha256sum *.png | awk '{print \"sha256\", $1, $2}'"
   },
   {
    "name": "samplers",

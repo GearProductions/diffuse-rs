@@ -39,7 +39,7 @@ pub fn check_size(width: u32, height: u32) -> Result<()> {
 }
 
 /// The text encoder on the card, laid out for prompts of up to so many tokens: whole where the card holds it (13.9 GB),
-/// else in parts loaded one after another for each prompt (`parts`). Krea 2's too, of another size and other states.
+/// else in parts loaded one after another for each prompt (`parts`). Krea 2's and FLUX 3's too, of another size and other states.
 pub struct TextEncoder<'a> {
     gpu: &'a Gpu,
     size: Size,
@@ -83,7 +83,6 @@ impl<'a> TextEncoder<'a> {
         }
         let held = Held::new(gpu, plan)?;
         let weights = load::weights(gpu, &held, file, threads)?;
-        gpu.fill(&held, "turns", &turns)?;
         let loading = Loading { ready: start.elapsed(), compiling: held.compiling, weights: weights.took };
         Ok(TextEncoder { gpu, size, read, card: OnCard::Whole(held), file, tokens, turns, threads, loading })
     }
@@ -99,23 +98,40 @@ impl<'a> TextEncoder<'a> {
     /// The states the transformer reads of a prompt's ids (`ids`), in the order of the layers read (Ideogram's 13:
     /// `Qwen3::IDEOGRAM`): each the prompt's tokens' rows of 4096 bf16 (2560 of the 4B).
     pub fn states(&self, ids: &[u32]) -> Result<Vec<Vec<u8>>> {
+        self.run(ids, ids.len(), &self.turns)
+    }
+
+    /// The same with one row more: the states of the token `padding` after the prompt, as `transformers` computes a
+    /// padded prompt's. Every padding token reads the prompt and no padding, itself neither, from place 1: their rows are
+    /// all this one.
+    pub fn padded_states(&self, ids: &[u32], padding: u32) -> Result<Vec<Vec<u8>>> {
+        let row = Qwen3::DIM as usize * 4;
+        ensure!(ids.len() < self.tokens as usize, "the encoder is laid out for prompts of 1 to {} tokens", self.tokens - 1);
+        let mut turns = self.turns.clone();
+        turns.copy_within(row..2 * row, ids.len() * row);
+        self.run(&[ids, &[padding]].concat(), ids.len(), &turns)
+    }
+
+    /// The states of `ids`, of which the first `prompt` are seen by the others.
+    fn run(&self, ids: &[u32], prompt: usize, turns: &[u8]) -> Result<Vec<Vec<u8>>> {
         let gpu = self.gpu;
         ensure!(!ids.is_empty() && ids.len() <= self.tokens as usize, "the encoder is laid out for prompts of 1 to {} tokens", self.tokens);
         let mut padded = ids.to_vec();
         padded.resize(self.tokens as usize, 0);
         let table = self.file.bytes(&self.size.table())?;
         let embeddings = self.size.embeddings(&padded, table);
-        let prompt = (ids.len() as u32).to_le_bytes();
+        let prompt = (prompt as u32).to_le_bytes();
         let names: Vec<String> = self.read.iter().map(|n| format!("states.{n}")).collect();
         let mut states = match &self.card {
             OnCard::Whole(held) => {
                 gpu.fill(held, "embeddings", &embeddings)?;
                 gpu.fill(held, "prompt", &prompt)?;
+                gpu.fill(held, "turns", turns)?;
                 gpu.run_plan(held, 0..held.plan.calls.len(), 1)?;
                 names.iter().map(|name| gpu.read(held, name)).collect::<Result<Vec<_>>>()?
             }
             OnCard::Parts(parted) => {
-                let inputs = [("embeddings", &embeddings[..]), ("prompt", &prompt[..]), ("turns", &self.turns[..])];
+                let inputs = [("embeddings", &embeddings[..]), ("prompt", &prompt[..]), ("turns", turns)];
                 let outputs: Vec<&str> = names.iter().map(String::as_str).collect();
                 parted.run(gpu, std::slice::from_ref(self.file), self.threads, &inputs, &outputs)?.outputs
             }

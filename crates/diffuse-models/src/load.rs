@@ -151,29 +151,30 @@ fn packed_on_card(
     threads: usize,
     pack: impl Fn(&str, u32, u32) -> Result<(diffuse_spirv::Kernel, [u32; 3], u32)>,
 ) -> Result<(u64, Packed)> {
-    let quantized: Vec<(String, Vec<String>)> = loaded
+    let quantized: Vec<(String, Vec<String>, bool)> = loaded
         .plan
         .buffers
         .iter()
         .filter(|b| b.kind == Kind::Input && b.name.ends_with(".codes"))
-        .map(|b| (b.name.trim_end_matches(".codes").to_string(), b.parts.clone()))
+        .map(|b| (b.name.trim_end_matches(".codes").to_string(), b.parts.clone(), b.rows != 0))
         .collect();
     let find = |name: &str| -> Result<&diffuse_weights::TensorInfo> {
         files.iter().find_map(|f| f.get(name)).with_context(|| format!("the model has no tensor named {name}"))
     };
-    let largest = quantized.iter().flat_map(|(_, parts)| parts.iter().map(|p| find(p).map(|t| t.len))).collect::<Result<Vec<_>>>()?;
-    let Some(&largest) = largest.iter().max() else { return Ok((0, Packed::default())) };
-    // Every tensor's place: its buffer's name, the tensor, its rows and their width, where its codes and scales go.
+    // What is packed at once, a tensor or several side by side (a row of each in turn): its buffer's name, its file, the
+    // tensors, its rows and their width, where its codes and scales go.
     let (mut parts_at, mut kernels, mut bytes) = (Vec::new(), Vec::new(), 0u64);
-    for (name, parts) in &quantized {
+    for (name, parts, beside) in &quantized {
         let (mut code_at, mut scale_at) = (0u64, 0u64);
-        for part in parts {
-            let t = find(part)?;
-            let k = t.shape.last().copied().unwrap_or(0) as u32;
-            ensure!(k > 0 && t.len % (2 * k as u64) == 0, "{part} is not rows of bf16");
-            let n = (t.len / (2 * k as u64)) as u32;
-            let file = files.iter().find(|f| f.get(part).is_some()).expect("found above");
-            let (kernel, groups, scales) = pack(name, n, k)?;
+        for parts in parts.chunks(if *beside { parts.len() } else { 1 }) {
+            let tensors = parts.iter().map(|part| find(part)).collect::<Result<Vec<_>>>()?;
+            let width = |t: &diffuse_weights::TensorInfo| t.shape.last().copied().unwrap_or(0);
+            let n = tensors[0].len / (2 * width(tensors[0])).max(1);
+            ensure!(n > 0 && tensors.iter().all(|t| t.len == n * 2 * width(t)), "{} is not rows of bf16", parts[0]);
+            let k: u64 = tensors.iter().map(|t| width(t)).sum();
+            let file = files.iter().find(|f| parts.iter().all(|part| f.get(part).is_some()));
+            let file = file.with_context(|| format!("{}'s tensors are in several files", parts[0]))?;
+            let (kernel, groups, scales) = pack(name, n as u32, k as u32)?;
             let kernel = match kernels.iter().position(|made: &diffuse_spirv::Kernel| made.words == kernel.words && made.ptx == kernel.ptx) {
                 Some(i) => i,
                 None => {
@@ -181,12 +182,15 @@ fn packed_on_card(
                     kernels.len() - 1
                 }
             };
-            parts_at.push((name.as_str(), file, t, kernel, groups, code_at, scale_at));
-            let scales = n as u64 * scales as u64 * 4;
-            bytes += n as u64 * k as u64 + scales;
-            (code_at, scale_at) = (code_at + n as u64 * k as u64, scale_at + scales);
+            parts_at.push((name.as_str(), file, tensors, n, kernel, groups, code_at, scale_at));
+            let scales = n * scales as u64 * 4;
+            bytes += n * k + scales;
+            (code_at, scale_at) = (code_at + n * k, scale_at + scales);
         }
     }
+    let Some(largest) = parts_at.iter().map(|(_, _, tensors, ..)| tensors.iter().map(|t| t.len).sum()).max() else {
+        return Ok((0, Packed::default()));
+    };
     let rows = gpu.buffer(largest)?;
     let pipelines = gpu.pipelines(&kernels)?;
     let mut packed = Packed::default();
@@ -196,17 +200,33 @@ fn packed_on_card(
         &rows,
         parts_at.len(),
         |i, to| {
-            let (_, file, t, ..) = parts_at[i];
+            let (_, file, tensors, n, ..) = &parts_at[i];
             let started = Instant::now();
-            file.read_many(vec![(t.offset, &mut to[..t.len as usize])], &ReadOptions { threads, ..ReadOptions::default() })?;
+            // (One tensor in one piece; several, a row of each in turn.)
+            let turns = if tensors.len() == 1 { 1 } else { *n };
+            let (mut rest, mut jobs) = (to, Vec::with_capacity(turns as usize * tensors.len()));
+            for turn in 0..turns {
+                for t in tensors {
+                    let (part, after) = rest.split_at_mut((t.len / turns) as usize);
+                    jobs.push((t.offset + turn * (t.len / turns), part));
+                    rest = after;
+                }
+            }
+            file.read_many(jobs, &ReadOptions { threads, ..ReadOptions::default() })?;
             packed.reading += started.elapsed();
             Ok(())
         },
         |i| {
             let started = Instant::now();
-            let (name, _, _, kernel, groups, code_at, scale_at) = parts_at[i];
+            let &(name, _, _, _, kernel, groups, code_at, scale_at) = &parts_at[i];
             let (codes, scales) = (loaded.buffer(&format!("{name}.codes"))?, loaded.buffer(&format!("{name}.scales"))?);
-            let step = diffuse_vk::Step { pipeline: &pipelines[kernel], buffers: &[&rows, codes, scales], groups, offsets: &[0, code_at, scale_at] };
+            let step = diffuse_vk::Step {
+                pipeline: &pipelines[kernel],
+                buffers: &[&rows, codes, scales],
+                groups,
+                offsets: &[0, code_at, scale_at],
+                beside: false,
+            };
             gpu.run(&[step], 1)?;
             packed.packing += started.elapsed();
             Ok(())

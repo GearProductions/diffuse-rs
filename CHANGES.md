@@ -9,6 +9,15 @@
   arXiv 2607.24027, written from the paper), over an order of tokens that keeps neighbours in space and time together. A
   second-stage step of 121 frames of 1920 x 1088 takes 5.7 s where it took 9.8 s, on an RTX 5090. The clip is another one,
   of the same scene. The kernels (`diffuse_spirv::sparse`) are checked against the processor by `sparse_check`.
+- FLUX 3 Image Klein (`diffuse image --model flux3`, 16 steps; `--model flux3-base`, 50 guided steps) and editing with it
+  (`diffuse edit a.png b.png "..." --model flux3`, up to ten pictures), from the makers' files for ComfyUI, with
+  `--products i8|f8`, `--lora` and streaming. On an RTX 5090 a 1024 x 1024 picture samples in 3.02 s in bf16 and 1.39 s in 8-bit
+  integers, against ComfyUI's 2.96 and 1.95 s (8-bit floats). Its weights are under the FLUX Kommunity License: commercial use
+  under US$5M of yearly revenue only, with content filters or a review of the pictures (`NOTICE` has all the terms).
+- FLUX 3 Image Klein takes the samplers (`--sampler`), a picture to begin from (`--image`, `--strength`) and a mask (`--mask`, with
+  `diffuse edit` too), checked against ComfyUI's (`flux3_check samplers`).
+- Calls of a plan that touch nothing of each other's can run at the same time (`Plan::beside`, `Plan::alongside`): 7 % off a pass of
+  FLUX 3 Image Klein on an RTX 5090.
 - The library takes an IC-LoRA's guide as floats and gives LTX-2.5's frames as floats (`ltx_pipeline::Frames`,
   `make_floats`), so an HDR plate goes through without a stop at 8 bits. `hdr::Space` takes RGB floats between
   scene-linear ACEScg, scene-linear Rec.709, ACEScct codes and display values: the model sees the last two.
@@ -49,9 +58,9 @@
   the clip is made as its IC-LoRA asks (`reference_downscale_factor`, `reference_temporal_scale_factor`), as for
   Lightricks' Pixel-Spatial-Upscaler.
 - Krea 2 (`diffuse image --model krea2-turbo`, 8 steps; `--model krea2`, the Raw model, 52 guided steps), from the files
-  ComfyUI uses, with `--products i8|f8`, `--lora` and streaming. On an RTX PRO 5000 Blackwell a 1024 x 1024 Turbo picture
-  samples in 14.4 s in bf16 and 8.6 s in 8-bit floats, against ComfyUI's 15.5 and 9.4 s, and ends 2.4 times closer to f32
-  than the makers' code in bf16. It runs on a 16 GB card in bf16 and a 12 GB one in 8 bits at the same speed. Its weights
+  ComfyUI uses, with `--products i8|f8`, `--lora` and streaming. On an RTX 5090 a 1024 x 1024 Turbo picture samples in 3.90 s in
+  bf16 and 1.73 s in 8-bit integers, against ComfyUI's 4.40 and 2.61 s (8-bit floats), and in bf16 ends 2.4 times closer to
+  f32 than the makers' code. Streaming, it fits a 16 GB card in bf16 and a 12 GB one in 8 bits. Its weights
   are under the Krea 2 Community License: commercial use under US$1M of yearly revenue only, content filters required
   (`NOTICE`).
 - Attention keeps its precision where a key's channel is far larger than the rest: the keys are counted from one token's

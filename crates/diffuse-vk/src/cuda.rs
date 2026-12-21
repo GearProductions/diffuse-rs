@@ -86,7 +86,7 @@ impl Gpu {
         }
     }
 
-    /// Records a CUDA kernel's launch, followed by a barrier: what it wrote, the next kernel may read. The device
+    /// Records a CUDA kernel's launch. A barrier must follow (`cuda_barrier`) before what it wrote is read. The device
     /// runs CUDA kernels (the kernel was made by it).
     pub(crate) unsafe fn record_cuda(&self, cmd: vk::CommandBuffer, l: &CudaLaunch) {
         let cuda = self.cuda.as_ref().expect("a CUDA kernel comes from a device that runs them");
@@ -107,7 +107,6 @@ impl Gpu {
         };
         unsafe {
             cuda.cmd_cuda_launch_kernel(cmd, &info);
-            self.cuda_barrier(cmd);
         }
     }
 
@@ -118,6 +117,7 @@ impl Gpu {
             self.submit(|cmd| {
                 for _ in 0..times {
                     self.record_cuda(cmd, l);
+                    self.cuda_barrier(cmd);
                 }
             })
         }

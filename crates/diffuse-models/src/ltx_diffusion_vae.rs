@@ -26,11 +26,12 @@
 
 use crate::flux2::{from_bf16, to_bf16};
 use crate::klein::{Held, Loading};
+use crate::tiles::Grid;
 use anyhow::{Context, Result, ensure};
-use diffuse_spirv::Elem;
 use diffuse_spirv::gemm::{Gemm, Plus, Tiling};
 use diffuse_spirv::plan::{Kind, Plan};
 use diffuse_spirv::window::{Group, Noise, Normed, PatchBytes, Spread, Turn, Window, WindowAttention};
+use diffuse_spirv::{Elem, Kernel};
 use diffuse_vk::{Gpu, Loaded};
 use diffuse_weights::{Dtype, WeightFile};
 use std::time::{Duration, Instant};
@@ -264,6 +265,8 @@ struct Build {
     planes: u32,
     keys: [usize; 2],
     tables: Vec<u8>,
+    /// Only the plan's buffers are asked for: no kernel is made.
+    sizes: bool,
 }
 
 /// A block's fixed things.
@@ -277,7 +280,7 @@ struct Layer {
 }
 
 impl Build {
-    fn new(planes: u32) -> Build {
+    fn new(planes: u32, sizes: bool) -> Build {
         let mut b = Build {
             b: Built { plan: Plan::new(), recipes: Vec::new(), marks: Vec::new() },
             free: Vec::new(),
@@ -285,6 +288,7 @@ impl Build {
             planes,
             keys: [0; 2],
             tables: Vec::new(),
+            sizes,
         };
         if planes > 0 {
             b.keys = [0, 1].map(|i| b.scratch(&format!("keys.x.{i}"), 0));
@@ -333,6 +337,13 @@ impl Build {
         self.made(name, values.len() as u64 * 4, Kind::Input, Recipe::Given(values.iter().flat_map(|v| v.to_le_bytes()).collect()))
     }
 
+    /// A call of the plan (none when only the buffers are asked for).
+    fn call(&mut self, label: impl Into<String>, kernel: impl FnOnce() -> Kernel, groups: [u32; 3], binds: &[(usize, u64)], flops: f64) {
+        if !self.sizes {
+            self.b.plan.call(label, kernel(), groups, binds, flops);
+        }
+    }
+
     /// A product: `from` times a layer's weights (and its bias), added to `start` if there is one, into `to`.
     fn product(
         &mut self,
@@ -349,7 +360,7 @@ impl Build {
         binds.extend(start);
         binds.extend(bias);
         let flops = 2.0 * g.m as f64 * g.n as f64 * g.k as f64 * if g.pair == 0 { 1.0 } else { 2.0 };
-        self.b.plan.call(label, g.kernel(), g.groups(), &binds, flops);
+        self.call(label, || g.kernel(), g.groups(), &binds, flops);
     }
 
     fn gemm(m: u32, n: u32, k: u32) -> Gemm {
@@ -425,7 +436,7 @@ impl Build {
         // `place`: their first frame's turns.
         let ready = |b: &mut Build, what: &str, x: usize, n: u32, q_at: Option<u32>, kv_at: u32, place: u32| {
             let k = Normed { frames: n, rows: v.rows, cols: v.cols, width: d, shift: l.block.is_some(), eps: EPS };
-            b.b.plan.call(format!("{name}: {what}norm 1"), k.kernel(), k.groups(), &[(x, 0), (first, 0), (normed, 0)], 0.0);
+            b.call(format!("{name}: {what}norm 1"), || k.kernel(), k.groups(), &[(x, 0), (first, 0), (normed, 0)], 0.0);
             let turned = (turns.0, place as u64 * 16 * 4);
             let turn = Turn { frames: n, rows: v.rows, cols: v.cols, heads, stride: d, at: 0, eps: EPS, times: 1.0, shift: None };
             if let Some(q_at) = q_at {
@@ -434,13 +445,13 @@ impl Build {
                 let turn = Turn { times: std::f32::consts::LOG2_E / 8.0, shift: sharp.then_some((SHARP.1, HELD)), ..turn };
                 let mut binds = vec![to, (norms.0, 0), turned, (turns.1, 0)];
                 binds.extend(shifts.map(|s| (s, (q_at * tokens * heads) as u64 * 4)));
-                b.b.plan.call(format!("{name}: {what}queries turned"), turn.kernel(), turn.groups(), &binds, 0.0);
+                b.call(format!("{name}: {what}queries turned"), || turn.kernel(), turn.groups(), &binds, 0.0);
             }
             let to = (kv, kv_at as u64 * frame * 2);
             let g = Gemm { w_at: d, ..Self::gemm(n * tokens, 2 * d, d) };
             b.product(format!("{name}: {what}keys and values"), g, (normed, 0), qkv.0, Some((qkv.1, d as u64 * 2)), None, to);
             let turn = Turn { stride: 2 * d, ..turn };
-            b.b.plan.call(format!("{name}: {what}keys turned"), turn.kernel(), turn.groups(), &[to, (norms.1, 0), turned, (turns.1, 0)], 0.0);
+            b.call(format!("{name}: {what}keys turned"), || turn.kernel(), turn.groups(), &[to, (norms.1, 0), turned, (turns.1, 0)], 0.0);
         };
         let attend = |b: &mut Build, what: &str, groups: u32, table: u64, to: usize, queries: u32| {
             let window = Window {
@@ -468,7 +479,7 @@ impl Build {
             let mut binds = vec![(q, 0), (kv, 0), (tables, table), (to, 0)];
             binds.extend(shifts.map(|s| (s, 0)));
             let flops = window.flops(queries, l.kernel[0].min(frames));
-            b.b.plan.call(format!("{name}: {what}attention"), k.kernel(), k.groups(), &binds, flops);
+            b.call(format!("{name}: {what}attention"), || k.kernel(), k.groups(), &binds, flops);
         };
         // What `n` frames' attention gave, and their MLP, added to `x`: into `to`, by way of `on_the_way`.
         let finish = |b: &mut Build, what: &str, from: usize, x: usize, n: u32, on_the_way: usize, to: usize| {
@@ -483,7 +494,7 @@ impl Build {
                 (on_the_way, 0),
             );
             let k = Normed { frames: n, rows: v.rows, cols: v.cols, width: d, shift: l.block.is_some(), eps: EPS };
-            b.b.plan.call(format!("{name}: {what}norm 2"), k.kernel(), k.groups(), &[(on_the_way, 0), (second, 0), (normed, 0)], 0.0);
+            b.call(format!("{name}: {what}norm 2"), || k.kernel(), k.groups(), &[(on_the_way, 0), (second, 0), (normed, 0)], 0.0);
             let bytes = 8 * d as u64 * tokens as u64;
             let part = ((HIDDEN / bytes) as u32).clamp(1, n);
             let hidden = b.scratch("hidden", part as u64 * bytes);
@@ -536,7 +547,7 @@ impl Build {
                 plus: true,
                 planes: of_planes,
             };
-            b.b.plan.call(format!("{name}: {what}context spread"), k.kernel(), k.groups(), &[(wide, 0), (x, 0), (to, 0)], 0.0);
+            b.call(format!("{name}: {what}context spread"), || k.kernel(), k.groups(), &[(wide, 0), (x, 0), (to, 0)], 0.0);
         };
 
         if planes > 0 {
@@ -610,9 +621,9 @@ impl Build {
             let from = (v.slots[c], (at - v.chunks[c].0) as u64 * v.frame());
             self.product(name.clone(), Self::gemm(n * v.tokens(), outs, ins), from, weight, Some((bias, 0)), None, (wide, 0));
             let k = Spread { frames: n, rows: v.rows, cols: v.cols, channels, time, space, dropped: lead, plus: false, planes: false };
-            self.b.plan.call(
+            self.call(
                 format!("{name}: spread"),
-                k.kernel(),
+                || k.kernel(),
                 k.groups(),
                 &[(wide, 0), (to.slots[e], (made - to.chunks[e].0) as u64 * to.frame())],
                 0.0,
@@ -631,7 +642,7 @@ impl Build {
                 (wide, 0),
             );
             let k = Spread { frames: n, rows: v.rows, cols: v.cols, channels, time, space, dropped: 0, plus: false, planes: true };
-            self.b.plan.call(format!("{name}: keyframes' spread"), k.kernel(), k.groups(), &[(wide, 0), (self.keys[0], 0)], 0.0);
+            self.call(format!("{name}: keyframes' spread"), || k.kernel(), k.groups(), &[(wide, 0), (self.keys[0], 0)], 0.0);
         }
         self.free.extend(v.slots);
         to
@@ -649,7 +660,7 @@ impl Build {
     /// Rows copied as they lie.
     fn copy(&mut self, label: &str, frames: u32, v: &Volume, from: (usize, u64), to: (usize, u64)) {
         let k = Spread { frames, rows: v.rows, cols: v.cols, channels: v.width, time: 1, space: 1, dropped: 0, plus: false, planes: false };
-        self.b.plan.call(label, k.kernel(), k.groups(), &[from, to], 0.0);
+        self.call(label, || k.kernel(), k.groups(), &[from, to], 0.0);
     }
 }
 
@@ -682,6 +693,25 @@ impl DiffusionDecoder {
         [8 * self.frames - if lone { 7 } else { 0 }, 32 * self.rows, 32 * self.cols]
     }
 
+    /// The chunks of the pixels' frames.
+    fn pixel_chunks(&self) -> Vec<(u32, u32)> {
+        chunks(self.pixels()[0], if self.origins().1 == 0 { CHUNK - 1 } else { CHUNK })
+    }
+
+    /// The seeds of a run's noises (`Noise`), a row of 256 bytes each: the chunks' then the planes'. `corner`: the
+    /// first row and column of tokens in the clip; `plane`: the first plane's place among the clip's.
+    fn seeds(&self, seed: u64, corner: [u32; 2], plane: u32) -> Vec<u8> {
+        let origin = self.origins().1;
+        let clip = self.pixel_chunks().into_iter().map(|(at, _)| (origin + at, 0));
+        let rows = clip.chain([(plane, 1)]).map(|(frame, which)| [seed as u32, (seed >> 32) as u32, frame, corner[0], corner[1], which]);
+        rows.flat_map(|row| {
+            let mut bytes: Vec<u8> = row.into_iter().flat_map(u32::to_le_bytes).collect();
+            bytes.resize(256, 0);
+            bytes
+        })
+        .collect()
+    }
+
     /// The numbers of noise a run reads: 48 a token of 4 x 4 pixels.
     pub fn noise_numbers(&self) -> u64 {
         let [f, h, w] = self.pixels().map(u64::from);
@@ -697,14 +727,25 @@ impl DiffusionDecoder {
     /// the planes', the keyframes' embedding added: `latents`), or for a tile the chunks of `features` and the planes
     /// after them; `seed` (`seeds`), or `noise.N` a chunk. The result: `rgb`, bytes; for a tile `patches`.
     pub fn build(&self) -> Built {
+        self.laid_out(false)
+    }
+
+    /// Whether the plan's buffers fit in `budget` bytes, none of them over `most`.
+    fn fits(&self, budget: u64, most: u64) -> bool {
+        let plan = self.laid_out(true).plan;
+        crate::parts::bytes(&plan) <= budget && plan.buffers.iter().all(|b| b.bytes <= most)
+    }
+
+    fn laid_out(&self, sizes: bool) -> Built {
         assert!(self.rows >= LEAST[1] && self.cols >= LEAST[2], "a latent of at least {LEAST:?}: {self:?}");
         let planes = self.keyframes.len() as u32;
-        let mut b = Build::new(planes);
+        let mut b = Build::new(planes, sizes);
         let first_of = |lone: bool| if lone { CHUNK - 1 } else { CHUNK };
         let mut v;
-        if self.part != Part::Front && matches!(self.part, Part::Tile { .. }) {
+        if matches!(self.part, Part::Tile { .. }) {
             v = b.volume(chunks(self.features(), CHUNK), 4 * self.rows, 4 * self.cols, STAGES[3].1);
             b.grow_planes(&v);
+            b.mark("features", &v);
         } else {
             let frames = self.frames + GHOST;
             v = b.volume(chunks(frames, CHUNK), self.rows, self.cols, STAGES[0].1);
@@ -777,9 +818,8 @@ impl DiffusionDecoder {
         });
 
         // The noise, embedded.
-        let lone = origin_5 == 0;
         let frames = self.pixels()[0];
-        let mut x = b.volume(chunks(frames, first_of(lone)), 8 * self.rows, 8 * self.cols, WIDTH);
+        let mut x = b.volume(self.pixel_chunks(), 8 * self.rows, 8 * self.cols, WIDTH);
         b.grow_planes(&x);
         let tokens = x.tokens();
         let (weight, bias) = (b.weight("decoder.conv_in_x_t.weight", WIDTH * PATCH), b.weight("decoder.conv_in_x_t.bias", WIDTH));
@@ -787,8 +827,8 @@ impl DiffusionDecoder {
         let noise = |b: &mut Build, n: u32, i: usize, name: &str| match seed {
             Some(seed) => {
                 let noise = b.scratch("noise", (CHUNK.max(planes) * tokens * PATCH) as u64 * 2);
-                let k = Noise { numbers: n * tokens * PATCH };
-                b.b.plan.call("noise", k.kernel(), k.groups(), &[(seed, 256 * i as u64), (noise, 0)], 0.0);
+                let k = Noise { frames: n, rows: 8 * self.rows, cols: 8 * self.cols, width: PATCH };
+                b.call("noise", || k.kernel(), k.groups(), &[(seed, 256 * i as u64), (noise, 0)], 0.0);
                 noise
             }
             None => b.b.plan.buffer(name, (n * tokens * PATCH) as u64 * 2, Kind::Input),
@@ -827,7 +867,7 @@ impl DiffusionDecoder {
         for c in 0..x.chunks.len() {
             let (at, n) = x.chunks[c];
             let k = Normed { frames: n, rows: x.rows, cols: x.cols, width: WIDTH, shift: false, eps: EPS };
-            b.b.plan.call("the last norm", k.kernel(), k.groups(), &[(x.slots[c], 0), (factors, 0), (normed, 0)], 0.0);
+            b.call("the last norm", || k.kernel(), k.groups(), &[(x.slots[c], 0), (factors, 0), (normed, 0)], 0.0);
             let to = match tile {
                 true => (b.b.plan.buffer("patches", frames as u64 * numbers * 2, Kind::Output), at as u64 * numbers * 2),
                 false => (b.scratch("patches of a chunk", CHUNK as u64 * numbers * 2), 0),
@@ -836,7 +876,7 @@ impl DiffusionDecoder {
             if !tile {
                 let rgb = b.b.plan.buffer("rgb", frames as u64 * numbers, Kind::Output);
                 let k = PatchBytes { frames: n, rows: x.rows, cols: x.cols };
-                b.b.plan.call("bytes", k.kernel(), k.groups(), &[to, (rgb, at as u64 * numbers)], 0.0);
+                b.call("bytes", || k.kernel(), k.groups(), &[to, (rgb, at as u64 * numbers)], 0.0);
             }
         }
         b.finished()
@@ -1071,11 +1111,7 @@ impl<'a> Whole<'a> {
 
     /// The noise of a run: from a seed, or (`noise_given`) these numbers of the clip's tokens and the planes'.
     pub fn seed(&self, seed: u64) -> Result<()> {
-        self.held.gpu.fill(
-            &self.held,
-            "seed",
-            &seeds(seed, 0, self.held.plan.buffers[self.held.plan.find("seed").context("the noise is given")?].bytes),
-        )
+        self.held.gpu.fill(&self.held, "seed", &self.model.seeds(seed, [0; 2], 0))
     }
 
     pub fn noise(&self, clip: &[u8], keys: &[u8]) -> Result<()> {
@@ -1101,38 +1137,17 @@ impl<'a> Whole<'a> {
 
     /// A layer's result, once the calls up to it have run and none after.
     pub fn read(&self, mark: &Mark) -> Result<Vec<u8>> {
-        let (gpu, loaded) = (self.held.gpu, &*self.held);
-        let mut out = Vec::new();
-        for (name, bytes) in &mark.places {
-            out.extend(gpu.download(loaded.buffer(name)?, 0, *bytes)?);
-        }
-        Ok(out)
+        read(&self.held, mark)
     }
 
     /// Puts other numbers where a layer's result lies.
     pub fn write(&self, mark: &Mark, numbers: &[u8]) -> Result<()> {
-        let (gpu, loaded, mut at) = (self.held.gpu, &*self.held, 0);
-        for (name, bytes) in &mark.places {
-            gpu.upload(loaded.buffer(name)?, 0, &numbers[at..at + *bytes as usize])?;
-            at += *bytes as usize;
-        }
-        Ok(())
+        write(&self.held, mark, numbers)
     }
 
     /// The frames made by the last run: `frames x height x width x 3` bytes, of the latent given.
     pub fn frames(&self) -> Result<Vec<u8>> {
-        let rgb = self.held.gpu.read(&self.held, "rgb")?;
-        let [_, height, width] = self.model.pixels().map(|v| v as usize);
-        let [f, r, c] = self.shape.map(|v| v as usize);
-        let (frames, h, w) = (8 * f - 7, 32 * r, 32 * c);
-        if (h, w) == (height, width) {
-            let mut rgb = rgb;
-            rgb.truncate(frames * h * w * 3);
-            return Ok(rgb);
-        }
-        let (up, across) = ((height / 32 - r) / 2 * 32, (width / 32 - c) / 2 * 32);
-        let row = |t: usize, y: usize| ((t * height + up + y) * width + across) * 3;
-        Ok((0..frames).flat_map(|t| (0..h).map(move |y| row(t, y))).flat_map(|at| rgb[at..at + w * 3].iter().copied()).collect())
+        Ok(cropped(self.held.gpu.read(&self.held, "rgb")?, self.model.pixels(), self.shape))
     }
 
     /// A clip's frames from its latent, and the time on the card.
@@ -1144,13 +1159,383 @@ impl<'a> Whole<'a> {
     }
 }
 
-/// The seeds of a tile's noises: for each, the seed's halves, the tile, the noise's place.
-fn seeds(seed: u64, tile: u32, bytes: u64) -> Vec<u8> {
-    let mut out = vec![0u8; bytes as usize];
-    for (i, row) in out.chunks_mut(256).enumerate() {
-        for (to, v) in row.chunks_mut(4).zip([seed as u32, (seed >> 32) as u32, tile, i as u32]) {
-            to.copy_from_slice(&v.to_le_bytes());
+fn read(held: &Held, mark: &Mark) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(mark.places.iter().map(|p| p.1 as usize).sum());
+    for (name, bytes) in &mark.places {
+        out.extend(held.gpu.download(held.buffer(name)?, 0, *bytes)?);
+    }
+    Ok(out)
+}
+
+fn write(held: &Held, mark: &Mark, numbers: &[u8]) -> Result<()> {
+    let mut at = 0;
+    for (name, bytes) in &mark.places {
+        held.gpu.upload(held.buffer(name)?, 0, numbers.get(at..at + *bytes as usize).context("too few numbers")?)?;
+        at += *bytes as usize;
+    }
+    Ok(())
+}
+
+/// The frames of a latent of `shape` out of those made (`full`: of the latent made as large as `LEAST`).
+fn cropped(mut rgb: Vec<u8>, full: [u32; 3], shape: [u32; 3]) -> Vec<u8> {
+    let [_, height, width] = full.map(|v| v as usize);
+    let [f, r, c] = shape.map(|v| v as usize);
+    let (frames, h, w) = (8 * f - 7, 32 * r, 32 * c);
+    if (h, w) == (height, width) {
+        rgb.truncate(frames * h * w * 3);
+        return rgb;
+    }
+    let (up, across) = ((height / 32 - r) / 2 * 32, (width / 32 - c) / 2 * 32);
+    let row = |t: usize, y: usize| ((t * height + up + y) * width + across) * 3;
+    (0..frames).flat_map(|t| (0..h).map(move |y| row(t, y))).flat_map(|at| rgb[at..at + w * 3].iter().copied()).collect()
+}
+
+/// Latent cells two neighbouring tiles share, and the least tile: the makers' (what eight attentions of 11 tokens reach,
+/// 40 of them: 160 pixels, 40 frames).
+pub const OVERLAP: [u32; 3] = [5, 5, 5];
+pub const LEAST_TILE: [u32; 3] = [10, 10, 10];
+
+/// The tiles for a clip's latent on a card with `budget` bytes, no buffer over `most`: of those that fit, the ones with
+/// the fewest cells decoded in all.
+fn tiles(shape: [u32; 3], keyframes: &[u32], budget: u64, most: u64) -> Result<Grid> {
+    let sizes = |a: usize| {
+        let least = LEAST_TILE[a].min(shape[a]);
+        (least..=shape[a]).collect::<Vec<u32>>()
+    };
+    // What a tile's plan holds, nearly: the volume and its context, then the chunks held around it, then the weights.
+    let planes = keyframes.len().min(4) as u64;
+    let about = |t: [u32; 3]| {
+        let token_row = 64 * t[1] as u64 * t[2] as u64 * WIDTH as u64 * 2;
+        let frames = 8 * t[0] as u64;
+        let kv = token_row * (RING as u64 * CHUNK as u64 + planes) * 2;
+        (token_row * (frames * 3 / 2 + 48 + 6 * planes) + kv + (600 << 20), kv.max(frames * token_row / 4))
+    };
+    let mut all = Vec::new();
+    for f in sizes(0) {
+        for r in sizes(1) {
+            for c in sizes(2) {
+                let (bytes, largest) = about([f, r, c]);
+                if bytes / 5 * 4 <= budget && largest <= most {
+                    let grid = Grid::new(shape, [f, r, c], OVERLAP)?;
+                    // (Two tiles a little over half an axis share less than asked: `pinned` adds no third.)
+                    let shared = |a: usize| grid.spans[a].windows(2).all(|s| s[0].right >= OVERLAP[a]);
+                    if !(0..3).all(shared) {
+                        continue;
+                    }
+                    let count: usize = grid.spans.iter().map(Vec::len).product();
+                    all.push((count as u64 * (f * r * c) as u64, count, bytes, grid));
+                }
+            }
         }
     }
+    all.sort_by_key(|(cells, count, bytes, _)| (*cells, *count, *bytes));
+    for (.., grid) in all {
+        let fits = (0..grid.spans[0].len()).all(|t| tile_model(&grid, t, keyframes).0.fits(budget, most));
+        if fits {
+            return Ok(grid);
+        }
+    }
+    anyhow::bail!("the diffusion decoder's least tile (320 x 320 pixels, 73 frames) needs more memory than the card's {} MB", budget >> 20)
+}
+
+/// The decoder of a grid's `t`th tiles in time, and the first of the clip's keyframes it carries: those in its frames
+/// and the nearest on each side of them.
+fn tile_model(grid: &Grid, t: usize, keyframes: &[u32]) -> (DiffusionDecoder, u32) {
+    let span = grid.spans[0][t];
+    let [_, rows, cols] = grid.tile();
+    let mut model = DiffusionDecoder {
+        frames: span.len,
+        rows,
+        cols,
+        keyframes: Vec::new(),
+        part: Part::Tile { first: span.start, ends: span.start + span.len == grid.shape[0] },
+        noise_given: false,
+    };
+    let (from, to) = (model.origins().1, model.origins().1 + model.pixels()[0]);
+    let first = keyframes.iter().rposition(|&k| k < from).unwrap_or(0);
+    let last = keyframes.iter().position(|&k| k >= to).map_or(keyframes.len(), |p| p + 1);
+    model.keyframes = keyframes[first..last].to_vec();
+    (model, first as u32)
+}
+
+/// The weights of a tile's pixels along an axis: none for the outer quarter of what it shares, whose windows end at the
+/// tile's border, then a ramp over the half between, so that two tiles' add up to one.
+fn ramp(len: u32, left: u32, right: u32) -> Vec<f32> {
+    let one = |at: u32, shared: u32| {
+        let (from, over) = (shared / 4, shared - 2 * (shared / 4));
+        if shared == 0 || at >= shared { 1.0 } else { ((at as f32 + 0.5 - from as f32) / over as f32).clamp(0.0, 1.0) }
+    };
+    (0..len).map(|i| one(i, left).min(one(len - 1 - i, right))).collect()
+}
+
+/// A blended pixel's numbers, as whole ones of this many to 1.
+const ONE: f32 = 16384.0;
+
+/// The diffusion decoder for clips of one size: whole where the card holds it, else tile by tile.
+pub struct Decoder<'a> {
+    gpu: &'a Gpu,
+    file: &'a WeightFile,
+    shape: [u32; 3],
+    keyframes: Vec<u32>,
+    whole: Option<Whole<'a>>,
+    grid: Grid,
+    pub loading: Loading,
+}
+
+impl<'a> Decoder<'a> {
+    /// For a latent of `shape`, with keyframes at the clip's frames `keyframes`, in rising order.
+    pub fn load(gpu: &'a Gpu, file: &'a WeightFile, shape: [u32; 3], keyframes: &[u32]) -> Result<Self> {
+        ensure!(keyframes.is_sorted_by(|a, b| a < b), "keyframes in rising order: {keyframes:?}");
+        let full = [0, 1, 2].map(|a| shape[a].max(LEAST[a]));
+        let (budget, most) = (crate::parts::budget(gpu), gpu.caps.max_binding);
+        let (mut whole, mut grid, mut loading) = (None, Grid::whole(full), Loading::default());
+        if DiffusionDecoder::whole(full[0], full[1], full[2], keyframes).fits(budget, most) {
+            let w = Whole::load(gpu, file, shape, keyframes, false)?;
+            loading = w.loading;
+            whole = Some(w);
+        } else {
+            bounded(file)?;
+            grid = tiles(full, keyframes, budget, most)?;
+        }
+        Ok(Decoder { gpu, file, shape, keyframes: keyframes.to_vec(), whole, grid, loading })
+    }
+
+    /// The tiles: how many, and one's frames, rows and columns of latent cells.
+    pub fn tiles(&self) -> (usize, [u32; 3]) {
+        (self.grid.tiles().len(), self.grid.tile())
+    }
+
+    /// A clip's frames (`frames x height x width x 3` bytes) from its latent (tokens of 128 bf16, normalised) and its
+    /// keyframes' (planes of the same), and the time on the card.
+    pub fn decode(&self, latent: &[u8], keys: &[u8], seed: u64) -> Result<(Vec<u8>, Duration)> {
+        match &self.whole {
+            Some(whole) => whole.decode(latent, keys, seed),
+            None => self.tiled(latent, keys, seed),
+        }
+    }
+
+    fn tiled(&self, latent: &[u8], keys: &[u8], seed: u64) -> Result<(Vec<u8>, Duration)> {
+        let (gpu, grid) = (self.gpu, &self.grid);
+        let [f, r, c] = grid.shape;
+        let planes = self.keyframes.len() as u32;
+        // The first three stages, whole: their result waits in the system's memory.
+        let front = DiffusionDecoder { part: Part::Front, ..DiffusionDecoder::whole(f, r, c, &self.keyframes) };
+        let Built { plan, recipes, marks } = front.build();
+        let mut took;
+        let (features, key_features) = {
+            let held = Held::new(gpu, plan)?;
+            Built::fill(&recipes, gpu, &held, self.file, true)?;
+            gpu.fill(&held, "latent", &prepared(self.file, latent, self.shape, false)?.0)?;
+            if planes > 0 {
+                gpu.fill(&held, "keys", &prepared(self.file, keys, [planes, self.shape[1], self.shape[2]], true)?.0)?;
+            }
+            took = gpu.run_plan(&held, 0..held.plan.calls.len(), 1)?;
+            let of = |name: &str| marks.iter().find(|m| m.name == name).map(|m| read(&held, m)).transpose();
+            (of("stage.3")?.context("the third stage's result")?, of("stage.3.keys")?.unwrap_or_default())
+        };
+
+        let [frames, height, width] = [8 * f - 7, 32 * r, 32 * c].map(|v| v as usize);
+        let mut sum = vec![0i16; frames * height * width * 3];
+        let mut held: Option<(Held, DiffusionDecoder, Vec<Mark>)> = None;
+        for t in 0..grid.spans[0].len() {
+            let (model, first_plane) = tile_model(grid, t, &self.keyframes);
+            // (Without keyframes a tile's place in the clip changes only its noise.)
+            let alike = |a: &DiffusionDecoder, b: &DiffusionDecoder| {
+                let part = |m: &DiffusionDecoder| match m.part {
+                    Part::Tile { first, ends } => (first.min(if m.keyframes.is_empty() { 1 } else { u32::MAX }), ends),
+                    _ => (0, false),
+                };
+                part(a) == part(b) && a.keyframes == b.keyframes && a.frames == b.frames
+            };
+            if !held.as_ref().is_some_and(|(_, before, _)| alike(before, &model)) {
+                let Built { plan, recipes, marks } = model.build();
+                let (now, weights) = match held.take() {
+                    Some((mut now, ..)) => {
+                        now.replan(plan, |space| space.kind == Kind::Weight)?;
+                        (now, false)
+                    }
+                    None => (Held::new(gpu, plan)?, true),
+                };
+                Built::fill(&recipes, gpu, &now, self.file, weights)?;
+                held = Some((now, model.clone(), marks));
+            }
+            let (now, _, marks) = held.as_ref().expect("just made");
+            let span = grid.spans[0][t];
+            let (origin_4, origin_5) = model.origins();
+            let in_time = ramp(model.pixels()[0], 8 * span.left, 8 * span.right);
+            for rows in &grid.spans[1] {
+                for cols in &grid.spans[2] {
+                    let cut = |from: &[u8], first: u32, frames: u32| -> Vec<u8> {
+                        let token = STAGES[3].1 as usize * 2;
+                        let (h, w) = (4 * r as usize, 4 * c as usize);
+                        let (y0, x0, n) = (4 * rows.start as usize, 4 * cols.start as usize, 4 * cols.len as usize * token);
+                        let lines = (first as usize..(first + frames) as usize)
+                            .flat_map(|f| (y0..y0 + 4 * rows.len as usize).map(move |y| (f * h + y) * w + x0));
+                        let mut out = Vec::with_capacity(frames as usize * 4 * rows.len as usize * n);
+                        lines.for_each(|at| out.extend_from_slice(&from[at * token..at * token + n]));
+                        out
+                    };
+                    for mark in marks.iter().filter(|m| m.calls == 0) {
+                        let numbers = match mark.name.as_str() {
+                            "features" => cut(&features, origin_4, model.features()),
+                            _ => cut(&key_features, first_plane, model.keyframes.len() as u32),
+                        };
+                        write(now, mark, &numbers)?;
+                    }
+                    gpu.fill(now, "seed", &model.seeds(seed, [8 * rows.start, 8 * cols.start], first_plane))?;
+                    took += gpu.run_plan(now, 0..now.plan.calls.len(), 1)?;
+                    let patches = gpu.read(now, "patches")?;
+                    let down = ramp(32 * rows.len, 32 * rows.left, 32 * rows.right);
+                    let across = ramp(32 * cols.len, 32 * cols.left, 32 * cols.right);
+                    let place = [origin_5, 32 * rows.start, 32 * cols.start].map(|v| v as usize);
+                    blend(&mut sum, [height, width], place, [&in_time, &down, &across], &patches);
+                }
+            }
+        }
+        let rgb = across_threads(&sum, |v| crate::ltx_video::byte(v as f32 / ONE));
+        Ok((cropped(rgb, [frames, height, width].map(|v| v as u32), self.shape), took))
+    }
+}
+
+/// `sum` turned into bytes, a part a thread.
+fn across_threads(sum: &[i16], byte: impl Fn(i16) -> u8 + Sync) -> Vec<u8> {
+    let mut out = vec![0u8; sum.len()];
+    let part = sum.len().div_ceil(threads()).max(1);
+    std::thread::scope(|s| {
+        for (to, from) in out.chunks_mut(part).zip(sum.chunks(part)) {
+            let byte = &byte;
+            s.spawn(move || to.iter_mut().zip(from).for_each(|(o, v)| *o = byte(*v)));
+        }
+    });
     out
+}
+
+fn threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get()).min(16)
+}
+
+/// A tile's patches (tokens of 4 x 4 pixels: a colour's columns of 4, as `noise_patches`) added to a clip's pixels at
+/// `place` (frame, row, column), by the weights of its frames, rows and columns.
+fn blend(sum: &mut [i16], [height, width]: [usize; 2], place: [usize; 3], weights: [&[f32]; 3], patches: &[u8]) {
+    let [in_time, down, across] = weights;
+    let frame = height * width * 3;
+    let (tiles_across, of_tile) = (across.len() / 4, down.len() * across.len() * 3 * 2);
+    let end = (place[0] + in_time.len()) * frame;
+    let mut work: Vec<_> = sum[place[0] * frame..end].chunks_mut(frame).zip(patches.chunks(of_tile)).zip(in_time).collect();
+    let part = work.len().div_ceil(threads()).max(1);
+    std::thread::scope(|s| {
+        for some in work.chunks_mut(part) {
+            s.spawn(move || {
+                for ((to, from), a) in some.iter_mut().filter(|w| *w.1 > 0.0) {
+                    let from = from.as_chunks::<2>().0;
+                    for (y, &b) in down.iter().enumerate().filter(|w| *w.1 > 0.0) {
+                        let line = &mut to[((place[1] + y) * width + place[2]) * 3..][..across.len() * 3];
+                        for (x, &w) in across.iter().enumerate() {
+                            let token = &from[(y / 4 * tiles_across + x / 4) * PATCH as usize..][..PATCH as usize];
+                            for colour in 0..3 {
+                                let v = from_bf16(u16::from_le_bytes(token[16 * colour + 4 * (x % 4) + y % 4]));
+                                line[3 * x + colour] += (v.clamp(-1.9, 1.9) * **a * b * w * ONE).round() as i16;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunks_hold_a_volume_and_a_doubled_pair_stays_in_one() {
+        assert_eq!(chunks(33, 7), [(0, 7), (7, 8), (15, 8), (23, 8), (31, 2)]);
+        assert_eq!(chunks(5, 8), [(0, 5)]);
+        assert_eq!(pieces(10, &[4, 0, 8, 4, 12]), [(0, 4), (4, 4), (8, 2)]);
+    }
+
+    #[test]
+    fn a_window_moves_inward_alone_and_is_cut_beside_keyframes() {
+        let volume = chunks(33, 7);
+        let seen = |all: &[Rows], f: u32| {
+            let c = volume.iter().rposition(|c| c.0 <= f).unwrap();
+            let i = f - volume[c].0;
+            all[c].1[i as usize / 4].keys.iter().filter(|k| k.1 >> (i % 4) & 1 == 1).count()
+        };
+        let (alone, none) = groups(&volume, 11, &[]);
+        assert!((0..33).all(|f| seen(&alone, f) == 11) && none.is_empty());
+        let (joint, planes) = groups(&volume, 11, &[0.0, 24.0, 32.0]);
+        assert_eq!([0, 3, 16, 32].map(|f| seen(&joint, f)), [6 + 2, 9 + 2, 11 + 2, 6 + 2]);
+        // A plane's token sees the two frames nearest and its own plane.
+        assert!(planes.iter().all(|(_, g)| g.keys.len() == 3 && g.queries.len() == 1));
+    }
+
+    #[test]
+    fn keyframes_stand_where_the_makers_put_them() {
+        assert_eq!(stage_time(0, 8), 0.0);
+        assert_eq!(stage_time(24, 8), 27.5 / 8.0);
+        assert_eq!(stage_time(24, 1), 24.0);
+    }
+
+    #[test]
+    fn a_plan_binds_and_dispatches_what_a_card_takes() {
+        for keyframes in [&[][..], &[0, 24, 48]] {
+            let whole = DiffusionDecoder::whole(9, 10, 12, keyframes);
+            let mut parts = vec![whole.clone(), DiffusionDecoder { part: Part::Front, ..whole.clone() }];
+            parts.extend(
+                [(0, false), (3, false), (3, true)].map(|(first, ends)| DiffusionDecoder { part: Part::Tile { first, ends }, ..whole.clone() }),
+            );
+            for model in parts {
+                let plan = model.build().plan;
+                assert!(plan.calls.iter().all(|c| c.groups.iter().all(|&g| g > 0 && g <= 65535)), "{model:?}");
+                assert!(plan.buffers.iter().all(|b| b.bytes > 0), "{model:?}");
+                assert_eq!(crate::parts::bytes(&model.laid_out(true).plan), crate::parts::bytes(&plan), "{model:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn tiles_fit_share_and_add_up_to_one() {
+        let grid = tiles([16, 34, 60], &[], 11 << 30, 4 << 30).unwrap();
+        assert!(grid.tiles().len() > 1);
+        for (axis, spans) in grid.spans.iter().enumerate() {
+            let scale = if axis == 0 { 8 } else { 32 };
+            let mut sum = vec![0f32; (grid.shape[axis] * scale) as usize];
+            for s in spans {
+                assert!(spans.len() == 1 || s.left.max(s.right) >= OVERLAP[axis]);
+                for (i, w) in ramp(s.len * scale, s.left * scale, s.right * scale).into_iter().enumerate() {
+                    sum[(s.start * scale) as usize + i] += w;
+                }
+            }
+            assert!(sum.iter().all(|v| (v - 1.0).abs() < 1e-5), "axis {axis}: {spans:?}");
+        }
+    }
+
+    #[test]
+    fn a_tile_carries_its_keyframes_and_the_nearest_outside() {
+        let grid = Grid::new([31, 10, 10], [13, 10, 10], OVERLAP).unwrap();
+        let keys = [0, 48, 96, 144, 192, 240];
+        let carried: Vec<(Vec<u32>, u32)> = (0..grid.spans[0].len()).map(|t| tile_model(&grid, t, &keys)).map(|(m, p)| (m.keyframes, p)).collect();
+        for (t, (planes, first)) in carried.iter().enumerate() {
+            let (model, _) = tile_model(&grid, t, &keys);
+            let (from, to) = (model.origins().1, model.origins().1 + model.pixels()[0]);
+            assert_eq!(planes[..], keys[*first as usize..*first as usize + planes.len()]);
+            assert!(keys.iter().filter(|k| (from..to).contains(k)).all(|k| planes.contains(k)));
+            assert!(from == 0 || planes[0] < from);
+        }
+    }
+
+    #[test]
+    fn a_blended_tile_lands_on_its_pixels() {
+        // One frame of 8 x 8 pixels in a clip of 2 frames of 8 x 12: each pixel's three numbers say where it is.
+        let picture: Vec<f32> = (0..3 * 64).map(|i| i as f32 / 256.0).collect();
+        let patches = noise_patches(&picture, 1, 8, 8);
+        let mut sum = vec![0i16; 2 * 8 * 12 * 3];
+        blend(&mut sum, [8, 12], [1, 0, 4], [&[1.0], &[1.0; 8], &[1.0; 8]], &patches);
+        for (y, x, colour) in [(0, 0, 0), (3, 5, 1), (7, 7, 2)] {
+            let v = sum[((8 + y) * 12 + 4 + x) * 3 + colour] as f32 / ONE;
+            assert!((v - picture[(colour * 8 + y) * 8 + x]).abs() < 0.005, "{y} {x} {colour}: {v}");
+        }
+    }
 }

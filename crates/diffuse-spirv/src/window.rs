@@ -613,19 +613,24 @@ impl Spread {
     }
 }
 
-/// Gaussian noise: `numbers` bf16 of mean 0 and variance 1, by Box and Muller's formula from a counter's hash (Philox,
-/// 4 x 32 bits, 10 rounds), so that a number depends on the seed and its place alone. Buffers: four unsigned integers
-/// (the seed's two halves, and two that say which noise of the seed this is), the noise.
+/// Gaussian noise for `frames x rows x cols` tokens of `width` numbers (a multiple of 4): bf16 of mean 0 and variance 1,
+/// by Box and Muller's formula from a counter's hash (Philox, 4 x 32 bits, 10 rounds). A number depends on the seed and
+/// on its token's place in the clip alone, so a tile of a clip gets the clip's own. Buffers: six unsigned integers (the
+/// seed's two halves, the first token's frame, row and column in the clip, which noise of the seed this is), the noise.
 #[derive(Clone, Copy, Debug)]
 pub struct Noise {
-    pub numbers: u32,
+    pub frames: u32,
+    pub rows: u32,
+    pub cols: u32,
+    pub width: u32,
 }
 
 impl Noise {
     const THREADS: u32 = 256;
 
     pub fn groups(&self) -> [u32; 3] {
-        let all = self.numbers.div_ceil(4 * Self::THREADS);
+        assert!(self.width.is_multiple_of(4), "four numbers a hash");
+        let all = (self.frames * self.rows * self.cols * self.width).div_ceil(4 * Self::THREADS);
         let fold = all.div_ceil(crate::gemm::MOST_GROUPS);
         [all.div_ceil(fold), fold, 1]
     }
@@ -640,12 +645,17 @@ impl Noise {
         let at = kb.add(at, x);
         let at = kb.mul(at, threads);
         let at = kb.add(at, me);
-        let [mut k0, mut k1, s0, s1] = [0, 1, 2, 3].map(|i| {
+        let [mut k0, mut k1, frame, row, col, which] = [0, 1, 2, 3, 4, 5].map(|i| {
             let i = kb.cu(i);
             kb.load_u32(seed, i)
         });
-        let zero = kb.cu(0);
-        let mut c = [at, zero, s0, s1];
+        let (fours, cols, rows, high) = (kb.cu(self.width / 4), kb.cu(self.cols), kb.cu(self.rows), kb.cu(1 << 16));
+        let (part, token) = (kb.umod(at, fours), kb.udiv(at, fours));
+        let (x, token) = (kb.umod(token, cols), kb.udiv(token, cols));
+        let (y, f) = (kb.umod(token, rows), kb.udiv(token, rows));
+        let (x, y, f) = (kb.add(col, x), kb.add(row, y), kb.add(frame, f));
+        let y = kb.mul(y, high);
+        let mut c = [kb.add(y, x), f, part, which];
         let (w0, w1) = (kb.cu(0x9E37_79B9), kb.cu(0xBB67_AE85));
         for _ in 0..10 {
             let (h0, l0) = wide_product(&mut kb, c[0], 0xD251_1F53);
@@ -654,7 +664,7 @@ impl Noise {
             c = [kb.bxor(a, k0), l1, kb.bxor(b, k1), l0];
             (k0, k1) = (kb.add(k0, w0), kb.add(k1, w1));
         }
-        let (four, numbers) = (kb.cu(4), kb.cu(self.numbers));
+        let (four, numbers) = (kb.cu(4), kb.cu(self.frames * self.rows * self.cols * self.width));
         let first = kb.mul(at, four);
         // A uniform number between 0 and 1, neither of them: 23 bits and a half more.
         let uniform = |kb: &mut Kb, bits: u32| {

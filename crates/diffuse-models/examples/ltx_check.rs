@@ -1137,6 +1137,61 @@ fn main() -> Result<()> {
                 }
             }
         }
+        // diffusion-tiles <vae> <reference> <case> <GB> [GB ..]: a clip decoded whole, then as a card of so many GB would
+        // have to: each way's tiles, its time, and how far its frames are from the whole's and from the makers'.
+        "diffusion-tiles" => {
+            use diffuse_models::ltx_diffusion_vae::Decoder;
+            let (file, reference) = (WeightFile::open(&args[1])?, WeightFile::open(&args[2])?);
+            let case = &args[3];
+            use diffuse_models::flux2::to_bf16;
+            let numbers = |name: &str| -> Result<(Vec<f32>, Vec<usize>)> {
+                let t = reference.get(name).with_context(|| format!("no {name}"))?;
+                Ok((diffuse_weights::to_floats(&t.dtype, reference.bytes(name)?)?, t.shape.iter().map(|&v| v as usize).collect()))
+            };
+            let tokens = |name: &str| -> Result<(Vec<u8>, [u32; 3])> {
+                let (v, s) = numbers(name)?;
+                let cells = s[1] * s[2] * s[3];
+                let out = (0..cells).flat_map(|i| (0..s[0]).map(move |c| c * cells + i)).flat_map(|at| to_bf16(v[at]).to_le_bytes()).collect();
+                Ok((out, [s[1] as u32, s[2] as u32, s[3] as u32]))
+            };
+            // (`9x20x30`: numbers without a picture, for the time alone.)
+            let sizes: Vec<u32> = case.split('x').filter_map(|v| v.parse().ok()).collect();
+            let (latent, shape, keys, places) = if let [f, r, c] = sizes[..] {
+                let made = (0..f * r * c * 128).flat_map(|i| to_bf16((i as f32 * 12.9898).sin()).to_le_bytes()).collect();
+                (made, [f, r, c], Vec::new(), Vec::new())
+            } else {
+                let base = case.trim_end_matches(".with");
+                let (latent, shape) = tokens(&format!("{base}.latent"))?;
+                let with = case.ends_with(".with");
+                let keys = if with { tokens(&format!("{base}.keys"))?.0 } else { Vec::new() };
+                let places = if with { numbers(&format!("{base}.positions"))?.0.iter().map(|&v| v as u32).collect() } else { Vec::new() };
+                (latent, shape, keys, places)
+            };
+            println!("{case}: latent {shape:?}, keyframes {places:?}");
+            let gpu = Gpu::open()?;
+            let mut first: Option<Vec<u8>> = None;
+            for gb in std::iter::once("1000").chain(args[4..].iter().map(String::as_str)) {
+                // (Set before any thread of the decoder's own is started.)
+                unsafe { std::env::set_var("DIFFUSE_MEMORY", gb) };
+                let start = std::time::Instant::now();
+                let decoder = Decoder::load(&gpu, &file, shape, &places)?;
+                let loaded = start.elapsed();
+                let (frames, card) = decoder.decode(&latent, &keys, 7)?;
+                let all = start.elapsed();
+                let near = first.as_ref().map_or(f64::INFINITY, |f| {
+                    let off: f64 = f.iter().zip(&frames).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum::<f64>() / f.len() as f64;
+                    10.0 * (255.0f64.powi(2) / off).log10()
+                });
+                println!(
+                    "  {gb} GB: tiles {:?}, {:.3} s on the card, {:.2} s in all (loading {:.2}); {near:.1} dB from the whole's",
+                    decoder.tiles(),
+                    card.as_secs_f64(),
+                    all.as_secs_f64(),
+                    loaded.as_secs_f64()
+                );
+                first.get_or_insert(frames);
+            }
+        }
         // diffusion <vae> <reference> [case ..]: the diffusion decoder layer by layer against `ltx_ref.py decode`'s.
         "diffusion" => {
             use diffuse_models::flux2::to_bf16;

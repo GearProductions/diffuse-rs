@@ -1,4 +1,18 @@
 {
+ "flash-upscale": {
+  "error 1": 0.00495,
+  "error 2": 0.02526,
+  "error 3": 0.00518,
+  "error 4": 0.0244,
+  "time small picture ms": 227.5,
+  "time small picture ms 2": 780.8
+ },
+ "inputs-klein": {
+  "error 1": 0.0183,
+  "error 2": 0.00954,
+  "error 3": 0.00925,
+  "time pass with two references ms": 270.6
+ },
  "kernels": {
   "error kernel": 0.00104,
   "error kernel 10": 0.0057,
@@ -64,7 +78,7 @@
   "error 1": 0.188547
  },
  "lora-klein-image": {
-  "sha256 lora-klein.png": "bf2346fc9f0ac4dc0f75ef901fee07ec92cf1a66bfd906369a45d22a608a3368"
+  "sha256 lora-klein.png": "cd044f66a37f8e0eda7d69ad099815e008340d5ce64508f40dbc413ae8e6ebf7"
  },
  "moss-pass": {
   "error 1": 0.0211,
@@ -90,6 +104,18 @@
   "error 1": 0.03048,
   "error 2": 0.02062
  },
+ "pack": {
+  "error codes": 0.0,
+  "error codes 2": 0.0,
+  "error codes 3": 0.0,
+  "error codes 4": 0.0,
+  "error codes 5": 0.0,
+  "error scales": 0.0,
+  "error scales 2": 0.0,
+  "error scales 3": 0.0,
+  "error scales 4": 0.0,
+  "error scales 5": 0.0
+ },
  "products": {
   "error product": 0.0282,
   "error product 2": 0.0352,
@@ -106,5 +132,14 @@
   "error 1": 0.22477,
   "error 2": 0.19923,
   "time encoder ms": 15.52
+ },
+ "samplers": {
+  "error 1": 0.10424,
+  "error 2": 0.11337,
+  "error 3": 0.1053,
+  "error 4": 0.10681,
+  "error 5": 0.18708,
+  "error 6": 0.16798,
+  "time euler call ms": 158.7
  }
 }

@@ -40,7 +40,12 @@ impl Kb {
         let minus = self.fsub(none, q);
         let left = self.fma(minus, b, a);
         let more = self.fdiv(left, b);
-        self.fadd(q, more)
+        let sum = self.fadd(q, more);
+        // (Each as it is written: a driver may otherwise take what is left, `a - a / b * b`, to be nothing.)
+        for id in [q, minus, left, more, sum] {
+            self.b.decorate(id, Decoration::NoContraction, []);
+        }
+        sum
     }
     pub fn fmax(&mut self, a: Word, b: Word) -> Word {
         // GLSL.std.450 FMax.

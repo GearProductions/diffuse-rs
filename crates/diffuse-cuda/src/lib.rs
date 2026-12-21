@@ -9,6 +9,7 @@
 
 pub mod gemm;
 pub mod pack;
+pub mod window;
 
 use anyhow::{Context, Result, bail, ensure};
 use std::ffi::{CStr, CString, c_char, c_void};

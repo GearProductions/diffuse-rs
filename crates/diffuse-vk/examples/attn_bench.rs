@@ -177,7 +177,7 @@ fn main() -> Result<()> {
 
     let pipeline = gpu.pipeline(&a.kernel())?;
     let binds: Vec<&diffuse_vk::Buffer> = if int8 { vec![&held[0], &held[1], &v, &o, &held[2], &held[3]] } else { vec![&q, &k, &v, &o] };
-    let steps = [Step { pipeline: &pipeline, buffers: &binds, groups: a.groups(), offsets: &[] }];
+    let steps = [Step { pipeline: &pipeline, buffers: &binds, groups: a.groups(), offsets: &[], beside: false }];
     let first = gpu.run(&steps, 1)?;
     println!("the first run: {:.1} ms", first.as_secs_f64() * 1e3);
     let took = gpu.run(&steps, reps)?;

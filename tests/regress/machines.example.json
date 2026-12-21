@@ -13,6 +13,7 @@
    "KSR_FLASH": "<folder of Kandinsky-ImageSR-2.0-Flash>",
    "ZIMAGE_CONTROL": "<.../Z-Image-Fun-Controlnet-Union-2.1.safetensors, for inputs-control>",
    "MOSS": "<folder of ComfyUI's MOSS-Image files: diffusion_models, text_encoders, vae>",
+   "WALK_REFS": "<folder of scripts/reference/walk_ref.py's files: krea2_turbo, krea2_raw, moss>",
    "MODELS": "<folders, as DIFFUSE_MODELS>",
    "LORAS": "<folder of LoRAs and their merged references>"
   }

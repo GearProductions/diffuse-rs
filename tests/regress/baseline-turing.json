@@ -22,10 +22,6 @@
   "time small picture ms": 371.8,
   "time small picture ms 2": 2138.5
  },
- "flux3-pass": {
-  "error 1": 0.01887,
-  "time pass ms": 729.42
- },
  "ideogram-pass": {
   "error velocity": 0.01736,
   "time pass ms": 340.0
@@ -156,6 +152,33 @@
   "time pass ms 6": 2431.0,
   "time pass ms 7": 3272.0,
   "time pass ms 8": 3279.0
+ },
+ "ltx-diffusion-decoder": {
+  "error layer": 0.00425,
+  "error layer 10": 0.00718,
+  "error layer 11": 0.0065,
+  "error layer 12": 0.00421,
+  "error layer 13": 0.00686,
+  "error layer 14": 0.00505,
+  "error layer 15": 0.00461,
+  "error layer 16": 0.00712,
+  "error layer 17": 0.00586,
+  "error layer 2": 0.00412,
+  "error layer 3": 0.00724,
+  "error layer 4": 0.00646,
+  "error layer 5": 0.00538,
+  "error layer 6": 0.00514,
+  "error layer 7": 0.0046,
+  "error layer 8": 0.00457,
+  "error layer 9": 0.0075,
+  "score frames": 56.2,
+  "score frames 2": 56.7,
+  "score frames 3": 52.1,
+  "time clip s": 3.39
+ },
+ "ltx-diffusion-tiles": {
+  "score tiled from whole": 60.2,
+  "time tiled s": 4.296
  },
  "ltx-floats": {
   "error floats": 1.2406

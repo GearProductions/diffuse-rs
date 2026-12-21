@@ -212,7 +212,14 @@ pub fn levels(steps: u32, strength: f64, schedule: impl Fn(u32) -> Vec<f64>) -> 
         return Ok(schedule(steps));
     }
     let all = schedule((steps as f64 / strength) as u32);
-    Ok(all[all.len() - 1 - steps as usize..].to_vec())
+    // (A schedule may have fewer levels than its steps: MOSS-Image's, past a few hundred.)
+    Ok(all[all.len().saturating_sub(1 + steps as usize)..].to_vec())
+}
+
+/// The levels a transformer is laid out with for a sampler's calls: each call's, then the one the last lands on. (A model
+/// distilled to jump is told where a call lands: on the next call's level, as ComfyUI tells it the schedule's next.)
+pub fn called(moves: &[Move], schedule: &[f64]) -> Vec<f64> {
+    moves.iter().map(|m| m.sigma).chain(schedule.last().copied()).collect()
 }
 
 /// What a sampling from a picture begins with at a noise level: the picture's latents and noise, mixed.
@@ -313,7 +320,18 @@ mod tests {
         // (Four steps at 0.6 are the last four of six.)
         assert_eq!(levels(4, 0.6, schedule).unwrap(), schedule(6)[2..]);
         assert!(levels(4, 0.0, schedule).is_err() && levels(4, 1.5, schedule).is_err());
+        // (One that has no more than three levels however many steps are asked for.)
+        assert_eq!(levels(4, 0.5, |_| vec![1.0, 0.5, 0.0]).unwrap(), [1.0, 0.5, 0.0]);
         assert_eq!(begun(0.25, &[4.0, 0.0], &[0.0, 8.0]), [1.0, 6.0]);
+    }
+
+    #[test]
+    fn a_call_lands_on_the_next_one_s_level() {
+        let schedule = [1.0, 0.64, 0.25, 0.0];
+        assert_eq!(called(&Sampler::Euler.moves(&schedule), &schedule), schedule);
+        // (Two calls a step, the second halfway in logarithm; the last step one.)
+        let calls = called(&Sampler::Res2s.moves(&schedule), &schedule);
+        assert!(calls.iter().zip([1.0, 0.8, 0.64, 0.4, 0.25, 0.0]).all(|(a, b)| (a - b).abs() < 1e-12) && calls.len() == 6, "{calls:?}");
     }
 
     #[test]

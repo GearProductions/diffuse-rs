@@ -57,6 +57,8 @@ pub struct Step<'a> {
     pub buffers: &'a [&'a Buffer],
     pub groups: [u32; 3],
     pub offsets: &'a [u64],
+    /// Whether the next dispatch may run at the same time: neither writes what the other reads or writes.
+    pub beside: bool,
 }
 
 struct Shader {
@@ -190,6 +192,7 @@ impl Gpu {
             Some(Matrix::Product(g)) => matrix::product(*g, false)?,
             Some(Matrix::Affine4(g)) => matrix::product(*g, true)?,
             Some(Matrix::Attention(a)) => matrix::attention(*a)?,
+            Some(Matrix::Window(w)) => matrix::window(w.window)?,
             None => scalar::translate(k)?,
         };
         autoreleasepool(|_| {
@@ -295,7 +298,7 @@ impl Repeated<'_> {
             .calls
             .iter()
             .zip(&buffers)
-            .map(|((pipeline, _, groups, offsets), buffers)| Step { pipeline, buffers, groups: *groups, offsets })
+            .map(|((pipeline, _, groups, offsets), buffers)| Step { pipeline, buffers, groups: *groups, offsets, beside: false })
             .collect();
         self.gpu.upload(&self.input, 0, input)?;
         self.gpu.run(&steps, 1)?;
@@ -369,7 +372,7 @@ mod tests {
         for causal in [false, true] {
             att.causal = causal;
             let p = gpu.pipeline(&att.kernel())?;
-            gpu.run(&[Step { pipeline: &p, buffers: &[&qb, &kb, &vb, &out, &valid], groups: att.groups(), offsets: &[] }], 1)?;
+            gpu.run(&[Step { pipeline: &p, buffers: &[&qb, &kb, &vb, &out, &valid], groups: att.groups(), offsets: &[], beside: false }], 1)?;
             let bytes = gpu.download(&out, 0, out.size)?;
             let d = dim as usize;
             let mut max = 0f32;
@@ -427,7 +430,7 @@ mod tests {
         let x = gpu.buffer(6 * count)?;
         let out = gpu.buffer(2 * count)?;
         let p = gpu.pipeline(&att.kernel())?;
-        let steps = [Step { pipeline: &p, buffers: &[&x, &x, &x, &out], groups: att.groups(), offsets: &[] }];
+        let steps = [Step { pipeline: &p, buffers: &[&x, &x, &x, &out], groups: att.groups(), offsets: &[], beside: false }];
         let ones = half::bf16::ONE.to_le_bytes();
         gpu.upload(&x, 0, &ones.repeat(3 * count as usize))?;
         let start = std::time::Instant::now();
@@ -453,7 +456,7 @@ mod tests {
         for buf in [&a, &b] {
             gpu.upload(buf, 0, &half::bf16::ONE.to_le_bytes().repeat(buf.size as usize / 2))?;
         }
-        let steps = [Step { pipeline: &p, buffers: &[&a, &b, &c], groups: g.groups(), offsets: &[] }];
+        let steps = [Step { pipeline: &p, buffers: &[&a, &b, &c], groups: g.groups(), offsets: &[], beside: false }];
         let start = std::time::Instant::now();
         while start.elapsed().as_secs_f32() < 1.5 {
             gpu.run(&steps, 1)?;
@@ -491,7 +494,7 @@ mod tests {
         }
         gpu.upload(&scales, 0, &0.5f32.to_le_bytes().repeat(n as usize))?;
         gpu.upload(&bias, 0, &bf16::ONE.to_le_bytes().repeat(n as usize))?;
-        gpu.run(&[Step { pipeline: &p, buffers: &[&a, &b, &c, &bias, &scales], groups: g.groups(), offsets: &[] }], 1)?;
+        gpu.run(&[Step { pipeline: &p, buffers: &[&a, &b, &c, &bias, &scales], groups: g.groups(), offsets: &[], beside: false }], 1)?;
         for (i, x) in gpu.download(&c, 0, c.size)?.as_chunks::<2>().0.iter().enumerate() {
             let (r, c) = (i / n as usize, i % n as usize);
             assert_eq!(bf16::from_le_bytes(*x), bf16::from_f32((2 * r * c + 1) as f32), "row {r}, column {c}");
@@ -511,7 +514,7 @@ mod tests {
         let a = gpu.buffer(1024)?;
         let b = gpu.buffer(1024)?;
         gpu.upload(&a, 0, &half::bf16::ONE.to_le_bytes().repeat(512))?;
-        gpu.run(&[Step { pipeline: &p, buffers: &[&a, &a, &b], groups: add.groups(), offsets: &[] }], 1)?;
+        gpu.run(&[Step { pipeline: &p, buffers: &[&a, &a, &b], groups: add.groups(), offsets: &[], beside: false }], 1)?;
         assert_eq!(gpu.download(&b, 0, b.size)?, half::bf16::from_f32(2.).to_le_bytes().repeat(512));
         Ok(())
     }
@@ -530,7 +533,7 @@ mod tests {
         gpu.upload(&a, 0, &repeated(1.))?;
         for gate in [-1., 1.] {
             gpu.upload(&b, 0, &[repeated(gate), repeated(1.)].concat())?;
-            gpu.run(&[Step { pipeline: &p, buffers: &[&a, &b, &c], groups: g.groups(), offsets: &[] }], 1)?;
+            gpu.run(&[Step { pipeline: &p, buffers: &[&a, &b, &c], groups: g.groups(), offsets: &[], beside: false }], 1)?;
             let expected = gate.max(0.) * (k * k) as f32;
             for x in gpu.download(&c, 0, c.size)?.as_chunks::<2>().0 {
                 assert_eq!(half::bf16::from_le_bytes(*x).to_f32(), expected);
@@ -552,7 +555,7 @@ mod tests {
         let to = |x: usize| half::bf16::from_f32(x as f32).to_le_bytes();
         gpu.upload(&a, 0, &(0..m * k).flat_map(|i| to((i / k) as usize)).collect::<Vec<_>>())?;
         gpu.upload(&b, 0, &(0..n * k).flat_map(|i| to((i / k) as usize)).collect::<Vec<_>>())?;
-        gpu.run(&[Step { pipeline: &p, buffers: &[&a, &b, &c], groups: g.groups(), offsets: &[] }], 1)?;
+        gpu.run(&[Step { pipeline: &p, buffers: &[&a, &b, &c], groups: g.groups(), offsets: &[], beside: false }], 1)?;
         for (i, x) in gpu.download(&c, 0, c.size)?.as_chunks::<2>().0.iter().enumerate() {
             assert_eq!(*x, to(i / n as usize * (i % n as usize) * k as usize), "element {i}");
         }

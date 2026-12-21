@@ -372,12 +372,15 @@ impl Encoder {
     pub const HELD: u32 = 16;
     /// The first convolution's weights, held with `HELD` inputs where the file has 3.
     pub const FIRST: &str = "encoder.conv_in.weight";
+    /// FLUX.2's layer after the last convolution.
+    const QUANT: &str = "quant_conv.weight";
 
     /// FLUX.1's encoder.
     pub fn flux1(height: u32, width: u32) -> Encoder {
         Encoder { height, width, latents: Latents::Flux1 }
     }
-    /// FLUX.2's.
+    /// FLUX.2's: its file has one more layer after the last convolution, a pixel at a time, which is multiplied into that
+    /// convolution as the weights load (`weights`).
     pub fn flux2(height: u32, width: u32) -> Encoder {
         Encoder { height, width, latents: Latents::Flux2 }
     }
@@ -432,17 +435,8 @@ impl Encoder {
         x = b.block("encoder.mid_block.resnets.1", image, w, w, x);
         let normed = b.slot(&[x], image, w);
         b.norm("encoder.conv_norm_out", image, w, x, normed, true, false);
-        let mean = self.channels();
-        let latents = b.p.buffer("latents", image.bytes(mean, BF), Kind::Output);
-        match self.latents {
-            Latents::Flux1 => b.conv("encoder.conv_out", image, 9, w, mean, normed, latents, None),
-            Latents::Flux2 => {
-                // (Its last 1 x 1 convolution mixes the mean and the spread: both are computed, then the mean of them.)
-                let both = b.slot(&[normed], image, 2 * mean);
-                b.conv("encoder.conv_out", image, 9, w, 2 * mean, normed, both, None);
-                b.conv("quant_conv", image, 1, 2 * mean, mean, both, latents, None);
-            }
-        }
+        let latents = b.p.buffer("latents", image.bytes(self.channels(), BF), Kind::Output);
+        b.conv("encoder.conv_out", image, 9, w, self.channels(), normed, latents, None);
         b.p
     }
 
@@ -547,6 +541,19 @@ pub fn bfl_name(name: &str) -> Option<String> {
     Some(format!("{renamed}.{end}"))
 }
 
+/// A layer of `outs` x `outs` weights (`mix`) over what another makes, as one layer: that one's weights (or its bias), an
+/// output's numbers after another's, each output's now the mix of all.
+fn mixed(mix: &[f32], outs: usize, numbers: &[f32]) -> Vec<f32> {
+    let row = numbers.len() / outs;
+    let mut mixed = vec![0f32; numbers.len()];
+    for (weights, to) in mix.chunks_exact(outs).zip(mixed.chunks_exact_mut(row)) {
+        for (by, from) in weights.iter().zip(numbers.chunks_exact(row)) {
+            to.iter_mut().zip(from).for_each(|(to, v)| *to += by * v);
+        }
+    }
+    mixed
+}
+
 /// A tensor's numbers and shape, by the engine's name for it.
 fn read(file: &WeightFile, name: &str) -> Result<(Vec<f32>, Vec<u64>)> {
     // A file in Black Forest Labs' own names (ComfyUI's download of FLUX.2's) is read by them.
@@ -589,6 +596,13 @@ pub fn weights(gpu: &Gpu, loaded: &Loaded, file: &WeightFile) -> Result<Duration
         } else if space.name == Encoder::FIRST {
             let (numbers, shape) = floats(Encoder::FIRST)?;
             window_first_wide(&numbers, &shape, Encoder::LEVELS[0] as usize, Encoder::HELD as usize)
+        } else if space.name.starts_with("encoder.conv_out.") && [Encoder::QUANT, "encoder.quant_conv.weight"].iter().any(|n| file.get(n).is_some()) {
+            let ((mix, outs), (numbers, shape)) = (floats(Encoder::QUANT)?, floats(&space.name)?);
+            let mut mixed = mixed(&mix, outs[0] as usize, &numbers);
+            if space.name.ends_with(".bias") {
+                mixed.iter_mut().zip(floats("quant_conv.bias")?.0).for_each(|(v, b)| *v += b);
+            }
+            window_first(&mixed, &shape, (space.bytes / (2 * shape.iter().skip(1).product::<u64>())) as usize)
         } else {
             let parts = space.tensors().into_iter().map(floats).collect::<Result<Vec<_>>>()?;
             let numbers: u64 = parts.iter().map(|(n, _)| n.len() as u64).sum();

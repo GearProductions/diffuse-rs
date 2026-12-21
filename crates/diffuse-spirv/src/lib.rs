@@ -16,9 +16,11 @@ pub mod line;
 pub mod nearby;
 pub mod plan;
 pub mod rows;
+pub mod sparse;
 pub mod video;
+pub mod window;
 
-pub use build::{Buf, CoopUse, Elem, Kb, Layout, Scope, Var};
+pub use build::{Buf, CoopUse, Elem, Kb, Layout, Scope, Shared, Var};
 
 /// A kernel ready for the driver.
 #[derive(Clone, Debug)]
@@ -79,4 +81,5 @@ pub enum Matrix {
     /// The second operand is affine Q4 with a scale and bias per 64 values.
     Affine4(gemm::Gemm),
     Attention(attention::Attention),
+    Window(window::WindowAttention),
 }

@@ -28,6 +28,23 @@
    }
   },
   {
+   "name": "sparse",
+   "machines": [
+    "blackwell",
+    "turing"
+   ],
+   "needs": [
+    "BIN"
+   ],
+   "run": "$BIN/examples/sparse_check.exe",
+   "errors": {
+    "written out": ": ([\\d.]+) of rms from the processor's"
+   },
+   "times": {
+    "sparse ms": "tau 1: .*? kept, ([\\d.]+) ms"
+   }
+  },
+  {
    "name": "klein-pass",
    "machines": [
     "blackwell",
@@ -107,6 +124,27 @@
    "run": "$BIN/examples/klein_sample.exe $QWEN3 $KLEIN $REFS/klein_distilled_ref.safetensors --again",
    "times": {
     "step ms": "the sampling: [\\d.]+ s, ([\\d.]+) ms a step"
+   }
+  },
+  {
+   "name": "klein-cache",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "KLEIN_BASE",
+    "QWEN3",
+    "VAE"
+   ],
+   "run": "$BIN/examples/cache_check.exe $KLEIN_BASE $QWEN3 $VAE --threshold 0.1,0.2",
+   "scores": {
+    "calls skipped at 0.1": "threshold 0\\.1: ([\\d.]+) of",
+    "PSNR at 0.1": "threshold 0\\.1: .*PSNR ([\\d.]+) dB",
+    "calls skipped at 0.2": "threshold 0\\.2: ([\\d.]+) of",
+    "PSNR at 0.2": "threshold 0\\.2: .*PSNR ([\\d.]+) dB"
+   },
+   "times": {
+    "step ms": "whole: [\\d.]+ s, ([\\d.]+) ms a step"
    }
   },
   {
@@ -442,6 +480,27 @@
    }
   },
   {
+   "name": "moss-walk",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "MOSS"
+   ],
+   "run": "$BIN/examples/walk_check.exe moss $MOSS/diffusion_models/moss_image_sft_bf16.safetensors $MOSS/text_encoders/qwen3.5_9b_bf16.safetensors --steps 1,2,5"
+  },
+  {
+   "name": "moss-samplers",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "MOSS",
+    "WALK_REFS"
+   ],
+   "run": "$BIN/examples/moss_check.exe samplers $MOSS/diffusion_models/moss_image_sft_bf16.safetensors $MOSS/text_encoders/qwen3.5_9b_bf16.safetensors $MOSS/vae/flux2-vae_small.safetensors $REFS/moss/states.safetensors $WALK_REFS/moss.safetensors"
+  },
+  {
    "name": "krea2-states",
    "machines": [
     "blackwell",
@@ -550,6 +609,28 @@
     "KREA2"
    ],
    "run": "rm -rf regress/out && mkdir -p regress/out\nfor gb in 200 16; do DIFFUSE_MEMORY=$gb DIFFUSE_MODELS=$KREA2 $BIN/diffuse.exe image \"A red fox asleep on a mossy stone wall at dawn\" --model krea2-turbo --size 768x512 --seed 1 -o regress/out/krea2-$gb.png; done\ncd regress/out && cmp krea2-200.png krea2-16.png || echo 'WRONG: the streamed picture is not the whole one'\nsha256sum *.png | awk '{print \"sha256\", $1, $2}'"
+  },
+  {
+   "name": "krea2-samplers",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "KREA2",
+    "WALK_REFS"
+   ],
+   "run": "$BIN/examples/krea2_check.exe samplers $KREA2/diffusion_models/krea2_turbo_bf16.safetensors $REFS/krea2/states.safetensors $WALK_REFS/krea2_turbo.safetensors $KREA2/vae/qwen_image_vae.safetensors"
+  },
+  {
+   "name": "krea2-raw-samplers",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "KREA2",
+    "WALK_REFS"
+   ],
+   "run": "$BIN/examples/krea2_check.exe samplers $KREA2/diffusion_models/krea2_raw_bf16.safetensors $REFS/krea2/states.safetensors $WALK_REFS/krea2_raw.safetensors $KREA2/vae/qwen_image_vae.safetensors"
   },
   {
    "name": "ltx-pass",
@@ -731,6 +812,45 @@
    }
   },
   {
+   "name": "ltx-diffusion-decoder",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "LTX"
+   ],
+   "run": "$BIN/examples/ltx_check.exe diffusion $LTX/vae/ltx-2.5-video-vae-bf16.safetensors $REFS/diffusion_ref.safetensors large.with small clip",
+   "timeout": 600,
+   "errors": {
+    "layer": "^  (?:stage|block)\\.\\d\\S*\\s+([\\d.]+) of rms"
+   },
+   "scores": {
+    "frames": "the frames: ([\\d.]+) dB from theirs"
+   },
+   "times": {
+    "clip s": "^clip: .*\\n  the frames: .*; ([\\d.]+) s on the card"
+   },
+   "slower": 0.15
+  },
+  {
+   "name": "ltx-diffusion-tiles",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "LTX"
+   ],
+   "run": "$BIN/examples/ltx_check.exe diffusion-tiles $LTX/vae/ltx-2.5-video-vae-bf16.safetensors $REFS/diffusion_ref.safetensors clip 4",
+   "timeout": 600,
+   "scores": {
+    "tiled from whole": "4 GB: .*; ([\\d.]+) dB from the whole's"
+   },
+   "times": {
+    "tiled s": "4 GB: tiles .*, ([\\d.]+) s on the card"
+   },
+   "slower": 0.15
+  },
+  {
    "name": "ltx-guided",
    "machines": [
     "blackwell"
@@ -864,17 +984,143 @@
    }
   },
   {
-   "name": "flux3-pass",
+   "name": "flux3-states",
    "machines": [
+    "blackwell",
     "turing"
    ],
    "needs": [
-    "FLUX3"
+    "FLUX3_COMFY"
    ],
-   "run": "$BIN/examples/klein3_pass.exe $FLUX3 $REFS/klein3_real_flow_64.safetensors",
+   "run": "$BIN/examples/flux3_check.exe states $FLUX3_COMFY/text_encoders/qwen3vl_4b_bf16.safetensors $REFS/flux3/states.safetensors 'A close-up photograph of a red fox standing in fresh snow at sunrise. The fox faces the camera with alert ears and amber eyes, its thick orange fur dusted with snowflakes. Soft golden light comes from the left, the background is a blurred line of dark pine trees under a pale pink sky. A small wooden sign beside it reads \"NORTH TRAIL\" in white painted letters.' | sed 's/^the tokenizer: OTHER/WRONG tokenizer: OTHER/'",
+   "errors": {
+    "state": "^exact state \\d \\(rms\\s+[\\d.]+\\): ([\\d.]+) apart",
+    "padding": "^exact state .*its padding \\(rms\\s+[\\d.]+\\): ([\\d.]+)"
+   },
    "times": {
-    "pass ms": "the pass: ([\\d.]+) ms settled"
+    "prompt ms": "the first time, (\\d+) ms after"
+   },
+   "slower": 0.15
+  },
+  {
+   "name": "flux3-pass",
+   "machines": [
+    "blackwell",
+    "turing"
+   ],
+   "needs": [
+    "FLUX3_COMFY"
+   ],
+   "run": "$BIN/examples/flux3_check.exe pass $FLUX3_COMFY/diffusion_models/flux3-image-klein-bf16.safetensors $REFS/flux3/states.safetensors $REFS/flux3/pass.safetensors",
+   "errors": {
+    "velocity": "velocity \\(rms [\\d.]+\\): diffuse-rs ([\\d.]+)"
+   },
+   "times": {
+    "pass ms": "([\\d.]+) ms settled"
    }
+  },
+  {
+   "name": "flux3-pass-i8",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "FLUX3_COMFY"
+   ],
+   "run": "$BIN/examples/flux3_check.exe pass $FLUX3_COMFY/diffusion_models/flux3-image-klein-bf16.safetensors $REFS/flux3/states.safetensors $REFS/flux3/pass.safetensors --i8",
+   "errors": {
+    "velocity": "velocity \\(rms [\\d.]+\\): diffuse-rs ([\\d.]+)"
+   },
+   "times": {
+    "pass ms": "([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "flux3-pass-f8",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "FLUX3_COMFY"
+   ],
+   "run": "$BIN/examples/flux3_check.exe pass $FLUX3_COMFY/diffusion_models/flux3-image-klein-bf16.safetensors $REFS/flux3/states.safetensors $REFS/flux3/pass.safetensors --f8",
+   "errors": {
+    "velocity": "velocity \\(rms [\\d.]+\\): diffuse-rs ([\\d.]+)"
+   },
+   "times": {
+    "pass ms": "([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "flux3-base-pass",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "FLUX3_COMFY"
+   ],
+   "run": "$BIN/examples/flux3_check.exe pass $FLUX3_COMFY/diffusion_models/flux3-image-klein-base-bf16.safetensors $REFS/flux3/states.safetensors $REFS/flux3/pass_base.safetensors",
+   "errors": {
+    "velocity": "velocity \\(rms [\\d.]+\\): diffuse-rs ([\\d.]+)"
+   },
+   "times": {
+    "pass ms": "([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "flux3-edit-pass",
+   "machines": [
+    "blackwell",
+    "turing"
+   ],
+   "needs": [
+    "FLUX3_COMFY"
+   ],
+   "run": "$BIN/examples/flux3_check.exe pass $FLUX3_COMFY/diffusion_models/flux3-image-klein-bf16.safetensors $REFS/flux3/states_edit.safetensors $REFS/flux3/pass_edit.safetensors $FLUX3_COMFY/vae/flux2-vae.safetensors",
+   "errors": {
+    "velocity": "velocity \\(rms [\\d.]+\\): diffuse-rs ([\\d.]+)",
+    "references": "tokens \\(rms [\\d.]+\\): ([\\d.]+) apart"
+   },
+   "times": {
+    "pass ms": "([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "flux3-picture",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "FLUX3_COMFY"
+   ],
+   "run": "$BIN/examples/flux3_check.exe picture $FLUX3_COMFY/diffusion_models/flux3-image-klein-bf16.safetensors $REFS/flux3/states.safetensors $REFS/flux3/picture.safetensors $FLUX3_COMFY/vae/flux2-vae.safetensors",
+   "errors": {
+    "latents": "final latents \\(rms [\\d.]+\\): diffuse-rs ([\\d.]+)",
+    "decoded": "latents decoded here ([\\d.]+)"
+   },
+   "times": {
+    "sampling s": "steps in ([\\d.]+) s"
+   }
+  },
+  {
+   "name": "flux3-samplers",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "FLUX3_COMFY"
+   ],
+   "run": "$BIN/examples/flux3_check.exe samplers $FLUX3_COMFY/diffusion_models/flux3-image-klein-bf16.safetensors $REFS/flux3/states.safetensors $REFS/flux3/samplers.safetensors"
+  },
+  {
+   "name": "flux3-image-streamed",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "FLUX3_COMFY"
+   ],
+   "run": "rm -rf regress/out && mkdir -p regress/out\nfor gb in 200 9; do DIFFUSE_MEMORY=$gb DIFFUSE_MODELS=$FLUX3_COMFY $BIN/diffuse.exe image \"A red fox asleep on a mossy stone wall at dawn\" --model flux3 --size 768x512 --seed 1 -o regress/out/flux3-$gb.png; done\ncd regress/out && cmp flux3-200.png flux3-9.png || echo 'WRONG: the streamed picture is not the whole one'\nsha256sum *.png | awk '{print \"sha256\", $1, $2}'"
   },
   {
    "name": "samplers",

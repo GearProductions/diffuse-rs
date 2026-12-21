@@ -73,6 +73,12 @@ pub struct Buf {
     quads: bool,
 }
 
+/// Memory the threads of a workgroup share: one array of unsigned integers.
+#[derive(Clone, Copy, Debug)]
+pub struct Shared {
+    var: Word,
+}
+
 /// A variable of the function.
 #[derive(Clone, Copy, Debug)]
 pub struct Var {
@@ -401,6 +407,59 @@ impl Kb {
         let ptr = self.b.type_pointer(None, StorageClass::StorageBuffer, t);
         let zero = self.cu(0);
         self.b.access_chain(ptr, None, buf.var, [zero, index]).unwrap()
+    }
+
+    /// Memory the workgroup's threads share, of `words` unsigned integers, holding nothing at first. What a thread
+    /// writes the others read after a `barrier`.
+    pub fn shared(&mut self, words: u32) -> Shared {
+        let len = self.cu(words);
+        let array = self.b.type_array(self.t_u32, len);
+        let ptr = self.b.type_pointer(None, StorageClass::Workgroup, array);
+        let var = self.b.id();
+        self.b.module_mut().types_global_values.push(Instruction::new(
+            Op::Variable,
+            Some(ptr),
+            Some(var),
+            vec![Operand::StorageClass(StorageClass::Workgroup)],
+        ));
+        self.interface.push(var);
+        Shared { var }
+    }
+
+    fn at_shared(&mut self, shared: Shared, index: Word) -> Word {
+        let ptr = self.b.type_pointer(None, StorageClass::Workgroup, self.t_u32);
+        self.b.access_chain(ptr, None, shared.var, [index]).unwrap()
+    }
+
+    pub fn load_shared(&mut self, shared: Shared, index: Word) -> Word {
+        let ptr = self.at_shared(shared, index);
+        self.b.load(self.t_u32, None, ptr, Some(MemoryAccess::NON_PRIVATE_POINTER), []).unwrap()
+    }
+
+    pub fn store_shared(&mut self, shared: Shared, index: Word, value: Word) {
+        let ptr = self.at_shared(shared, index);
+        self.b.store(ptr, value, Some(MemoryAccess::NON_PRIVATE_POINTER), []).unwrap();
+    }
+
+    /// Every thread of the workgroup waits here for the others, and then sees what they wrote to shared memory.
+    pub fn barrier(&mut self) {
+        // (Scope: the workgroup. Acquire and release, of workgroup memory, made available and visible.)
+        let (scope, semantics) = (self.cu(2), self.cu(0x8 | 0x100 | 0x2000 | 0x4000));
+        self.b.control_barrier(scope, scope, semantics).unwrap();
+    }
+
+    /// A cooperative matrix read from shared memory, row after row, its first number at the word `index` and each row
+    /// `stride` words further (two 16-bit numbers a word).
+    pub fn coop_load_shared(&mut self, coop_ty: Word, shared: Shared, index: Word, stride: Word) -> Word {
+        let ptr = self.at_shared(shared, index);
+        let l = self.cu(Layout::RowMajor as u32);
+        self.b.cooperative_matrix_load_khr(coop_ty, None, ptr, l, Some(stride), Some(MemoryAccess::NON_PRIVATE_POINTER), []).unwrap()
+    }
+
+    pub fn coop_store_shared(&mut self, m: Word, shared: Shared, index: Word, stride: Word) {
+        let ptr = self.at_shared(shared, index);
+        let l = self.cu(Layout::RowMajor as u32);
+        self.b.cooperative_matrix_store_khr(ptr, m, l, Some(stride), Some(MemoryAccess::NON_PRIVATE_POINTER), []).unwrap();
     }
 
     /// The type of a `rows` x `cols` cooperative matrix of `elem`.

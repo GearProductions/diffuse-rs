@@ -94,8 +94,8 @@ fn main() -> Result<()> {
                 }
                 let moves = Sampler::Euler.moves(&[sigma as f64, 0.0]);
                 let context = reference.bytes("context")?;
-                transformer.walk(context, &x, &moves, None, None, |_| Vec::new())?;
-                let made = transformer.walk(context, &x, &moves, None, None, |_| Vec::new())?;
+                transformer.walk(context, &x, &moves, None, None, None, |_| Vec::new())?;
+                let made = transformer.walk(context, &x, &moves, None, None, None, |_| Vec::new())?;
                 let what = format!("a pass with references: {name}, {:.1} ms on the card", made.on_card.as_secs_f64() * 1e3);
                 let theirs = floats(&reference, name)?;
                 right &= judged(&what, &velocity(&x, &made.latents, sigma), &theirs, &floats(&reference, &format!("{name}.exact"))?)?;
@@ -135,8 +135,8 @@ fn main() -> Result<()> {
                 }
                 // (No guidance: the prompt's own prediction.)
                 let moves = Sampler::Euler.moves(&[sigma as f64, 0.0]);
-                transformer.walk([states, states], &x, &moves, 0.0, None, |_| Vec::new())?;
-                let made = transformer.walk([states, states], &x, &moves, 0.0, None, |_| Vec::new())?;
+                transformer.walk([states, states], &x, &moves, 0.0, None, None, |_| Vec::new())?;
+                let made = transformer.walk([states, states], &x, &moves, 0.0, None, None, |_| Vec::new())?;
                 let from = if own_input { "its pictures encoded here" } else { "its latents ComfyUI's" };
                 let from = if name == "alone" { "no control" } else { from };
                 let what = format!("a guided step, {name}, {from}: {:.1} ms on the card", made.on_card.as_secs_f64() * 1e3);

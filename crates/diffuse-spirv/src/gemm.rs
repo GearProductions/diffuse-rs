@@ -245,6 +245,116 @@ impl Widen8 {
     }
 }
 
+/// Rows of bf16 packed on the card as `pack_int8` packs them: `n` rows of `k` numbers, a scale for each `group` (a
+/// multiple of 16). Buffers: the rows, the codes, the scales (floats, a row's one after another). A thread packs a
+/// group. A code differs from the CPU's by one only where the quotient is within the card's last bit of halfway
+/// between two codes, and is as near.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pack8 {
+    pub n: u32,
+    pub k: u32,
+    pub group: u32,
+}
+
+impl Pack8 {
+    const THREADS: u32 = 256;
+
+    pub fn groups(&self) -> [u32; 3] {
+        let all = (self.n * (self.k / self.group)).div_ceil(Self::THREADS);
+        // (Past what a dispatch takes along x, the rest along y.)
+        let fold = all.div_ceil(MOST_GROUPS);
+        [all.div_ceil(fold), fold, 1]
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let p = *self;
+        assert!(p.group.is_multiple_of(16) && p.group > 0 && p.k.is_multiple_of(p.group), "groups of a multiple of 16 that divide a row");
+        let mut kb = Kb::new(Self::THREADS);
+        let rows = kb.storage_quads(true);
+        let codes = kb.storage_quads(false);
+        let scales = kb.storage(Elem::F32, false);
+        let (x, y, me) = (kb.workgroup_id(0), kb.workgroup_id(1), kb.local_index());
+        let (threads, across) = (kb.cu(Self::THREADS), kb.cu(self.groups()[0]));
+        let at = kb.mul(y, across);
+        let at = kb.add(at, x);
+        let at = kb.mul(at, threads);
+        let mine = kb.add(at, me);
+        let all = kb.cu(p.n * (p.k / p.group));
+        let inside = kb.ult(mine, all);
+        kb.if_(inside, |kb| {
+            let (zero, one, two, sixteen) = (kb.cu(0), kb.cu(1), kb.cu(2), kb.cu(16));
+            // The group's 16 numbers `i` (two quads of the rows), as floats: a bf16 is a float's top half.
+            let (runs, high) = (kb.cu(p.group / 16), kb.cu(0xFFFF_0000));
+            let first = kb.mul(mine, runs);
+            let sixteen_of = |kb: &mut Kb, i: Word| -> Vec<Word> {
+                let run = kb.add(first, i);
+                let at = kb.mul(run, two);
+                let after = kb.add(at, one);
+                let words = [kb.load_quad(rows, at), kb.load_quad(rows, after)].concat();
+                words
+                    .into_iter()
+                    .flat_map(|w| {
+                        let (a, b) = (kb.ushl(w, sixteen), kb.band(w, high));
+                        [kb.as_float(a), kb.as_float(b)]
+                    })
+                    .collect()
+            };
+            let f32t = kb.ty(Elem::F32);
+            let largest = kb.var(f32t);
+            let none = kb.cf(0.0);
+            kb.set(largest, none);
+            kb.for_range(zero, runs, one, |kb, i| {
+                let mut m = kb.get(largest);
+                for v in sixteen_of(kb, i) {
+                    let v = kb.fabs(v);
+                    m = kb.fmax(m, v);
+                }
+                kb.set(largest, m);
+            });
+            let most = kb.cf(127.0);
+            let largest = kb.get(largest);
+            let scale = kb.fdiv(largest, most);
+            let (some, unit) = (kb.fgt(largest, none), kb.cf(1.0));
+            let scale = kb.fselect(some, scale, unit);
+            kb.store(scales, mine, scale);
+            let (half, ones) = (kb.cf(0.5), kb.cf(8_388_608.0));
+            let (byte, all) = (kb.cu(0xFF), kb.cu(256));
+            kb.for_range(zero, runs, one, |kb, i| {
+                let values = sixteen_of(kb, i);
+                let words: [Word; 4] = std::array::from_fn(|w| {
+                    let mut word = zero;
+                    for j in 0..4 {
+                        let v = values[4 * w + j];
+                        // The magnitude to the nearest whole number (by a float whose last bit is 1, halves to even,
+                        // then a half that went down brought up); then its sign.
+                        let size = kb.fabs(v);
+                        let q = kb.fdiv(size, scale);
+                        let whole = kb.fadd(q, ones);
+                        let whole = kb.bits(whole);
+                        let code = kb.band(whole, byte);
+                        let near = kb.u2f(code);
+                        let rest = kb.fsub(q, near);
+                        let more = kb.add(code, one);
+                        let below = kb.fgt(half, rest);
+                        let code = kb.uselect(below, code, more);
+                        let minus = kb.sub(all, code);
+                        let negative = kb.fgt(none, v);
+                        let code = kb.uselect(negative, minus, code);
+                        let code = kb.band(code, byte);
+                        let by = kb.cu(8 * j as u32);
+                        let code = kb.ushl(code, by);
+                        word = kb.bor(word, code);
+                    }
+                    word
+                });
+                let run = kb.add(first, i);
+                kb.store_quad(codes, run, words);
+            });
+        });
+        kb.finish()
+    }
+}
+
 /// An 8-bit weight for `Gemm` (`w: Elem::I8`) or `Widen8`: each `group` numbers of a row (`k`, the whole row, for
 /// `Gemm`'s scale a row) over their largest magnitude times 127, rounded to the nearest code (ties away from zero),
 /// and the group's scale (that magnitude over 127; a group of zeros 1), a row's scales one after another. `rows`

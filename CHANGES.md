@@ -9,6 +9,10 @@
   `ImageConditioningInput`. PNG and JPEG are read (by `diffuse edit` and `diffuse upscale` too). Underneath, each token
   has a noise level of its own (`ltx_tokens`), and an IC-LoRA's guide below strength 1 now evolves with the clip as the
   makers' does, where it was held as given.
+- LTX-2.5 takes any number of LoRAs (`--lora file[:strength]`, in place of `--lora-strength`), merged into its weights as
+  they load, so they cost a step nothing; with `--guide`, the first is the guide's IC-LoRA. A guide smaller or slower than
+  the clip is made as its IC-LoRA asks (`reference_downscale_factor`, `reference_temporal_scale_factor`), as for
+  Lightricks' Pixel-Spatial-Upscaler.
 - LoRAs on every image model (`diffuse image --lora file[:strength]`, `diffuse edit --lora`), any number at once: merged
   into the transformer's weights as they load, so a step costs nothing more and 8-bit products and streaming work
   as before. LoRA, LoKr, LoHa and whole differences, under the makers' names, diffusers' or kohya's; few-step ones

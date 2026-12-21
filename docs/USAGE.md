@@ -178,6 +178,11 @@ clip's size, cropped to its middle, and compressed once in H.264 by ffmpeg as th
 default, 0 for none; without ffmpeg it is used as it is): the model was trained on videos' frames, and holds a
 cleaner picture still.
 
+### LoRAs of LTX-2.5
+
+`--lora file[:strength]`, as many as wanted: each is merged into the transformer's weights as they load, for every
+stage, at no cost to a step. With `--guide`, that is every one after the first.
+
 ### From a video: IC-LoRAs
 
 ```
@@ -190,12 +195,11 @@ An IC-LoRA makes a clip from another one, the guide: Lightricks publishes them f
 IC-LoRA-*`: Refine-Details, Restore, Deblur, Colorization, Day-To-Night...), under the same Community License. The
 guide is read by ffmpeg, scaled to cover the size (lanczos) and cropped to it, and encoded by the video autoencoder's
 encoder; its tokens follow the clip's in every pass, clean and at the clip's places, with a timestep of their own
-(`--guide-strength`, 1 by default: they never change). `--lora` adds any LoRA of the transformer (`--lora-strength`,
-1 by default), merged into the weights just before each product, so the model's own stay as they are. By default
+(`--guide-strength`, 1 by default: they never change). The first `--lora file[:strength]` is the guide's IC-LoRA. A
+LoRA trained on a guide smaller or slower than the clip says so in its file, and is given one of that size. By default
 the makers' two stages run: the first at half the size with the LoRA and the guide, the second without, or with
 both when `--tile` splits the picture (a window would otherwise make its own picture). `--stages 1` samples once at
-the size from noise, as Refine-Details is run. A guide whose LoRA asks for a smaller or slower reference
-(`reference_downscale_factor`) is not supported yet. 1536 x 1024, 49 frames refined in 1024 x 576 windows in 320 s
+the size from noise, as Refine-Details is run. 1536 x 1024, 49 frames refined in 1024 x 576 windows in 320 s
 on a Quadro RTX 6000.
 
 ### SDR to HDR

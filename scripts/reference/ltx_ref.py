@@ -19,8 +19,59 @@ import time
 for path in [os.path.join(os.environ["LTX_CODE"], p, "src") for p in ("ltx-pipelines", "ltx-core")] + [os.environ["LTX_PYLIB"]]:
     sys.path.insert(0, path)
 
+import safetensors  # noqa: E402
 import torch  # noqa: E402
 from safetensors.torch import save_file  # noqa: E402
+
+# With LTX_LEAN: for a machine without the memory of its models. A file's tensors are read one by one (Windows
+# counts the whole of a mapped file against the memory it can promise), and the models streamed from the disk at
+# every pass (their `OffloadMode.DISK`: slower, the same numbers).
+LEAN = os.environ.get("LTX_LEAN") is not None
+
+
+class Reader:
+    """`safetensors.safe_open` by ordinary reads."""
+
+    DTYPES = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32, "F64": torch.float64, "I64": torch.int64,
+              "I32": torch.int32, "U8": torch.uint8, "I8": torch.int8, "BOOL": torch.bool}
+
+    def __init__(self, path, framework="pt", device="cpu"):
+        import json
+
+        self.file, self.device = open(path, "rb"), device
+        length = int.from_bytes(self.file.read(8), "little")
+        self.tensors, self.start = json.loads(self.file.read(length)), 8 + length
+        self.about = self.tensors.pop("__metadata__", None)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.file.close()
+
+    def metadata(self):
+        return self.about
+
+    def keys(self):
+        return list(self.tensors)
+
+    def get_slice(self, name):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(get_shape=lambda: self.tensors[name]["shape"])
+
+    def get_tensor(self, name):
+        t = self.tensors[name]
+        first, last = t["data_offsets"]
+        self.file.seek(self.start + first)
+        data = bytearray(self.file.read(last - first))
+        dtype = self.DTYPES[t["dtype"]]
+        made = torch.frombuffer(data, dtype=dtype) if data else torch.empty(0, dtype=dtype)
+        return made.reshape(t["shape"]).to(self.device)
+
+
+if LEAN:
+    safetensors.safe_open = Reader
 
 
 def windows_host_buffers() -> None:
@@ -234,7 +285,7 @@ def video(folder: str, prompt_file: str, out: str, height: str, width: str, fram
         model_paths=paths,
         spatial_upsampler_path=f"{m}/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
         loras=(),
-        offload_mode=OffloadMode.CPU,
+        offload_mode=OffloadMode.DISK if LEAN else OffloadMode.CPU,
     )
     prompt = open(prompt_file, encoding="utf-8").read()
     start = time.time()
@@ -317,7 +368,7 @@ def iclora(
         model_paths=paths,
         spatial_upsampler_path=f"{m}/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
         loras=[LoraPathStrengthAndSDOps(lora, 1.0, LTXV_LORA_COMFY_RENAMING_MAP)],
-        offload_mode=OffloadMode.CPU,
+        offload_mode=OffloadMode.DISK if LEAN else OffloadMode.CPU,
         stages=(ICLoraStageConfig(resolution_divisor=1, apply_ic_lora=True, sigmas=tuple(DISTILLED_SIGMA_VALUES)),) if stages == "1" else None,
     )
     prompt = open(prompt_file, encoding="utf-8").read()
@@ -413,7 +464,7 @@ def images(folder: str, prompt_file: str, out: str, height: str, width: str, fra
         ),
         spatial_upsampler_path=f"{m}/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
         loras=(),
-        offload_mode=OffloadMode.CPU,
+        offload_mode=OffloadMode.DISK if LEAN else OffloadMode.CPU,
     )
     prompt = open(prompt_file, encoding="utf-8").read()
     start = time.time()

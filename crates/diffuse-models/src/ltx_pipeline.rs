@@ -171,29 +171,31 @@ pub struct Transformer<'a> {
     tile: std::cell::Cell<Option<usize>>,
 }
 
-/// A LoRA of LTX-2.5's transformer (an IC-LoRA's, or any other), at a strength: its file, and its layers and rank
-/// as the transformer's plan takes them. Its factors are `diffusion_model.{layer}.lora_A.weight` (rank x inputs)
-/// and `.lora_B.weight` (outputs x rank), added as `strength B A`, without a scale for the rank or an alpha
+/// An IC-LoRA of LTX-2.5's transformer at a strength: its file, and its layers and rank as the transformer's plan
+/// takes them, for the stages that see its guide and not the others. (A LoRA for every stage is merged into the
+/// weights as they load: `lora::merge`.) Its factors are `diffusion_model.{layer}.lora_A.weight` (rank x inputs) and
+/// `.lora_B.weight` (outputs x rank), added as `strength B A`, without a scale for the rank or an alpha
 /// (`ltx-core`'s `loader/lora.py`).
 pub struct LoraWeights {
     pub file: WeightFile,
     pub strength: f32,
     pub lora: Lora,
+    /// How many times smaller than the video on each side the guide it was trained on is, and how many times fewer
+    /// frames a second it has (`reference_downscale_factor`, `reference_temporal_scale_factor`).
+    pub smaller: u32,
+    pub slower: u32,
 }
 
 impl LoraWeights {
     pub fn open(path: &std::path::Path, strength: f32) -> Result<LoraWeights> {
         let file = WeightFile::open(path)?;
-        // (An IC-LoRA trained on a reference smaller than the video, or slower, places its tokens otherwise.)
-        for key in ["reference_downscale_factor", "reference_temporal_scale_factor"] {
-            let factor = file.metadata().get(key).map(|v| v.trim().parse::<f64>()).transpose().with_context(|| format!("{key} is not a number"))?;
-            ensure!(
-                factor.is_none_or(|f| f == 1.0),
-                "{}: a reference at {key} {} is not supported yet, only 1",
-                path.display(),
-                factor.unwrap_or(1.0)
-            );
-        }
+        let factor = |key: &str| -> Result<u32> {
+            let Some(text) = file.metadata().get(key) else { return Ok(1) };
+            let factor: f64 = text.trim().parse().with_context(|| format!("{}: {key} is {text}", path.display()))?;
+            ensure!((1.0..=16.0).contains(&factor) && factor.fract() == 0.0, "{}: {key} is {text}, a whole number is expected", path.display());
+            Ok(factor as u32)
+        };
+        let (smaller, slower) = (factor("reference_downscale_factor")?, factor("reference_temporal_scale_factor")?);
         let mut layers = Vec::new();
         let mut rank = 0;
         for t in file.tensors() {
@@ -208,7 +210,7 @@ impl LoraWeights {
         }
         ensure!(!layers.is_empty(), "{} holds no LoRA of LTX's transformer (no diffusion_model.*.lora_A.weight)", path.display());
         let layers: &'static [&'static str] = Box::leak(layers.into_boxed_slice());
-        Ok(LoraWeights { file, strength, lora: Lora { layers, rank: rank as u32 } })
+        Ok(LoraWeights { file, strength, lora: Lora { layers, rank: rank as u32 }, smaller, slower })
     }
 }
 
@@ -271,8 +273,7 @@ impl<'a> Transformer<'a> {
         let (gpu, held) = (self.held.gpu, &*self.held);
         let floats = |name: &str| -> Result<Vec<f32>> {
             let t = lora.file.get(name).with_context(|| format!("the LoRA has no tensor named {name}"))?;
-            ensure!(t.dtype == diffuse_weights::Dtype::BF16, "{name} is {}, a LoRA of bf16 is expected", t.dtype.name());
-            Ok(lora.file.bytes(name)?.as_chunks::<2>().0.iter().map(|b| crate::flux2::from_bf16(u16::from_le_bytes(*b))).collect())
+            diffuse_weights::to_floats(&t.dtype, lora.file.bytes(name)?).with_context(|| name.to_string())
         };
         let bf16 = |v: f32| crate::flux2::to_bf16(v).to_le_bytes();
         let r = lora.lora.rank as usize;
@@ -1221,7 +1222,7 @@ pub fn stage(
 
 /// What to make: a prompt, the video's size (sides multiples of 64, frames one more than a multiple of 8), its
 /// frames a second, and the seed of its noise.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Request {
     pub prompt: String,
     pub width: u32,
@@ -1234,9 +1235,7 @@ pub struct Request {
     pub group: u32,
     /// How the sampling is tiled; none by default.
     pub tiling: Tiling,
-    /// A LoRA of the transformer, and its strength.
-    pub lora: Option<(std::path::PathBuf, f32)>,
-    /// An IC-LoRA's guide video (with `lora`).
+    /// An IC-LoRA and the video that guides it, seen by the stages that `stages` says.
     pub guide: Option<Guide>,
     /// Pictures the video is made from, seen by every stage.
     pub images: Vec<Still>,
@@ -1245,14 +1244,44 @@ pub struct Request {
     pub one_stage: bool,
 }
 
-/// An IC-LoRA's guide: the video it is conditioned on, as frames of RGB bytes at the video's size (`width x height`,
-/// `frames` of them) and, for a first stage at half the size that sees it, at half the size; and how strongly it
-/// holds (1 by default).
-#[derive(Clone)]
+/// An IC-LoRA's guide: the LoRA, and the video it is conditioned on as frames of RGB bytes (`frames` of the clip, each
+/// `width x height` over what the LoRA asks, `LoraWeights::smaller`) and, for a first stage at half the size that
+/// sees it, at half of that; and how strongly it holds (1 by default).
 pub struct Guide {
+    pub lora: LoraWeights,
     pub frames: Vec<u8>,
     pub half: Option<Vec<u8>>,
     pub strength: f32,
+}
+
+impl Guide {
+    /// Its latent among a video's tokens, for a stage at half the size or at the size. (A slower guide has the
+    /// clip's first frame, then one in every `slower`: `temporal_subsample`.)
+    fn put(&self, gpu: &Gpu, vae: &WeightFile, half: bool, video: &mut Tokens, fps: f32) -> Result<()> {
+        let (smaller, slower) = (self.lora.smaller, self.lora.slower);
+        let [f, r, c] = video.grid;
+        let grid = [(f - 1) / slower + 1, r / smaller, c / smaller];
+        let frames = if half { self.half.as_deref().context("the guide at half the size")? } else { &self.frames };
+        let frame = frames.len() / (8 * (f - 1) + 1) as usize;
+        let kept: Vec<u8>;
+        let frames = if slower == 1 {
+            frames
+        } else {
+            let from = std::iter::once(0).chain((1..=8 * (f - 1)).step_by(slower as usize));
+            kept = from.flat_map(|t| &frames[t as usize * frame..][..frame]).copied().collect();
+            &kept
+        };
+        let (encoder, tiles) = encoder_for(gpu, vae, grid)?;
+        video.reference(&encoder.encode_tiled(frames, &tiles)?.0, grid, self.strength, (smaller, slower), fps)
+    }
+}
+
+/// The video encoder for a latent of a size: whole where it fits the decoder's tiles, else in them (a whole 1080p
+/// clip would not fit the card).
+fn encoder_for<'a>(gpu: &'a Gpu, vae: &WeightFile, shape: [u32; 3]) -> Result<(Encoder<'a>, Grid)> {
+    let tiles = Grid::new(shape, DECODE_TILE, DECODE_OVERLAP)?;
+    let [frames, rows, cols] = tiles.tile();
+    Ok((Encoder::load(gpu, vae, VideoEncoder { frames, rows, cols })?, tiles))
 }
 
 /// A picture that conditions the video: its RGB bytes at its own size, scaled to cover each stage's and cropped to
@@ -1436,8 +1465,8 @@ impl Request {
         self.tiling.width != 0 || self.tiling.height != 0
     }
 
-    /// The stages: for each, whether it is at half the size, its levels, and whether it runs with the guide (with
-    /// a guide, the LoRA only there). The makers' IC-LoRA recipes (`ic_lora.py`): the first stage with the guide,
+    /// The stages: for each, whether it is at half the size, its levels, and whether it runs with the guide and its
+    /// LoRA. The makers' IC-LoRA recipes (`ic_lora.py`): the first stage with the guide,
     /// the second without (`DEFAULT_IC_LORA_STAGES`), or with it too when the windows split the picture
     /// (`spatial_tiled_ic_lora_stages`: a window of the second stage would otherwise make its own picture); or one
     /// stage at the size.
@@ -1459,10 +1488,16 @@ impl Request {
         ensure!(self.frames % 8 == 1, "the frames are one more than a multiple of 8 (49, 97, 121...): {} is not", self.frames);
         ensure!(self.fps > 0.0 && self.audio_tokens() >= 1, "at least a twenty-fifth of a second");
         if let Some(guide) = &self.guide {
-            ensure!(self.lora.is_some(), "a guide video goes with the IC-LoRA trained on it");
-            let bytes = (self.width * self.height * 3 * self.frames) as usize;
-            ensure!(guide.frames.len() == bytes, "the guide's frames are the video's size");
+            let (smaller, slower) = (guide.lora.smaller, guide.lora.slower);
             let half = self.stages().iter().any(|(half, _, guided)| *half && *guided);
+            let least = 32 * smaller * if half { 2 } else { 1 };
+            ensure!(
+                self.width.is_multiple_of(least) && self.height.is_multiple_of(least) && ((self.frames - 1) / 8).is_multiple_of(slower),
+                "this IC-LoRA's guide is {smaller} times smaller and {slower} times slower than the clip: sides that are multiples of {least} and frames one more than a multiple of {} are needed",
+                8 * slower
+            );
+            let bytes = (self.width / smaller * (self.height / smaller) * 3) as usize * self.frames as usize;
+            ensure!(guide.frames.len() == bytes, "the guide's frames are of the size its LoRA asks");
             ensure!(!half || guide.half.as_ref().is_some_and(|h| h.len() == bytes / 4), "the guide at half the size, for the first stage");
         }
         self.images.iter().try_for_each(|image| image.check(self.frames))?;
@@ -1491,8 +1526,9 @@ fn noised(scene: &Scene, latents: [Option<&[u8]>; 2], level: f32, noise: &mut dy
 /// video and its sound sampled at half the size (8 levels), the video's latent upsampled and both noised again
 /// and sampled at the size (3 levels); both decoded. `files` are the text encoder's, the transformer's, the
 /// upsampler's, the video autoencoder's and the audio autoencoder's. Each part is on the card only while it runs.
-/// The noise is this engine's (`Gaussian`), so a seed's video is not the makers' for that seed. With a LoRA and a
-/// guide, the makers' IC-LoRA pipeline (`ICLoraPipeline`, `Request::stages`); `one_stage` samples once at the size.
+/// The noise is this engine's (`Gaussian`), so a seed's video is not the makers' for that seed. With a guide, the
+/// makers' IC-LoRA pipeline (`ICLoraPipeline`, `Request::stages`); `one_stage` samples once at the size. LoRAs for
+/// every stage are merged into the transformer's file first (`lora::merge`).
 pub fn make(gpu: &Gpu, files: &[WeightFile; 5], request: &Request, threads: usize, log: &mut dyn FnMut(String)) -> Result<Clip> {
     make_with_steps(gpu, files, request, threads, [8, 3], log)
 }
@@ -1569,24 +1605,16 @@ pub fn make_with_steps(
     for (half, _, guided) in &stages {
         let shape = request.shape(*half);
         let mut video = Tokens::video(shape, request.fps);
-        // (Whole where it fits the decoder's tiles, else in them: a whole 1080p clip would not fit the card.)
-        let encoder = |shape: [u32; 3]| -> Result<(Encoder, Grid)> {
-            let tiles = Grid::new(shape, DECODE_TILE, DECODE_OVERLAP)?;
-            let [frames, rows, cols] = tiles.tile();
-            Ok((Encoder::load(gpu, &files[3], VideoEncoder { frames, rows, cols })?, tiles))
-        };
         if !request.images.is_empty() {
             let [_, rows, cols] = shape;
-            let (encoder, tiles) = encoder([1, rows, cols])?;
+            let (encoder, tiles) = encoder_for(gpu, &files[3], [1, rows, cols])?;
             for image in &request.images {
                 let latent = encoder.encode_tiled_values(&image.fitted(32 * cols, 32 * rows), &tiles)?.0;
                 image.put(&mut video, &latent, request.fps)?;
             }
         }
         if let Some(guide) = request.guide.as_ref().filter(|_| *guided) {
-            let frames = if *half { guide.half.as_deref().context("the guide at half the size")? } else { &guide.frames };
-            let (encoder, tiles) = encoder(shape)?;
-            video.reference(&encoder.encode_tiled(frames, &tiles)?.0, shape, guide.strength, (1, 1), request.fps)?;
+            guide.put(gpu, &files[3], *half, &mut video, request.fps)?;
         }
         let tiles = if *half && !(*guided && request.spatial()) { request.tiling.first(shape)? } else { request.tiling.second(shape)? };
         scenes.push(Scene::new(video, Tokens::sound(sound), tiles)?);
@@ -1599,13 +1627,11 @@ pub fn make_with_steps(
     if let Some(seen) = seen {
         log(format!("{seen} encoded in {:.1} s", start.elapsed().as_secs_f64()));
     }
-    let lora = request.lora.as_ref().map(|(path, strength)| LoraWeights::open(path, *strength)).transpose()?;
 
     let start = Instant::now();
     let layout = |i: usize| {
         let (_, sigmas, guided) = stages[i];
-        // (With a guide, the LoRA only where it is seen; a LoRA alone on every stage.)
-        let lora = lora.as_ref().filter(|_| guided || request.guide.is_none()).map(|l| l.lora).unwrap_or_default();
+        let lora = request.guide.as_ref().filter(|_| guided).map(|g| g.lora.lora).unwrap_or_default();
         Layout { lora, ..Layout::of(sigmas.len() as u32 - 1, request.group) }
     };
     for (i, scene) in scenes.iter().enumerate() {
@@ -1621,8 +1647,8 @@ pub fn make_with_steps(
     let mut scenes = scenes.into_iter();
     let first_scene = scenes.next().context("a stage")?;
     let mut transformer = Transformer::load_staged(gpu, &files[1], first_scene, layout(0), &later, &context, threads)?;
-    if let (Some(lora), true) = (&lora, layout(0).lora.rank != 0) {
-        transformer.lora(lora)?;
+    if let Some(guide) = request.guide.as_ref().filter(|_| stages[0].2) {
+        transformer.lora(&guide.lora)?;
     }
     if transformer.affine.used() {
         log(format!(
@@ -1745,6 +1771,7 @@ pub fn make_hdr(
 
     let start = Instant::now();
     let lora = LoraWeights::open(&request.lora, 1.0)?;
+    ensure!((lora.smaller, lora.slower) == (1, 1), "an HDR IC-LoRA's guide is the video itself");
     let tiles = request.tiling.second(shape)?;
     let [frames, rows, cols] = tiles.tile();
     let n = tiles.tiles().len();
@@ -1810,7 +1837,6 @@ mod tests {
             seed: 1,
             group: Layout::GROUP,
             tiling: Tiling::default(),
-            lora: None,
             guide: None,
             images: Vec::new(),
             one_stage: false,

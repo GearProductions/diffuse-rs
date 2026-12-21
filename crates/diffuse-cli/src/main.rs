@@ -26,7 +26,7 @@
 //!                                          weights at 4 bits as its makers' runtime runs it, or at 16 as published
 //!   diffuse video "a prompt" -o clip.avi [--size 768x512] [--frames 121] [--fps 24] [--seed 1] [--group 128]
 //!                 [--tile 768x512] [--tile-overlap 384x256] [--tile-frames 49] [--frame-overlap 24]
-//!                 [--lora ic-lora.safetensors] [--lora-strength 1] [--guide clip.mp4] [--guide-strength 1]
+//!                 [--lora file.safetensors[:STRENGTH]]... [--guide clip.mp4] [--guide-strength 1]
 //!                 [--image picture.png@FRAME[:STRENGTH][:replace|:guide]]... [--image-crf 18]
 //!                 [--stages 2|1] [--stage1-steps 8] [--stage2-steps 3] [--models <folder>] [--threads 8]
 //!                                          a clip and its sound with LTX-2.5 (distilled, two stages): its
@@ -35,8 +35,8 @@
 //!                                          WebM by ffmpeg, when it is on the PATH. `--tile` samples the
 //!                                          second stage in windows of so many pixels, `--tile-frames` both
 //!                                          stages in windows of so many frames, fused at every step.
-//!                                          `--lora` adds a LoRA of the transformer; with `--guide`, an IC-LoRA
-//!                                          makes the clip from that video (read by ffmpeg, scaled to cover the
+//!                                          `--lora` adds LoRAs, as many as wanted; with `--guide`, the first is
+//!                                          an IC-LoRA that makes the clip from that video (read by ffmpeg, scaled to cover the
 //!                                          size and cropped), seen by the first stage and, when the windows
 //!                                          split the picture, by the second; `--stages 1` samples once at the
 //!                                          size, from noise (Refine-Details' recipe). `--image` makes it
@@ -73,6 +73,7 @@ use diffuse_models::kandinsky_sr::KandinskySr;
 use diffuse_models::kandinsky_sr_pipeline::Upscaler;
 use diffuse_models::klein;
 use diffuse_models::lora::{self, Lora};
+use diffuse_models::ltx_pipeline::LoraWeights;
 use diffuse_models::qwen3::Qwen3;
 use diffuse_models::zimage_pipeline;
 use diffuse_vk::Gpu;
@@ -185,7 +186,7 @@ diffuse edit picture.png \"an instruction\" -o edited.png [--model 2511|2509] [-
 diffuse music \"a caption\" -o song.wav [--lyrics lyrics.txt|\"the lyrics\"] [--seconds 60] [--bpm 120] [--key \"C major\"] [--time-signature 4] [--language en] [--seed 1] [--lm-bits 4|16] [--models <folder>]
 diffuse video \"a prompt\" -o clip.avi|clip.mp4 [--size 768x512] [--frames 121] [--fps 24] [--seed 1] [--group 128|32] [--models <folder>]
               [--tile 768x512] [--tile-overlap 384x256] [--tile-frames 49] [--frame-overlap 24]
-              [--lora ic-lora.safetensors] [--lora-strength 1] [--guide clip.mp4] [--guide-strength 1]
+              [--lora file.safetensors[:STRENGTH]]... [--guide clip.mp4] [--guide-strength 1]
               [--image picture.png@FRAME[:STRENGTH][:replace|:guide]]... [--image-crf 18] [--stages 2|1] [--stage1-steps 8] [--stage2-steps 3]
 diffuse hdr clip.mp4 -o clip_hdr.mp4 [--input-colorspace srgb_gamma|srgb] [--exr-colorspace acescg|acescct|srgb_linear] [--exr-depth 16|32] [--frames 385] [--seed 10]
             [--group 128|32] [--tile 1024x576] [--tile-overlap 512x288] [--tile-frames 49] [--frame-overlap 24] [--models <folder>]
@@ -956,7 +957,6 @@ fn video(words: &Words) -> Result<()> {
         "--tile-frames",
         "--frame-overlap",
         "--lora",
-        "--lora-strength",
         "--guide",
         "--guide-strength",
         "--image",
@@ -1002,21 +1002,20 @@ fn video(words: &Words) -> Result<()> {
     let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64 % (1 << 32)).unwrap_or(1);
     let stages: u32 = words.number("--stages", 2)?;
     ensure!(stages == 1 || stages == 2, "--stages is 1 or 2, not {stages}");
-    let lora = match words.option(&["--lora"]) {
-        Some(path) => {
-            ensure!(Path::new(path).is_file(), "the LoRA {path} is not a file");
-            Some((PathBuf::from(path), words.number("--lora-strength", 1.0f32)?))
-        }
-        None => None,
-    };
+    // (With a guide, the first LoRA is the IC-LoRA made for it, on where the guide is seen; the others, or all, are
+    // merged into the weights.)
+    let mut loras = words.loras()?;
     let frames: u32 = words.number("--frames", 121)?;
     let guide = match words.option(&["--guide"]) {
         Some(path) => {
-            ensure!(lora.is_some(), "a guide video goes with the IC-LoRA trained on it: --lora");
-            let full = guide_frames(path, width, height, frames)?;
+            ensure!(!loras.is_empty(), "a guide video goes with the IC-LoRA trained on it: --lora");
+            let Lora { path: lora, strength } = loras.remove(0);
+            let lora = LoraWeights::open(&lora, strength)?;
+            let (w, h) = (width / lora.smaller, height / lora.smaller);
+            let full = guide_frames(path, w, h, frames)?;
             // (The first stage of two runs at half the size, and sees the guide there.)
-            let half = if stages == 2 { Some(guide_frames(path, width / 2, height / 2, frames)?) } else { None };
-            Some(diffuse_models::ltx_pipeline::Guide { frames: full, half, strength: words.number("--guide-strength", 1.0f32)? })
+            let half = if stages == 2 { Some(guide_frames(path, w / 2, h / 2, frames)?) } else { None };
+            Some(diffuse_models::ltx_pipeline::Guide { lora, frames: full, half, strength: words.number("--guide-strength", 1.0f32)? })
         }
         None => None,
     };
@@ -1043,7 +1042,6 @@ fn video(words: &Words) -> Result<()> {
         seed: words.number("--seed", clock)?,
         group: words.number("--group", diffuse_models::ltx_transformer::Transformer::GROUP)?,
         tiling,
-        lora,
         guide,
         images,
         one_stage: stages == 1,
@@ -1060,6 +1058,7 @@ fn video(words: &Words) -> Result<()> {
         ensure!(words.option(&["--group"]).is_none(), "--group is for packing BF16 weights only");
         eprintln!("Approximate LTX-2.5 with prepacked 4-bit affine weights, groups of 64");
     }
+    said(&loras, &lora::merge(&mut files[1..2], &loras)?);
     let files: [WeightFile; 5] = files.try_into().map_err(|_| anyhow::anyhow!("five files"))?;
     writable(out)?;
     let gpu = Gpu::open()?;
@@ -1067,10 +1066,11 @@ fn video(words: &Words) -> Result<()> {
         "LTX-2.5 distilled (the LTX-2 Community License), {}x{}, {} frames at {} a second, seed {}, on {} (driver {})",
         request.width, request.height, request.frames, request.fps, request.seed, gpu.caps.name, gpu.caps.driver
     );
-    if let Some((path, strength)) = &request.lora {
-        let guided =
-            request.guide.as_ref().map_or(String::new(), |g| format!(", guided by {} at {}", words.option(&["--guide"]).unwrap_or(""), g.strength));
-        eprintln!("with the LoRA {} at {strength}{guided}", path.display());
+    if let Some(guide) = &request.guide {
+        let (path, smaller) = (guide.lora.file.path().display(), guide.lora.smaller);
+        let size = if smaller > 1 { format!(", {smaller} times smaller") } else { String::new() };
+        let name = words.option(&["--guide"]).unwrap_or("");
+        eprintln!("with the IC-LoRA {path} at {}, guided by {name} at {}{size}", guide.lora.strength, guide.strength);
     }
     for image in &request.images {
         let how = if image.place { "in place of" } else { "as a guide at" };

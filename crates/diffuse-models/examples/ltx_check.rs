@@ -60,6 +60,23 @@ fn compare(label: &str, ours: &[u8], want: &[u8]) {
     println!("  {label}: {:.4} of rms apart (worst {worst:.3}), {:.1} % the same", d / rms(&w), 100.0 * same as f64 / w.len() as f64);
 }
 
+/// Whether a scene's tokens, in one tile, are at the places and masks that the reference gave its own at a step.
+fn same_tokens(scene: &Scene, reference: &WeightFile, step: usize) -> Result<()> {
+    let floats =
+        |name: String| -> Result<Vec<f32>> { Ok(reference.bytes(&name)?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()) };
+    let (mask, places) = (floats(format!("step.{step}.mask"))?, floats(format!("step.{step}.positions"))?);
+    let n = scene.video.len();
+    ensure!(mask.len() == n && places.len() == 6 * n, "{n} tokens here, {} in the reference", mask.len());
+    let masks = scene.video.mask.iter().zip(&mask).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    // (Their places are axes x tokens x (start, end); ours each token's middle, a share of the largest.)
+    let theirs = |a: usize, t: usize| (places[(a * n + t) * 2] + places[(a * n + t) * 2 + 1]) / 2.0 / [20.0, 2048.0, 2048.0][a];
+    let ours = &scene.windows[0].places;
+    let far = (0..n).flat_map(|t| (0..3).map(move |a| (t, a))).map(|(t, a)| (ours[t][a] - theirs(a, t)).abs()).fold(0f32, f32::max);
+    println!("{n} tokens: masks {masks:.1e} apart at most, places {far:.1e}");
+    ensure!(masks < 1e-3 && far < 1e-6, "the tokens are not the reference's");
+    Ok(())
+}
+
 /// The root mean square of `a - b`, and the largest difference.
 fn apart(a: &[f32], b: &[f32]) -> (f64, f64) {
     let (mut sq, mut worst) = (0.0f64, 0.0f64);
@@ -604,29 +621,24 @@ fn main() -> Result<()> {
             let (all, audio) = (reference.bytes(&format!("step.{step}.video"))?, reference.bytes(&format!("step.{step}.audio")).unwrap_or(&[]));
             let sigma = f32::from_le_bytes(reference.bytes(&format!("step.{step}.sigma"))?.try_into()?);
             const SHAPE: [u32; 3] = [7, 16, 24];
-            let mask: Vec<f32> = reference.bytes(&format!("step.{step}.mask"))?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
             let n = SHAPE.iter().product::<u32>() as usize;
-            ensure!(all.len() == 2 * n * 256, "the reference is not one stage of 768 x 512 x 49 with its guide");
+            let guide = [SHAPE[0], SHAPE[1] / lora.smaller, SHAPE[2] / lora.smaller];
+            let seen = all.len() / 256 - n;
+            ensure!(seen == guide.iter().product::<u32>() as usize, "the reference is not one stage of 768 x 512 x 49 with its guide");
             let mut tokens = Tokens::video(SHAPE, 24.0);
             if !bare {
-                tokens.reference(&all[n * 256..], SHAPE, 1.0, (1, 1), 24.0)?;
+                tokens.reference(&all[n * 256..], guide, 1.0, (lora.smaller, 1), 24.0)?;
             }
             let scene = Scene::new(tokens, Tokens::sound((audio.len() / 256) as u32), Grid::whole(SHAPE))?;
+            if !bare {
+                same_tokens(&scene, &reference, step)?;
+            }
             let like = Layout { lora: if bare { Lora::default() } else { lora.lora }, ..Layout::of(1, Layout::GROUP) };
             let model = scene.layout(like);
-            // The reference's own layout: the generated tokens denoised (mask 1), the guide's not (mask 0); the guide's
-            // places the video's.
-            ensure!(mask[..n].iter().all(|&m| m == 1.0) && mask[n..].iter().all(|&m| m == 0.0), "the masks are not one then zero");
-            let places: Vec<f32> =
-                reference.bytes(&format!("step.{step}.positions"))?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
-            // (Their places are axes x tokens x (start, end).)
-            let per = 4 * n;
-            let same = (0..places.len() / per).all(|a| places[a * per..][..2 * n] == places[a * per + 2 * n..][..2 * n]);
-            println!("the guide's places are the video's: {same}");
             let gpu = Gpu::open()?;
             println!(
                 "{} (driver {}); {} video tokens and the guide's {}, {} audio, sigma {sigma}",
-                gpu.caps.name, gpu.caps.driver, n, n, model.audio
+                gpu.caps.name, gpu.caps.driver, n, seen, model.audio
             );
             // `--context file`: the context from a file of it (the HDR LoRA's scene embedding) in place of the reference's.
             let context = match args.iter().position(|a| a == "--context") {
@@ -717,17 +729,8 @@ fn main() -> Result<()> {
             }
             drop(encoder);
             ensure!(tokens.len() * 256 == all.len(), "{} tokens here, {} in the reference", tokens.len(), all.len() / 256);
-            let mask = floats(&format!("step.{step}.mask"))?;
-            let masks = tokens.mask.iter().zip(&mask).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-            // (Their places are axes x tokens x (start, end); ours each token's middle, a share of the largest.)
-            let places = floats(&format!("step.{step}.positions"))?;
-            let n = tokens.len();
             let scene = Scene::new(tokens, Tokens::sound((audio.len() / 256) as u32), Grid::whole(shape))?;
-            let ours = &scene.windows[0].places;
-            let theirs = |a: usize, t: usize| (places[(a * n + t) * 2] + places[(a * n + t) * 2 + 1]) / 2.0 / [20.0, 2048.0, 2048.0][a];
-            let apart_most = (0..n).flat_map(|t| (0..3).map(move |a| (t, a))).map(|(t, a)| (ours[t][a] - theirs(a, t)).abs()).fold(0f32, f32::max);
-            println!("{n} tokens: masks {masks:.1e} apart at most, places {apart_most:.1e}");
-            ensure!(masks < 1e-3 && apart_most < 1e-6, "the tokens are not the reference's");
+            same_tokens(&scene, &reference, step)?;
             let context = Context { video: reference.bytes("context.video")?.to_vec(), audio: reference.bytes("context.audio")?.to_vec() };
             let transformer = Transformer::load(&gpu, &file, scene, Layout::of(1, Layout::GROUP), &context, threads)?;
             transformer.prepare(&[sigma])?;

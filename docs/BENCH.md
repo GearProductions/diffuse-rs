@@ -152,6 +152,12 @@ A single noise moves these a lot (`lcm` 0.10 to 0.69): the averages of three do 
 0.28 to 1.0 away. ComfyUI has no `res-2s`, so that one was only looked at. Outside a mask the pixels are the given picture's, every
 one.
 
+**On Windows**, an RTX PRO 6000 Blackwell Max-Q (300 W, driver 621.61), settled: a pass at 1024 x 1024 is 167 ms in bf16, 103 in `i8` and
+109 in `f8` (0.0353, 0.0933 and 0.0712 from f32), an edit's 380 ms, and 16 steps in bf16 2.87 s, their latents 0.0191 from f32. The samplers
+are right there too. Streaming is not free on that machine: at 768 x 512, planned as for a 9 GB card, 12 blocks (2.9 GB) are streamed and
+a step takes 217 ms against 62, with the same picture bit for bit. That is 13 GB copied a second, so the copies probably set the pace: a
+step this short does not hide them.
+
 ## 21 December 2026, later: Krea 2 (on an RTX 5090, Turbo's 8 steps in 3.90 s against ComfyUI's 4.40; in 8 bits 1.73 against 2.61)
 
 The files of `Comfy-Org/Krea-2` at `588feaf9`, in bf16. ComfyUI at `12bf1e3`, PyTorch 2.14.1+cu130,
@@ -217,6 +223,12 @@ text states are ComfyUI's, which it computes in f32 from bf16 weights.
 **LoRAs.** Merged weights against ComfyUI's own merge (`lora_check`; the first 2 blocks of each kind): the style LoRA in diffusers'
 names (264 layers) 0.276 of what it adds, bf16's rounding being 0.303; the makers' Turbo LoRA for Raw (271 layers) 0.152, the rounding
 0.162. (Below the rounding, since the file holds some tensors in f32.) No layer of either was unknown.
+
+**On Windows**, an RTX PRO 6000 Blackwell Max-Q (300 W, driver 621.61), settled: a pass of Raw at 512 x 512 is 119 ms in bf16, 66 in
+`i8` and 68 in `f8` (0.0076, 0.0160 and 0.0201 from f32), and Turbo's 8 steps at 1024 x 1024 in bf16 take 3.60 s, their latents 0.036 from
+f32. Streaming costs a lot there: Turbo at 768 x 512, planned as for a 16 GB card, streams 16 blocks (13.9 GB) and a step takes 1011 ms
+against 171, with the same picture bit for bit. That is 14 GB copied a second, so the copies probably set the pace. The braked card
+above hid them behind its slow steps.
 
 ## 21 December 2026, later: MOSS-Image
 

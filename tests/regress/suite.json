@@ -364,6 +364,116 @@
    "slower": 0.15
   },
   {
+   "name": "krea2-states",
+   "machines": [
+    "blackwell",
+    "turing"
+   ],
+   "needs": [
+    "KREA2"
+   ],
+   "run": "$BIN/examples/krea2_check.exe states $KREA2/text_encoders/qwen3vl_4b_bf16.safetensors $REFS/krea2/states.safetensors 'A red fox asleep on a mossy stone wall at dawn, mist in the valley behind, 85 mm photograph' | sed 's/^the tokenizer: OTHER/WRONG tokenizer: OTHER/'",
+   "errors": {
+    "state": "state\\s+\\d+ \\(rms\\s+[\\d.]+\\): diffuse-rs ([\\d.]+)"
+   },
+   "times": {
+    "prompt ms": "read: \\d+ ms the first time, (\\d+) ms after"
+   },
+   "slower": 0.15
+  },
+  {
+   "name": "krea2-raw-pass",
+   "machines": [
+    "blackwell",
+    "turing"
+   ],
+   "needs": [
+    "KREA2"
+   ],
+   "run": "$BIN/examples/krea2_check.exe pass $KREA2/diffusion_models/krea2_raw_bf16.safetensors $REFS/krea2/states.safetensors $REFS/krea2/pass_raw.safetensors",
+   "errors": {
+    "velocity": "velocity \\(rms [\\d.]+\\): diffuse-rs ([\\d.]+)"
+   },
+   "times": {
+    "pass ms": "([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "krea2-raw-pass-i8",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "KREA2"
+   ],
+   "run": "$BIN/examples/krea2_check.exe pass $KREA2/diffusion_models/krea2_raw_bf16.safetensors $REFS/krea2/states.safetensors $REFS/krea2/pass_raw.safetensors --i8",
+   "errors": {
+    "velocity": "velocity \\(rms [\\d.]+\\): diffuse-rs ([\\d.]+)"
+   },
+   "times": {
+    "pass ms": "([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "krea2-raw-pass-f8",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "KREA2"
+   ],
+   "run": "$BIN/examples/krea2_check.exe pass $KREA2/diffusion_models/krea2_raw_bf16.safetensors $REFS/krea2/states.safetensors $REFS/krea2/pass_raw.safetensors --f8",
+   "errors": {
+    "velocity": "velocity \\(rms [\\d.]+\\): diffuse-rs ([\\d.]+)"
+   },
+   "times": {
+    "pass ms": "([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "krea2-turbo-pass",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "KREA2"
+   ],
+   "run": "$BIN/examples/krea2_check.exe pass $KREA2/diffusion_models/krea2_turbo_bf16.safetensors $REFS/krea2/states.safetensors $REFS/krea2/pass_turbo.safetensors",
+   "errors": {
+    "velocity": "velocity \\(rms [\\d.]+\\): diffuse-rs ([\\d.]+)"
+   },
+   "times": {
+    "pass ms": "([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "krea2-turbo-picture",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "KREA2"
+   ],
+   "run": "$BIN/examples/krea2_check.exe picture $KREA2/diffusion_models/krea2_turbo_bf16.safetensors $REFS/krea2/states.safetensors $REFS/krea2/picture_turbo.safetensors $KREA2/vae/qwen_image_vae.safetensors",
+   "errors": {
+    "latents": "final latents \\(rms [\\d.]+\\): diffuse-rs ([\\d.]+)",
+    "decoded": "their latents decoded here ([\\d.]+) levels"
+   },
+   "times": {
+    "sampling s": "steps in ([\\d.]+) s"
+   }
+  },
+  {
+   "name": "krea2-image-streamed",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "KREA2"
+   ],
+   "run": "rm -rf regress/out && mkdir -p regress/out\nfor gb in 200 16; do DIFFUSE_MEMORY=$gb DIFFUSE_MODELS=$KREA2 $BIN/diffuse.exe image \"A red fox asleep on a mossy stone wall at dawn\" --model krea2-turbo --size 768x512 --seed 1 -o regress/out/krea2-$gb.png; done\ncd regress/out && cmp krea2-200.png krea2-16.png || echo 'WRONG: the streamed picture is not the whole one'\nsha256sum *.png | awk '{print \"sha256\", $1, $2}'"
+  },
+  {
    "name": "ltx-pass",
    "machines": [
     "turing"

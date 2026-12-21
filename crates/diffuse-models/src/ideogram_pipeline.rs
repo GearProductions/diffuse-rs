@@ -38,9 +38,11 @@ pub fn check_size(width: u32, height: u32) -> Result<()> {
 }
 
 /// The text encoder on the card, laid out for prompts of up to so many tokens: whole where the card holds it (13.9 GB),
-/// else in parts loaded one after another for each prompt (`parts`).
+/// else in parts loaded one after another for each prompt (`parts`). Krea 2's too, of another size and other states.
 pub struct TextEncoder<'a> {
     gpu: &'a Gpu,
+    size: Size,
+    read: &'static [u32],
     card: OnCard<'a>,
     file: &'a WeightFile,
     tokens: u32,
@@ -57,27 +59,32 @@ enum OnCard<'a> {
 impl<'a> TextEncoder<'a> {
     /// For prompts of up to `tokens` tokens (taken 128 at a time).
     pub fn load(gpu: &'a Gpu, file: &'a WeightFile, tokens: u32, threads: usize) -> Result<Self> {
+        Self::load_as(gpu, file, Size::QWEN3_VL_8B, Qwen3::IDEOGRAM, tokens, threads)
+    }
+
+    /// The same of a language model of another size, the states after the layers `read`.
+    pub fn load_as(gpu: &'a Gpu, file: &'a WeightFile, size: Size, read: &'static [u32], tokens: u32, threads: usize) -> Result<Self> {
         let start = Instant::now();
         let tokens = tokens.max(1).next_multiple_of(128);
-        let layout = Qwen3 { tokens, bounded: false, states: Qwen3::IDEOGRAM, size: Size::QWEN3_VL_8B };
+        let layout = Qwen3 { tokens, bounded: false, states: read, size };
         let mut bound = 0f32;
         for (queries, keys) in layout.attention_scales() {
             bound =
                 bound.max(SingleBlock::klein(128, false).score_bound(&Qwen3::numbers(file.bytes(&queries)?), &Qwen3::numbers(file.bytes(&keys)?)));
         }
         let plan = Qwen3 { bounded: bound < SingleBlock::BOUNDED_UNDER, ..layout }.plan();
-        let turns: Vec<u8> = Size::QWEN3_VL_8B.turns(tokens).iter().flat_map(|v| v.to_le_bytes()).collect();
+        let turns: Vec<u8> = size.turns(tokens).iter().flat_map(|v| v.to_le_bytes()).collect();
         let budget = parts::budget(gpu);
         if parts::bytes(&plan) > budget {
             let parted = Parted::new(plan, budget)?;
             let loading = Loading { ready: start.elapsed(), ..Loading::default() };
-            return Ok(TextEncoder { gpu, card: OnCard::Parts(parted), file, tokens, turns, threads, loading });
+            return Ok(TextEncoder { gpu, size, read, card: OnCard::Parts(parted), file, tokens, turns, threads, loading });
         }
         let held = Held::new(gpu, plan)?;
         let weights = load::weights(gpu, &held, file, threads)?;
         gpu.fill(&held, "turns", &turns)?;
         let loading = Loading { ready: start.elapsed(), compiling: held.compiling, weights: weights.took };
-        Ok(TextEncoder { gpu, card: OnCard::Whole(held), file, tokens, turns, threads, loading })
+        Ok(TextEncoder { gpu, size, read, card: OnCard::Whole(held), file, tokens, turns, threads, loading })
     }
 
     /// The parts the encoder runs in for each prompt: 1 where the card holds it whole.
@@ -88,17 +95,17 @@ impl<'a> TextEncoder<'a> {
         }
     }
 
-    /// The 13 states the transformer reads of a prompt's ids (`ids`), in `Qwen3::IDEOGRAM`'s order: each the
-    /// prompt's tokens' rows of 4096 bf16.
+    /// The states the transformer reads of a prompt's ids (`ids`), in the order of the layers read (Ideogram's 13:
+    /// `Qwen3::IDEOGRAM`): each the prompt's tokens' rows of 4096 bf16 (2560 of the 4B).
     pub fn states(&self, ids: &[u32]) -> Result<Vec<Vec<u8>>> {
         let gpu = self.gpu;
         ensure!(!ids.is_empty() && ids.len() <= self.tokens as usize, "the encoder is laid out for prompts of 1 to {} tokens", self.tokens);
         let mut padded = ids.to_vec();
         padded.resize(self.tokens as usize, 0);
-        let table = self.file.bytes(&Size::QWEN3_VL_8B.table())?;
-        let embeddings = Size::QWEN3_VL_8B.embeddings(&padded, table);
+        let table = self.file.bytes(&self.size.table())?;
+        let embeddings = self.size.embeddings(&padded, table);
         let prompt = (ids.len() as u32).to_le_bytes();
-        let names: Vec<String> = Qwen3::IDEOGRAM.iter().map(|n| format!("states.{n}")).collect();
+        let names: Vec<String> = self.read.iter().map(|n| format!("states.{n}")).collect();
         let mut states = match &self.card {
             OnCard::Whole(held) => {
                 gpu.fill(held, "embeddings", &embeddings)?;
@@ -112,7 +119,7 @@ impl<'a> TextEncoder<'a> {
                 parted.run(gpu, std::slice::from_ref(self.file), self.threads, &inputs, &outputs)?.outputs
             }
         };
-        let row = Size::QWEN3_VL_8B.width as usize * 2;
+        let row = self.size.width as usize * 2;
         for state in &mut states {
             state.truncate(ids.len() * row);
         }

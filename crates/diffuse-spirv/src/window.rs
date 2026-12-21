@@ -9,9 +9,9 @@
 //! query's own window gets no weight.
 
 use crate::{CoopUse, Elem, Kb, Kernel, Layout, Ptx, Scope};
-use diffuse_cuda::window::{DIM, HEAD, NONE, QT};
+use diffuse_cuda::window::QT;
 
-pub use diffuse_cuda::window::Window;
+pub use diffuse_cuda::window::{DIM, HEAD, NONE, Window};
 
 /// Threads of a workgroup here: a subgroup.
 const THREADS: u32 = 32;

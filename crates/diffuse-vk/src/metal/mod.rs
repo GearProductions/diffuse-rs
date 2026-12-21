@@ -185,6 +185,7 @@ impl Gpu {
             Some(Matrix::Product(g)) => matrix::product(*g, false)?,
             Some(Matrix::Affine4(g)) => matrix::product(*g, true)?,
             Some(Matrix::Attention(a)) => matrix::attention(*a)?,
+            Some(Matrix::Window(w)) => matrix::window(w.window)?,
             None => scalar::translate(k)?,
         };
         autoreleasepool(|_| {

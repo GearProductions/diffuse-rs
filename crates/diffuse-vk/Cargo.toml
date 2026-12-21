@@ -16,6 +16,7 @@ half.workspace = true
 
 [dev-dependencies]
 diffuse-cuda.workspace = true
+rspirv.workspace = true
 
 [lints]
 workspace = true

@@ -1622,6 +1622,8 @@ pub struct Request {
     pub heard: Option<Stereo>,
     /// The dev model's way, when the transformer's file is the dev model's: the distilled model's when none.
     pub dev: Option<Dev>,
+    /// The diffusion decoder's file, to decode the pictures with it rather than with the convolutional one.
+    pub diffusion: Option<WeightFile>,
 }
 
 /// How the dev model makes a clip (`TI2VidTwoStagesPipeline`, and `TI2VidTwoStagesHQPipeline` when `fine`): the first
@@ -2440,11 +2442,24 @@ fn decoded(
     let mut pictures: Vec<Vec<u8>> = Vec::new();
     if given_video.is_none() {
         let mut decoder: Option<Decoder> = None;
+        let mut diffusion: Option<(crate::ltx_diffusion_vae::Decoder, [u32; 3])> = None;
         for (chunk, (video, _)) in cut.iter().zip(made) {
-            let tiles = Grid::new(request.shape(chunk.frames, false), DECODE_TILE, DECODE_OVERLAP)?;
-            tiled = tiled.max(tiles.tiles().len());
+            let shape = request.shape(chunk.frames, false);
+            let tiles = Grid::new(shape, DECODE_TILE, DECODE_OVERLAP)?;
+            if request.diffusion.is_none() {
+                tiled = tiled.max(tiles.tiles().len());
+            }
             let first = speaker.is_none() && given_sound.is_none();
             let decode = || -> Result<Vec<u8>> {
+                if let Some(file) = &request.diffusion {
+                    if diffusion.as_ref().is_none_or(|d| d.1 != shape) {
+                        drop(diffusion.take());
+                        diffusion = Some((crate::ltx_diffusion_vae::Decoder::load(gpu, file, shape, &[])?, shape));
+                    }
+                    let decoder = &diffusion.as_ref().context("the diffusion decoder")?.0;
+                    tiled = tiled.max(decoder.tiles().0);
+                    return Ok(decoder.decode(video, &[], request.seed)?.0);
+                }
                 let tile = tiles.tile();
                 if decoder.as_ref().is_none_or(|d| [d.model.frames, d.model.rows, d.model.cols] != tile) {
                     drop(decoder.take());
@@ -2714,6 +2729,7 @@ mod tests {
             retake: None,
             heard: None,
             dev: None,
+            diffusion: None,
         }
     }
 

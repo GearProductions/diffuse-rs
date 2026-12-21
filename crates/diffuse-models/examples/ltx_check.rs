@@ -848,6 +848,7 @@ fn main() -> Result<()> {
                 images: Vec::new(),
                 rounds: 1,
                 larger: false,
+                diffusion: None,
             };
             let made = walk(&request, detail.smaller, &mut replay)?;
             ensure!(made.video == replay.latent("t1")?, "the parts do not add up to the reference's clip");

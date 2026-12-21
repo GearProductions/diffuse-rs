@@ -61,6 +61,9 @@ pub struct Dfr {
     pub rounds: u32,
     /// The first two stages at half the size, and a last pass at the size.
     pub larger: bool,
+    /// The diffusion decoder's file, to decode the pictures with it, which sees the keyframes, rather than with the
+    /// convolutional one.
+    pub diffusion: Option<WeightFile>,
 }
 
 /// The detailing LoRA's strength (`DETAILING_LORA_STRENGTH`).
@@ -562,7 +565,7 @@ impl Models for Card<'_, '_> {
 
 /// A clip made by DFR. `files` are as for `ltx_pipeline::make`, `temporal` the temporal upscaler's (needed for the
 /// rounds), `detail` the Pixel-Spatial-Upscaler's LoRA opened at `DETAILING`. Decoded by the convolutional
-/// autoencoder, which does not look at the keyframes.
+/// autoencoder, which does not look at the keyframes, unless the request holds the diffusion decoder's file.
 pub fn make(
     gpu: &Gpu,
     files: &[WeightFile; 5],
@@ -575,12 +578,23 @@ pub fn make(
     let rendered = render(gpu, files, temporal, detail, request, threads, log)?;
     let start = Instant::now();
     let ((frames, fps), [rows, cols]) = (request.result(), request.cells(1 + u32::from(request.larger)));
-    let tiles = Grid::new([latent_frames(frames), rows, cols], DECODE_TILE, DECODE_OVERLAP)?;
-    let [f, r, c] = tiles.tile();
-    let pictures = Decoder::load(gpu, &files[3], VideoDecoder { frames: f, rows: r, cols: c })?.decode_tiled(&rendered.video, &tiles)?.0;
+    let shape = [latent_frames(frames), rows, cols];
+    let (pictures, count) = match &request.diffusion {
+        Some(file) => {
+            let places: Vec<u32> = rendered.planes.keys().copied().collect();
+            let planes: Vec<u8> = rendered.planes.values().flatten().copied().collect();
+            let decoder = crate::ltx_diffusion_vae::Decoder::load(gpu, file, shape, &places)?;
+            (decoder.decode(&rendered.video, &planes, request.seed)?.0, decoder.tiles().0)
+        }
+        None => {
+            let tiles = Grid::new(shape, DECODE_TILE, DECODE_OVERLAP)?;
+            let [f, r, c] = tiles.tile();
+            let decoder = Decoder::load(gpu, &files[3], VideoDecoder { frames: f, rows: r, cols: c })?;
+            (decoder.decode_tiled(&rendered.video, &tiles)?.0, tiles.tiles().len())
+        }
+    };
     let tokens = (rendered.sound.len() / TOKEN) as u32;
     let sound = SoundDecoder::load(gpu, &files[4], crate::ltx_audio::AudioDecoder::new(tokens), threads)?.decode(&rendered.sound)?.samples;
-    let count = tiles.tiles().len();
     log(format!("decoded in {:.1} s{}", start.elapsed().as_secs_f64(), if count > 1 { format!(" ({count} tiles)") } else { String::new() }));
     Ok(Clip { frames: pictures, width: request.width, height: request.height, count: frames, fps, sound: lasting(sound, frames, fps) })
 }
@@ -684,7 +698,19 @@ mod tests {
     }
 
     fn request(rounds: u32, larger: bool) -> Dfr {
-        Dfr { prompt: String::new(), width: 768, height: 512, frames: 49, fps: 24.0, seed: 1, group: 128, images: Vec::new(), rounds, larger }
+        Dfr {
+            prompt: String::new(),
+            width: 768,
+            height: 512,
+            frames: 49,
+            fps: 24.0,
+            seed: 1,
+            group: 128,
+            images: Vec::new(),
+            rounds,
+            larger,
+            diffusion: None,
+        }
     }
 
     fn sizes(request: &Dfr) -> (Vec<Layout>, Rendered) {

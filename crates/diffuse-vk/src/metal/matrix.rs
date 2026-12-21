@@ -6,6 +6,7 @@ use diffuse_spirv::{
     Elem,
     attention::Attention,
     gemm::{Gemm, Plus},
+    window::Window,
 };
 use std::fmt::Write;
 
@@ -323,6 +324,108 @@ kernel void compute(device bfloat* q [[buffer(0)]],device bfloat* k [[buffer(1)]
     );
     ensure!((a.keys_count() + a.slack()).is_multiple_of(32), "Metal attention requires keys padded to 32");
     Ok(Shader { source, grid: Some([a.tokens / (16 * groups), a.heads * a.parts, 1]), threads: 32 * groups })
+}
+/// Attention inside windows (`diffuse_spirv::window`). A SIMD group owns the
+/// queries of a group's four frames at 2 by 2 places, one head. It reads each
+/// key frame its queries see a row of the windows' union at a time; a query
+/// gives the keys outside its own window no weight.
+/// Written without a Mac: neither compiled nor run yet.
+pub(super) fn window(w: Window) -> Result<Shader> {
+    let dim = diffuse_spirv::window::DIM;
+    ensure!(w.kv_stride.is_multiple_of(16) && w.kw < 32 && w.kh < 32, "unsupported Metal window attention {w:?}");
+    let (kh, kw) = if w.shifted { (w.kh.min(w.rows), w.kw.min(w.cols)) } else { (w.kh, w.kw) };
+    let (shifts, lowered) = match w.shifts {
+        true => (", device float* shifts [[buffer(4)]]", "low[i]=shifts[token*HEADS+head];"),
+        false => ("", ""),
+    };
+    // A row of the union, rounded to four keys; those past it get no weight.
+    let run = (w.kw + 1).next_multiple_of(4);
+    let start = if w.shifted { "clamp(at-full/2,0,len-k)" } else { "at-full/2" };
+    let source = format!(
+        r#"{HEADER}
+static inline int first(int at,int full,int k,int len){{ return {start}; }}
+kernel void compute(device bfloat* q [[buffer(0)]],device bfloat* kv [[buffer(1)]],
+    device uint* table [[buffer(2)]],device bfloat* out [[buffer(3)]]{shifts},
+    uint3 group [[threadgroup_position_in_grid]],uint lane [[thread_index_in_threadgroup]]){{
+    constexpr int R=16,D={dim},T={run},KH={kh},KW={kw},ROWS={},COLS={},HEADS={};
+    constexpr int QS={},KS={},OS={};
+    uint head=group.z%HEADS;
+    device uint* row=table+group.z/HEADS*{};
+    int X=group.x*2,Y=group.y*2;
+    int top[2],left[2];
+    for(int i=0;i<2;i++){{
+        top[i]=first(min(Y+i,ROWS-1),{},KH,ROWS);
+        left[i]=first(min(X+i,COLS-1),{},KW,COLS);
+    }}
+    int y0=max(top[0],0),x0=max(left[0],0);
+    int y1=min(top[1]+KH,ROWS);
+    threadgroup bfloat held[R*D]; threadgroup bfloat weights[R*T];
+    bool wanted[R]; uint place[R]; float low[R],total[R];
+    for(int i=0;i<R;i++){{
+        int y=Y+i/2%2,x=X+i%2;
+        uint from=row[i/4],to=row[4+i/4];
+        wanted[i]=from!={NONE}u&&y<ROWS&&x<COLS;
+        uint cell=min(y,ROWS-1)*COLS+min(x,COLS-1);
+        uint token=(wanted[i]?from:0)*ROWS*COLS+cell;
+        place[i]=((wanted[i]?to:0)*ROWS*COLS+cell)*OS+head*D+{};
+        low[i]=0;total[i]=0;{lowered}
+        for(uint d=lane;d<uint(D);d+=32)held[i*D+d]=q[token*QS+head*D+{}+d];
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr auto dot=matmul2d_descriptor(R,T,D,false,true,false);
+    constexpr auto weighted=matmul2d_descriptor(R,D,T,false,false,false,matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<dot,execution_simdgroup> qk;
+    matmul2d<weighted,execution_simdgroup> pv;
+    auto query=tensor(held,dextents<int,2>{{D,R}});
+    auto p=tensor(weights,dextents<int,2>{{T,R}});
+    auto like=tensor(kv,dextents<int,2>{{D,T}},array<int,2>{{1,KS}});
+    auto result=pv.get_destination_cooperative_tensor<decltype(p),decltype(like),float>();
+    for(ushort i=0;i<result.get_capacity();i++)result[i]=0;
+    uint frames=row[8];
+    for(uint e=0;e<frames;e++){{
+        uint frame=row[{HEAD}+2*e],seen=row[{HEAD}+2*e+1];
+        for(int y=y0;y<y1;y++){{
+            device bfloat* at=kv+((frame*ROWS+y)*COLS+x0)*KS+head*D;
+            auto key=tensor(at+{},dextents<int,2>{{D,T}},array<int,2>{{1,KS}});
+            auto val=tensor(at+{},dextents<int,2>{{D,T}},array<int,2>{{1,KS}});
+            auto scores=qk.get_destination_cooperative_tensor<decltype(query),decltype(key),float>();
+            qk.run(query,key,scores);
+            for(ushort n=0;n<scores.get_capacity();n++){{
+                auto pos=scores.get_multidimensional_index(n);
+                int i=pos[1],x=x0+int(pos[0]),t=top[i/2%2],l=left[i%2];
+                bool sees=(seen>>(i/4)&1)!=0&&y>=t&&y<t+KH&&x>=l&&x<l+KW&&x<COLS;
+                float weight=sees?exp2(scores[n]-low[i]):0.f;
+                total[i]+=weight;
+                weights[i*T+pos[0]]=bfloat(weight);
+            }}
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            pv.run(p,val,result);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+    }}
+    for(int i=0;i<R;i++)total[i]=max(simd_sum(total[i]),1.1754944e-38f);
+    for(ushort n=0;n<result.get_capacity();n++){{
+        auto pos=result.get_multidimensional_index(n);
+        if(wanted[pos[1]])out[place[pos[1]]+pos[0]]=bfloat(result[n]/total[pos[1]]);
+    }}
+}}"#,
+        w.rows,
+        w.cols,
+        w.heads,
+        w.q_stride,
+        w.kv_stride,
+        w.out_stride,
+        w.row(),
+        w.kh,
+        w.kw,
+        w.out_at,
+        w.q_at,
+        w.k_at,
+        w.v_at,
+        NONE = diffuse_spirv::window::NONE,
+        HEAD = diffuse_spirv::window::HEAD,
+    );
+    Ok(Shader { source, grid: Some([w.cols.div_ceil(2), w.rows.div_ceil(2), w.groups * w.heads]), threads: 32 })
 }
 /// Stage the very long rows of Gemma's concatenated states in compact
 /// tiles. Direct tensor loads at a stride of 188160 produced incorrect

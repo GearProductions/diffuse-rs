@@ -169,7 +169,7 @@ pub fn encode_mel(gpu: &Gpu, file: &WeightFile, mel: &[f32]) -> Result<Vec<u8>> 
         for c in 0..8 {
             for m in 0..bins {
                 // (Slot 0 is before the first frame.)
-                let pixel = (f * image.pixels() + image.at(0, m)) * wide + c;
+                let pixel = ((f + 1) * image.pixels() + image.at(0, m)) * wide + c;
                 let i = (c * bins + m) as usize;
                 // (Each step rounded, as theirs in bf16.)
                 let v = from_bf16(to_bf16(number(&bytes[at as usize..], pixel as usize) - number(mean, i)));

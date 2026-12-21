@@ -4,6 +4,11 @@
 
 ### Features
 
+- LTX-2.5 goes on from a clip (`diffuse video --extend clip.mp4`), makes a part of one again, its pictures, its sound or
+  both (`--retake clip.mp4 --from S --to S`, `--keep picture|sound`), makes a clip for a sound (`--sound voice.wav`), and
+  clips of any length in chunks that go on from one another (`--chunk 97`), on the memory of one chunk. `diffuse sound`
+  makes a sound without a video. Underneath, the audio autoencoder's encoder (`ltx_listen`), the chunks (`ltx_chunks`),
+  and the transformer's audio half alone; against the makers' code by `ltx_check given` and `listen`.
 - LTX-2.5 makes a clip from pictures (`diffuse video --image picture.png@FRAME[:STRENGTH]`, any number): its first
   frame, a guide at any frame or time, or a reference before its start (`@-1s`) or past its end, as the makers'
   `ImageConditioningInput`. PNG and JPEG are read (by `diffuse edit` and `diffuse upscale` too). Underneath, each token

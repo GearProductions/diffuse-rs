@@ -178,6 +178,54 @@ clip's size, cropped to its middle, and compressed once in H.264 by ffmpeg as th
 default, 0 for none; without ffmpeg it is used as it is): the model was trained on videos' frames, and holds a
 cleaner picture still.
 
+### Long clips, in chunks
+
+```
+diffuse video "..." -o long.mp4 --frames 481 --chunk 97 --models <folder>
+```
+
+`--chunk 97` makes a clip of any length in chunks of so many frames, as the makers' chunked pipelines do. Each chunk
+goes on from the last `--carry` frames (25 by default, 17 or more) of the one before, pictures and sound, at both
+stages; decoded, one fades into the next over them. The card's memory is that of one chunk, however long the clip, and
+the time grows with the length alone. A chunk sees nothing from before the frames it goes on from: a thing that left
+the picture may come back different. `--tile-frames` samples the whole clip together instead, and costs more. A picture
+of `--image` is seen by the chunk that makes its frame.
+
+### Going on from a clip, and making a part of one again
+
+```
+diffuse video "The fox stands up and walks away" -o longer.mp4 --extend fox.mp4 --frames 96 --models <folder>
+diffuse video "The fox opens its eyes" -o better.mp4 --retake fox.mp4 --from 1.5 --to 3 --models <folder>
+diffuse video "Footsteps on gravel" -o footsteps.mp4 --retake walk.mp4 --keep picture --models <folder>
+```
+
+`--extend CLIP` goes on from a clip: `--frames` (96 by default, a multiple of 8) are added to it. The added frames start
+from the clip's last `--carry` frames and their sound; the file written is the whole, the clip's own frames first.
+Pictures of `--image` are placed from the first frame added. With `--chunk`, any length can be added.
+
+`--retake CLIP --from S --to S` makes the part between two times (seconds) again from the prompt, and keeps the rest,
+which it sees: the makers' `RetakePipeline`, one stage of 8 steps at the clip's size. Times are met to a latent frame, 8
+frames of the video. `--keep sound` makes only the pictures again, to go with the sound as it is; `--keep picture` only
+the sound, which gives a silent clip one. A clip's length is one more than a multiple of 8: a few of its last frames
+may be left out.
+
+Both take the clip's size (cut to multiples of 64 pixels, 32 for a retake) and its frames a second unless `--size` and
+`--fps` say otherwise. The kept part of a retake is decoded with the rest, so it is not the file's own to the bit.
+
+### For a sound, and a sound alone
+
+```
+diffuse video "A woman speaks to the camera in a sunlit kitchen" -o speech.mp4 --sound voice.wav --models <folder>
+diffuse sound "Rain on a tin roof, distant thunder" -o rain.wav --seconds 8 --models <folder>
+```
+
+`--sound FILE` makes a clip that goes with a sound (a voice, music; any file ffmpeg reads): the makers' audio to video.
+The clip is as long as the sound unless `--frames` says otherwise, and its sound is the file's own. `--image` and
+`--chunk` go with it.
+
+`diffuse sound` makes a sound without a video, up to 60 seconds, with the audio half of the transformer alone (6 GB of
+its weights): a WAV of 48 kHz, 24 bits.
+
 ### LoRAs of LTX-2.5
 
 `--lora file[:strength]`, as many as wanted: each is merged into the transformer's weights as they load, for every

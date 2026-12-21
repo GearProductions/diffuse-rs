@@ -292,6 +292,11 @@ fn aliases(own: &str, rows: usize) -> Vec<(String, Range<usize>, usize)> {
             return vec![(format!("{block}.qkv"), 0..rows, i * rows)];
         }
     }
+    // MOSS-Image's in ComfyUI's file, one tensor: a LoRA knows the three.
+    if let Some(block) = own.strip_suffix(".proj.qkv") {
+        let third = rows / 3;
+        return ["q", "k", "v"].iter().enumerate().map(|(i, q)| (format!("{block}.proj.{q}"), i * third..(i + 1) * third, 0)).collect();
+    }
     if let Some(block) = own.strip_suffix(".to_out.0") {
         for name in ["out", "o", "to_out"] {
             whole(format!("{block}.{name}"));
@@ -533,6 +538,15 @@ mod tests {
             assert_eq!(read(lora, 1.0, &format!("layers.3.attention.{part}.weight")), sum(&split, &delta[i * 10..(i + 1) * 10]), "{part}");
         }
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn moss_image_s_layers_are_found_fused_and_apart() {
+        // A LoRA has the three; ComfyUI's file one tensor of the queries', keys' and values' rows, the makers' three.
+        let fused = aliases("layers.3.proj.qkv", 9216);
+        assert_eq!(fused.len(), 3);
+        assert_eq!(fused[1], ("layers.3.proj.k".to_string(), 3072..6144, 0));
+        assert!(aliases("layers.3.proj.k", 3072).iter().all(|(name, rows, _)| name == "layers.3.proj.k" || *rows == (0..3072)));
     }
 
     #[test]

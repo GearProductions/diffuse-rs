@@ -58,6 +58,9 @@ pub struct Product {
     pub tanh: bool,
     /// SiLU of the sums and the bias (with a bias only).
     pub silu: bool,
+    /// A pair through MOSS-Image's capped gate in place of SiLU: `25 tanh(first / 25) * 4 tanh(second / 4) *
+    /// sigmoid(second)`.
+    pub situ: bool,
     /// `A` and `W` in 8-bit floats (e4m3), multiplied by `mma` of 16 x 8 x 32 (cards from Ada on): a step is then 64
     /// numbers, the same 64 bytes of a row.
     pub f8: bool,
@@ -101,6 +104,7 @@ impl Product {
             gelu: false,
             tanh: false,
             silu: false,
+            situ: false,
             f8: false,
             row_scales: false,
             half: false,
@@ -144,7 +148,8 @@ impl Product {
         let gelu = !self.gelu || (self.pair == 0 && !starts && !self.silu);
         let silu = !self.silu || (self.bias && !starts);
         let tanh = !self.tanh || self.gelu || self.pair != 0;
-        one_start && rows_of_n && pair && gated && gelu && silu && tanh
+        let situ = !self.situ || (self.pair != 0 && !self.tanh);
+        one_start && rows_of_n && pair && gated && gelu && silu && tanh && situ
     }
 
     pub fn threads(&self) -> u32 {
@@ -542,6 +547,22 @@ impl Product {
             w("add.f32 %t8, %t8, 0f3F800000;\ndiv.full.f32 %t8, 0f40000000, %t8;\nsub.f32 %t8, 0f3F800000, %t8;");
             w(&format!("add.f32 %t8, %t8, 0f3F800000;\nmul.f32 %t9, {x}, 0f3F000000;\nmul.f32 {to}, %t9, %t8;"));
         };
+        // MOSS-Image's capped gate of `out` (the hidden number) and %t15 (its gate), into `out`: tanh(a) as
+        // 1 - 2 / (exp(2a) + 1).
+        let situ = |w: &mut dyn FnMut(&str), out: &str| {
+            let tanh = |w: &mut dyn FnMut(&str), to: &str, x: &str, twice: f32| {
+                w(&format!("mul.f32 %t8, {x}, 0f{:08X};", twice.to_bits()));
+                exp(w, "%t8", "%t8");
+                w("add.f32 %t8, %t8, 0f3F800000;\ndiv.full.f32 %t8, 0f40000000, %t8;");
+                w(&format!("sub.f32 {to}, 0f3F800000, %t8;"));
+            };
+            tanh(w, "%t9", out, 2.0 / 25.0);
+            tanh(w, "%t10", "%t15", 2.0 / 4.0);
+            w("neg.f32 %t8, %t15;");
+            exp(w, "%t8", "%t8");
+            w("add.f32 %t8, %t8, 0f3F800000;\ndiv.full.f32 %t10, %t10, %t8;");
+            w(&format!("mul.f32 %t9, %t9, 0f{:08X};\nmul.f32 {out}, %t9, %t10;", 100f32.to_bits()));
+        };
         // GELU with the error function: x / 2 * (1 + erf(x / sqrt 2)), erf by Abramowitz and Stegun's 7.1.26 as
         // the Vulkan kernels compute it.
         let gelu_erf = |w: &mut dyn FnMut(&str), to: &str, x: &str| {
@@ -593,12 +614,16 @@ impl Product {
                             if p.scales {
                                 w(&format!("mul.f32 %t15, %t15, %cz{};", 2 * j + e));
                             }
-                            if p.tanh {
-                                gelu_tanh(&mut w, out, out);
+                            if p.situ {
+                                situ(&mut w, out);
                             } else {
-                                silu(&mut w, out, out);
+                                if p.tanh {
+                                    gelu_tanh(&mut w, out, out);
+                                } else {
+                                    silu(&mut w, out, out);
+                                }
+                                w(&format!("mul.f32 {out}, {out}, %t15;"));
                             }
-                            w(&format!("mul.f32 {out}, {out}, %t15;"));
                         }
                         let (start, gate, b) = (format!("%t{}", 2 + e), format!("%t{}", 4 + e), format!("%t{}", 6 + e));
                         if p.gated.is_some() {

@@ -10,6 +10,14 @@ pub const KLEIN_TEMPLATE: &str = "<|im_start|>user\n{}<|im_end|>\n<|im_start|>as
 /// after the assistant's turn opens.
 pub const Z_IMAGE_TEMPLATE: &str = "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n";
 
+/// MOSS-Image's form of a prompt: Qwen3.5's chat template with thinking on, which opens the thinking.
+pub const MOSS_TEMPLATE: &str = "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n";
+
+/// A prompt in MOSS-Image's form (the template trims it).
+pub fn moss_prompt(text: &str) -> String {
+    MOSS_TEMPLATE.replacen("{}", text.trim(), 1)
+}
+
 /// A prompt in Z-Image's form.
 pub fn z_image_prompt(text: &str) -> String {
     Z_IMAGE_TEMPLATE.replacen("{}", text, 1)

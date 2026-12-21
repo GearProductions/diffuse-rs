@@ -22,6 +22,8 @@ pub mod ltx_audio;
 pub mod ltx_pipeline;
 pub mod ltx_transformer;
 pub mod ltx_video;
+pub mod moss;
+pub mod moss_pipeline;
 pub mod parts;
 pub mod qwen25vl;
 pub mod qwen3;

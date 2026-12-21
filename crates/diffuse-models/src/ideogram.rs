@@ -270,7 +270,7 @@ impl Ideogram {
         p.call(format!("{name}: modulation"), g.kernel(), g.groups(), &[(b.vec, 0), (weights, 0), (b.mods, 0), (bias, 0)], 0.0);
         let opening = |p: &mut Plan, label: &str, norm: &str, scale_at: u32, x: usize| {
             let weights = weight(p, &of(norm), rows_of(1, w));
-            let k = RmsScale { tokens: all, width: w, elem: bf, weights: bf, scale_at, eps: Self::EPS };
+            let k = RmsScale { tokens: all, width: w, elem: bf, weights: bf, scale_at, shift_at: None, eps: Self::EPS };
             p.call(format!("{name}: {label}"), k.kernel(), k.groups(), &[(x, 0), (weights, 0), (b.mods, 0), (b.normed, 0)], 0.0);
         };
         let closing = |p: &mut Plan, label: &str, norm: &str, gate_at: u32, start: usize, to: usize| {

@@ -326,7 +326,7 @@ pub struct Decoder<'a> {
 
 impl<'a> Decoder<'a> {
     pub fn load(gpu: &'a Gpu, file: &WeightFile, rows: u32, cols: u32) -> Result<Self> {
-        let (start, layout) = (Instant::now(), flux2_vae::Decoder::flux2(rows, cols));
+        let (start, layout) = (Instant::now(), flux2_vae::Decoder::flux2_of(file, rows, cols)?);
         let plan = layout.plan();
         let (weights, written) = (plan.bytes(Kind::Weight), plan.bytes(Kind::Scratch) + plan.bytes(Kind::Output));
         let held = Held::new(gpu, plan)?;

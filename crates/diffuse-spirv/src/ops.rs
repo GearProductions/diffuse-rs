@@ -72,6 +72,21 @@ impl Kb {
         let part = self.fdiv(two, e1);
         self.fsub(one, part)
     }
+    /// MOSS-Image's activation of a gated MLP, both sides softly capped:
+    /// `25 tanh(hidden / 25) * 4 tanh(gate / 4) * sigmoid(gate)`.
+    pub fn situ(&mut self, hidden: Word, gate: Word) -> Word {
+        let (cap, by) = (self.cf(25.0), self.cf(1.0 / 25.0));
+        let h = self.fmul(hidden, by);
+        let h = self.tanh(h);
+        let h = self.fmul(h, cap);
+        let (cap, by) = (self.cf(4.0), self.cf(0.25));
+        let g = self.fmul(gate, by);
+        let g = self.tanh(g);
+        let g = self.fmul(g, cap);
+        let s = self.sigmoid(gate);
+        let g = self.fmul(g, s);
+        self.fmul(h, g)
+    }
     pub fn fabs(&mut self, a: Word) -> Word {
         // GLSL.std.450 FAbs.
         let t = self.f32();

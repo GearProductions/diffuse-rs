@@ -43,10 +43,16 @@ pub enum Carry {
 /// each head's `dt_bias`); the scan's input (floats, a token's heads one after another, a head's query, key and
 /// value); the gates (floats, `g` then `beta` for each token's heads); and with `raw`, the queries as the
 /// convolution left them, before their norm (`tokens` x `heads * dim`, of `elem`), for the refiner.
+///
+/// With `share` over 1 a head's queries and keys serve `share` heads of values (Qwen3.5 9B: 16 heads of queries and
+/// keys, 32 of values and of gates): the product's rows then hold `heads / share` heads of queries, as many of keys,
+/// and `heads` of values, and the taps are of that many channels.
 #[derive(Clone, Copy, Debug)]
 pub struct DeltaPrep {
     pub tokens: u32,
+    /// Heads of values, of gates and of the recurrence.
     pub heads: u32,
+    pub share: u32,
     pub dim: u32,
     pub stride: u32,
     pub b_at: u32,
@@ -72,6 +78,8 @@ impl DeltaPrep {
     pub fn kernel(&self) -> Kernel {
         let n = *self;
         assert!(n.dim.is_multiple_of(THREADS), "a head's numbers are shared evenly between the threads");
+        assert!(n.share >= 1 && n.heads.is_multiple_of(n.share), "the heads of values share those of queries and keys evenly");
+        assert!(n.share == 1 || (!n.raw && n.carry == Carry::None), "shared queries and keys are a text encoder's");
         let mut kb = Kb::new(THREADS);
         let x = kb.storage(n.elem, true);
         let taps = kb.storage(Elem::F32, true);
@@ -174,9 +182,17 @@ impl DeltaPrep {
         };
         // A token's three parts of a head, each its `per` numbers a thread: `me`, `me + 32`...
         let mut parts = Vec::new();
+        let own = n.heads / n.share;
+        let in_shared = if n.share == 1 {
+            in_head
+        } else {
+            let share = kb.cu(n.share);
+            let shared = kb.udiv(head, share);
+            kb.mul(shared, dim)
+        };
         for part in 0..3 {
-            let start = kb.cu(part * n.heads * n.dim);
-            let start = kb.add(start, in_head);
+            let start = kb.cu(part * own * n.dim);
+            let start = kb.add(start, if part < 2 { in_shared } else { in_head });
             let numbers: Vec<u32> = (0..per)
                 .map(|i| {
                     let i = kb.cu(i * THREADS);
@@ -511,6 +527,7 @@ mod tests {
     #[test]
     fn the_delta_kernels_assemble() {
         let prep = DeltaPrep {
+            share: 1,
             tokens: 898,
             heads: 16,
             dim: 128,
@@ -525,6 +542,9 @@ mod tests {
         };
         assert_eq!((prep.kernel().buffers, prep.groups()), (5, [898, 16, 1]));
         let reversed = DeltaPrep { reverse: true, raw: true, ..prep };
+        // Two heads of values a head of queries and keys (Qwen3.5 9B).
+        let shared = DeltaPrep { share: 2, ..prep };
+        assert_eq!((shared.kernel().buffers, shared.groups()), (5, prep.groups()));
         for carry in [Carry::Keep, Carry::Step] {
             let tokens = if carry == Carry::Step { 1 } else { 2 };
             assert_eq!(DeltaPrep { carry, tokens, ..prep }.kernel().buffers, 6);

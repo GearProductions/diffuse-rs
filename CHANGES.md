@@ -4,6 +4,10 @@
 
 ### Features
 
+- Pictures as inputs of the image models: up to four references for FLUX.2 Klein and three pictures for Qwen-Image-Edit
+  (`--reference`), image to image on every model (`--image`, `--strength`), inpainting (`--mask`, `diffuse edit --mask` too),
+  and control pictures for Z-Image (`--control`, `alibaba-pai/Z-Image-Fun-Controlnet-Union-2.1`). Checked against ComfyUI and
+  diffusers (`inputs_check`, `qwen_check pictures`); FLUX.2's encoder is new.
 - Samplers for every image model (`diffuse image --sampler`, `diffuse edit --sampler`): `euler` (the default, unchanged),
   `euler-ancestral`, `lcm`, `er-sde`, `res-2m` and `res-2s`, checked against ComfyUI's functions (`sampler_check`, against
   `scripts/reference/sampler_ref.py`). Each is a table of weights made before the first step

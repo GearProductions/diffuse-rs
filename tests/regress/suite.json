@@ -525,6 +525,57 @@
    }
   },
   {
+   "name": "inputs-klein",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "KLEIN"
+   ],
+   "run": "$BIN/examples/inputs_check.exe klein $KLEIN $REFS/inputs_klein.safetensors",
+   "times": {
+    "pass with two references ms": "references: two, ([\\d.]+) ms"
+   }
+  },
+  {
+   "name": "inputs-vae",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "VAE",
+    "ZIMAGE"
+   ],
+   "run": "$BIN/examples/inputs_check.exe vae $VAE $ZIMAGE/vae/diffusion_pytorch_model.safetensors $REFS/inputs_vae.safetensors"
+  },
+  {
+   "name": "inputs-control",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "ZIMAGE",
+    "ZIMAGE_CONTROL"
+   ],
+   "run": "$BIN/examples/inputs_check.exe control $ZIMAGE/transformer $ZIMAGE_CONTROL $ZIMAGE/vae/diffusion_pytorch_model.safetensors $REFS/inputs_control.safetensors",
+   "times": {
+    "controlled step ms": "inpainted, its latents ComfyUI's: ([\\d.]+) ms"
+   }
+  },
+  {
+   "name": "qwen-edit-pictures",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "QWEN_EDIT"
+   ],
+   "run": "$BIN/examples/qwen_check.exe pictures $QWEN_EDIT $REFS/qwen_pictures.safetensors \"Put the teapot of picture 2 on the wall beside the fox of picture 1\"",
+   "times": {
+    "pass ms": "two pictures in 8 bits[^,]*, a scale for 128 numbers, (\\d+) ms"
+   }
+  },
+  {
    "name": "lora-klein",
    "machines": [
     "blackwell"

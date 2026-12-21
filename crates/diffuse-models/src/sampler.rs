@@ -203,6 +203,57 @@ pub fn fresh(seed: u64, call: usize, count: usize) -> Vec<f32> {
     crate::klein::noise(z ^ (z >> 32), count)
 }
 
+/// The noise levels of a sampling from a picture: `schedule` (of a number of steps) made finer and its last `steps` steps
+/// kept, so that `strength` 1 begins from noise alone and 0.5 halfway along the schedule, always in `steps` steps
+/// (ComfyUI's `denoise`).
+pub fn levels(steps: u32, strength: f64, schedule: impl Fn(u32) -> Vec<f64>) -> Result<Vec<f64>> {
+    ensure!(strength > 0.0 && strength <= 1.0, "the strength is over 0 and up to 1, not {strength}");
+    if strength > 0.9999 {
+        return Ok(schedule(steps));
+    }
+    let all = schedule((steps as f64 / strength) as u32);
+    Ok(all[all.len() - 1 - steps as usize..].to_vec())
+}
+
+/// What a sampling from a picture begins with at a noise level: the picture's latents and noise, mixed.
+pub fn begun(level: f64, noise: &[f32], latents: &[f32]) -> Vec<f32> {
+    let s = level as f32;
+    noise.iter().zip(latents).map(|(n, l)| s * n + (1.0 - s) * l).collect()
+}
+
+/// What a sampling keeps of a picture (inpainting): each number of the latents is made anew by as much as `mask` says, 1
+/// wholly and 0 not at all. All three laid out as the sampling's latents.
+#[derive(Clone, Debug)]
+pub struct Kept {
+    pub latents: Vec<f32>,
+    pub noise: Vec<f32>,
+    pub mask: Vec<f32>,
+}
+
+impl Kept {
+    /// The same laid out otherwise (a model's tokens).
+    pub fn laid_out(&self, by: impl Fn(&[f32]) -> Vec<f32>) -> Kept {
+        Kept { latents: by(&self.latents), noise: by(&self.noise), mask: by(&self.mask) }
+    }
+
+    /// The velocity of `model` at a noise level, for latents of which it is shown the picture's own, noised to that level,
+    /// where they are kept, and whose prediction there is the picture itself (ComfyUI's `KSamplerX0Inpaint`).
+    pub fn velocity(&self, level: f64, x: &[f32], model: impl FnOnce(&[f32]) -> Result<Vec<f32>>) -> Result<Vec<f32>> {
+        let count = x.len();
+        ensure!([&self.latents, &self.noise, &self.mask].iter().all(|v| v.len() == count), "what is kept is not laid out as the latents");
+        let s = level as f32;
+        let kept = || self.mask.iter().zip(&self.latents).zip(&self.noise);
+        let shown: Vec<f32> = x.iter().zip(kept()).map(|(x, ((m, l), n))| m * x + (1.0 - m) * (s * n + (1.0 - s) * l)).collect();
+        let mut velocity = model(&shown)?;
+        ensure!(velocity.len() == count, "a velocity of {} numbers for latents of {count}", velocity.len());
+        for (((v, x), shown), ((m, l), _)) in velocity.iter_mut().zip(x).zip(&shown).zip(kept()) {
+            let picture = m * (shown - s * *v) + (1.0 - m) * l;
+            *v = (x - picture) / s;
+        }
+        Ok(velocity)
+    }
+}
+
 /// Follows `moves` from the latents `x`. `velocity` is the model: of a call's place in the table, and the latents;
 /// `noise` draws a call's fresh noise. The latents after the last call.
 pub fn walk(
@@ -253,6 +304,43 @@ mod tests {
     use super::*;
 
     const LEVELS: [f64; 6] = [1.0, 0.9, 0.75, 0.5, 0.2, 0.0];
+
+    #[test]
+    fn a_strength_keeps_the_end_of_a_finer_schedule() {
+        let schedule = |steps: u32| (0..=steps).map(|i| 1.0 - i as f64 / steps as f64).collect::<Vec<_>>();
+        assert_eq!(levels(4, 1.0, schedule).unwrap(), schedule(4));
+        assert_eq!(levels(4, 0.5, schedule).unwrap(), [0.5, 0.375, 0.25, 0.125, 0.0]);
+        // (Four steps at 0.6 are the last four of six.)
+        assert_eq!(levels(4, 0.6, schedule).unwrap(), schedule(6)[2..]);
+        assert!(levels(4, 0.0, schedule).is_err() && levels(4, 1.5, schedule).is_err());
+        assert_eq!(begun(0.25, &[4.0, 0.0], &[0.0, 8.0]), [1.0, 6.0]);
+    }
+
+    #[test]
+    fn what_is_kept_ends_as_it_was_and_is_shown_noised() {
+        let kept = Kept { latents: vec![0.5, -1.0, 2.0], noise: vec![1.0, 0.25, -0.5], mask: vec![1.0, 0.0, 0.5] };
+        for (name, sampler) in Sampler::ALL {
+            let moves = sampler.moves(&LEVELS);
+            let mut shown = Vec::new();
+            let velocity = |call: usize, x: &[f32]| {
+                kept.velocity(moves[call].sigma, x, |given| {
+                    shown.push(given[1]);
+                    Ok(given.iter().map(|x| x.sin()).collect())
+                })
+            };
+            let end = walk(&moves, kept.noise.clone(), velocity, |_| vec![0.1, 0.2, 0.3]).unwrap();
+            assert!((end[1] + 1.0).abs() < 1e-6, "{name} ends with {end:?}");
+            // (The kept number is shown as the picture's own at the call's level.)
+            for (given, m) in shown.iter().zip(&moves) {
+                let own = m.sigma * 0.25 - (1.0 - m.sigma);
+                assert!((*given as f64 - own).abs() < 1e-6, "{name}: {given} at {}", m.sigma);
+            }
+        }
+        // One call by hand: x 0.8 at 0.5 with a velocity of 0.2 is a picture of 0.7; half of it is kept, 2.
+        let half = Kept { latents: vec![2.0], noise: vec![-0.5], mask: vec![0.5] };
+        let v = half.velocity(0.5, &[0.8], |given| Ok(vec![(given[0] - 0.7) / 0.5])).unwrap();
+        assert!((0.8 - 0.5 * v[0] - (0.5 * 0.7 + 0.5 * 2.0)).abs() < 1e-6);
+    }
 
     /// A made-up model of three numbers, and noises of its own for each draw.
     fn toy(sampler: Sampler, levels: &[f64]) -> Vec<f32> {

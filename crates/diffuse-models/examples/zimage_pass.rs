@@ -81,6 +81,7 @@ fn main() -> Result<()> {
     // whether it has 8-bit floats says how the MLP's second layer is held with integer products.
     let gpu = Gpu::open()?;
     let z = ZImage {
+        control: None,
         prompts: [prompts[0], prompts[1]],
         img: rows * cols,
         batch: 2,

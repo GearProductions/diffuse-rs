@@ -8,7 +8,7 @@ use crate::flux2::{Klein, Products, SingleBlock, TimeIn, to_bf16};
 use crate::flux2_vae;
 use crate::load;
 use crate::qwen3::{Qwen3, Size};
-use crate::sampler::{self, Move};
+use crate::sampler::{self, Kept, Move};
 use anyhow::{Result, ensure};
 use diffuse_spirv::plan::{Kind, Plan};
 use diffuse_text::Tokenizer;
@@ -216,6 +216,8 @@ pub struct Transformer<'a> {
     time_in: TimeIn,
     rows: u32,
     cols: u32,
+    /// Tokens of the reference pictures, after the image's.
+    refs: u32,
     steps: u32,
     passes: u32,
     step_flops: f64,
@@ -230,6 +232,23 @@ impl<'a> Transformer<'a> {
     /// weights packed on the card as they load.
     #[allow(clippy::too_many_arguments)]
     pub fn load(gpu: &'a Gpu, file: &WeightFile, rows: u32, cols: u32, steps: u32, guided: bool, products: Products, threads: usize) -> Result<Self> {
+        Self::with_references(gpu, file, rows, cols, &[], steps, guided, products, threads)
+    }
+
+    /// The same for an image made from reference pictures: the rows and columns of each one's tokens, given to the card by
+    /// `references` before a sampling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_references(
+        gpu: &'a Gpu,
+        file: &WeightFile,
+        rows: u32,
+        cols: u32,
+        references: &[(u32, u32)],
+        steps: u32,
+        guided: bool,
+        products: Products,
+        threads: usize,
+    ) -> Result<Self> {
         let (f8, eight, int8_scores) = (products.f8(), products.eight(), products.int8_scores());
         ensure!(steps >= 1, "a sampling is at least one step");
         let (start, img, passes) = (Instant::now(), rows * cols, if guided { 2 } else { 1 });
@@ -240,9 +259,9 @@ impl<'a> Transformer<'a> {
             };
             bound = bound.max(SingleBlock::klein(128, false).score_bound(&all(&queries)?, &all(&keys)?));
         }
-        let plan =
-            Klein { txt: TEXT, img, batch: passes, bounded: bound < SingleBlock::BOUNDED_UNDER, sampling: Some(steps), f8, eight, int8_scores }
-                .plan();
+        let refs = references.iter().map(|(rows, cols)| rows * cols).sum();
+        let bounded = bound < SingleBlock::BOUNDED_UNDER;
+        let plan = Klein { txt: TEXT, img, refs, batch: passes, bounded, sampling: Some(steps), f8, eight, int8_scores }.plan();
         let (step_flops, written) = (plan.flops(), plan.bytes(Kind::Scratch) + plan.bytes(Kind::Output));
         let weights = plan.bytes(Kind::Weight) + if f8 { plan.bytes(Kind::Input) } else { 0 };
         let held = Held::new(gpu, plan)?;
@@ -253,10 +272,19 @@ impl<'a> Transformer<'a> {
             filled.took += begun.elapsed();
         }
         let time_in = TimeIn::new(file.bytes("time_in.in_layer.weight")?, file.bytes("time_in.out_layer.weight")?);
-        let turns: Vec<u8> = Klein::turns(&Klein::places(TEXT, rows, cols)).iter().flat_map(|v| v.to_le_bytes()).collect();
+        let places = [Klein::places(TEXT, rows, cols), Klein::reference_places(references)].concat();
+        let turns: Vec<u8> = Klein::turns(&places).iter().flat_map(|v| v.to_le_bytes()).collect();
         gpu.fill(&held, "turns", &turns)?;
         let loading = Loading { ready: start.elapsed(), compiling: held.compiling, weights: filled.took };
-        Ok(Transformer { held, time_in, rows, cols, steps, passes, step_flops, loading, weights, written })
+        Ok(Transformer { held, time_in, rows, cols, refs, steps, passes, step_flops, loading, weights, written })
+    }
+
+    /// The reference pictures' tokens on the card (`inputs::Encoder::klein`, one picture's after another), for every
+    /// sampling from then on.
+    pub fn references(&self, tokens: &[f32]) -> Result<()> {
+        ensure!(tokens.len() == (self.refs * Klein::LATENT) as usize, "the references are not {} tokens of {}", self.refs, Klein::LATENT);
+        let bytes: Vec<u8> = tokens.iter().flat_map(|v| to_bf16(*v).to_le_bytes()).collect();
+        self.held.gpu.upload(self.held.buffer("latents")?, (self.rows * self.cols * Klein::LATENT) as u64 * 2, &bytes)
     }
 
     /// The label and kernel of a step's dispatch by its place in the step, for saying which one was slow.
@@ -281,7 +309,8 @@ impl<'a> Transformer<'a> {
         self.given(context, noise, &schedule[..steps as usize], guidance)?;
         gpu.fill(loaded, "steps", &Klein::steps(schedule, guidance.unwrap_or(0.0)))?;
         gpu.fill(loaded, "state", &noise.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
-        gpu.fill(loaded, "latents", &noise.iter().flat_map(|v| to_bf16(*v).to_le_bytes()).collect::<Vec<u8>>())?;
+        // (The image's rows alone: the references' after them stay as they were given.)
+        gpu.upload(loaded.buffer("latents")?, 0, &noise.iter().flat_map(|v| to_bf16(*v).to_le_bytes()).collect::<Vec<u8>>())?;
         let (mut each, mut held) = (Vec::new(), Vec::new());
         for step in 0..steps as u64 {
             let shifts = [("vec", step * Klein::VEC_STEP), ("steps", step * Klein::STEP_ROW)];
@@ -306,20 +335,21 @@ impl<'a> Transformer<'a> {
 
     /// The same by any sampler: `moves` (`Sampler::moves` of a schedule), of as many calls as the steps the
     /// transformer was laid out for or fewer. `fresh` draws a call's noise where the sampler asks for one, laid out
-    /// as the latents.
+    /// as the latents; `kept` is what is kept of a picture, if any.
     pub fn walk(
         &self,
         context: &[u8],
         noise: &[f32],
         moves: &[Move],
         guidance: Option<f32>,
+        kept: Option<&Kept>,
         fresh: impl FnMut(usize) -> Vec<f32>,
     ) -> Result<Sampled> {
         let (start, levels) = (Instant::now(), moves.iter().map(|m| m.sigma).collect::<Vec<_>>());
         ensure!(!moves.is_empty() && moves.len() <= self.steps as usize, "the transformer is laid out for {} calls, not {}", self.steps, moves.len());
         self.given(context, noise, &levels, guidance)?;
         let mut passes = Passes::new(&self.held, 0, Klein::VEC_STEP, (1.0, guidance.unwrap_or(0.0)))?;
-        let latents = sampler::walk(moves, noise.to_vec(), |call, x| passes.velocity(call, x), fresh)?;
+        let latents = sampler::walk(moves, noise.to_vec(), |call, x| passes.keeping(kept, call, moves[call].sigma, x), fresh)?;
         Ok(passes.sampled(latents, start, self.step_flops))
     }
 }
@@ -361,11 +391,19 @@ impl<'a, 'b> Passes<'a, 'b> {
         let (gpu, loaded) = (self.held.gpu, &**self.held);
         let mut bytes = vec![0u8; x.len() * 2];
         bytes.as_chunks_mut::<2>().0.iter_mut().zip(x).for_each(|(b, v)| *b = to_bf16(*v).to_le_bytes());
-        gpu.fill(loaded, "latents", &bytes)?;
+        gpu.upload(loaded.buffer("latents")?, 0, &bytes)?;
         gpu.fill(loaded, "state", &vec![0u8; x.len() * 4])?;
         self.each.push(gpu.run_plan_shifted(loaded, self.from..loaded.plan.calls.len(), 1, &[("vec", call as u64 * self.vec_step)])?);
         self.on_card.extend(gpu.on_card());
         Ok(gpu.read(loaded, "state")?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
+    }
+
+    /// The same with what is `kept` of a picture, at the call's noise level.
+    pub(crate) fn keeping(&mut self, kept: Option<&Kept>, call: usize, level: f64, x: &[f32]) -> Result<Vec<f32>> {
+        match kept {
+            Some(kept) => kept.velocity(level, x, |x| self.velocity(call, x)),
+            None => self.velocity(call, x),
+        }
     }
 
     pub(crate) fn sampled(self, latents: Vec<f32>, start: Instant, step_flops: f64) -> Sampled {
@@ -451,6 +489,7 @@ mod tests {
         // 1024 x 768, 768 x 768, 512 x 512: the transformer's plan and its places for each.
         for (rows, cols) in [(48u32, 64u32), (64, 48), (48, 48), (32, 32)] {
             let plan = Klein {
+                refs: 0,
                 txt: TEXT,
                 img: rows * cols,
                 batch: 2,
@@ -463,6 +502,7 @@ mod tests {
             .plan();
             assert_eq!(plan.calls.len(), 323, "{rows} x {cols}");
             let distilled = Klein {
+                refs: 0,
                 txt: TEXT,
                 img: rows * cols,
                 batch: 1,

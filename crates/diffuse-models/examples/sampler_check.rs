@@ -44,7 +44,7 @@ fn main() -> Result<()> {
     println!("{} (driver {}), {steps} steps, {side} x {side} tokens", gpu.caps.name, gpu.caps.driver);
     let transformer = klein::Transformer::load(&gpu, &weights, side, side, 2 * steps, false, Products::Bf16, threads)?;
     // (Once for the kernels' first run.)
-    transformer.walk(context, &floats(&reference, "0.noise")?, &Sampler::Euler.moves(&levels), None, |_| Vec::new())?;
+    transformer.walk(context, &floats(&reference, "0.noise")?, &Sampler::Euler.moves(&levels), None, None, |_| Vec::new())?;
     let exact = |seed: u32, name: &str| floats(&reference, &format!("{seed}.{name}.exact"));
     let mut right = true;
     for (name, sampler) in Sampler::ALL {
@@ -57,7 +57,7 @@ fn main() -> Result<()> {
                 .map(|i| floats(&reference, &format!("{seed}.{name}.noise.{i}")))
                 .collect::<Result<_>>()?;
             let mut drawn = drawn.into_iter();
-            let ours = transformer.walk(context, &noise, &moves, None, |_| drawn.next().unwrap_or_default())?;
+            let ours = transformer.walk(context, &noise, &moves, None, None, |_| drawn.next().unwrap_or_default())?;
             let theirs = reference.bytes(&format!("{seed}.{name}.out"))?;
             let theirs: Vec<f32> = theirs.as_chunks::<2>().0.iter().map(|b| from_bf16(u16::from_le_bytes(*b))).collect();
             let wanted = exact(seed, name)?;

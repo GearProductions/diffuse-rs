@@ -4,6 +4,12 @@
 
 ### Features
 
+- The library's LTX-2.5 pipelines say how far they are and can be stopped. They take a `Watch` (`diffuse_models::progress`)
+  in place of a function of text: `Progress { stage, done, total, window, took }` at every step, every window and guided
+  pass within it, every decoded tile, and around the prompt, the guide and the load; answered with `ControlFlow::Break`,
+  the pipeline ends in the error `Cancelled`. For any model, `Gpu::stop` stops the work from another thread, between two
+  submissions to the card or two batches of weights. Either way what the pipeline held of the card's memory is freed, and
+  the GPU can be used again (`ltx_check progress`).
 - LTX-2.5 by DFR (`diffuse video --dfr 1|2|4`), its makers' slower way for more detail: keyframes made with the clip, the
   detailing LoRA in the second stage, then up to two rounds that each double the frames a second, and with `--stages 3`
   a last pass that doubles the size. Underneath, generated keyframes as tokens (`Tokens::slots`), the temporal upscaler,

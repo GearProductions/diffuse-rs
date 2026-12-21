@@ -111,6 +111,7 @@ use diffuse_models::ltx_dfr::{self, Dfr};
 use diffuse_models::ltx_pipeline::{LoraWeights, Retake, Stereo, Taken};
 use diffuse_models::moss::Moss;
 use diffuse_models::moss_pipeline;
+use diffuse_models::progress::Watch;
 use diffuse_models::qwen3::Qwen3;
 use diffuse_models::sampler::{self, Kept, Sampler};
 use diffuse_models::zimage_pipeline;
@@ -1750,9 +1751,9 @@ fn video(words: &Words) -> Result<()> {
             };
             let (count, rate) = request.result();
             eprintln!("by DFR: {count} frames at {rate} a second");
-            ltx_dfr::make(&gpu, &files, temporal.as_ref(), detail, &request, threads, &mut log)?
+            ltx_dfr::make(&gpu, &files, temporal.as_ref(), detail, &request, threads, &mut Watch::text(&mut log))?
         }
-        _ => diffuse_models::ltx_pipeline::make_with_steps(&gpu, &files, &request, threads, steps, &mut log)?,
+        _ => diffuse_models::ltx_pipeline::make_with_steps(&gpu, &files, &request, threads, steps, &mut Watch::text(&mut log))?,
     };
     // (The existing clip's own frames and sound, up to those it went on from.)
     if let (Some((mut all, sound)), true) = (clip, kept > 0) {
@@ -2005,17 +2006,24 @@ fn hdr(words: &Words) -> Result<()> {
             }
             Ok(n)
         });
-        let made = diffuse_models::ltx_pipeline::make_hdr(&gpu, &files, &request, threads, &mut |line| eprintln!("{line}"), &mut |t, codes| {
-            if t >= real as usize {
-                return Ok(());
-            }
-            // (Cropped back to the source's size.)
-            let mut cropped = Vec::with_capacity(w * h * 3);
-            for row in codes.chunks(gen_w as usize * 3).take(h) {
-                cropped.extend_from_slice(&row[..w * 3]);
-            }
-            tx.send((t, cropped)).map_err(|_| anyhow::anyhow!("the frames' writer stopped"))
-        });
+        let made = diffuse_models::ltx_pipeline::make_hdr(
+            &gpu,
+            &files,
+            &request,
+            threads,
+            &mut Watch::text(&mut |line| eprintln!("{line}")),
+            &mut |t, codes| {
+                if t >= real as usize {
+                    return Ok(());
+                }
+                // (Cropped back to the source's size.)
+                let mut cropped = Vec::with_capacity(w * h * 3);
+                for row in codes.chunks(gen_w as usize * 3).take(h) {
+                    cropped.extend_from_slice(&row[..w * 3]);
+                }
+                tx.send((t, cropped)).map_err(|_| anyhow::anyhow!("the frames' writer stopped"))
+            },
+        );
         drop(tx);
         let n = writer.join().map_err(|_| anyhow::anyhow!("the frames' writer failed"))??;
         made?;
@@ -2130,7 +2138,7 @@ fn sound(words: &Words) -> Result<()> {
         request.seconds, request.seed, gpu.caps.name, gpu.caps.driver
     );
     let start = Instant::now();
-    let sound = diffuse_models::ltx_pipeline::make_sound(&gpu, &files, &request, threads, &mut |line| eprintln!("{line}"))?;
+    let sound = diffuse_models::ltx_pipeline::make_sound(&gpu, &files, &request, threads, &mut Watch::text(&mut |line| eprintln!("{line}")))?;
     let partial = PathBuf::from(format!("{out}.partial"));
     std::fs::write(&partial, wav(&sound)).with_context(|| format!("{} cannot be written", partial.display()))?;
     std::fs::rename(&partial, out).with_context(|| format!("{out} cannot be written"))?;

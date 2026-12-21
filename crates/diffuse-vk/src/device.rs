@@ -88,6 +88,8 @@ const EXT_F8: &CStr = c"VK_EXT_shader_float8";
 /// An open GPU: one device, one queue.
 pub struct Gpu {
     pub caps: Caps,
+    /// Set from any thread to stop the work this device is given (`Stop`).
+    pub stop: crate::Stop,
     pub(crate) _entry: ash::Entry,
     pub(crate) instance: ash::Instance,
     pub(crate) pdev: vk::PhysicalDevice,
@@ -449,6 +451,7 @@ impl Gpu {
                 device,
                 push,
                 cuda,
+                stop: Default::default(),
                 use_ptx: std::sync::atomic::AtomicBool::new(std::env::var("DIFFUSE_PTX").as_deref() != Ok("0")),
                 queue,
                 pool,

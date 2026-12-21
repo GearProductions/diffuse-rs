@@ -9,6 +9,7 @@ use crate::ltx_chunks::{Chunk, Joined, chunks, latent_frames, sound_frames};
 use crate::ltx_tokens::{Scene, TOKEN, Tokens};
 use crate::ltx_transformer::{Lora, Pass, Transformer as Layout};
 use crate::ltx_video::{Upsampler as UpsamplerPlan, VideoDecoder, VideoEncoder};
+use crate::progress::{self, Watch};
 use crate::tiles::{Grid, Span};
 use anyhow::{Context as _, Result, ensure};
 use diffuse_spirv::plan::Kind;
@@ -283,17 +284,17 @@ impl<'a> Transformer<'a> {
     }
 
     /// Says what it took to be ready.
-    pub(crate) fn told(&self, took: std::time::Duration, log: &mut dyn FnMut(String)) {
+    pub(crate) fn told(&self, took: std::time::Duration, watch: &mut Watch) {
         let (took, size) = (took.as_secs_f64(), self.weights as f64 / 1e9);
         if self.affine.used() {
-            return log(format!("the transformer ready in {took:.1} s ({size:.1} GB of weights, affine Q4)"));
+            return watch.say(format!("the transformer ready in {took:.1} s ({size:.1} GB of weights, affine Q4)"));
         }
         let p = self.packed;
         let (streamed, bytes) = self.streamed();
         if streamed > 0 {
-            log(format!("{streamed} of the transformer's blocks, {:.1} GB, streamed from the machine's memory", bytes as f64 / 1e9));
+            watch.say(format!("{streamed} of the transformer's blocks, {:.1} GB, streamed from the machine's memory", bytes as f64 / 1e9));
         }
-        log(format!(
+        watch.say(format!(
             "the transformer ready in {took:.1} s ({size:.1} GB of weights; its bf16 weights {:.1} s, the 8-bit ones read in {:.1} s beside packing {:.1} s and sending {:.1} s)",
             self.loading.weights.as_secs_f64(),
             p.reading.as_secs_f64(),
@@ -804,10 +805,15 @@ impl<'a> Decoder<'a> {
     /// is not 1 where frames are shared. Frames are made into bytes as soon as no later tile reaches them. With one
     /// tile, `decode`'s frames.
     pub fn decode_tiled(&self, latent: &[u8], tiles: &Grid) -> Result<(Vec<u8>, std::time::Duration)> {
+        self.decode_tiled_watched(latent, tiles, &mut Watch::none())
+    }
+
+    /// The same, each tile told to `watch`.
+    pub(crate) fn decode_tiled_watched(&self, latent: &[u8], tiles: &Grid, watch: &mut Watch) -> Result<(Vec<u8>, std::time::Duration)> {
         let [f, r, c] = tiles.shape.map(|v| v as usize);
         let frame = 32 * r * 32 * c * 3;
         let mut out = vec![0u8; (8 * (f - 1) + 1) * frame];
-        let took = self.decode_tiled_with(latent, tiles, false, &mut |t, values| {
+        let took = self.decode_tiled_with(latent, tiles, false, watch, &mut |t, values| {
             for (o, v) in out[t * frame..(t + 1) * frame].iter_mut().zip(values) {
                 *o = crate::ltx_video::byte(*v);
             }
@@ -824,6 +830,7 @@ impl<'a> Decoder<'a> {
         latent: &[u8],
         tiles: &Grid,
         float: bool,
+        watch: &mut Watch,
         emit: &mut dyn FnMut(usize, &[f32]) -> Result<()>,
     ) -> Result<std::time::Duration> {
         let m = self.model;
@@ -857,7 +864,9 @@ impl<'a> Decoder<'a> {
             for (ri, (y0, wy)) in masks[1].iter().enumerate() {
                 for (ci, (x0, wx)) in masks[2].iter().enumerate() {
                     gpu.fill(loaded, "latent", &tiles.gather(latent, 128 * 2, [ti, ri, ci]))?;
-                    took += gpu.run_plan(loaded, 0..loaded.plan.calls.len(), 1)?;
+                    let run = gpu.run_plan(loaded, 0..loaded.plan.calls.len(), 1)?;
+                    took += run;
+                    watch.done(run)?;
                     let mut values = m.values(&gpu.read(loaded, "patches")?);
                     if !float {
                         values.iter_mut().for_each(|v| *v = crate::ltx_video::bf16(*v));
@@ -1298,10 +1307,22 @@ pub fn guided(
     video: &[u8],
     audio: &[u8],
 ) -> Result<(Vec<u8>, Vec<u8>, std::time::Duration)> {
+    guided_watched(transformer, by, step, sigma, video, audio, &mut Watch::none())
+}
+
+fn guided_watched(
+    transformer: &Transformer,
+    by: &[Guidance; 2],
+    step: usize,
+    sigma: f32,
+    video: &[u8],
+    audio: &[u8],
+    watch: &mut Watch,
+) -> Result<(Vec<u8>, Vec<u8>, std::time::Duration)> {
     let passes = Guidance::passes(by);
     let (mut videos, mut sounds, mut took) = (Vec::new(), Vec::new(), std::time::Duration::ZERO);
-    for &pass in &passes {
-        let (v, a, t) = denoised_by(transformer, pass, step, sigma, video, audio)?;
+    for (i, &pass) in passes.iter().enumerate() {
+        let (v, a, t) = denoised_watched(transformer, pass, step, sigma, video, audio, (i, passes.len()), watch)?;
         videos.push(v);
         sounds.push(a);
         took += t;
@@ -1319,6 +1340,21 @@ pub fn denoised_by(
     video: &[u8],
     audio: &[u8],
 ) -> Result<(Vec<u8>, Vec<u8>, std::time::Duration)> {
+    denoised_watched(transformer, pass, step, sigma, video, audio, (0, 1), &mut Watch::none())
+}
+
+/// The same, each tile told to `watch`: the pass is the `nth` of the step's `of`.
+#[allow(clippy::too_many_arguments)]
+fn denoised_watched(
+    transformer: &Transformer,
+    pass: Pass,
+    step: usize,
+    sigma: f32,
+    video: &[u8],
+    audio: &[u8],
+    (nth, of): (usize, usize),
+    watch: &mut Watch,
+) -> Result<(Vec<u8>, Vec<u8>, std::time::Duration)> {
     let scene = &transformer.scene;
     let (row, own) = (TOKEN, scene.video.own());
     let (levels, given) = (scene.video.levels(), &scene.sound.mask);
@@ -1335,6 +1371,7 @@ pub fn denoised_by(
         }
         let (v, a, t) = transformer.pass_of(pass, step, &latent, audio)?;
         took += t;
+        watch.passed(nth * all.len() + i + 1, of * all.len(), t)?;
         let made: Vec<f32> = floats(&Layout::denoised(&latent, &v, |t| sigma * levels[window.level[t] as usize])).collect();
         if own > 0 {
             scene.tiles.add(&mut sum_v[..own * 128], 128, tile, &made[..mine]);
@@ -1444,16 +1481,16 @@ fn stirred(from: &[f64], denoised: &[f64], sigma: f64, next: f64, mut noise: Vec
 /// A stage of the sampler over the transformer's scene, from `video` and `audio` (their tokens x 128 bf16, already
 /// noised to the first level: `Tokens::noised`): each level the denoised latents (a pass a tile), an ancestral step
 /// to the next level; the last level's denoised latents. After each of the two, a token is as clean as its mask
-/// says. Logs each step through `log`.
+/// says. Each step is told to `watch`.
 pub fn stage(
     transformer: &Transformer,
     sigmas: &[f32],
     video: Vec<u8>,
     audio: Vec<u8>,
     noise: &mut dyn Noise,
-    log: &mut dyn FnMut(String),
+    watch: &mut Watch,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
-    sampled(transformer, &Sampling::DISTILLED, sigmas, video, audio, noise, log)
+    sampled(transformer, &Sampling::DISTILLED, sigmas, video, audio, noise, watch)
 }
 
 /// The same in any way, with or without guidance (`euler_denoising_loop`, `res2s_audio_video_denoising_loop`).
@@ -1464,7 +1501,7 @@ pub fn sampled(
     video: Vec<u8>,
     audio: Vec<u8>,
     noise: &mut dyn Noise,
-    log: &mut dyn FnMut(String),
+    watch: &mut Watch,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     let scene = &transformer.scene;
     ensure!(video.len() == scene.video.len() * TOKEN && audio.len() == scene.sound.len() * TOKEN, "latents of the scene's tokens");
@@ -1472,17 +1509,19 @@ pub fn sampled(
     transformer.prepare(&levels)?;
     let count = scene.windows.len();
     let tiled = if count > 1 { format!(" ({count} tiles)") } else { String::new() };
-    let passes = |level: usize, video: &[u8], audio: &[u8]| match &how.guidance {
-        Some(by) => guided(transformer, by, level, levels[level], video, audio),
-        None => denoised(transformer, level, levels[level], video, audio),
+    let passes = |level: usize, video: &[u8], audio: &[u8], watch: &mut Watch| match &how.guidance {
+        Some(by) => guided_watched(transformer, by, level, levels[level], video, audio, watch),
+        None => denoised_watched(transformer, Pass::Prompt, level, levels[level], video, audio, (0, 1), watch),
     };
-    walked(how.way, &levels, [&scene.video, &scene.sound], [video, audio], &passes, noise, &mut |line| log(format!("{line}{tiled}")))
+    walked(how.way, &levels, [&scene.video, &scene.sound], [video, audio], &passes, noise, &tiled, watch)
 }
 
 /// What a step's passes make of the latents at the level of a place in the list: the denoised latents, and the time.
-type Passes<'a> = dyn Fn(usize, &[u8], &[u8]) -> Result<(Vec<u8>, Vec<u8>, std::time::Duration)> + 'a;
+type Passes<'a> = dyn Fn(usize, &[u8], &[u8], &mut Watch) -> Result<(Vec<u8>, Vec<u8>, std::time::Duration)> + 'a;
 
-/// The steps over `levels` (`Sampling::levels`) from the two latents, the denoised ones made by `passes`.
+/// The steps over `levels` (`Sampling::levels`) from the two latents, the denoised ones made by `passes`. Each level
+/// is a part of the watched stage, and its line of text ends with `tiled`.
+#[allow(clippy::too_many_arguments)]
 fn walked(
     way: Way,
     levels: &[f32],
@@ -1490,7 +1529,8 @@ fn walked(
     [mut video, mut audio]: [Vec<u8>; 2],
     passes: &Passes,
     noise: &mut dyn Noise,
-    log: &mut dyn FnMut(String),
+    tiled: &str,
+    watch: &mut Watch,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     let held = |tokens: &Tokens, values: Vec<u8>| {
         if tokens.mask.iter().all(|&m| m == 1.0) {
@@ -1501,8 +1541,9 @@ fn walked(
         rounded(&values)
     };
     // (What a step's passes make of the latents at the `level`th level, what is given put back.)
-    let made = |level: usize, video: &[u8], audio: &[u8]| -> Result<(Vec<u8>, Vec<u8>, std::time::Duration)> {
-        let (v, a, took) = passes(level, video, audio)?;
+    let made = |level: usize, video: &[u8], audio: &[u8], watch: &mut Watch| -> Result<(Vec<u8>, Vec<u8>, std::time::Duration)> {
+        let (v, a, took) = passes(level, video, audio, watch)?;
+        watch.done(took)?;
         Ok((held(of_video, v), held(of_sound, a), took))
     };
     let ms = |took: std::time::Duration| took.as_secs_f64() * 1e3;
@@ -1510,7 +1551,7 @@ fn walked(
         let steps = levels.len() / 2;
         for i in 0..steps {
             let (sigma, next) = (levels[2 * i], levels[2 * i + 2]);
-            let (first_v, first_a, first) = made(2 * i, &video, &audio)?;
+            let (first_v, first_a, first) = made(2 * i, &video, &audio, watch)?;
             let h = -(next as f64 / sigma as f64).ln();
             let middle = (sigma as f64 * next as f64).sqrt();
             let mut half = |tokens: &Tokens, latent: &[u8], result: &[u8]| {
@@ -1521,19 +1562,19 @@ fn walked(
             };
             let (mut sv, mid_v) = half(of_video, &video, &first_v);
             let (mut sa, mid_a) = half(of_sound, &audio, &first_a);
-            let (second_v, second_a, second) = made(2 * i + 1, &mid_v, &mid_a)?;
+            let (second_v, second_a, second) = made(2 * i + 1, &mid_v, &mid_a, watch)?;
             video = sv.end(of_video, &second_v, sigma as f64, next as f64, noise.fine(video.len() / 2));
             audio = sa.end(of_sound, &second_a, sigma as f64, next as f64, noise.fine(audio.len() / 2));
-            log(format!("step {}/{steps} at {sigma}: {:.0} ms", i + 1, ms(first + second)));
+            watch.say(format!("step {}/{steps} at {sigma}: {:.0} ms{tiled}", i + 1, ms(first + second)));
         }
-        let (v, a, took) = made(2 * steps, &video, &audio)?;
-        log(format!("the last noise taken away: {:.0} ms", ms(took)));
+        let (v, a, took) = made(2 * steps, &video, &audio, watch)?;
+        watch.say(format!("the last noise taken away: {:.0} ms{tiled}", ms(took)));
         return Ok((v, a));
     }
     let steps = levels.len();
     for (i, &sigma) in levels.iter().enumerate() {
-        let (dv, da, took) = made(i, &video, &audio)?;
-        log(format!("step {}/{steps} at {sigma}: {:.0} ms", i + 1, ms(took)));
+        let (dv, da, took) = made(i, &video, &audio, watch)?;
+        watch.say(format!("step {}/{steps} at {sigma}: {:.0} ms{tiled}", i + 1, ms(took)));
         let Some(&next) = levels.get(i + 1) else {
             return Ok((dv, da));
         };
@@ -2058,8 +2099,8 @@ pub(crate) fn noised(scene: &Scene, latents: [Option<&[u8]>; 2], level: f32, noi
 /// The noise is this engine's (`Gaussian`), so a seed's video is not the makers' for that seed. With a guide, the
 /// makers' IC-LoRA pipeline (`ICLoraPipeline`, `Request::stages`); `one_stage` samples once at the size. LoRAs for
 /// every stage are merged into the transformer's file first (`lora::merge`).
-pub fn make(gpu: &Gpu, files: &[WeightFile; 5], request: &Request, threads: usize, log: &mut dyn FnMut(String)) -> Result<Clip> {
-    make_with_steps(gpu, files, request, threads, [8, 3], log)
+pub fn make(gpu: &Gpu, files: &[WeightFile; 5], request: &Request, threads: usize, watch: &mut Watch) -> Result<Clip> {
+    make_with_steps(gpu, files, request, threads, [8, 3], watch)
 }
 
 fn schedule(steps: [usize; 2]) -> Result<(Vec<f32>, &'static [f32])> {
@@ -2090,19 +2131,21 @@ fn prepare_during<A, B>(run: impl FnOnce() -> Result<A>, prepare: impl FnOnce() 
 
 /// The prompt as the transformer reads it: its tokens through Gemma 4, then the connectors (which read the text
 /// encoder's file and the transformer's, `files`).
-pub(crate) fn read_prompt(gpu: &Gpu, files: &[WeightFile], prompt: &str, threads: usize, log: &mut dyn FnMut(String)) -> Result<Context> {
+pub(crate) fn read_prompt(gpu: &Gpu, files: &[WeightFile], prompt: &str, threads: usize, watch: &mut Watch) -> Result<Context> {
+    watch.begin(progress::Stage::EncodeText, 1)?;
     let start = Instant::now();
     let ids = Gemma4::ids(&tokenizer(&files[0])?, prompt);
     let encoder = TextEncoder::load(gpu, &files[0], ids.len() as u32, threads)?;
     let states = encoder.states(&ids)?;
     if encoder.parts() > 1 {
-        log(format!("Gemma 4 loaded in {} parts", encoder.parts()));
+        watch.say(format!("Gemma 4 loaded in {} parts", encoder.parts()));
     }
     let (streamed, _) = encoder.streamed();
     drop(encoder);
     let context = Prompt::load(gpu, &files[..2], ids.len() as u32, threads)?.context(&states)?;
     let streaming = if streamed > 0 { format!(", {streamed} of the encoder's layers streamed from the machine's memory") } else { String::new() };
-    log(format!("the prompt ({} tokens) read in {:.1} s{streaming}", ids.len(), start.elapsed().as_secs_f64()));
+    watch.say(format!("the prompt ({} tokens) read in {:.1} s{streaming}", ids.len(), start.elapsed().as_secs_f64()));
+    watch.done(start.elapsed())?;
     Ok(context)
 }
 
@@ -2158,7 +2201,20 @@ struct Stage {
 /// the size it runs at, what is given of the video and of the sound, and its tiles. (At half the size, the frames'
 /// windows only unless the guide is seen: then the windows' size in latent cells, as the makers tile both stages in
 /// pixels of the stage's own size.) A chunk that goes on from another has the place of what it will be given.
-fn runs(gpu: &Gpu, files: &[WeightFile; 5], request: &Request, cut: &[Chunk], stages: Vec<Stage>, threads: usize) -> Result<Vec<Run>> {
+fn runs(
+    gpu: &Gpu,
+    files: &[WeightFile; 5],
+    request: &Request,
+    cut: &[Chunk],
+    stages: Vec<Stage>,
+    threads: usize,
+    watch: &mut Watch,
+) -> Result<Vec<Run>> {
+    let given =
+        !request.images.is_empty() || request.guide.is_some() || request.before.is_some() || request.retake.is_some() || request.heard.is_some();
+    if given {
+        watch.begin(progress::Stage::EncodeGuide, stages.len() * cut.len())?;
+    }
     let fps = request.fps;
     let listen = |sound: &Stereo| crate::ltx_listen::encode(gpu, &files[4], sound, 48_000, threads);
     let heard = request.heard.as_ref().map(listen).transpose()?;
@@ -2182,6 +2238,7 @@ fn runs(gpu: &Gpu, files: &[WeightFile; 5], request: &Request, cut: &[Chunk], st
         let stills = if request.images.is_empty() { None } else { Some(encoder_for(gpu, &files[3], [1, rows, cols])?) };
         let mut scenes = Vec::new();
         for chunk in cut {
+            let start = Instant::now();
             let shape = request.shape(chunk.frames, half);
             let mut video = Tokens::video(shape, fps);
             let mut sound = Tokens::sound(sound_frames(chunk.frames, fps));
@@ -2231,6 +2288,9 @@ fn runs(gpu: &Gpu, files: &[WeightFile; 5], request: &Request, cut: &[Chunk], st
             }
             let tiles = if half && !(guided && request.spatial()) { request.tiling.first(shape)? } else { request.tiling.second(shape)? };
             scenes.push(Scene::new(video, sound, tiles)?);
+            if given {
+                watch.done(start.elapsed())?;
+            }
         }
         runs.push(Run { half, sigmas, how, guided, scenes });
     }
@@ -2240,14 +2300,7 @@ fn runs(gpu: &Gpu, files: &[WeightFile; 5], request: &Request, cut: &[Chunk], st
 /// An optional shorter distilled schedule changes the generated motion and sound.
 /// The first stage starts at pure noise. The refinement stage starts at the
 /// first retained noise level and adds correspondingly less noise.
-pub fn make_with_steps(
-    gpu: &Gpu,
-    files: &[WeightFile; 5],
-    request: &Request,
-    threads: usize,
-    steps: [usize; 2],
-    log: &mut dyn FnMut(String),
-) -> Result<Clip> {
+pub fn make_with_steps(gpu: &Gpu, files: &[WeightFile; 5], request: &Request, threads: usize, steps: [usize; 2], watch: &mut Watch) -> Result<Clip> {
     request.check()?;
     let cut = request.chunks()?;
     let [first, second] = steps;
@@ -2255,13 +2308,13 @@ pub fn make_with_steps(
     ensure!(request.dev.is_none() || steps == [8, 3], "the distilled model's steps are not the dev model's");
     ensure!(!request.one_stage || second == 3, "stage two steps require two stages");
     if steps != [8, 3] {
-        log(format!("Approximate LTX-2.5 with {} coarse and {} refinement steps", first, if request.one_stage { 0 } else { second }));
+        watch.say(format!("Approximate LTX-2.5 with {} coarse and {} refinement steps", first, if request.one_stage { 0 } else { second }));
     }
-    let context = read_prompt(gpu, &files[..2], &request.prompt, threads, log)?;
+    let context = read_prompt(gpu, &files[..2], &request.prompt, threads, watch)?;
     // (A guided stage has the negative prompt's context after the prompt's.)
     let both = match &request.dev {
         Some(dev) => {
-            let negative = read_prompt(gpu, &files[..2], &dev.negative, threads, log)?;
+            let negative = read_prompt(gpu, &files[..2], &dev.negative, threads, watch)?;
             Some(Context { video: [&context.video[..], &negative.video].concat(), audio: [&context.audio[..], &negative.audio].concat() })
         }
         None => None,
@@ -2275,7 +2328,7 @@ pub fn make_with_steps(
         }
     }
     let start = Instant::now();
-    let runs = runs(gpu, files, request, &cut, stages, threads)?;
+    let runs = runs(gpu, files, request, &cut, stages, threads, watch)?;
     let mut seen = Vec::new();
     match request.images.len() {
         0 => (),
@@ -2290,7 +2343,7 @@ pub fn make_with_steps(
     ];
     seen.extend(others.iter().filter(|(given, _)| *given).map(|(_, what)| what.to_string()));
     if !seen.is_empty() {
-        log(format!("{} encoded in {:.1} s", seen.join(" and "), start.elapsed().as_secs_f64()));
+        watch.say(format!("{} encoded in {:.1} s", seen.join(" and "), start.elapsed().as_secs_f64()));
     }
 
     let start = Instant::now();
@@ -2304,7 +2357,7 @@ pub fn make_with_steps(
             let [f, r, c] = scene.tiles.tile();
             // (A latent cell is 64 pixels of the video at half the size, 32 at the size.)
             let px = if run.half { 64 } else { 32 };
-            log(format!("stage {}: {n} tiles of {} frames, {} x {} pixels", i + 1, 8 * (f - 1) + 1, px * c, px * r));
+            watch.say(format!("stage {}: {n} tiles of {} frames, {} x {} pixels", i + 1, 8 * (f - 1) + 1, px * c, px * r));
         }
     }
     // (Every other size the transformer will be laid out for, with the same weights: the dev model's second stage has
@@ -2323,6 +2376,8 @@ pub fn make_with_steps(
         later.remove(0);
         later
     };
+    // (Every pass of the transformer over the clip, of all the stages and chunks.)
+    let steps = runs.iter().map(|run| run.how.levels(&run.sigmas).len() * run.scenes.len()).sum();
     let mut later = laid_out(if refiner.is_some() { &runs[..1] } else { &runs });
     let mut transformer: Option<Transformer> = None;
     let mut made: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
@@ -2365,18 +2420,23 @@ pub fn make_with_steps(
                 None => {
                     let file = refiner.filter(|_| s > 0).unwrap_or(&files[1]);
                     let context = both.as_ref().filter(|_| like.guided).unwrap_or(&context);
-                    let loaded = Transformer::load_staged(gpu, file, scene, like, &later, context, threads)?;
-                    if let Some(guide) = request.guide.as_ref().filter(|_| run.guided) {
-                        loaded.lora(&guide.lora)?;
-                    }
-                    loaded.told(start.elapsed(), log);
-                    transformer = Some(loaded);
+                    transformer = Some(watch.loading(|watch| {
+                        let loaded = Transformer::load_staged(gpu, file, scene, like, &later, context, threads)?;
+                        if let Some(guide) = request.guide.as_ref().filter(|_| run.guided) {
+                            loaded.lora(&guide.lora)?;
+                        }
+                        loaded.told(start.elapsed(), watch);
+                        Ok(loaded)
+                    })?);
                 }
+            }
+            if s == 0 && i == 0 {
+                watch.begin(progress::Stage::Sample, steps)?;
             }
             let transformer = transformer.as_ref().context("the transformer")?;
             if count > 1 {
                 let (from, to) = (chunk.start + chunk.before, chunk.start + chunk.frames - 1);
-                log(format!("stage {}, chunk {} of {count}: frames {from} to {to}", s + 1, i + 1));
+                watch.say(format!("stage {}, chunk {} of {count}: frames {from} to {to}", s + 1, i + 1));
             }
             let from = made.get(i).map(|(v, a)| [Some(v.as_slice()), Some(a.as_slice())]).unwrap_or([None, None]);
             let (video, audio) = noised(&transformer.scene, from, run.sigmas[0], &mut noise);
@@ -2384,7 +2444,7 @@ pub fn make_with_steps(
             let shape = request.shape(cut[0].frames, true);
             let next = s < last_stage && i + 1 == count;
             let ((mut video, audio), up) = prepare_during(
-                || sampled(transformer, &run.how, &run.sigmas, video, audio, &mut noise, log),
+                || sampled(transformer, &run.how, &run.sigmas, video, audio, &mut noise, watch),
                 || {
                     let [frames, rows, cols] = shape;
                     next.then(|| Upsampler::load(gpu, &files[2], &files[3], UpsamplerPlan { frames, rows, cols, time: false })).transpose()
@@ -2407,11 +2467,11 @@ pub fn make_with_steps(
         }
     }
     drop(transformer);
-    log(format!("sampled in {:.1} s", start.elapsed().as_secs_f64()));
+    watch.say(format!("sampled in {:.1} s", start.elapsed().as_secs_f64()));
 
     let start = Instant::now();
-    let (clip, tiles) = decoded(gpu, files, request, &cut, &made, threads)?;
-    log(format!("decoded in {:.1} s{}", start.elapsed().as_secs_f64(), if tiles > 1 { format!(" ({tiles} tiles)") } else { String::new() }));
+    let (clip, tiles) = decoded(gpu, files, request, &cut, &made, threads, watch)?;
+    watch.say(format!("decoded in {:.1} s{}", start.elapsed().as_secs_f64(), if tiles > 1 { format!(" ({tiles} tiles)") } else { String::new() }));
     Ok(clip)
 }
 
@@ -2424,6 +2484,7 @@ fn decoded(
     cut: &[Chunk],
     made: &[(Vec<u8>, Vec<u8>)],
     threads: usize,
+    watch: &mut Watch,
 ) -> Result<(Clip, usize)> {
     let (frames, fps) = (request.frames, request.fps);
     let given_video = request.retake.as_ref().filter(|r| !r.video).map(|r| &r.source.frames);
@@ -2435,14 +2496,15 @@ fn decoded(
         let tokens = sound_frames(chunk.frames, fps);
         Ok((SoundDecoder::load(gpu, &files[4], crate::ltx_audio::AudioDecoder::new(tokens), threads)?, tokens))
     };
+    let cuts = cut.iter().map(|chunk| Grid::new(request.shape(chunk.frames, false), DECODE_TILE, DECODE_OVERLAP)).collect::<Result<Vec<_>>>()?;
+    let tiled = cuts.iter().map(|tiles| tiles.tiles().len()).max().unwrap_or(1);
+    let pictured: usize = cuts.iter().filter(|_| given_video.is_none()).map(|tiles| tiles.tiles().len()).sum();
+    watch.begin(progress::Stage::Decode, pictured + if given_sound.is_none() { cut.len() } else { 0 })?;
     let mut speaker: Option<(SoundDecoder, u32)> = None;
-    let mut tiled = 1;
     let mut pictures: Vec<Vec<u8>> = Vec::new();
     if given_video.is_none() {
         let mut decoder: Option<Decoder> = None;
-        for (chunk, (video, _)) in cut.iter().zip(made) {
-            let tiles = Grid::new(request.shape(chunk.frames, false), DECODE_TILE, DECODE_OVERLAP)?;
-            tiled = tiled.max(tiles.tiles().len());
+        for ((chunk, tiles), (video, _)) in cut.iter().zip(&cuts).zip(made) {
             let first = speaker.is_none() && given_sound.is_none();
             let decode = || -> Result<Vec<u8>> {
                 let tile = tiles.tile();
@@ -2451,7 +2513,7 @@ fn decoded(
                     let [frames, rows, cols] = tile;
                     decoder = Some(Decoder::load(gpu, &files[3], VideoDecoder { frames, rows, cols })?);
                 }
-                Ok(decoder.as_ref().context("the decoder")?.decode_tiled(video, &tiles)?.0)
+                Ok(decoder.as_ref().context("the decoder")?.decode_tiled_watched(video, tiles, watch)?.0)
             };
             let (picture, ready) = prepare_during(decode, || first.then(|| speaker_for(chunk)).transpose())?;
             pictures.push(picture);
@@ -2465,7 +2527,9 @@ fn decoded(
                 drop(speaker.take());
                 speaker = Some(speaker_for(chunk)?);
             }
+            let start = Instant::now();
             sounds.push(speaker.as_ref().context("the sound's decoder")?.0.decode(audio)?.samples);
+            watch.done(start.elapsed())?;
         }
     }
     let mut clip = Joined::default();
@@ -2501,22 +2565,28 @@ pub struct SoundRequest {
 /// A sound from a prompt (`T2AOneStagePipeline`, on the distilled levels): the audio's half of the transformer alone,
 /// one stage of 8 levels from noise, decoded to 48 kHz left and right. `files` are the text encoder's, the
 /// transformer's and the audio autoencoder's.
-pub fn make_sound(gpu: &Gpu, files: &[WeightFile; 3], request: &SoundRequest, threads: usize, log: &mut dyn FnMut(String)) -> Result<Stereo> {
+pub fn make_sound(gpu: &Gpu, files: &[WeightFile; 3], request: &SoundRequest, threads: usize, watch: &mut Watch) -> Result<Stereo> {
     ensure!((0.2..=60.0).contains(&request.seconds), "a sound of 0.2 to 60 seconds, not {}", request.seconds);
-    let context = read_prompt(gpu, &files[..2], &request.prompt, threads, log)?;
+    let context = read_prompt(gpu, &files[..2], &request.prompt, threads, watch)?;
     let start = Instant::now();
     let tokens = (request.seconds as f64 * 25.0).round_ties_even() as u32;
     let like = Layout::of(STAGE1.len() as u32 - 1, request.group);
-    let transformer = Transformer::load(gpu, &files[1], Scene::sound(Tokens::sound(tokens)), like, &context, threads)?;
-    transformer.told(start.elapsed(), log);
+    let transformer = watch.loading(|watch| {
+        let loaded = Transformer::load(gpu, &files[1], Scene::sound(Tokens::sound(tokens)), like, &context, threads)?;
+        loaded.told(start.elapsed(), watch);
+        Ok(loaded)
+    })?;
+    watch.begin(progress::Stage::Sample, STAGE1.len() - 1)?;
     let mut noise = Gaussian::new(request.seed.wrapping_add(10_000));
     let (video, audio) = noised(&transformer.scene, [None, None], STAGE1[0], &mut noise);
-    let (_, audio) = stage(&transformer, &STAGE1, video, audio, &mut noise, log)?;
+    let (_, audio) = stage(&transformer, &STAGE1, video, audio, &mut noise, watch)?;
     drop(transformer);
-    log(format!("sampled in {:.1} s", start.elapsed().as_secs_f64()));
+    watch.say(format!("sampled in {:.1} s", start.elapsed().as_secs_f64()));
     let start = Instant::now();
+    watch.begin(progress::Stage::Decode, 1)?;
     let sound = SoundDecoder::load(gpu, &files[2], crate::ltx_audio::AudioDecoder::new(tokens), threads)?.decode(&audio)?;
-    log(format!("decoded in {:.1} s", start.elapsed().as_secs_f64()));
+    watch.say(format!("decoded in {:.1} s", start.elapsed().as_secs_f64()));
+    watch.done(start.elapsed())?;
     Ok(sound.samples)
 }
 
@@ -2565,7 +2635,7 @@ pub fn make_hdr(
     files: &[WeightFile; 2],
     request: &HdrRequest,
     threads: usize,
-    log: &mut dyn FnMut(String),
+    watch: &mut Watch,
     emit: &mut dyn FnMut(usize, &[f32]) -> Result<()>,
 ) -> Result<()> {
     request.check()?;
@@ -2573,6 +2643,7 @@ pub fn make_hdr(
     let shape = [(request.frames - 1) / 8 + 1, request.height / 32, request.width / 32];
 
     let start = Instant::now();
+    watch.begin(progress::Stage::EncodeGuide, 1)?;
     let guide = {
         // (Whole where it fits the decoder's tiles, else in them.)
         let tiles = Grid::new(shape, DECODE_TILE, DECODE_OVERLAP)?;
@@ -2580,7 +2651,8 @@ pub fn make_hdr(
         let encoder = Encoder::load(gpu, &files[1], VideoEncoder { frames: f, rows: r, cols: c })?;
         encoder.encode_tiled_working(&request.source, &tiles, request.space)?.0
     };
-    log(format!("the source in ACEScct, encoded in {:.1} s", start.elapsed().as_secs_f64()));
+    watch.say(format!("the source in ACEScct, encoded in {:.1} s", start.elapsed().as_secs_f64()));
+    watch.done(start.elapsed())?;
 
     let start = Instant::now();
     let lora = LoraWeights::open(&request.lora, 1.0)?;
@@ -2589,7 +2661,7 @@ pub fn make_hdr(
     let [frames, rows, cols] = tiles.tile();
     let n = tiles.tiles().len();
     if n > 1 {
-        log(format!("{n} tiles of {} frames, {} x {} pixels", 8 * (frames - 1) + 1, 32 * cols, 32 * rows));
+        watch.say(format!("{n} tiles of {} frames, {} x {} pixels", 8 * (frames - 1) + 1, 32 * cols, 32 * rows));
     }
     // (`_conditioning_fps`: the transformer's clock at most 30 a second.)
     let clock = if request.fps > 30.0 { 30.0 } else { request.fps };
@@ -2597,28 +2669,33 @@ pub fn make_hdr(
     video.reference(&guide, shape, 1.0, (1, 1), clock)?;
     let own = video.own() * TOKEN;
     let layout = Layout { lora: lora.lora, ..Layout::of(STAGE1.len() as u32 - 1, request.group) };
-    let transformer = Transformer::load(gpu, &files[0], Scene::new(video, Tokens::sound(0), tiles)?, layout, &context, threads)?;
-    transformer.lora(&lora)?;
-    log(format!("the transformer ready in {:.1} s ({:.1} GB on the card)", start.elapsed().as_secs_f64(), transformer.weights as f64 / 1e9));
+    let transformer = watch.loading(|_| {
+        let loaded = Transformer::load(gpu, &files[0], Scene::new(video, Tokens::sound(0), tiles)?, layout, &context, threads)?;
+        loaded.lora(&lora)?;
+        Ok(loaded)
+    })?;
+    watch.say(format!("the transformer ready in {:.1} s ({:.1} GB on the card)", start.elapsed().as_secs_f64(), transformer.weights as f64 / 1e9));
 
     let start = Instant::now();
+    watch.begin(progress::Stage::Sample, STAGE1.len() - 1)?;
     let mut noise = Gaussian::new(request.seed.wrapping_add(10_000));
     let (video, audio) = noised(&transformer.scene, [None, None], STAGE1[0], &mut noise);
-    let (mut video, _) = stage(&transformer, &STAGE1, video, audio, &mut noise, log)?;
+    let (mut video, _) = stage(&transformer, &STAGE1, video, audio, &mut noise, watch)?;
     video.truncate(own);
     drop(transformer);
-    log(format!("sampled in {:.1} s", start.elapsed().as_secs_f64()));
+    watch.say(format!("sampled in {:.1} s", start.elapsed().as_secs_f64()));
 
     let start = Instant::now();
     let tiles = Grid::new(shape, DECODE_TILE, DECODE_OVERLAP)?;
     let [f, r, c] = tiles.tile();
     let decoder = Decoder::load(gpu, &files[1], VideoDecoder { frames: f, rows: r, cols: c })?;
-    decoder.decode_tiled_with(&video, &tiles, true, &mut |t, values| {
+    watch.begin(progress::Stage::Decode, tiles.tiles().len())?;
+    decoder.decode_tiled_with(&video, &tiles, true, watch, &mut |t, values: &[f32]| {
         // (`from_vae_range`: the codes are the decoded values to [0, 1].)
         let codes: Vec<f32> = values.iter().map(|v| ((v + 1.0) / 2.0).clamp(0.0, 1.0)).collect();
         emit(t, &codes)
     })?;
-    log(format!("decoded in {:.1} s", start.elapsed().as_secs_f64()));
+    watch.say(format!("decoded in {:.1} s", start.elapsed().as_secs_f64()));
     Ok(())
 }
 
@@ -2679,9 +2756,9 @@ mod tests {
         let run = |way: Way| {
             let levels = Sampling { way, guidance: None }.levels(&sigmas);
             let half = |x: &[u8], level: usize| rounded(&floats(x).map(|v| v * (1.0 - levels[level]) * 0.5 + 0.25).collect::<Vec<_>>());
-            let passes = |level: usize, v: &[u8], a: &[u8]| Ok((half(v, level), half(a, level), std::time::Duration::ZERO));
+            let passes = |level: usize, v: &[u8], a: &[u8], _: &mut Watch| Ok((half(v, level), half(a, level), std::time::Duration::ZERO));
             let from = [wave(3, f64::sin, 0.3), wave(2, f64::sin, 0.7)];
-            let (v, a) = walked(way, &levels, [&video, &sound], from, &passes, &mut Waves(0.0), &mut |_| ())?;
+            let (v, a) = walked(way, &levels, [&video, &sound], from, &passes, &mut Waves(0.0), "", &mut Watch::none())?;
             let firsts = |x: &[u8]| floats(x).collect::<Vec<_>>().chunks(128).flat_map(|t| t[..3].to_vec()).collect::<Vec<f32>>();
             anyhow::Ok([firsts(&v), firsts(&a)])
         };

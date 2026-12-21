@@ -32,6 +32,7 @@ pub mod ltx_video;
 pub mod moss;
 pub mod moss_pipeline;
 pub mod parts;
+pub mod progress;
 pub mod qwen25vl;
 pub mod qwen3;
 pub mod qwen_image;

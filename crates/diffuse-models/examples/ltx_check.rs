@@ -29,6 +29,10 @@
 //!     DFR's stages (`ltx_ref.py dfr`, 768 x 512, 49 frames, one round) walked over the reference's results: each
 //!     stage's tokens, places, masks and marks as this engine lays them, the upscalers, and two passes a stage on the
 //!     latents the reference gave them, against the reference's
+//! `... -- progress <text encoder> <transformer> <spatial upscaler> <video vae> <audio vae>`
+//!     a small clip made whole with its progress watched, stopped by the watcher after a step, stopped from another
+//!     thread within a pass and within a load, then made again: the reports are whole, the card's memory is freed
+//!     each time and the last clip is the first
 //! `... -- listen <audio vae> <listen.safetensors>`
 //!     a sound resampled, its spectrogram and its latent tokens, against `ltx_ref.py listen`'s
 //! `... -- encode <video vae> <frames .rgb> <frames> <height> <width> <encode.safetensors>`
@@ -53,10 +57,12 @@ use diffuse_models::ltx_pipeline::{
 use diffuse_models::ltx_tokens::{Scene, Tokens};
 use diffuse_models::ltx_transformer::{Lora, Pass, Transformer as Layout};
 use diffuse_models::ltx_video::{VideoDecoder, VideoEncoder};
+use diffuse_models::progress::{Cancelled, Progress, Stage, Watch};
 use diffuse_models::tiles::Grid;
 use diffuse_vk::Gpu;
 use diffuse_weights::WeightFile;
-use std::time::Instant;
+use std::ops::ControlFlow;
+use std::time::{Duration, Instant};
 
 fn bf16s(bytes: &[u8]) -> Vec<f32> {
     bytes.as_chunks::<2>().0.iter().map(|b| from_bf16(u16::from_le_bytes(*b))).collect()
@@ -126,6 +132,101 @@ fn rms(a: &[f32]) -> f64 {
 
 fn ids_of(reference: &WeightFile) -> Result<Vec<u32>> {
     Ok(reference.bytes("ids")?.as_chunks::<4>().0.iter().map(|b| i32::from_le_bytes(*b) as u32).collect())
+}
+
+/// `progress` (see the top).
+fn progress(paths: &[String]) -> Result<()> {
+    use diffuse_models::ltx_pipeline::{Request, Tiling, make_with_steps};
+    let files: [WeightFile; 5] = paths.iter().map(WeightFile::open).collect::<Result<Vec<_>>>()?.try_into().ok().context("five files")?;
+    let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
+    let request = Request {
+        prompt: "A red fox trots over fresh snow, its steps crunching.".into(),
+        width: 384,
+        height: 256,
+        frames: 25,
+        fps: 24.0,
+        seed: 1,
+        group: Layout::GROUP,
+        tiling: Tiling::default(),
+        guide: None,
+        images: Vec::new(),
+        one_stage: false,
+        chunk: 0,
+        carry: 25,
+        before: None,
+        retake: None,
+        heard: None,
+        dev: None,
+    };
+    let gpu = Gpu::open()?;
+    println!("{} (driver {})", gpu.caps.name, gpu.caps.driver);
+    let before = gpu.held().0;
+    let run =
+        |tell: &mut dyn FnMut(Progress) -> ControlFlow<()>| make_with_steps(&gpu, &files, &request, threads, [8, 3], &mut Watch::progress(tell));
+    // (After a stop: the error says so, and how much of the card's memory is still held.)
+    let stopped = |what: &str, made: Result<diffuse_models::ltx_pipeline::Clip>, late: Duration| -> Result<()> {
+        let error = made.err().context("a clip, though it was stopped")?;
+        ensure!(error.is::<Cancelled>(), "stopped {what}, another error: {error:#}");
+        let left = gpu.held().0 - before;
+        println!("stopped {what}: ended {:.0} ms later, {left} bytes still held", late.as_secs_f64() * 1e3);
+        ensure!(left == 0, "the card's memory is not freed");
+        Ok(())
+    };
+
+    let mut told = Vec::new();
+    let start = Instant::now();
+    let whole = run(&mut |p| {
+        told.push(p);
+        ControlFlow::Continue(())
+    })?;
+    println!("the clip made in {:.1} s, {} reports", start.elapsed().as_secs_f64(), told.len());
+    let mut stages: Vec<(Stage, Vec<u32>, u32)> = Vec::new();
+    for p in told {
+        match stages.last_mut() {
+            Some((stage, done, _)) if *stage == p.stage => done.push(p.done),
+            _ => stages.push((p.stage, vec![p.done], p.total)),
+        }
+    }
+    let names: Vec<Stage> = stages.iter().map(|s| s.0).collect();
+    ensure!(names == [Stage::EncodeText, Stage::Load, Stage::Sample, Stage::Decode], "the stages told: {names:?}");
+    for (stage, done, total) in &stages {
+        ensure!(done.iter().copied().eq(0..=*total), "{stage:?} told {done:?} of {total}");
+    }
+    println!("every stage told whole: {}", stages.iter().map(|(s, _, n)| format!("{s:?} {n}")).collect::<Vec<_>>().join(", "));
+
+    let mut asked = Instant::now();
+    let made = run(&mut |p| {
+        if (p.stage, p.done) == (Stage::Sample, 3) {
+            asked = Instant::now();
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    });
+    stopped("by the watcher after step 3", made, asked.elapsed())?;
+
+    // From another thread, a while after a report: the work after it is under way.
+    for (what, stage, wait) in [("within the load", Stage::Load, 300), ("within a pass", Stage::Sample, 20)] {
+        let (asked, stop) = (std::sync::Arc::new(std::sync::Mutex::new(None)), gpu.stop.clone());
+        let made = run(&mut |p| {
+            if (p.stage, p.done) == (stage, 0) {
+                let (asked, stop) = (asked.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(wait));
+                    *asked.lock().expect("one thread") = Some(Instant::now());
+                    stop.stop();
+                });
+            }
+            ControlFlow::Continue(())
+        });
+        let late = asked.lock().expect("one thread").context("nobody stopped it")?.elapsed();
+        stopped(what, made, late)?;
+        gpu.stop.again();
+    }
+
+    let again = run(&mut |_| ControlFlow::Continue(()))?;
+    ensure!(again.frames == whole.frames && again.sound == whole.sound, "another clip after the stops");
+    println!("the clip made again: the same");
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -371,7 +472,7 @@ fn main() -> Result<()> {
             let (v0, a0) = (noise.draw(672 * 128), noise.draw(audio_tokens as usize * 128));
             let (v0, a0) = (renoised(&vec![0; v0.len()], &v0, 1.0), renoised(&vec![0; a0.len()], &a0, 1.0));
             compare("stage 1's start, video", &v0, key("step.0.video".into())?);
-            let (video, audio) = stage(&transformer, &STAGE1, v0, a0, &mut noise, &mut log)?;
+            let (video, audio) = stage(&transformer, &STAGE1, v0, a0, &mut noise, &mut Watch::text(&mut log))?;
             dump("stage1_video", &video)?;
             dump("stage1_audio", &audio)?;
             compare("stage 1's video", &video, key("step.7.video_x0".into())?);
@@ -387,7 +488,7 @@ fn main() -> Result<()> {
             let (v8, a8) = (renoised(&upsampled, &v8, STAGE2[0]), renoised(&audio, &a8, STAGE2[0]));
             compare("stage 2's start, video", &v8, key("step.8.video".into())?);
             compare("stage 2's start, audio", &a8, key("step.8.audio".into())?);
-            let (video, audio) = stage(&transformer, &STAGE2, v8, a8, &mut noise, &mut log)?;
+            let (video, audio) = stage(&transformer, &STAGE2, v8, a8, &mut noise, &mut Watch::text(&mut log))?;
             dump("stage2_video", &video)?;
             dump("stage2_audio", &audio)?;
             compare("the video's latent", &video, key("step.10.video_x0".into())?);
@@ -539,10 +640,17 @@ fn main() -> Result<()> {
             let gpu = Gpu::open()?;
             let start = Instant::now();
             let mut ours = vec![0f32; theirs.len()];
-            diffuse_models::ltx_pipeline::make_hdr(&gpu, &files, &request, threads, &mut |line| println!("{line}"), &mut |t, codes| {
-                ours[t * per..][..per].copy_from_slice(codes);
-                Ok(())
-            })?;
+            diffuse_models::ltx_pipeline::make_hdr(
+                &gpu,
+                &files,
+                &request,
+                threads,
+                &mut Watch::text(&mut |line| println!("{line}")),
+                &mut |t, codes| {
+                    ours[t * per..][..per].copy_from_slice(codes);
+                    Ok(())
+                },
+            )?;
             println!("the pipeline in {:.1} s", start.elapsed().as_secs_f64());
             // In codes (ACEScct, [0, 1]): PSNR with a peak of 1; in light, the difference of log2 of the linear
             // values over the source's range (above 2^-10), in stops.
@@ -1179,7 +1287,7 @@ fn main() -> Result<()> {
                     let tiles = Grid::new([7, 16, 24], [7, 16, 24], [0, 0, 0])?;
                     let mut float = vec![0f32; truth.len()];
                     let per = (w * h * 3) as usize;
-                    decoder.decode_tiled_with(latent, &tiles, true, &mut |t, values| {
+                    decoder.decode_tiled_with(latent, &tiles, true, &mut Watch::none(), &mut |t, values: &[f32]| {
                         for (o, v) in float[t * per..][..per].iter_mut().zip(values) {
                             *o = ((v + 1.0) / 2.0).clamp(0.0, 1.0);
                         }
@@ -1201,6 +1309,7 @@ fn main() -> Result<()> {
                 }
             }
         }
+        "progress" => progress(&args[1..])?,
         "listen" => {
             // listen <audio vae> <sound reference>: a sound resampled, its spectrogram, and its latent tokens, each against
             // the makers' (`ltx_ref.py listen`), each from the reference's step before and then from the sound itself.

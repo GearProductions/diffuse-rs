@@ -8,6 +8,7 @@ use std::sync::{Mutex, OnceLock};
 use anyhow::{Context, Result, anyhow, bail};
 use memmap2::Mmap;
 
+use crate::bulk::ReadOptions;
 use crate::direct::{open_unbuffered, read_through};
 use crate::dtype::Dtype;
 use crate::header;
@@ -59,6 +60,8 @@ pub struct WeightFile {
     metadata: BTreeMap<String, String>,
     /// The whole file, mapped the first time bytes are borrowed.
     map: OnceLock<Mmap>,
+    /// What is added to tensors as they are read, by their place in `tensors` (`patch`).
+    pub(crate) patched: HashMap<usize, crate::patch::Patched>,
 }
 
 impl WeightFile {
@@ -105,6 +108,7 @@ impl WeightFile {
             by_name,
             metadata: header.metadata,
             map: OnceLock::new(),
+            patched: HashMap::new(),
         })
     }
 
@@ -148,6 +152,15 @@ impl WeightFile {
         self.by_name.get(name).map(|&index| &self.tensors[index])
     }
 
+    /// A tensor's place in the file's order.
+    pub(crate) fn index(&self, name: &str) -> Option<usize> {
+        self.by_name.get(name).copied()
+    }
+
+    pub(crate) fn tensor(&self, index: usize) -> &TensorInfo {
+        &self.tensors[index]
+    }
+
     /// The file's `__metadata__`: free-form strings its writer left. Empty when the file has none.
     pub fn metadata(&self) -> &BTreeMap<String, String> {
         &self.metadata
@@ -166,16 +179,24 @@ impl WeightFile {
         Ok(self.map.get_or_init(|| map))
     }
 
-    /// The bytes of the tensor of that name, borrowed from the memory map: nothing is copied.
+    /// The bytes of the tensor of that name, borrowed from the memory map: nothing is copied (but a patched tensor's,
+    /// made whole the first time).
     pub fn bytes(&self, name: &str) -> Result<&[u8]> {
-        let tensor = self.get(name).ok_or_else(|| anyhow!("{}: there is no tensor named \"{name}\" in the file", self.path.display()))?;
+        let index = self.index(name).ok_or_else(|| anyhow!("{}: there is no tensor named \"{name}\" in the file", self.path.display()))?;
+        let tensor = self.tensor(index);
         // The header's check made the range lie inside the file, and a file that is mapped fits the address space.
-        Ok(&self.mapped()?[tensor.offset as usize..tensor.end() as usize])
+        match self.patched_bytes(index)? {
+            Some(patched) => Ok(patched),
+            None => Ok(&self.mapped()?[tensor.offset as usize..tensor.end() as usize]),
+        }
     }
 
     /// Fills `dest` with the file's bytes from `offset` (counted from the start of the file), without the memory map.
     pub fn read_into(&self, offset: u64, dest: &mut [u8]) -> Result<()> {
         self.check_range(offset, dest.len() as u64)?;
+        if self.patched() != 0 {
+            return self.read_patched(vec![(offset, dest)], &ReadOptions::default()).map(|_| ());
+        }
         read_through(&self.file, self.unbuffered, offset, dest)
             .with_context(|| format!("{}: could not read {} bytes at offset {offset}", self.path.display(), dest.len()))
     }

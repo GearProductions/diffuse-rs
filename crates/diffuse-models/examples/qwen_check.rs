@@ -233,6 +233,8 @@ fn edit(args: &[String]) -> Result<()> {
         group: args.get(4).map_or(Ok(QwenImage::GROUP), |g| g.parse())?,
         noise: Some(floats(&reference, "noise")?),
         contexts: None,
+        loras: &[],
+        shift: None,
     };
     // First the sampling alone, on the pipeline's prompt states; then all of it.
     let theirs_context = |name: &str| -> Result<Vec<u8>> {

@@ -67,6 +67,7 @@ use diffuse_models::ideogram_pipeline;
 use diffuse_models::kandinsky_sr::KandinskySr;
 use diffuse_models::kandinsky_sr_pipeline::Upscaler;
 use diffuse_models::klein;
+use diffuse_models::lora::{self, Lora};
 use diffuse_models::qwen3::Qwen3;
 use diffuse_models::zimage_pipeline;
 use diffuse_vk::Gpu;
@@ -172,9 +173,10 @@ const UPSCALER: [(&str, &str); 2] = [
 ];
 
 const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram] [--size 1024x1024] [--steps 4] [--guidance 4] [--distill 2|4] [--seed 1] [--count 1] [--products bf16|i8|f8]
+              [--lora style.safetensors[:0.8]]...
 diffuse upscale picture.png -o larger.png [--scale 4] [--creativity 4] [--models <folder>]
 diffuse edit picture.png \"an instruction\" -o edited.png [--model 2511|2509] [--negative \" \"] [--steps 40] [--cfg 4] [--size 1024x1024] [--seed 1]
-             [--group 128|32] [--models <folder>]
+             [--lora turbo.safetensors[:1]]... [--shift 3] [--group 128|32] [--models <folder>]
 diffuse music \"a caption\" -o song.wav [--lyrics lyrics.txt|\"the lyrics\"] [--seconds 60] [--bpm 120] [--key \"C major\"] [--time-signature 4] [--language en] [--seed 1] [--lm-bits 4|16] [--models <folder>]
 diffuse video \"a prompt\" -o clip.avi|clip.mp4 [--size 768x512] [--frames 121] [--fps 24] [--seed 1] [--group 128|32] [--models <folder>]
               [--tile 768x512] [--tile-overlap 384x256] [--tile-frames 49] [--frame-overlap 24]
@@ -270,6 +272,14 @@ impl Words {
             None => Ok(default),
         }
     }
+    /// The LoRAs asked for (`--lora path[:strength]`, as many times as wanted), each a file that is there.
+    fn loras(&self) -> Result<Vec<Lora>> {
+        let loras: Vec<Lora> = self.options.iter().filter(|(name, _)| name == "--lora").map(|(_, value)| Lora::parse(value)).collect();
+        for lora in &loras {
+            ensure!(lora.path.is_file(), "the LoRA {} is not a file", lora.path.display());
+        }
+        Ok(loras)
+    }
     /// Refuses an option the command does not know, by name.
     fn only(&self, known: &[&str]) -> Result<()> {
         match self.options.iter().find(|(name, _)| !known.contains(&name.as_str())) {
@@ -325,6 +335,7 @@ fn image(words: &Words) -> Result<()> {
         "--products",
         "--threads",
         "--distill",
+        "--lora",
     ])?;
     ensure!(words.plain.len() == 2, "one prompt, in quotes\n{USAGE}");
     let (prompt, out) = (&words.plain[1], words.option(&["-o", "--out"]).context("say where to write the picture: -o picture.png")?);
@@ -367,7 +378,10 @@ fn image(words: &Words) -> Result<()> {
             None
         }
     };
-    let files = paths.iter().map(|path| opened(path)).collect::<Result<Vec<_>>>()?;
+    let mut files = paths.iter().map(|path| opened(path)).collect::<Result<Vec<_>>>()?;
+    let loras = words.loras()?;
+    ensure!(loras.is_empty() || adapter.is_none(), "--distill is a LoRA of its own: give it as one of the --lora instead");
+    said(&loras, &lora::merge(&mut files[1], &loras)?);
     // (The pictures' files are opened before anything is computed: a path that cannot be written is said now.)
     let outs = numbered(out, count).iter().map(|path| Output::begin(path)).collect::<Result<Vec<_>>>()?;
 
@@ -426,6 +440,16 @@ fn image(words: &Words) -> Result<()> {
     }
     eprintln!("{:.1} s in all", start.elapsed().as_secs_f64());
     Ok(())
+}
+
+/// What each LoRA changed, and what of it the model has no layer for.
+fn said(loras: &[Lora], merged: &[lora::Merged]) {
+    for (lora, merged) in loras.iter().zip(merged) {
+        eprintln!("the LoRA {} at {}: {} layers", lora.path.display(), lora.strength, merged.layers);
+        if let [first, ..] = &merged.unknown[..] {
+            eprintln!("  {} of its layers are not in this model and do nothing ({first}...)", merged.unknown.len());
+        }
+    }
 }
 
 /// A model's file, or each of its shards in a folder (in the order of their names).
@@ -662,7 +686,21 @@ fn qwen_edit_folders(folders: &[PathBuf], which: &str) -> Result<(PathBuf, PathB
 }
 
 fn edit(words: &Words) -> Result<()> {
-    words.only(&["-o", "--out", "--model", "--negative", "--steps", "--cfg", "--size", "--seed", "--group", "--models", "--threads"])?;
+    words.only(&[
+        "-o",
+        "--out",
+        "--model",
+        "--negative",
+        "--steps",
+        "--cfg",
+        "--size",
+        "--seed",
+        "--group",
+        "--models",
+        "--threads",
+        "--lora",
+        "--shift",
+    ])?;
     ensure!(words.plain.len() == 3, "a picture and an instruction\n{USAGE}");
     let out = words.option(&["-o", "--out"]).context("say where to write the picture: -o edited.png")?;
     let (steps, cfg, seed, group, threads): (u32, f32, u64, u32, usize) = (
@@ -673,7 +711,7 @@ fn edit(words: &Words) -> Result<()> {
         words.number("--threads", 8)?,
     );
     ensure!((1..=120).contains(&steps), "--steps is 1 to 120");
-    let size = words.option(&["--size"]).map(size).transpose()?;
+    let (size, loras) = (words.option(&["--size"]).map(size).transpose()?, words.loras()?);
     let folders = words.models()?;
     let which = words.option(&["--model"]).unwrap_or("2511");
     let (folder, transformer) = qwen_edit_folders(&folders, which)?;
@@ -694,8 +732,11 @@ fn edit(words: &Words) -> Result<()> {
         group,
         noise: None,
         contexts: None,
+        loras: &loras,
+        shift: words.option(&["--shift"]).map(|_| words.number("--shift", 0f64)).transpose()?,
     };
     let edited = diffuse_models::qwen_image_pipeline::edit(&gpu, &folder, &transformer, &request, threads)?;
+    said(&loras, &edited.merged);
     for (stage, took) in &edited.stages {
         eprintln!("  {stage}: {:.1} s", took.as_secs_f64());
     }

@@ -275,6 +275,13 @@ pub fn sigmas(steps: u32, tokens: u32) -> Vec<f32> {
     out
 }
 
+/// `steps` levels from 1 down to `1 / steps`, moved towards the noise by `shift` whatever the size, then 0: what the
+/// Lightning LoRAs are distilled for (`base_shift` and `max_shift` both `ln 3`, no `shift_terminal`).
+pub fn shifted(steps: u32, shift: f64) -> Vec<f32> {
+    let level = |i: u32| (steps - i) as f64 / steps as f64;
+    (0..steps).map(|i| (shift * level(i) / (1.0 + (shift - 1.0) * level(i))) as f32).chain([0.0]).collect()
+}
+
 /// What an edit is asked for.
 #[derive(Clone)]
 pub struct EditRequest<'a> {
@@ -298,6 +305,11 @@ pub struct EditRequest<'a> {
     /// The prompts' states (tokens x 3584, bf16) in place of the text encoder's, the negative's too when guided:
     /// for checks of the sampling alone.
     pub contexts: Option<(Vec<u8>, Option<Vec<u8>>)>,
+    /// LoRAs of the transformer, merged into it as it loads.
+    pub loras: &'a [crate::lora::Lora],
+    /// The noise levels' shift, the same for every size and with no last level but 0 (the Lightning LoRAs': 3); by
+    /// default the pipeline's, which grows with the size.
+    pub shift: Option<f64>,
 }
 
 /// An edit's result: 8-bit red, green and blue, and what each stage took.
@@ -310,6 +322,8 @@ pub struct Edited {
     pub latents: Vec<f32>,
     /// What the transformer read of the prompt and of the negative prompt, for checks.
     pub contexts: (Vec<u8>, Option<Vec<u8>>),
+    /// What each LoRA changed.
+    pub merged: Vec<crate::lora::Merged>,
 }
 
 /// An edit of a picture with Qwen-Image-Edit (the model's folder as `diffusers` lays it out: `text_encoder`,
@@ -361,9 +375,13 @@ pub fn edit(gpu: &Gpu, folder: &Path, transformer: &Path, request: &EditRequest,
 
     // Every step's modulation, and timestep 0's for the picture's tokens (2511).
     let begun = Instant::now();
-    let files = load::opened(transformer)?;
+    let mut files = load::opened(transformer)?;
+    let merged = crate::lora::merge(&mut files, request.loras)?;
     let noise_grid = (oh / 16, ow / 16);
-    let levels = sigmas(request.steps, noise_grid.0 * noise_grid.1);
+    let levels = match request.shift {
+        Some(shift) => shifted(request.steps, shift),
+        None => sigmas(request.steps, noise_grid.0 * noise_grid.1),
+    };
     let mut wanted = levels[..request.steps as usize].to_vec();
     wanted.push(0.0);
     let table = modulation(gpu, &files, &wanted, threads)?;
@@ -446,7 +464,7 @@ pub fn edit(gpu: &Gpu, folder: &Path, transformer: &Path, request: &EditRequest,
         decoder.rgb(&gpu.read(&held, "picture")?)
     };
     stages.push(("the result decoded".to_string(), begun.elapsed()));
-    Ok(Edited { rgb, width: ow, height: oh, stages, latents, contexts: (context, negative) })
+    Ok(Edited { rgb, width: ow, height: oh, stages, latents, contexts: (context, negative), merged })
 }
 
 #[cfg(test)]

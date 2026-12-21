@@ -10,6 +10,28 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 21 December 2026: LoRAs merged as the weights load
+
+`lora_check` compares each merged weight with the one ComfyUI's own loader makes (`scripts/reference/lora_ref.py`,
+ComfyUI at `71096d1`, on the processor, in f32). The distance is a share of what the LoRAs add; "rounding" is what holding
+ComfyUI's f32 result in bf16 costs by itself, the least a bf16 merge can be apart.
+
+| Model | LoRAs | layers | diffuse-rs | rounding |
+|---|---|---:|---:|---:|
+| FLUX.2 Klein 4B | diffusers' names, at 0.8 | 86 | 0.198584 | 0.198584 |
+| FLUX.2 Klein 4B | kohya's names, with alphas | 80 | 0.360877 | 0.360877 |
+| FLUX.2 Klein 4B | the makers' names | 80 | 0.361779 | 0.361779 |
+| FLUX.2 Klein 4B | two at once, at 0.7 and 0.5 | 80 + 80 | 0.413152 | 0.413152 |
+| Z-Image (2 blocks of each kind compared) | the makers' names | 240 | 0.544594 | 0.544594 |
+| Qwen-Image-Edit-2511 (2 blocks compared) | Lightning, 4 steps | 720 | 0.851468 | 0.851468 |
+
+- ComfyUI skips three layers of the first LoRA (the final projection and two modulations) that the engine merges.
+- This ComfyUI does not know Ideogram's names in diffusers' form, so the 2-step LoRA was checked by its pictures: sharp
+  in 2 steps with it, dark and blurred without.
+- Klein with its LoRA of 86 layers, whole command on an RTX PRO 6000 Blackwell (driver 621.61): 8.2 s against 7.3 s
+  without; the 4 steps 0.59 s against 0.60 s.
+- On a Quadro RTX 6000 (driver 581.42), Ideogram's picture in 2 steps samples in 3.4 s, Qwen-Image-Edit's in 4 steps in 14.4 s.
+
 ## 20 December 2026, latest: LTX-2.5's text encoder against the reference, on Windows and Linux
 
 The regression suite gains `ltx-states` and `ltx-states-streamed`: Gemma 4's 49 states of the fox prompt (37 tokens,

@@ -10,7 +10,8 @@
    "KLEIN_BASE": "<.../flux-2-klein-base-4b.safetensors>",
    "QWEN3": "<.../qwen_3_4b.safetensors>",
    "VAE": "<.../flux2-vae.safetensors>",
-   "MODELS": "<folders, as DIFFUSE_MODELS>"
+   "MODELS": "<folders, as DIFFUSE_MODELS>",
+   "LORAS": "<folder of LoRAs and their merged references>"
   }
  },
  "turing": {

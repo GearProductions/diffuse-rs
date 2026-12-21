@@ -111,6 +111,7 @@ dependencies = [
  "half",
  "miniz_oxide 0.8.9",
  "png",
+ "serde_json",
 ]
 
 [[package]]
@@ -152,6 +153,7 @@ name = "diffuse-weights"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "half",
  "memmap2",
  "serde_json",
 ]

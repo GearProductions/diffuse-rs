@@ -512,6 +512,62 @@
    }
   },
   {
+   "name": "lora-klein",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "KLEIN",
+    "LORAS"
+   ],
+   "run": "$BIN/examples/lora_check.exe $KLEIN $LORAS/klein_pixel_diffusers.safetensors:0.8,$LORAS/klein_kohya.safetensors:0.7,$LORAS/klein_erp.safetensors:0.5 $LORAS/klein_three_ref.safetensors"
+  },
+  {
+   "name": "lora-klein-image",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "MODELS",
+    "LORAS"
+   ],
+   "run": "rm -rf regress/out && mkdir -p regress/out\nDIFFUSE_MODELS=\"$MODELS\" $BIN/diffuse.exe image \"pixel art style, a red fox in a snowy forest at dawn\" --model klein --lora $LORAS/klein_pixel_diffusers.safetensors:0.8 --lora $LORAS/klein_kohya.safetensors:0.7 --seed 1 -o regress/out/lora-klein.png\ncd regress/out && sha256sum *.png | awk '{print \"sha256\", $1, $2}'"
+  },
+  {
+   "name": "lora-zimage",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "ZIMAGE",
+    "LORAS"
+   ],
+   "run": "$BIN/examples/lora_check.exe $ZIMAGE/transformer $LORAS/zimage_pixel.safetensors $LORAS/ref_zimage.safetensors"
+  },
+  {
+   "name": "lora-qwen-edit",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "QWEN_EDIT",
+    "LORAS"
+   ],
+   "run": "$BIN/examples/lora_check.exe $QWEN_EDIT/transformer $LORAS/qwen_lightning4.safetensors $LORAS/ref_qwen.safetensors"
+  },
+  {
+   "name": "lora-ideogram-image",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "IDEOGRAM",
+    "MODELS",
+    "LORAS"
+   ],
+   "run": "rm -rf regress/out && mkdir -p regress/out\nDIFFUSE_MODELS=\"$MODELS\" $BIN/diffuse.exe image \"pixel art style, a red fox in a snowy forest at dawn\" --model ideogram --steps 2 --lora $LORAS/ideogram_dmd2.safetensors --seed 1 -o regress/out/lora-ideogram.png\ncd regress/out && sha256sum *.png | awk '{print \"sha256\", $1, $2}'"
+  },
+  {
    "name": "kernels",
    "machines": [
     "blackwell",

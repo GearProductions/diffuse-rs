@@ -95,6 +95,11 @@ impl WeightFile {
     /// Fills each destination with the file's bytes from the offset beside it, with several threads. This is the
     /// reader under `read_ranges`, for destinations that are not one after another.
     pub fn read_many(&self, jobs: Vec<(u64, &mut [u8])>, options: &ReadOptions) -> Result<ReadReport> {
+        if self.patched() == 0 { self.read_plain(jobs, options) } else { self.read_patched(jobs, options) }
+    }
+
+    /// `read_many`, the bytes as the file holds them.
+    pub(crate) fn read_plain(&self, jobs: Vec<(u64, &mut [u8])>, options: &ReadOptions) -> Result<ReadReport> {
         for (offset, dest) in &jobs {
             self.check_range(*offset, dest.len() as u64)?;
         }
@@ -164,7 +169,7 @@ impl WeightFile {
 }
 
 /// One thread's way into the file.
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     weights: &'a WeightFile,
     /// This thread's own handle, opened the way the file was; `None` reads through the file's.
     own: Option<File>,
@@ -177,7 +182,7 @@ struct Reader<'a> {
 impl<'a> Reader<'a> {
     /// Opens a thread's way into the file: on a handle of its own or (for a lone thread) on the file's. `chunk` is
     /// the longest read it will be asked for.
-    fn new(weights: &'a WeightFile, own_handle: bool, chunk: usize) -> Result<Reader<'a>> {
+    pub(crate) fn new(weights: &'a WeightFile, own_handle: bool, chunk: usize) -> Result<Reader<'a>> {
         let name = weights.path.display();
         let spare = || weights.spare.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).pop();
         let own = if !own_handle {
@@ -198,7 +203,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Fills `dest` with the file's bytes from `offset`.
-    fn read(&mut self, offset: u64, dest: &mut [u8]) -> Result<()> {
+    pub(crate) fn read(&mut self, offset: u64, dest: &mut [u8]) -> Result<()> {
         let file = self.own.as_ref().unwrap_or(&self.weights.file);
         let len = dest.len() as u64;
         match &mut self.bounce {
@@ -212,7 +217,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Ends a thread's reads without a failure: its handle is kept for the next bulk read. Returns what it read.
-    fn finish(self) -> ReadReport {
+    pub(crate) fn finish(self) -> ReadReport {
         if let Some(file) = self.own {
             self.weights.spare.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(file);
         }

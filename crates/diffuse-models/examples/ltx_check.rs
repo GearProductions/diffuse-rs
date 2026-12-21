@@ -33,6 +33,8 @@
 //!     a small clip made whole with its progress watched, stopped by the watcher after a step, stopped from another
 //!     thread within a pass and within a load, then made again: the reports are whole, the card's memory is freed
 //!     each time and the last clip is the first
+//! `... -- floats <text encoder> <transformer> <spatial upscaler> <video vae> <audio vae> <IC-LoRA>`
+//!     a small clip of a guide given as bytes, and of the same guide as floats, its frames floats: the same clip
 //! `... -- listen <audio vae> <listen.safetensors>`
 //!     a sound resampled, its spectrogram and its latent tokens, against `ltx_ref.py listen`'s
 //! `... -- encode <video vae> <frames .rgb> <frames> <height> <width> <encode.safetensors>`
@@ -134,12 +136,14 @@ fn ids_of(reference: &WeightFile) -> Result<Vec<u32>> {
     Ok(reference.bytes("ids")?.as_chunks::<4>().0.iter().map(|b| i32::from_le_bytes(*b) as u32).collect())
 }
 
-/// `progress` (see the top).
-fn progress(paths: &[String]) -> Result<()> {
-    use diffuse_models::ltx_pipeline::{Request, Tiling, make_with_steps};
-    let files: [WeightFile; 5] = paths.iter().map(WeightFile::open).collect::<Result<Vec<_>>>()?.try_into().ok().context("five files")?;
-    let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
-    let request = Request {
+/// The five files of a clip, in the order `ltx_pipeline::make` takes them.
+fn five(paths: &[String]) -> Result<[WeightFile; 5]> {
+    paths.iter().map(WeightFile::open).collect::<Result<Vec<_>>>()?.try_into().ok().context("five files")
+}
+
+/// A small clip, 384 x 256, 25 frames.
+fn small() -> diffuse_models::ltx_pipeline::Request {
+    diffuse_models::ltx_pipeline::Request {
         prompt: "A red fox trots over fresh snow, its steps crunching.".into(),
         width: 384,
         height: 256,
@@ -147,7 +151,7 @@ fn progress(paths: &[String]) -> Result<()> {
         fps: 24.0,
         seed: 1,
         group: Layout::GROUP,
-        tiling: Tiling::default(),
+        tiling: Default::default(),
         guide: None,
         images: Vec::new(),
         one_stage: false,
@@ -157,7 +161,54 @@ fn progress(paths: &[String]) -> Result<()> {
         retake: None,
         heard: None,
         dev: None,
+    }
+}
+
+/// `floats` (see the top).
+fn floats(paths: &[String]) -> Result<()> {
+    use diffuse_models::ltx_pipeline::{Frames, Guide, Request, make, make_floats};
+    let (files, lora) = (five(&paths[..5])?, paths.get(5).context("an IC-LoRA")?);
+    let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
+    let smaller = LoraWeights::open(lora.as_ref(), 1.0)?.smaller;
+    let clip = small();
+    let (width, height) = (clip.width / smaller, clip.height / smaller);
+    // (A pattern that moves.)
+    let bytes: Vec<u8> = (0..clip.frames)
+        .flat_map(|t| (0..height).flat_map(move |y| (0..width).flat_map(move |x| [2 * x + 4 * t, 2 * y, 5 * (x / 16 + y / 16) * 8].map(|v| v as u8))))
+        .collect();
+    let request = |frames: Frames| -> Result<Request> {
+        Ok(Request {
+            one_stage: true,
+            guide: Some(Guide { lora: LoraWeights::open(lora.as_ref(), 1.0)?, frames, half: None, strength: 1.0 }),
+            ..small()
+        })
     };
+    let gpu = Gpu::open()?;
+    println!("{} (driver {})", gpu.caps.name, gpu.caps.driver);
+    let codes: Vec<f32> = bytes.iter().map(|&b| b as f32 / 255.0).collect();
+    let whole = make(&gpu, &files, &request(bytes.into())?, threads, &mut Watch::none())?;
+    let mut seen = vec![f32::NAN; whole.frames.len()];
+    let per = (whole.width * whole.height * 3) as usize;
+    let clip = make_floats(&gpu, &files, &request(Frames::Floats(codes))?, threads, &mut Watch::none(), &mut |t, values| {
+        seen[t * per..][..per].copy_from_slice(values);
+        Ok(())
+    })?;
+    ensure!(clip.frames.is_empty() && clip.sound == whole.sound, "the sound alone comes back, the same");
+    let apart = |(byte, value): (&u8, &f32)| (*byte as f32 / 255.0 - value).abs();
+    let worst = whole.frames.iter().zip(&seen).map(apart).fold(0.0, |a: f32, b| if b.is_nan() { f32::INFINITY } else { a.max(b) });
+    println!("the frames as floats against the bytes: {:.4} of 255 apart at worst", 255.0 * worst);
+    // (Half a byte, and the bf16 rounding the bytes go through.)
+    ensure!(worst < 1.6 / 255.0, "other frames as floats");
+    let finer = seen.iter().filter(|v| (*v * 255.0 - (*v * 255.0).round()).abs() > 0.01).count();
+    println!("{:.1} % of them between two bytes", 100.0 * finer as f64 / seen.len() as f64);
+    Ok(())
+}
+
+/// `progress` (see the top).
+fn progress(paths: &[String]) -> Result<()> {
+    use diffuse_models::ltx_pipeline::make_with_steps;
+    let (files, request) = (five(paths)?, small());
+    let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
     let gpu = Gpu::open()?;
     println!("{} (driver {})", gpu.caps.name, gpu.caps.driver);
     let before = gpu.held().0;
@@ -1310,6 +1361,7 @@ fn main() -> Result<()> {
             }
         }
         "progress" => progress(&args[1..])?,
+        "floats" => floats(&args[1..])?,
         "listen" => {
             // listen <audio vae> <sound reference>: a sound resampled, its spectrogram, and its latent tokens, each against
             // the makers' (`ltx_ref.py listen`), each from the reference's step before and then from the sound itself.

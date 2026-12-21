@@ -1747,13 +1747,54 @@ pub struct Retake {
     pub sound: bool,
 }
 
-/// An IC-LoRA's guide: the LoRA, and the video it is conditioned on as frames of RGB bytes (`frames` of the clip, each
+/// Frames of RGB, one after the other: bytes of display values, or floats of what the model sees, from 0 to 1 (display
+/// values, or ACEScct codes with a LoRA trained on them: `hdr::Space::to`).
+pub enum Frames {
+    Bytes(Vec<u8>),
+    Floats(Vec<f32>),
+}
+
+impl Frames {
+    /// How many numbers.
+    pub fn len(&self) -> usize {
+        match self {
+            Frames::Bytes(v) => v.len(),
+            Frames::Floats(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The latent of the frames `which`, each `frame` numbers.
+    fn encoded(&self, which: &[usize], frame: usize, encoder: &Encoder, tiles: &Grid) -> Result<Vec<u8>> {
+        fn some<'a, T: Copy>(of: &'a [T], which: &[usize], frame: usize) -> std::borrow::Cow<'a, [T]> {
+            match which {
+                [first, .., last] if last - first + 1 == which.len() => of[first * frame..(last + 1) * frame].into(),
+                _ => which.iter().flat_map(|t| &of[t * frame..][..frame]).copied().collect(),
+            }
+        }
+        Ok(match self {
+            Frames::Bytes(v) => encoder.encode_tiled(&some(v, which, frame), tiles)?.0,
+            Frames::Floats(v) => encoder.encode_tiled_values(&some(v, which, frame), tiles)?.0,
+        })
+    }
+}
+
+impl From<Vec<u8>> for Frames {
+    fn from(bytes: Vec<u8>) -> Self {
+        Frames::Bytes(bytes)
+    }
+}
+
+/// An IC-LoRA's guide: the LoRA, and the video it is conditioned on as frames of RGB (`frames` of the clip, each
 /// `width x height` over what the LoRA asks, `LoraWeights::smaller`) and, for a first stage at half the size that
 /// sees it, at half of that; and how strongly it holds (1 by default).
 pub struct Guide {
     pub lora: LoraWeights,
-    pub frames: Vec<u8>,
-    pub half: Option<Vec<u8>>,
+    pub frames: Frames,
+    pub half: Option<Frames>,
     pub strength: f32,
 }
 
@@ -1765,20 +1806,12 @@ impl Guide {
         let (smaller, slower) = (self.lora.smaller, self.lora.slower);
         let [f, r, c] = video.grid;
         let grid = [(f - 1) / slower + 1, r / smaller, c / smaller];
-        let frames = if half { self.half.as_deref().context("the guide at half the size")? } else { &self.frames };
+        let frames = if half { self.half.as_ref().context("the guide at half the size")? } else { &self.frames };
         let frame = (32 * grid[1] * 32 * grid[2] * 3) as usize;
-        let frames = &frames[chunk.start as usize * frame..][..chunk.frames as usize * frame];
-        let kept: Vec<u8>;
-        let frames = if slower == 1 {
-            frames
-        } else {
-            let from = std::iter::once(0).chain((1..=8 * (f - 1)).step_by(slower as usize));
-            kept = from.flat_map(|t| &frames[t as usize * frame..][..frame]).copied().collect();
-            &kept
-        };
+        let which: Vec<usize> = std::iter::once(0).chain((1..=8 * (f - 1)).step_by(slower as usize)).map(|t| (chunk.start + t) as usize).collect();
         let (encoder, tiles) = encoder_for(gpu, vae, grid)?;
         let skipped = if chunk.before == 0 { 0 } else { (chunk.before - 1).div_ceil(8 * slower) + 1 };
-        video.reference_after(skipped, &encoder.encode_tiled(frames, &tiles)?.0, grid, self.strength, (smaller, slower), fps)
+        video.reference_after(skipped, &frames.encoded(&which, frame, &encoder, &tiles)?, grid, self.strength, (smaller, slower), fps)
     }
 }
 
@@ -1897,7 +1930,7 @@ impl Still {
 
 impl std::fmt::Debug for Guide {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Guide {{ {} bytes of frames, strength {} }}", self.frames.len(), self.strength)
+        write!(f, "Guide {{ {} numbers of frames, strength {} }}", self.frames.len(), self.strength)
     }
 }
 
@@ -2301,8 +2334,39 @@ fn runs(
 /// The first stage starts at pure noise. The refinement stage starts at the
 /// first retained noise level and adds correspondingly less noise.
 pub fn make_with_steps(gpu: &Gpu, files: &[WeightFile; 5], request: &Request, threads: usize, steps: [usize; 2], watch: &mut Watch) -> Result<Clip> {
+    made(gpu, files, request, threads, steps, watch, None)
+}
+
+/// A clip (`make`) whose frames are floats, for a guide of floats: each is handed to `emit` as soon as it is decoded, its
+/// index and `height x width x 3` values from 0 to 1, of the space the guide is in. The clip that comes back has its
+/// sound and no frames. Whole: not in chunks, nor going on from another clip, nor a retake.
+pub fn make_floats(
+    gpu: &Gpu,
+    files: &[WeightFile; 5],
+    request: &Request,
+    threads: usize,
+    watch: &mut Watch,
+    emit: &mut dyn FnMut(usize, &[f32]) -> Result<()>,
+) -> Result<Clip> {
+    ensure!(request.before.is_none() && request.retake.is_none(), "frames as floats are of a clip made whole");
+    made(gpu, files, request, threads, [8, 3], watch, Some(emit))
+}
+
+/// What takes a clip's frames as floats.
+type Emit<'a> = &'a mut dyn FnMut(usize, &[f32]) -> Result<()>;
+
+fn made(
+    gpu: &Gpu,
+    files: &[WeightFile; 5],
+    request: &Request,
+    threads: usize,
+    steps: [usize; 2],
+    watch: &mut Watch,
+    emit: Option<Emit>,
+) -> Result<Clip> {
     request.check()?;
     let cut = request.chunks()?;
+    ensure!(emit.is_none() || cut.len() == 1, "frames as floats are of a clip made whole, not in chunks");
     let [first, second] = steps;
     let (coarse, refine) = schedule(steps)?;
     ensure!(request.dev.is_none() || steps == [8, 3], "the distilled model's steps are not the dev model's");
@@ -2470,9 +2534,14 @@ pub fn make_with_steps(gpu: &Gpu, files: &[WeightFile; 5], request: &Request, th
     watch.say(format!("sampled in {:.1} s", start.elapsed().as_secs_f64()));
 
     let start = Instant::now();
-    let (clip, tiles) = decoded(gpu, files, request, &cut, &made, threads, watch)?;
+    let (clip, tiles) = decoded(gpu, files, request, &cut, &made, threads, watch, emit)?;
     watch.say(format!("decoded in {:.1} s{}", start.elapsed().as_secs_f64(), if tiles > 1 { format!(" ({tiles} tiles)") } else { String::new() }));
     Ok(clip)
+}
+
+/// Decoded values, -1 to 1, as the codes they are, 0 to 1 (`from_vae_range`).
+fn unit(values: &[f32]) -> Vec<f32> {
+    values.iter().map(|v| ((v + 1.0) / 2.0).clamp(0.0, 1.0)).collect()
 }
 
 /// The clip of the chunks' latents (each its video's and its sound's), and how many tiles a chunk was decoded in.
@@ -2485,6 +2554,7 @@ fn decoded(
     made: &[(Vec<u8>, Vec<u8>)],
     threads: usize,
     watch: &mut Watch,
+    mut emit: Option<Emit>,
 ) -> Result<(Clip, usize)> {
     let (frames, fps) = (request.frames, request.fps);
     let given_video = request.retake.as_ref().filter(|r| !r.video).map(|r| &r.source.frames);
@@ -2513,7 +2583,12 @@ fn decoded(
                     let [frames, rows, cols] = tile;
                     decoder = Some(Decoder::load(gpu, &files[3], VideoDecoder { frames, rows, cols })?);
                 }
-                Ok(decoder.as_ref().context("the decoder")?.decode_tiled_watched(video, tiles, watch)?.0)
+                let decoder = decoder.as_ref().context("the decoder")?;
+                if let Some(emit) = &mut emit {
+                    decoder.decode_tiled_with(video, tiles, true, watch, &mut |t, values| emit(t, &unit(values)))?;
+                    return Ok(Vec::new());
+                }
+                Ok(decoder.decode_tiled_watched(video, tiles, watch)?.0)
             };
             let (picture, ready) = prepare_during(decode, || first.then(|| speaker_for(chunk)).transpose())?;
             pictures.push(picture);
@@ -2690,11 +2765,7 @@ pub fn make_hdr(
     let [f, r, c] = tiles.tile();
     let decoder = Decoder::load(gpu, &files[1], VideoDecoder { frames: f, rows: r, cols: c })?;
     watch.begin(progress::Stage::Decode, tiles.tiles().len())?;
-    decoder.decode_tiled_with(&video, &tiles, true, watch, &mut |t, values: &[f32]| {
-        // (`from_vae_range`: the codes are the decoded values to [0, 1].)
-        let codes: Vec<f32> = values.iter().map(|v| ((v + 1.0) / 2.0).clamp(0.0, 1.0)).collect();
-        emit(t, &codes)
-    })?;
+    decoder.decode_tiled_with(&video, &tiles, true, watch, &mut |t, values: &[f32]| emit(t, &unit(values)))?;
     watch.say(format!("decoded in {:.1} s", start.elapsed().as_secs_f64()));
     Ok(())
 }

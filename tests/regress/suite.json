@@ -683,6 +683,20 @@
    "slower": 2.0
   },
   {
+   "name": "ltx-floats",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "LTX"
+   ],
+   "run": "$BIN/examples/ltx_check.exe floats $LTX/text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors $LTX/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors $LTX/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors $LTX/vae/ltx-2.5-video-vae-conv-bf16.safetensors $LTX/vae/ltx-2.5-audio-vae-bf16.safetensors $LTX/loras/ltx-2.5-22b-ic-lora-pixel-spatial-upscaler-x2-1.0.safetensors",
+   "timeout": 1800,
+   "errors": {
+    "floats": "against the bytes: ([\\d.]+) of 255"
+   }
+  },
+  {
    "name": "ltx-dfr",
    "machines": [
     "turing"

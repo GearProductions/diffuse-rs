@@ -1596,7 +1596,12 @@ fn video(words: &Words) -> Result<()> {
             let full = guide_frames(path, w, h, frames)?;
             // (The first stage of two runs at half the size, and sees the guide there.)
             let half = if stages == 2 { Some(guide_frames(path, w / 2, h / 2, frames)?) } else { None };
-            Some(diffuse_models::ltx_pipeline::Guide { lora, frames: full, half, strength: words.number("--guide-strength", 1.0f32)? })
+            Some(diffuse_models::ltx_pipeline::Guide {
+                lora,
+                frames: full.into(),
+                half: half.map(Into::into),
+                strength: words.number("--guide-strength", 1.0f32)?,
+            })
         }
         None => None,
     };

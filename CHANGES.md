@@ -4,6 +4,9 @@
 
 ### Features
 
+- The library takes an IC-LoRA's guide as floats and gives LTX-2.5's frames as floats (`ltx_pipeline::Frames`,
+  `make_floats`), so an HDR plate goes through without a stop at 8 bits. `hdr::Space` takes RGB floats between
+  scene-linear ACEScg, scene-linear Rec.709, ACEScct codes and display values: the model sees the last two.
 - The library's LTX-2.5 pipelines say how far they are and can be stopped. They take a `Watch` (`diffuse_models::progress`)
   in place of a function of text: `Progress { stage, done, total, window, took }` at every step, every window and guided
   pass within it, every decoded tile, and around the prompt, the guide and the load; answered with `ControlFlow::Break`,

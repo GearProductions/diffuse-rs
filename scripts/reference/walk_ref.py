@@ -4,9 +4,10 @@ them. Not part of the engine: it needs PyTorch.
 
   python walk_ref.py <krea2-turbo|krea2|moss> <transformer> <autoencoder> <states.safetensors> <picture.png> <out.safetensors>
 
-From seeded noises, 512 x 512 in 8 steps (Krea 2 Raw: ComfyUI's cfg 4.5, MOSS-Image: 3), each sampler in bf16 and again computed
-in f32, with the fresh noises they drew; and Euler's steps from the picture at a strength of 0.6, a part of it kept. The
-picture's latents by ComfyUI's encoder too, in f32 and in bf16."""
+From seeded noises, 512 x 512 in 8 steps (Krea 2 Raw: ComfyUI's cfg 4.5, the makers' guidance of 3.5 added to the
+prompt's own; MOSS-Image: 3), each sampler in bf16 and again computed in f32, with the fresh noises they drew; and Euler's
+steps from the picture at a strength of 0.6, a part of it kept. The picture's latents by ComfyUI's encoder too, in f32 and
+in bf16. ComfyUI's MOSS-Image skips no block in either pass."""
 import math, os, sys
 
 which, model, autoencoder, given, path, out = sys.argv[1:7]
@@ -28,7 +29,7 @@ given, moss = load_file(given), which == "moss"
 if moss:
     # 128 channels of 16-pixel squares.
     shift, cfg, shape = 5.0, 3.0, (1, 128, SIDE, SIDE)
-    states = [given["exact.1"], given["exact.0"]]
+    states = [given["exact.1"].to(bf16).float(), given["exact.0"].to(bf16).float()]
     tokens = lambda t: t.reshape(128, SIDE * SIDE).T
     channels = lambda t: t.T.reshape(shape)
 else:
@@ -63,10 +64,8 @@ comfy.model_management.unload_all_models()
 ways = {"euler": (k.sample_euler, False), "euler-ancestral": (k.sample_euler_ancestral_RF, True), "lcm": (k.sample_lcm, True),
         "er-sde": (k.sample_er_sde, True), "res-2m": (k.sample_res_multistep, False), "kept": (k.sample_euler, False)}
 for dtype, kind in [(bf16, "out"), (f32, "exact")]:
-    # (The weights as the file has them, bf16, and the sums in either: Krea 2 in f32 is 52 GB.)
-    patcher = comfy.sd.load_diffusion_model(model, model_options={"dtype": bf16})
-    if dtype == f32:
-        patcher.set_model_compute_dtype(f32)
+    # (Krea 2 in f32 is 52 GB: ComfyUI holds on the card what fits and brings the rest in as each pass needs it.)
+    patcher = comfy.sd.load_diffusion_model(model, model_options={"dtype": dtype})
     into = lambda t: patcher.model.process_latent_in(t).float()
     for name, latents in encoded.items():
         saved[f"kept.latents{name}"] = tokens(into(latents))

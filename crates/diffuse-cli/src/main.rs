@@ -347,7 +347,7 @@ diffuse edit picture.png \"an instruction\" -o edited.png [--model 2511|2509] [-
              [--lora turbo.safetensors[:1]]... [--shift 3] [--sampler euler|...] [--cache [0.1]] [--group 128|32] [--models <folder>]
              [--reference another.png]... [--mask mask.png]
 diffuse edit picture.png [more.png]... \"an instruction\" -o edited.png --model flux3|flux3-base [--steps 16] [--guidance 4] [--size 1024x1024] [--seed 1] [--count 1]
-             [--products bf16|i8|f8] [--lora style.safetensors[:1]]... [--sampler euler|...] [--mask mask.png] [--models <folder>]
+             [--products bf16|i8|f8] [--lora style.safetensors[:1]]... [--sampler euler|...] [--mask mask.png] [--cache [0.1]] [--models <folder>]
 diffuse music \"a caption\" -o song.wav [--lyrics lyrics.txt|\"the lyrics\"] [--seconds 60] [--bpm 120] [--key \"C major\"] [--time-signature 4] [--language en] [--seed 1] [--lm-bits 4|16] [--models <folder>]
 diffuse video \"a prompt\" -o clip.avi|clip.mp4 [--size 768x512] [--frames 121] [--fps 24] [--seed 1] [--group 128|32] [--models <folder>]
               [--tile 768x512] [--tile-overlap 384x256] [--tile-frames 49] [--frame-overlap 24]
@@ -643,7 +643,6 @@ fn image(words: &Words) -> Result<()> {
     let anew = sigmas.as_ref().is_some_and(|s| s[0] >= 1.0) && words.option(&["--image"]).is_some() && words.option(&["--mask"]).is_none();
     ensure!(!anew, "--sigmas from 1 leaves nothing of --image: begin lower (--sigmas 0.8,0.5), or give a --mask");
     let cache = words.cache(sampler, sigmas.as_ref().map_or(steps, |s| s.len() as u32 - 1))?;
-    ensure!(cache.is_none() || model.family != Family::Flux3, "{CACHE} is not for FLUX 3 Klein until what it costs there is measured");
     let mut files = paths.iter().map(|path| opened(path)).collect::<Result<Vec<_>>>()?;
     let loras = words.loras()?;
     ensure!(loras.is_empty() || adapter.is_none(), "--distill is a LoRA of its own: give it as one of the --lora instead");
@@ -1324,6 +1323,7 @@ fn flux3_edit(words: &Words, model: &str) -> Result<()> {
         "--lora",
         "--sampler",
         "--mask",
+        CACHE,
     ])?;
     ensure!(words.plain.len() >= 3, "a picture or several, then an instruction\n{USAGE}");
     let out = words.option(&["-o", "--out"]).context("say where to write the picture: -o edited.png")?;
@@ -1339,6 +1339,7 @@ fn flux3_edit(words: &Words, model: &str) -> Result<()> {
     let pictures = pictures.iter().map(|path| read_picture(path));
     let pictures = pictures.collect::<Result<Vec<_>>>()?;
     let (sampler, mask) = (words.sampler()?, words.option(&["--mask"]).map(read_picture).transpose()?);
+    let cache = words.cache(sampler, steps)?;
     if let Some(mask) = &mask {
         let of = (pictures[0].width, pictures[0].height);
         ensure!((mask.width, mask.height) == of, "the mask is {} x {}, the picture {} x {}", mask.width, mask.height, of.0, of.1);
@@ -1363,7 +1364,7 @@ fn flux3_edit(words: &Words, model: &str) -> Result<()> {
         let mask = Some(inputs::token_mask(&pixels, fitted.width));
         from.picture = Some(Begun { fitted, strength: 1.0, latents, pixels: Some(pixels), mask });
     }
-    let how = Sampling { steps, sampler, seed, threads, products, cache: None };
+    let how = Sampling { steps, sampler, seed, threads, products, cache };
     flux3(&gpu, &files, prompt, &pictures, size, guidance, how, from, outs, start)
 }
 

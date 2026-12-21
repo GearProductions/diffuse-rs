@@ -10,6 +10,54 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 21 December 2026, last of all: FLUX 3 Klein's steps skipped, and Krea 2's and MOSS-Image's samplers against ComfyUI
+
+A rented RTX 5090 (Linux, driver 595.91.07, limited to 450 W).
+
+**Steps skipped** (`--cache`), measured as in [the night's section](#21-december-2026-night-steps-skipped---cache-off-by-default):
+1024 x 1024, the same four prompts, `diffuse image --cache X` against `--cache 0.0001` from the same noise, Euler, bf16. The
+times are of the sampling alone.
+
+| | Threshold | Calls skipped | Sampling | Times as fast | PSNR (dB) |
+|---|---:|---:|---:|---:|---:|
+| FLUX 3 Klein base, 50 steps, guidance 4 | none | | 20.06 s | | |
+| | **0.1** | 15.75 | 13.80 s | 1.45 | 30.1 (25.6 to 34.2) |
+| | 0.2 | 25.75 | 9.83 s | 2.04 | 26.6 (23.9 to 30.0) |
+| FLUX 3 Klein, 16 steps | none | | 3.56 s | | |
+| | **0.1** | 1 | 3.35 s | 1.06 | two the same picture, 35.0 and 32.3 |
+| | 0.2 | 5 | 2.45 s | 1.45 | 25.8 (22.9 to 29.0) |
+
+What the pictures look like: at 0.1 the base model's are the whole sampling's with small things moved (gears on the
+watchmaker's bench, the trees of the poster); the lettering ("OPEN LATE", "ALPINE LINE 1923") held at both thresholds on
+both models, and the faces and compositions too. At 0.2 the base model's poster has its viaduct and trees drawn otherwise.
+An edit of a 1024 x 1024 picture by the base model (`diffuse edit --model flux3-base --cache`) took 20.3 s where it took
+42.7 s, 27 of 50 calls skipped, and looked the same. The command no longer refuses `--cache` with FLUX 3 Klein.
+
+**Samplers, and a picture kept in part** (`krea2_check samplers`, `moss_check samplers`, against ComfyUI at `12bf1e3` with
+PyTorch 2.14.1 from the same noises, by `scripts/reference/walk_ref.py`: 512 x 512, 8 steps, three noises; Krea 2 Raw at
+ComfyUI's cfg 4.5, the makers' guidance 3.5; MOSS-Image at 3). The rms of the final latents from ComfyUI's in f32, beside
+that of ComfyUI's own in bf16, the mean over the three noises:
+
+| | Krea 2 Turbo | ComfyUI, bf16 | Krea 2 Raw | ComfyUI, bf16 | MOSS-Image | ComfyUI, bf16 |
+|---|---:|---:|---:|---:|---:|---:|
+| `euler` | 0.0146 | 0.0469 | 0.0354 | 0.0647 | 0.101 | 0.107 |
+| `euler-ancestral` | 0.0268 | 0.0737 | 0.0361 | 0.0700 | 0.186 | 0.240 |
+| `lcm` | 0.0580 | 0.0847 | 0.0806 | 0.152 | 0.184 | 0.205 |
+| `er-sde` | 0.0294 | 0.0628 | 0.0480 | 0.0745 | 0.142 | 0.169 |
+| `res-2m` | 0.0147 | 0.0638 | 0.0527 | 0.113 | 0.164 | 0.247 |
+| a start at 0.6, part kept | 0.0047 | 0.0122 | 0.0149 | 0.0244 | 0.0279 | 0.0349 |
+
+Another sampler is 0.069 to 0.9 away. Where the picture is kept the latents are the picture's own (0 apart). The
+picture's latents are 0.00256 from ComfyUI's encoder's in f32 on Krea 2 (Qwen-Image's encoder; ComfyUI's bf16 0.00340)
+and 0.00997 on MOSS-Image (FLUX.2's small one; 0.84 of ComfyUI's bf16 error). ComfyUI's MOSS-Image runs every block in
+both passes: the check matches it with no block skipped, where the makers (and `diffuse image`) skip block 22 in the
+empty prompt's pass.
+
+From the fox picture, 1024 x 1024 (looked at, not measured): at `--strength 0.6` Krea 2 Turbo turns it to a watercolour and
+keeps the fox, wall and fields where they were; MOSS-Image keeps it a photograph, the fox redrawn. With `--mask` (a
+rectangle over the fox, a cat asked for) both show the rectangle's edges: the mist lighter inside, the cat cut off at its
+side.
+
 ## 21 December 2026, later still: LTX-2.5's diffusion decoder (1.45 s against its makers' 2.35 to 3.66)
 
 One rented RTX 4090 24 GB (driver 615.71.09, Linux). The decoder alone, loaded, on latents of each size, in bf16. The makers' code at

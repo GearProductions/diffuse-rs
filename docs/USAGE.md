@@ -160,8 +160,10 @@ with `_` too.
 FLUX 3 Klein distilled is told at each call which noise level it lands on, the next call's, as ComfyUI tells it; its makers
 sample it by `euler`. `res-2s` with it was not compared with another program's.
 
-Krea 2 and MOSS-Image take them too, and `--image` and `--mask`, through the same loop as `--cache`. They have not yet been
-compared with ComfyUI's on a card (`krea2_check samplers`, `moss_check samplers`, against `scripts/reference/walk_ref.py`).
+Krea 2 (Turbo and Raw) and MOSS-Image take them too, and `--image` and `--mask`, through the same loop as `--cache`: checked
+against ComfyUI's on an RTX 5090, every sampler, a start kept in part, and the picture's latents against ComfyUI's encoder
+(`krea2_check samplers`, `moss_check samplers`, against `scripts/reference/walk_ref.py`). ComfyUI's MOSS-Image skips no block
+in the empty prompt's pass; the makers skip block 22 there, and so does `diffuse image`.
 With MOSS-Image and `--image`, `--sigmas` gives the levels of the steps run: it begins below 1, or the picture is not used.
 
 ### Steps skipped
@@ -176,13 +178,14 @@ be: a faster sampling, and a picture near the whole one's, not the same. It is o
 far the answer may be expected to have changed, 0.1 when none is given; a larger one skips more. The first fifth of the
 steps and the last are always made, and the command says how many were skipped.
 
-- At 0.1 a sampling is 1.3 times as fast on Klein's base model, 1.4 on MOSS-Image, 1.8 on Krea 2 and 2.7 for
-  `diffuse edit`. The pictures looked at kept their composition, faces and lettering. A scene full of small things (gears,
+- At 0.1 a sampling is 1.3 times as fast on Klein's base model, 1.4 on MOSS-Image and FLUX 3 Klein's base, 1.8 on Krea 2
+  and 2.7 for `diffuse edit`. The pictures looked at kept their composition, faces and lettering. A scene full of small things (gears,
   tools, the hands among them) is partly drawn anew, and Krea 2's skin is a little smoother.
 - At 0.2 it is 2 to 3 times as fast, and it shows: Krea 2 and `diffuse edit` spoiled lettering that was right without it.
   Use it for drafts.
 - LTX-2.5's `--dev plain` (its first stage) skips nothing at 0.1. At 0.2 it is 1.3 times as fast and makes another clip:
-  other faces, another sound. Ideogram's 12 steps leave next to nothing to skip; it gains when more are asked for.
+  other faces, another sound. Ideogram's 12 steps leave next to nothing to skip; it gains when more are asked for. FLUX 3
+  Klein distilled's 16 skip 0 to 3 calls at 0.1, and 4 to 6 at 0.2 (1.45 times as fast, composition and lettering kept).
 - With fewer than 12 steps, a sampler that draws fresh noise (`euler-ancestral`, `lcm`, `er-sde`) or `--dev fine`, it is
   refused: no step is like the one before. [The measurements](BENCH.md).
 - When to skip is EasyCache's rule (https://arxiv.org/abs/2507.02860), decided on the velocity after the guidance rather than
@@ -213,8 +216,10 @@ steps as asked (ComfyUI's `denoise`). Klein in its 4 steps changes a picture's s
 **A mask** (`--mask`, with `--image`, or with `diffuse edit`): a picture of the same size, white where the result is made anew,
 black where the picture is kept, greys in between. The pixels under black are the picture's own, not decoded again.
 `--strength` is then 1 unless said. A model shown only its own noise blends poorly at the edges; two ways blend well:
-with Klein, give the same picture as a `--reference` as well; with FLUX 3 Klein, use `diffuse edit --mask`; Krea 2 and MOSS-Image have no such way yet; with Z-Image, add
-`--control-model Z-Image-Fun-Controlnet-Union-2.1.safetensors`, which was trained to inpaint.
+with Klein, give the same picture as a `--reference` as well; with FLUX 3 Klein, use `diffuse edit --mask`; with Z-Image, add
+`--control-model Z-Image-Fun-Controlnet-Union-2.1.safetensors`, which was trained to inpaint. Krea 2 and MOSS-Image have no
+such way yet: a rectangle masked on them shows its edges (the mist lighter inside than around it, an animal cut off at the
+line), as FLUX 3 Klein's `diffuse image --mask` does.
 
 **A control** (`--control`, `z-image`): the result follows a control picture, made beforehand by a tool of your own: a pose, a
 depth map, edges (canny, HED), a scribble or a grey picture. It runs `alibaba-pai/Z-Image-Fun-Controlnet-Union-2.1` (February
@@ -265,7 +270,7 @@ diffuse edit person.png jacket.png "The person from the first image wearing the 
 
 One picture alone is read at its size (up to 4 megapixels) and the result has that size; several are each fitted under one
 megapixel, and the result has the first one's shape, unless `--size` says otherwise. `--steps`, `--guidance` (base only),
-`--seed`, `--count`, `--products`, `--lora` and `--sampler` are as for `diffuse image`. `--mask` limits the edit to a part of the first
+`--seed`, `--count`, `--products`, `--lora`, `--sampler` and `--cache` are as for `diffuse image`. `--mask` limits the edit to a part of the first
 picture, of whose size it is (not with `--size`). Its licence is not Apache's: the terms are
 [above](#a-picture).
 

@@ -18,10 +18,13 @@
   `diffuse edit` too), checked against ComfyUI's (`flux3_check samplers`).
 - Krea 2 and MOSS-Image take the samplers, `--image`/`--strength` and `--mask`, through their host-side loop (`walk`, which
   takes what is kept of a picture), and Krea 2's pictures are encoded by Qwen-Image's encoder (`krea2_pipeline::encoded`).
-  Not yet compared with ComfyUI's on a card: `krea2_check samplers` and `moss_check samplers` do it against
-  `scripts/reference/walk_ref.py`, and the suite's `krea2-samplers`, `krea2-raw-samplers` and `moss-samplers` run them once
-  a machine names `WALK_REFS`. FLUX 3 Klein's `walk` takes the step cache too; the command refuses `--cache` with it until
-  what it costs is measured.
+  Checked against ComfyUI at `12bf1e3` on an RTX 5090 (`krea2_check samplers` for Turbo and Raw, `moss_check samplers`,
+  against `scripts/reference/walk_ref.py`): every sampler and a start kept in part nearer ComfyUI's f32 than its bf16 is, or
+  within 1.5 times it, the kept part the picture's own, and the picture's latents against ComfyUI's encoder. The suite's
+  `krea2-samplers`, `krea2-raw-samplers` and `moss-samplers` run them once a machine names `WALK_REFS`. A masked part's
+  edges show on both models.
+- FLUX 3 Klein takes `--cache` (`diffuse image` and `diffuse edit`): at 0.1 its base model samples 1.45 times as fast,
+  PSNR 30.1 against the whole sampling; the distilled model's 16 steps skip little below 0.2.
 - Calls of a plan that touch nothing of each other's can run at the same time (`Plan::beside`, `Plan::alongside`): 7 % off a pass of
   FLUX 3 Image Klein on an RTX 5090.
 - Steps skipped (`--cache [threshold]`, on `diffuse image`, `diffuse edit` and `diffuse video --dev plain`; `StepCache` and

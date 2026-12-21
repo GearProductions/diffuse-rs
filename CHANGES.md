@@ -18,6 +18,12 @@
   `diffuse edit` too), checked against ComfyUI's (`flux3_check samplers`).
 - Calls of a plan that touch nothing of each other's can run at the same time (`Plan::beside`, `Plan::alongside`): 7 % off a pass of
   FLUX 3 Image Klein on an RTX 5090.
+- Steps skipped (`--cache [threshold]`, on `diffuse image`, `diffuse edit` and `diffuse video --dev plain`; `StepCache` and
+  the requests' `cache` in the library), off by default: a call of the model whose answer is expected to have changed little
+  is not made, by EasyCache's rule on the guided velocity. At the default 0.1, 1.3 to 2.7 times as fast by model, for a
+  picture near the whole sampling's and not the same; LTX-2.5 skips nothing there. Refused under 12 steps and with
+  samplers that draw fresh noise. MOSS-Image and Krea 2 have a host-side loop for it (`walk`, against the card's by
+  `walk_check`); the cost by `cache_check`.
 - The library takes an IC-LoRA's guide as floats and gives LTX-2.5's frames as floats (`ltx_pipeline::Frames`,
   `make_floats`), so an HDR plate goes through without a stop at 8 bits. `hdr::Space` takes RGB floats between
   scene-linear ACEScg, scene-linear Rec.709, ACEScct codes and display values: the model sees the last two.

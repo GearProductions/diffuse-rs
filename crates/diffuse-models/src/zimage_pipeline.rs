@@ -6,6 +6,7 @@ use crate::flux2_vae;
 use crate::klein::{Decoded, Held, Loading, Passes, Sampled, vectors};
 use crate::load;
 use crate::sampler::{self, Kept, Move};
+use crate::step_cache::StepCache;
 use crate::zimage::{TimeEmbed, ZImage};
 use anyhow::{Context, Result, ensure};
 use diffuse_spirv::plan::Kind;
@@ -198,7 +199,8 @@ impl<'a> Transformer<'a> {
 
     /// The same by any sampler: `moves` (`Sampler::moves` of a `schedule`), of as many calls as the steps the
     /// transformer was laid out for or fewer. `fresh` draws a call's noise where the sampler asks for one, laid out
-    /// as the noise; `kept` is what is kept of a picture, laid out as the noise too, if any.
+    /// as the noise; `kept` is what is kept of a picture, laid out as the noise too, if any; `cache` skips the calls it can.
+    #[allow(clippy::too_many_arguments)]
     pub fn walk(
         &self,
         states: [&[u8]; 2],
@@ -206,6 +208,7 @@ impl<'a> Transformer<'a> {
         moves: &[Move],
         guidance: f32,
         kept: Option<&Kept>,
+        mut cache: Option<&mut StepCache>,
         mut fresh: impl FnMut(usize) -> Vec<f32>,
     ) -> Result<Sampled> {
         let (start, levels) = (Instant::now(), moves.iter().map(|m| m.sigma).collect::<Vec<_>>());
@@ -214,9 +217,9 @@ impl<'a> Transformer<'a> {
         let x = self.given(states, noise, &levels)?;
         self.held.gpu.run_plan(&self.held, 0..self.prompt_calls, 1)?;
         // (The model predicts the picture less the noise: the velocity's opposite.)
-        let mut passes = Passes::new(&self.held, self.prompt_calls, ZImage::VEC_STEP, (-1.0, 1.0 + guidance))?;
+        let mut passes = Passes::new(&self.held, self.prompt_calls, &[("vec", ZImage::VEC_STEP)], (-1.0, 1.0 + guidance))?;
         let kept = kept.map(|k| k.laid_out(|v| ZImage::pack(v, height, width)));
-        let velocity = |call: usize, x: &[f32]| passes.keeping(kept.as_ref(), call, moves[call].sigma, x);
+        let velocity = |call: usize, x: &[f32]| passes.keeping(kept.as_ref(), cache.as_deref_mut(), call, moves[call].sigma, x);
         let tokens = sampler::walk(moves, x, velocity, |call| ZImage::pack(&fresh(call), height, width))?;
         Ok(passes.sampled(ZImage::unpack(&tokens, height, width), start, self.step_flops))
     }

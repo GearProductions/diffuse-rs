@@ -551,7 +551,7 @@ impl Models for Card<'_, '_, '_> {
         }
         self.watch.say(pass.what);
         let (video, audio) = noised(&transformer.scene, [Some(&pass.video), pass.sound.as_deref()], pass.sigmas[0], &mut noise);
-        let how = Sampling { way: Way::Ancestral(pass.eta), guidance: None };
+        let how = Sampling { way: Way::Ancestral(pass.eta), guidance: None, cache: None };
         sampled(transformer, &how, pass.sigmas, video, audio, &mut noise, self.watch)
     }
 

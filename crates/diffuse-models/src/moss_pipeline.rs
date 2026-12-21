@@ -6,10 +6,12 @@
 
 use crate::ace_dit::{self, Derived, Tower};
 use crate::flux2::{Products, SingleBlock, from_bf16, to_bf16};
-use crate::klein::{Held, Loading, Sampled};
+use crate::klein::{Held, Loading, Passes, Sampled};
 use crate::load;
 use crate::moss::Moss;
 use crate::parts::{self, Parted};
+use crate::sampler::{self, Move};
+use crate::step_cache::StepCache;
 use anyhow::{Context, Result, ensure};
 use diffuse_spirv::plan::{Kind, Plan};
 use diffuse_text::{Tokenizer, moss_prompt};
@@ -281,6 +283,33 @@ impl<'a> Transformer<'a> {
         let latents = gpu.read(&self.held, "state")?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
         let flops = self.step_flops * self.model.steps as f64;
         Ok(Sampled { latents, took: start.elapsed(), on_card, flops, held, steps: each })
+    }
+
+    /// The same by any sampler: `moves` (`Sampler::moves` of a schedule), of as many calls as the steps the transformer
+    /// was laid out for or fewer. `fresh` draws a call's noise where the sampler asks for one, laid out as the latents;
+    /// `cache` skips the calls it can.
+    pub fn walk(
+        &self,
+        states: &[&[u8]],
+        noise: &[f32],
+        moves: &[Move],
+        guidance: f32,
+        mut cache: Option<&mut StepCache>,
+        fresh: impl FnMut(usize) -> Vec<f32>,
+    ) -> Result<Sampled> {
+        let (start, steps) = (Instant::now(), self.model.steps as usize);
+        ensure!(!moves.is_empty() && moves.len() <= steps, "the transformer is laid out for {steps} calls, not {}", moves.len());
+        let mut levels: Vec<f32> = moves.iter().map(|m| m.sigma as f32).collect();
+        levels.resize(steps, 0.0);
+        self.held.gpu.fill(&self.held, "sines", &self.model.sines(&levels))?;
+        self.prepare(states, noise, guidance)?;
+        const PARTS: [(&str, u64); 2] = [("mods", Moss::MODS_ROW), ("mods.last", Moss::LAST_ROW)];
+        let mut passes = Passes::new(&self.held, self.prepared, &PARTS, (1.0, guidance))?;
+        let velocity = |call: usize, x: &[f32]| passes.keeping(None, cache.as_deref_mut(), call, moves[call].sigma, x);
+        let latents = sampler::walk(moves, noise.to_vec(), velocity, fresh)?;
+        // (As they were, for `sample`.)
+        self.held.gpu.fill(&self.held, "sines", &self.model.sines(&self.layout.sigmas[..steps]))?;
+        Ok(passes.sampled(latents, start, self.step_flops))
     }
 }
 

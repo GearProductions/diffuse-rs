@@ -100,9 +100,9 @@ pub struct Gemm {
     /// The end of a block: the sums added to a start read from a fourth buffer (`m` x `n`, of `C`'s type), as
     /// they are or gated. Rounded once.
     pub plus: Option<Plus>,
-    /// With a gated end: rows from the first number on read their gates the second number of gates further (LTX's
-    /// reference tokens, whose timestep is not the generated tokens').
-    pub split: Option<(u32, u32)>,
+    /// With a gated end, one more buffer, the last: each row's level (an integer), its gates that many times this
+    /// number of gates further (tokens at timesteps of their own: a reference's, a kept frame's).
+    pub levels: Option<u32>,
     /// A bias: one more buffer, the last, holds a number an output (of `C`'s type), added to the sums.
     pub bias: bool,
     /// The product as a convolution: `A`, `C` and the start are images, a pixel a row.
@@ -437,7 +437,7 @@ impl Gemm {
             out_at: 0,
             pair: 0,
             plus: None,
-            split: None,
+            levels: None,
             bias: false,
             conv: None,
             gelu: false,
@@ -517,20 +517,19 @@ impl Gemm {
     }
 
     /// The same product in PTX (`diffuse_cuda::gemm`), for NVIDIA's cards from Ampere on: bf16 numbers (weights
-    /// widened from 8 bits with their scales), sums in floats, with the same ends. `None` for convolutions, a split of
-    /// the gates, a gated sum with a bias, and other types.
+    /// widened from 8 bits with their scales), sums in floats, with the same ends. `None` for convolutions, a
+    /// gated sum with a bias, and other types.
     pub fn ptx(&self) -> Option<crate::Ptx> {
         let g = *self;
         let (bf, f8) = (Elem::Bf16, Elem::F8E4M3);
         let eight = g.a == f8 && g.w == f8;
         let kinds = ((g.a == bf && g.w == bf && !g.row_scales) || eight) && g.out == bf && g.acc == Elem::F32;
-        let ends = g.conv.is_none() && g.split.is_none();
         let (gated, start) = match g.plus {
             None => (None, false),
             Some(Plus::Gated(at)) => (Some(at), false),
             Some(Plus::Start) => (None, true),
         };
-        if !(kinds && ends) {
+        if !kinds || g.conv.is_some() {
             return None;
         }
         let mut p = diffuse_cuda::gemm::Product {
@@ -539,6 +538,7 @@ impl Gemm {
             out_at: g.out_at,
             pair: g.pair,
             gated,
+            levels: g.levels,
             start,
             bias: g.bias,
             scales: g.scales,
@@ -565,7 +565,7 @@ impl Gemm {
     }
 
     /// The kernel in SPIR-V. Buffers: `A` (m x k), `W` (its outputs x k), `C` (m rows), then the start and the gates
-    /// when `plus`, then the bias, then an 8-bit weight's scales (floats, one a row of `W`).
+    /// when `plus`, then the bias, then an 8-bit weight's scales (floats, one a row of `W`), then the rows' levels.
     fn spirv(&self) -> Kernel {
         let (g, t) = (*self, self.tiling);
         assert!(g.k % t.depth == 0, "the inner size is walked a tile's depth at a time");
@@ -625,6 +625,7 @@ impl Gemm {
         };
         let bias = g.bias.then(|| kb.storage(g.out, true));
         let scales = g.scales.then(|| kb.storage(Elem::F32, true));
+        let levels = g.levels.map(|apart| (kb.storage(Elem::U32, true), apart));
         let ta = kb.coop_ty(g.a, t.rows, t.depth, CoopUse::A, t.scope);
         let tb = kb.coop_ty(if bytes { g.a } else { g.w }, t.depth, t.cols, CoopUse::B, t.scope);
         let tb8 = bytes.then(|| kb.coop_ty(Elem::I8, t.depth, t.cols, CoopUse::B, t.scope));
@@ -683,20 +684,18 @@ impl Gemm {
         });
         // start + gate * sum, for one place of a tile: (row, column, sum, start, the tile's first gate[, the tile's
         // first bias]).
-        assert!(g.split.is_none() || gates.is_some(), "a split is of the gates");
-        let split = g.split;
+        assert!(levels.is_none() || gates.is_some(), "levels are of the gates");
         let gated = gates.map(|(gates, _)| {
             let mut params = vec![u32t, u32t, f32t, f32t, u32t];
             params.extend(gated_bias.then_some(u32t));
-            // (With a split, last the tile's first row.)
-            params.extend(split.map(|_| u32t));
+            // (With levels, last the tile's first row.)
+            params.extend(levels.map(|_| u32t));
             kb.func(f32t, &params, move |kb, p| {
                 let mut at = kb.add(p[1], p[4]);
-                if let Some((from, apart)) = split {
+                if let Some((levels, apart)) = levels {
                     let row = kb.add(p[0], p[p.len() - 1]);
-                    let (from, apart, zero) = (kb.cu(from), kb.cu(apart), kb.cu(0));
-                    let later = kb.uge(row, from);
-                    let by = kb.uselect(later, apart, zero);
+                    let (level, apart) = (kb.load(levels, row), kb.cu(apart));
+                    let by = kb.mul(level, apart);
                     at = kb.add(at, by);
                 }
                 let gate = kb.load(gates, at);
@@ -986,7 +985,7 @@ impl Gemm {
                             let col = kb.cu(t.cols * j);
                             extra.push(kb.add(n0, col));
                         }
-                        if split.is_some() {
+                        if levels.is_some() {
                             let row = kb.cu(t.rows * i);
                             extra.push(kb.add(m0, row));
                         }

@@ -340,6 +340,91 @@ def iclora(
     save_file(saved, out)
 
 
+def images(folder: str, prompt_file: str, out: str, height: str, width: str, frames: str, *pictures: str) -> None:
+    """Their distilled pipeline (`DistilledPipeline`, seed 10) with pictures, each `<file>@<frame>:<strength>[:replace]`: in
+    place of that frame with `replace`, else a guide at it (it may be before the video). Saved: each picture as the
+    pipeline scales it (`image.{i}`, re-compressed at its checkpoint's CRF, height x width x 3 bytes) with
+    `image.{i}.at` (its frame, its strength, 1 for one in place); each transformer call's `step.{n}.video` (the video's
+    tokens, then the guides'), `step.{n}.clean`, `step.{n}.mask`, `step.{n}.positions`, `step.{n}.audio`,
+    `step.{n}.sigma`, its `step.{n}.video_x0` and `step.{n}.audio_x0`; the context; the frames."""
+    from ltx_pipelines.distilled import DistilledPipeline
+    from ltx_pipelines.utils import denoisers
+    from ltx_pipelines.utils.blocks import image_conditioner, prompt_encoder
+    from ltx_pipelines.utils.model_paths import ModelPaths
+    from ltx_pipelines.utils.types import ImageConditioningInput, OffloadMode
+
+    windows_host_buffers()
+    saved: dict[str, torch.Tensor] = {}
+
+    def keep(name: str, tensor: torch.Tensor) -> None:
+        saved[name] = tensor.detach().to("cpu").contiguous().clone()
+
+    inputs = []
+    for i, picture in enumerate(pictures):
+        path, at = picture.rsplit("@", 1)
+        frame, strength, *how = at.split(":")
+        make = ImageConditioningInput.replace if how == ["replace"] else ImageConditioningInput.guide
+        inputs.append(make(path, int(frame), float(strength)))
+        saved[f"image.{i}.at"] = torch.tensor([float(frame), float(strength), float(how == ["replace"])])
+    real_load = image_conditioner.ImageConditioner.load_conditionings
+
+    def load(self, *args, **kwargs):
+        loaded = real_load(self, *args, **kwargs)
+        for i, image in enumerate(loaded):
+            keep(f"image.{i}", torch.tensor(image.still.future.result().pixels))
+        return loaded
+
+    image_conditioner.ImageConditioner.load_conditionings = load
+    real_prompt = prompt_encoder.PromptEncoder.__call__
+
+    def prompt_call(self, prompts, **kwargs):
+        result = real_prompt(self, prompts, **kwargs)
+        keep("context.video", result[0].video_encoding[0])
+        keep("context.audio", result[0].audio_encoding[0])
+        return result
+
+    prompt_encoder.PromptEncoder.__call__ = prompt_call
+    calls = [0]
+    real_denoise = denoisers.SimpleDenoiser.__call__
+
+    def denoise(self, transformer, video_state, audio_state, sigmas, step_index, v_context=None, a_context=None):
+        n = calls[0]
+        keep(f"step.{n}.video", video_state.latent[0])
+        keep(f"step.{n}.clean", video_state.clean_latent[0])
+        keep(f"step.{n}.mask", video_state.denoise_mask.tensor[0].reshape(-1).float())
+        keep(f"step.{n}.positions", video_state.positions[0].float())
+        keep(f"step.{n}.audio", audio_state.latent[0])
+        keep(f"step.{n}.sigma", sigmas[step_index].reshape(1).float())
+        result = real_denoise(self, transformer, video_state, audio_state, sigmas, step_index, v_context, a_context)
+        keep(f"step.{n}.video_x0", result.video.denoised[0])
+        keep(f"step.{n}.audio_x0", result.audio.denoised[0])
+        calls[0] += 1
+        print(f"step {n}: sigma {float(sigmas[step_index]):.6f}, video tokens {video_state.latent.shape[1]}", flush=True)
+        return result
+
+    denoisers.SimpleDenoiser.__call__ = denoise
+    m = folder.rstrip("/")
+    pipeline = DistilledPipeline(
+        model_paths=ModelPaths.from_split(
+            transformer_path=f"{m}/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors",
+            text_encoder_path=f"{m}/text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors",
+            video_vae_path=f"{m}/vae/ltx-2.5-video-vae-conv-bf16.safetensors",
+            audio_vae_path=f"{m}/vae/ltx-2.5-audio-vae-bf16.safetensors",
+        ),
+        spatial_upsampler_path=f"{m}/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
+        loras=(),
+        offload_mode=OffloadMode.CPU,
+    )
+    prompt = open(prompt_file, encoding="utf-8").read()
+    start = time.time()
+    with torch.inference_mode():
+        result = pipeline(prompt=prompt, seed=10, height=int(height), width=int(width), frame_rate=24.0, images=inputs, num_frames=int(frames))
+        video_frames = torch.cat([chunk.to("cpu") for chunk in result.video])
+    print(f"the pipeline: {time.time() - start:.1f} s; {calls[0]} transformer calls")
+    keep("frames", video_frames)
+    save_file(saved, out)
+
+
 def hdr(folder: str, lora: str, embedding: str, video: str, out: str, seed: str = "10") -> None:
     """Their HDR IC-LoRA pipeline (`HDRICLoraPipeline`) without its seam keyframes (`keyframe_strength=None`, their
     `--no-keyframes`) and with the convolutional autoencoder, the source read as display-referred sRGB
@@ -540,4 +625,4 @@ if __name__ == "__main__":
         i = args.index("--tile")
         TILE = [int(v) for v in args[i + 1].split(",")]
         del args[i : i + 2]
-    {"states": states, "video": video, "exact": exact, "audio": audio, "encode": encode, "iclora": iclora, "hdr": hdr}[mode](*args)
+    {"states": states, "video": video, "exact": exact, "audio": audio, "encode": encode, "iclora": iclora, "images": images, "hdr": hdr}[mode](*args)

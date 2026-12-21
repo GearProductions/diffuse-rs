@@ -4,6 +4,11 @@
 
 ### Features
 
+- LTX-2.5 makes a clip from pictures (`diffuse video --image picture.png@FRAME[:STRENGTH]`, any number): its first
+  frame, a guide at any frame or time, or a reference before its start (`@-1s`) or past its end, as the makers'
+  `ImageConditioningInput`. PNG and JPEG are read (by `diffuse edit` and `diffuse upscale` too). Underneath, each token
+  has a noise level of its own (`ltx_tokens`), and an IC-LoRA's guide below strength 1 now evolves with the clip as the
+  makers' does, where it was held as given.
 - LoRAs on every image model (`diffuse image --lora file[:strength]`, `diffuse edit --lora`), any number at once: merged
   into the transformer's weights as they load, so a step costs nothing more and 8-bit products and streaming work
   as before. LoRA, LoKr, LoHa and whole differences, under the makers' names, diffusers' or kohya's; few-step ones

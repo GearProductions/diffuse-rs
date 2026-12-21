@@ -18,6 +18,7 @@ diffuse-models.workspace = true
 diffuse-vk.workspace = true
 diffuse-weights.workspace = true
 png.workspace = true
+zune-jpeg.workspace = true
 
 [lints]
 workspace = true

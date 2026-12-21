@@ -44,6 +44,9 @@ pub struct Product {
     /// Some: `C = start + gate * sums`, rounded once; the start `m` x `n` in bf16 (a fourth buffer), output `o`'s gate
     /// the bf16 at this number plus `o` of a fifth.
     pub gated: Option<u32>,
+    /// With gates, one more buffer, the last: each row's level (an integer), its gates that many times this number of
+    /// gates further.
+    pub levels: Option<u32>,
     /// `C = start + sums`: the start a fourth buffer, `m` x `n` in bf16.
     pub start: bool,
     /// A bias, a bf16 an output, in the next buffer: added to the sums (and the start). Then GELU or SiLU, if asked,
@@ -95,6 +98,7 @@ impl Product {
             out_at: 0,
             pair: 0,
             gated: None,
+            levels: None,
             start: false,
             bias: false,
             scales: false,
@@ -144,7 +148,8 @@ impl Product {
         let gelu = !self.gelu || (self.pair == 0 && !starts && !self.silu);
         let silu = !self.silu || (self.bias && !starts);
         let tanh = !self.tanh || self.gelu || self.pair != 0;
-        one_start && rows_of_n && pair && gated && gelu && silu && tanh
+        let levels = self.levels.is_none() || self.gated.is_some();
+        one_start && rows_of_n && pair && gated && gelu && silu && tanh && levels
     }
 
     pub fn threads(&self) -> u32 {
@@ -175,10 +180,11 @@ impl Product {
 
     /// The buffers the kernel takes: `A`, `W`, `C`, the start (and the gates when gated), the bias, the scales.
     pub fn buffers(&self) -> u32 {
-        3 + u32::from(self.start) + 2 * u32::from(self.gated.is_some()) + u32::from(self.bias) + u32::from(self.scales) + u32::from(self.row_scales)
+        let ends = u32::from(self.bias) + u32::from(self.scales) + u32::from(self.row_scales) + u32::from(self.levels.is_some());
+        3 + u32::from(self.start) + 2 * u32::from(self.gated.is_some()) + ends
     }
 
-    /// The PTX module; its kernel is `product(A, W, C[, start[, gates]][, bias][, scales])`, each the card's address of
+    /// The PTX module; its kernel is `product(A, W, C[, start[, gates]][, bias][, scales][, levels])`, each the card's address of
     /// its first number.
     pub fn ptx(&self) -> String {
         let p = *self;
@@ -216,7 +222,7 @@ impl Product {
         w(&format!(
             ".reg .pred %p<4>;\n.reg .pred %q<{}>;\n.reg .b32 %r<48>;\n.reg .b64 %rd<24>;\n.reg .f32 %acc<{acc}>;\n.reg .b32 %fa<{}>;\n.reg .b32 %fb<{}>;\n\
              .reg .b64 %ga<{ca}>;\n.reg .b64 %gb<{cb}>;\n.reg .b32 %sa<{ca}>;\n.reg .b32 %sb<{cb}>;\n.reg .b32 %oa<2>;\n.reg .b32 %ob<2>;\n\
-             .reg .f32 %t<16>;\n.reg .b32 %h<4>;\n.reg .b32 %gt<{}>;\n.reg .b32 %cb<{}>;\n.reg .f32 %cs<{}>;\n.reg .f32 %cz<{}>;\n.reg .f32 %rs<{}>;",
+             .reg .f32 %t<16>;\n.reg .b32 %h<4>;\n.reg .b32 %gt<{}>;\n.reg .b32 %cb<{}>;\n.reg .f32 %cs<{}>;\n.reg .f32 %cz<{}>;\n.reg .f32 %rs<{}>;\n.reg .b32 %lg<{}>;",
             2 * mi,
             2 * mi * 4,
             2 * nb * 4,
@@ -224,7 +230,8 @@ impl Product {
             nout.max(1),
             2 * nout.max(1),
             2 * nout.max(1),
-            2 * mi
+            2 * mi,
+            2 * mi * nout.max(1)
         ));
         // %rd0 A, %rd1 W, %rd2 C, %rd5 the start, %rd6 the gates, %rd7 the bias, %rd8 the scales.
         let mut regs = vec!["%rd0", "%rd1", "%rd2"];
@@ -242,6 +249,9 @@ impl Product {
         }
         if p.row_scales {
             regs.push("%rd9");
+        }
+        if p.levels.is_some() {
+            regs.push("%rd10");
         }
         for (i, r) in regs.iter().enumerate() {
             w(&format!("ld.param.u64 {r}, [p{i}];\ncvta.to.global.u64 {r}, {r};"));
@@ -489,6 +499,22 @@ impl Product {
                 w(&format!("ld.global.f32 %rs{i}, [%rd18];"));
             }
         }
+        if let Some(apart) = p.levels {
+            // Each of the thread's rows' gates, its level's (the last row's for rows past the end), into the
+            // registers of `%lg`: two neighbours an output's 8.
+            for i in 0..2 * mi {
+                w(&format!(
+                    "add.u32 %r36, %r34, {};\nmin.u32 %r36, %r36, {};\nmul.wide.u32 %rd18, %r36, 4;\nadd.u64 %rd18, %rd18, %rd10;",
+                    i * 8,
+                    p.m - 1
+                ));
+                w("ld.global.b32 %r36, [%rd18];");
+                w(&format!("mul.wide.u32 %rd18, %r36, {};\nadd.u64 %rd18, %rd18, %rd15;", apart * 2));
+                for j in 0..nout {
+                    w(&format!("ld.global.b32 %lg{}, [%rd18+{}];", i * nout + j, j * 8 * 2));
+                }
+            }
+        }
         // bf16 pairs as floats: the low number shifted up, the high one with the low bits cleared.
         let unpack = |w: &mut dyn FnMut(&str), from: &str, lo: &str, hi: &str| {
             w(&format!("shl.b32 %h3, {from}, 16;\nmov.b32 {lo}, %h3;\nand.b32 %h3, {from}, 0xffff0000;\nmov.b32 {hi}, %h3;"));
@@ -503,7 +529,7 @@ impl Product {
         };
         assert!(nout * mi * 2 <= 2 * mi * 4 + 2 * nb * 4, "the starts fit the fragments' registers");
         for j in 0..nout {
-            if p.gated.is_some() {
+            if p.gated.is_some() && p.levels.is_none() {
                 w(&format!("ld.global.b32 %gt{j}, [%rd15+{}];", j * 8 * 2));
             }
             if p.bias {
@@ -560,7 +586,7 @@ impl Product {
         let round =
             |w: &mut dyn FnMut(&str), x: &str| w(&format!("cvt.rn.bf16x2.f32 %h2, {x}, {x};\nand.b32 %h2, %h2, 0xffff0000;\nmov.b32 {x}, %h2;"));
         for j in 0..nout {
-            if p.gated.is_some() {
+            if p.gated.is_some() && p.levels.is_none() {
                 unpack(&mut w, &format!("%gt{j}"), "%t4", "%t5");
             }
             if p.bias {
@@ -575,6 +601,9 @@ impl Product {
                     let second = (i * ni + j + nout) * 4 + half * 2;
                     if starts {
                         unpack(&mut w, &start_reg(j, i, half), "%t2", "%t3");
+                    }
+                    if p.levels.is_some() {
+                        unpack(&mut w, &format!("%lg{}", (2 * i + half) * nout + j), "%t4", "%t5");
                     }
                     // The two neighbours' values, each through the layer's ends, into %t0 and %t1.
                     for (e, out) in [(0u32, "%t0"), (1, "%t1")] {

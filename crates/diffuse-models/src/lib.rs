@@ -20,6 +20,7 @@ pub mod lora;
 pub mod ltx;
 pub mod ltx_audio;
 pub mod ltx_pipeline;
+pub mod ltx_tokens;
 pub mod ltx_transformer;
 pub mod ltx_video;
 pub mod parts;

@@ -240,19 +240,20 @@ impl QwenImage {
             int8: false,
         };
         // (stream, its first row in the joint sequence, its rows, its modules' names, where its vectors are in a
-        // block's, and the pictures' tokens' split.)
-        let split = self.zero_picture.then_some((noise, 6 * w));
+        // block's, and the pictures' tokens' vectors.)
+        let level = self.zero_picture.then(|| (p.buffer("levels", img as u64 * 4, Kind::Input), 6 * w));
         let streams = [
-            (0usize, 0u32, img, ["to_q", "to_k", "to_v", "to_out.0", "norm_q", "norm_k"], "img", 0u32, split),
+            (0usize, 0u32, img, ["to_q", "to_k", "to_v", "to_out.0", "norm_q", "norm_k"], "img", 0u32, level),
             (1, img, txt, ["add_q_proj", "add_k_proj", "add_v_proj", "to_add_out", "norm_added_q", "norm_added_k"], "txt", 12 * w, None),
         ];
         for b in 0..BLOCKS {
             let block = |part: &str| format!("transformer_blocks.{b}.{part}");
             let weight = |p: &mut Plan, part: &str, bytes: u64| p.buffer(&block(part), bytes, Kind::Weight);
             let base = |at: u32| (b * BLOCK_MODS + at) as u64 * 2;
-            for &(s, first, t, names, l, at, split) in &streams {
-                let m = Modulate { tokens: t, width: w, elem: bf, norm: NormBy::Layer, eps: 1e-6, split };
-                let binds = [(stream[s], 0), (mods, base(at + w)), (mods, base(at)), (normed, 0)];
+            for &(s, first, t, names, l, at, level) in &streams {
+                let m = Modulate { tokens: t, width: w, elem: bf, norm: NormBy::Layer, eps: 1e-6, levels: level.map(|(_, apart)| apart) };
+                let mut binds = vec![(stream[s], 0), (mods, base(at + w)), (mods, base(at)), (normed, 0)];
+                binds.extend(level.map(|(levels, _)| (levels, 0)));
                 p.call(format!("{b} {l}: norm"), m.kernel(), m.groups(), &binds, 0.0);
                 let parts: Vec<String> = names[..3].iter().map(|x| block(&format!("attn.{x}.weight"))).collect();
                 let weights = product(&mut p, &format!("{b} {l}"), &block(&format!("attn.{l}_qkv")), &parts, 3 * w, w);
@@ -292,17 +293,19 @@ impl QwenImage {
                 &[(qkv, 0), (qkv, 0), (qkv, 0), (attended, 0), (counts, 0)],
                 4.0 * rows as f64 * rows as f64 * w as f64,
             );
-            for &(s, first, t, names, l, at, split) in &streams {
+            for &(s, first, t, names, l, at, level) in &streams {
                 let out = names[3];
                 let weights =
                     product(&mut p, &format!("{b} {l}"), &block(&format!("attn.{out}.weight")), &[block(&format!("attn.{out}.weight"))], w, w);
                 let bias = weight(&mut p, &format!("attn.{out}.bias"), size(1, w));
-                let g = Gemm { bias: true, plus: Some(Plus::Gated(2 * w)), split, ..Gemm::new(t, w, w, bf, tile) };
-                let binds = [(attended, size(first, w)), (weights, 0), (between[s], 0), (stream[s], 0), (mods, base(at)), (bias, 0)];
+                let g = Gemm { bias: true, plus: Some(Plus::Gated(2 * w)), levels: level.map(|(_, apart)| apart), ..Gemm::new(t, w, w, bf, tile) };
+                let mut binds = vec![(attended, size(first, w)), (weights, 0), (between[s], 0), (stream[s], 0), (mods, base(at)), (bias, 0)];
+                binds.extend(level.map(|(levels, _)| (levels, 0)));
                 p.call(format!("{b} {l}: attention's layer, gated"), g.kernel(), g.groups(), &binds, flops(&g));
 
-                let m = Modulate { tokens: t, width: w, elem: bf, norm: NormBy::Layer, eps: 1e-6, split };
-                let binds = [(between[s], 0), (mods, base(at + 4 * w)), (mods, base(at + 3 * w)), (normed, 0)];
+                let m = Modulate { tokens: t, width: w, elem: bf, norm: NormBy::Layer, eps: 1e-6, levels: level.map(|(_, apart)| apart) };
+                let mut binds = vec![(between[s], 0), (mods, base(at + 4 * w)), (mods, base(at + 3 * w)), (normed, 0)];
+                binds.extend(level.map(|(levels, _)| (levels, 0)));
                 p.call(format!("{b} {l}: feed-forward, norm"), m.kernel(), m.groups(), &binds, 0.0);
                 let mlp = |x: &str| block(&format!("{l}_mlp.net.{x}"));
                 let weights = product(&mut p, &format!("{b} {l} ff"), &mlp("0.proj.weight"), &[mlp("0.proj.weight")], 4 * w, w);
@@ -311,15 +314,17 @@ impl QwenImage {
                 p.call(format!("{b} {l}: feed-forward"), g.kernel(), g.groups(), &[(normed, 0), (weights, 0), (hidden, 0), (bias, 0)], flops(&g));
                 let weights = product(&mut p, &format!("{b} {l} ff"), &mlp("2.weight"), &[mlp("2.weight")], w, 4 * w);
                 let bias = p.buffer(&mlp("2.bias"), size(1, w), Kind::Weight);
-                let g = Gemm { bias: true, plus: Some(Plus::Gated(5 * w)), split, ..Gemm::new(t, w, 4 * w, bf, tile) };
-                let binds = [(hidden, 0), (weights, 0), (stream[s], 0), (between[s], 0), (mods, base(at)), (bias, 0)];
+                let g =
+                    Gemm { bias: true, plus: Some(Plus::Gated(5 * w)), levels: level.map(|(_, apart)| apart), ..Gemm::new(t, w, 4 * w, bf, tile) };
+                let mut binds = vec![(hidden, 0), (weights, 0), (stream[s], 0), (between[s], 0), (mods, base(at)), (bias, 0)];
+                binds.extend(level.map(|(levels, _)| (levels, 0)));
                 p.call(format!("{b} {l}: feed-forward's layer, gated"), g.kernel(), g.groups(), &binds, flops(&g));
             }
         }
 
         // Out: the noise's tokens, a layer norm modulated by the output's scale then shift, the last layer.
         let out = (BLOCKS * BLOCK_MODS) as u64 * 2;
-        let m = Modulate { tokens: noise, width: w, elem: bf, norm: NormBy::Layer, eps: 1e-6, split: None };
+        let m = Modulate { tokens: noise, width: w, elem: bf, norm: NormBy::Layer, eps: 1e-6, levels: None };
         p.call("the last norm", m.kernel(), m.groups(), &[(stream[0], 0), (mods, out), (mods, out + w as u64 * 2), (normed, 0)], 0.0);
         let (wo, bo) = (p.buffer("proj_out.weight", size(LATENT, w), Kind::Weight), p.buffer("proj_out.bias", size(1, LATENT), Kind::Weight));
         // (64 outputs: tiles of 64 columns.)

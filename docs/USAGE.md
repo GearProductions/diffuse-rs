@@ -154,6 +154,30 @@ whole frame is planned at once. Tile sides are multiples of 32 pixels; tile leng
 8 frames. The decoder works in tiles of at most 768 x 768 pixels and 121 frames. A 1536 x 1024 clip of 121 frames
 takes 288 s and 21.9 GB on a Quadro RTX 6000.
 
+### From pictures
+
+```
+diffuse video "The fox turns its head and walks away" -o clip.mp4 --image fox.png --models <folder>
+diffuse video "..." -o clip.mp4 --image first.png --image middle.png@60:0.8 --image end.png@last --models <folder>
+diffuse video "..." -o clip.mp4 --image character.png@-1s --models <folder>
+```
+
+`--image PICTURE@FRAME:STRENGTH`, as many as wanted (PNG or JPEG). FRAME is a frame of the clip, a time (`2.5s`), or
+`last`; left out, it is the first frame. STRENGTH is 1 unless said (less lets the model change the picture).
+
+- **At frame 0** the picture is the clip's first frame. `:replace` holds one the same way inside the clip, at a frame
+  that is one more than a multiple of 8 (9, 17, 25...).
+- **At any other frame** it guides the clip: the clip is drawn to it at that time. `@0:guide` does so at the start.
+- **Before the start**, at a negative frame or time, or past the end, the picture is seen by the model but is not in
+  the clip. How far matters: at `@-1` (a frame before) the clip carries on from it, almost as from a first frame; at
+  `@-1s` (24 frames at 24 a second) it is a reference, for a character or a place that the clip should keep. LoRAs
+  trained with a reference before the clip say how far theirs was: give that time.
+
+Pictures and an IC-LoRA's guide video go together, and every stage sees the pictures. Each is scaled to cover the
+clip's size, cropped to its middle, and compressed once in H.264 by ffmpeg as the makers do (`--image-crf`, 18 by
+default, 0 for none; without ffmpeg it is used as it is): the model was trained on videos' frames, and holds a
+cleaner picture still.
+
 ### From a video: IC-LoRAs
 
 ```

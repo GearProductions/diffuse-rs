@@ -38,8 +38,10 @@ pub(super) fn product(g: Gemm, affine: bool) -> Result<Shader> {
         args.push((c, "res"));
         if let Plus::Gated(at) = plus {
             args.push((c, "gate"));
-            let (from, apart) = g.split.unwrap_or((0, 0));
-            writeln!(post, "float mult = float(gate[{at}+col+(row>={from}?{apart}:0)]);")?;
+            match g.levels {
+                Some(apart) => writeln!(post, "float mult = float(gate[{at}+col+levels[row]*{apart}]);")?,
+                None => writeln!(post, "float mult = float(gate[{at}+col]);")?,
+            }
         }
     }
     if g.bias {
@@ -48,6 +50,9 @@ pub(super) fn product(g: Gemm, affine: bool) -> Result<Shader> {
     if g.scales {
         args.push(("float", "scales"));
         post.push_str("z *= scales[col+W0];\n");
+    }
+    if g.levels.is_some() {
+        args.push(("uint", "levels"));
     }
     if g.bias {
         post.push_str("z += float(bias[col]);\n");

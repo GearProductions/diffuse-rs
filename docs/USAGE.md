@@ -102,6 +102,25 @@ licence:
 - Neither the model nor its pictures may be used to improve another AI model that does what it does. `NOTICE` says what a
   distribution carries.
 
+`--model moss` runs MOSS-Image SFT (5B, Apache-2.0) and `--model moss-base` the model before its instruction tuning, 50
+steps with guidance 3 by default. The files are ComfyUI's (`moss_image_sft_bf16.safetensors` or
+`moss_image_base_bf16.safetensors`, `qwen3.5_9b_bf16.safetensors`, `flux2-vae_small.safetensors`) or the makers' folders
+(`MOSS-Image-SFT`, `MOSS-Image-Base`). `--negative` is what the guidance leads away from (nothing by default).
+`--products i8` samples 2.2 times as fast as bf16 on an RTX 5090, in half the memory (5.4 GB of weights), a pass 1.7 to
+1.9 times as far from the reference; `f8` is slower there and further. The text encoder (13.8 GB) runs in parts on a card
+that cannot hold it.
+
+Few-step LoRAs make a picture in 2 to 8 steps, without guidance:
+
+```
+diffuse image "a fox by a stream" --model moss --steps 4 --guidance 1 --lora moss_sft_4step_rank_64_lora.safetensors -o fox.png
+diffuse image "a fox by a stream" --model moss --sigmas 1,0.91 --guidance 1 --lora <the 2-step one> -o fox.png
+```
+
+`--sigmas` gives the noise level of each step, from 1 down (the last step goes to 0), in place of the makers' schedule: a
+LoRA's page says whether it needs its own. Three were tried: `lvladikov/MOSS-SFT-Distill-4step-LoRA`,
+`lvladikov/MOSS-SFT-Distill-2step-LoRA` (the levels above) and `lodestones/MOSS-Image-SFT-8-steps-dmd`.
+
 ### LoRAs
 
 ```
@@ -119,6 +138,59 @@ does not have; a LoRA of another model is refused, as is a DoRA. A few-step LoRA
 it was made for, no guidance (`--guidance 1` or `--cfg 1`), and for the Qwen-Image-Edit Lightning ones `--shift 3`.
 A LoRA has its own licence, and its model's.
 
+### Samplers
+
+`--sampler`, on every image model and `diffuse edit`, chooses how the steps go from the noise to the picture:
+
+| Name | What it does | Model calls a step |
+|---|---|---|
+| `euler` | A straight line along each prediction: the default, what the makers use | 1 |
+| `euler-ancestral` | Fresh noise at every step: more variation, no settling as steps are added | 1 |
+| `lcm` | Each prediction noised afresh to the next level: for LCM-type few-step LoRAs | 1 |
+| `er-sde` | The third order with fresh noise | 1 |
+| `res-2m` | The second order from the prediction before (ComfyUI's `res_multistep`) | 1 |
+| `res-2s` | The second order in two calls a step, the last step one | 2 |
+
+`lcm` is for models distilled to few steps: with Z-Image's 50-step model and its guidance it burns the colours.
+
+They are ComfyUI's samplers of the same names, number for number from the same noise (`res-2s` is RES4LYF's, without its
+added noise). The noise itself is this engine's, so a seed is not the same picture as in ComfyUI. The names are taken
+with `_` too.
+
+## A picture from pictures
+
+```
+diffuse image "Make the scene a snowy winter night" --reference photo.png -o night.png --model klein --models <folder>
+diffuse image "The dog of the first picture on the sofa of the second" --reference dog.png --reference sofa.png -o both.png --model klein --models <folder>
+diffuse image "An oil painting of a harbour" --image photo.png --strength 0.6 -o painting.png --models <folder>
+diffuse image "Add a red kite in the sky" --image photo.png --mask sky.png --reference photo.png -o kite.png --model klein --models <folder>
+diffuse image "A dancer on a beach" --control pose.png -o dancer.png --model z-image --models <folder>
+```
+
+Pictures are PNG files. Without `--size` the result has the size of the picture it is made from, shrunk to about 1024 x
+1024 pixels if it is larger; with one, the picture is scaled to cover it and its middle kept.
+
+**References** (`--reference`, up to four; `klein` and `klein-base`): pictures the model looks at and the prompt speaks of, as
+an instruction or a description. Each is shrunk to 1024 x 1024 pixels' worth at most, encoded once, and read by every step: on
+an RTX 4090 a step takes 2 times as long with one at 1024 x 768 and 2.6 times with a second at 640 x 512. `diffuse edit`
+takes them too, two beside the picture edited, which the prompt calls picture 1, picture 2 and picture 3.
+
+**A start** (`--image`, every model): the sampling begins from the picture, noised, in place of noise alone. `--strength` is
+how far from it the result may go, over 0 and up to 1 (0.6 by default): the end of a longer schedule is run, always in as many
+steps as asked (ComfyUI's `denoise`). Klein in its 4 steps changes a picture's style little this way; a reference does it better.
+
+**A mask** (`--mask`, with `--image`, or with `diffuse edit`): a picture of the same size, white where the result is made anew,
+black where the picture is kept, greys in between. The pixels under black are the picture's own, not decoded again.
+`--strength` is then 1 unless said. A model shown only its own noise blends poorly at the edges; two ways blend well:
+with Klein, give the same picture as a `--reference` as well; with Z-Image, add
+`--control-model Z-Image-Fun-Controlnet-Union-2.1.safetensors`, which was trained to inpaint.
+
+**A control** (`--control`, `z-image`): the result follows a control picture, made beforehand by a tool of your own: a pose, a
+depth map, edges (canny, HED), a scribble or a grey picture. It runs `alibaba-pai/Z-Image-Fun-Controlnet-Union-2.1` (February
+2026, Apache-2.0; `Z-Image-Fun-Controlnet-Union-2.1.safetensors`, 6.7 GB, under `--models`; `--control-model` names another
+of that repository, the Tile or the lite ones). `--control-strength` is 1 by default; 0.65 to 1 is its makers' range, and 0 is the
+picture without it, bit for bit. A step takes 1.6 times as long. With `--image` and `--mask` the control inpaints as well.
+
 ## A picture made larger
 
 ```
@@ -131,6 +203,14 @@ its makers' pipeline blends them. `--creativity` (0 to 8) is how much the model 
 default. PNG in and out; a picture's colour profile, if it has one, is not applied. The same is a library
 (`diffuse_models::kandinsky_sr_pipeline::Upscaler`).
 
+`--model flash` runs Kandinsky ImageSR 2.0 Flash (December 2026, MIT; `Kandinsky-ImageSR-2.0-Flash/transformer`, 4.1 GB,
+under `--models`; its autoencoder is the 4B model's, taken from either folder): half the size and about
+twice as fast. Its transformer sees the whole picture at once, each token its
+neighbourhood, so only the autoencoder goes by tiles, and the low frequencies of the result are put back to the
+original's, which keeps its colours. The same scales and `--creativity`. A result of 4096 x 4096 pixels takes about 11.5 GB
+of the card's memory; 8192 x 8192 is the most, and the 4B model has no such limit
+(`diffuse_models::kandinsky_flash::Upscaler`).
+
 ## A picture edited
 
 ```
@@ -140,7 +220,8 @@ diffuse edit photo.png "Make it a watercolor painting, keep the composition" -o 
 Qwen-Image-Edit-2511 (its published folder, `Qwen-Image-Edit-2511` with `text_encoder`, `tokenizer`, `transformer`
 and `vae`, under `--models`) edits a picture as an instruction says; `--model 2509` runs Qwen-Image-Edit-2509, of
 which only the `transformer` folder is needed beside 2511's. 40 steps by default (`--steps`), true CFG 4 (`--cfg`)
-away from `--negative` (a space), the result the picture's shape at about 1024 x 1024 or `--size`. The
+away from `--negative` (a space), the result the picture's shape at about 1024 x 1024 or `--size`. `--reference` gives up to
+two more pictures and `--mask` limits the edit to a part ([A picture from pictures](#a-picture-from-pictures)). The
 transformer's products are held in 8 bits (`--group 128`, or 32), so the 20B model takes 14.7 GB. The same is a
 library (`diffuse_models::qwen_image_pipeline::edit`). Both models are under the Apache License 2.0.
 
@@ -205,6 +286,128 @@ whole frame is planned at once. Tile sides are multiples of 32 pixels; tile leng
 8 frames. The decoder works in tiles of at most 768 x 768 pixels and 121 frames. A 1536 x 1024 clip of 121 frames
 takes 288 s and 21.9 GB on a Quadro RTX 6000.
 
+### From pictures
+
+```
+diffuse video "The fox turns its head and walks away" -o clip.mp4 --image fox.png --models <folder>
+diffuse video "..." -o clip.mp4 --image first.png --image middle.png@60:0.8 --image end.png@last --models <folder>
+diffuse video "..." -o clip.mp4 --image character.png@-1s --models <folder>
+```
+
+`--image PICTURE@FRAME:STRENGTH`, as many as wanted (PNG or JPEG). FRAME is a frame of the clip, a time (`2.5s`), or
+`last`; left out, it is the first frame. STRENGTH is 1 unless said (less lets the model change the picture).
+
+- **At frame 0** the picture is the clip's first frame. `:replace` holds one the same way inside the clip, at a frame
+  that is one more than a multiple of 8 (9, 17, 25...).
+- **At any other frame** it guides the clip: the clip is drawn to it at that time. `@0:guide` does so at the start.
+- **Before the start**, at a negative frame or time, or past the end, the picture is seen by the model but is not in
+  the clip. How far matters: at `@-1` (a frame before) the clip carries on from it, almost as from a first frame; at
+  `@-1s` (24 frames at 24 a second) it is a reference, for a character or a place that the clip should keep. LoRAs
+  trained with a reference before the clip say how far theirs was: give that time.
+
+Pictures and an IC-LoRA's guide video go together, and every stage sees the pictures. Each is scaled to cover the
+clip's size, cropped to its middle, and compressed once in H.264 by ffmpeg as the makers do (`--image-crf`, 18 by
+default, 0 for none; without ffmpeg it is used as it is): the model was trained on videos' frames, and holds a
+cleaner picture still.
+
+### Long clips, in chunks
+
+```
+diffuse video "..." -o long.mp4 --frames 481 --chunk 97 --models <folder>
+```
+
+`--chunk 97` makes a clip of any length in chunks of so many frames, as the makers' chunked pipelines do. Each chunk
+goes on from the last `--carry` frames (25 by default, 17 or more) of the one before, pictures and sound, at both
+stages; decoded, one fades into the next over them. The card's memory is that of one chunk, however long the clip, and
+the time grows with the length alone. A chunk sees nothing from before the frames it goes on from: a thing that left
+the picture may come back different. `--tile-frames` samples the whole clip together instead, and costs more. A picture
+of `--image` is seen by the chunk that makes its frame.
+
+### Going on from a clip, and making a part of one again
+
+```
+diffuse video "The fox stands up and walks away" -o longer.mp4 --extend fox.mp4 --frames 96 --models <folder>
+diffuse video "The fox opens its eyes" -o better.mp4 --retake fox.mp4 --from 1.5 --to 3 --models <folder>
+diffuse video "Footsteps on gravel" -o footsteps.mp4 --retake walk.mp4 --keep picture --models <folder>
+```
+
+`--extend CLIP` goes on from a clip: `--frames` (96 by default, a multiple of 8) are added to it. The added frames start
+from the clip's last `--carry` frames and their sound; the file written is the whole, the clip's own frames first.
+Pictures of `--image` are placed from the first frame added. With `--chunk`, any length can be added.
+
+`--retake CLIP --from S --to S` makes the part between two times (seconds) again from the prompt, and keeps the rest,
+which it sees: the makers' `RetakePipeline`, one stage of 8 steps at the clip's size. Times are met to a latent frame, 8
+frames of the video. `--keep sound` makes only the pictures again, to go with the sound as it is; `--keep picture` only
+the sound, which gives a silent clip one. A clip's length is one more than a multiple of 8: a few of its last frames
+may be left out.
+
+Both take the clip's size (cut to multiples of 64 pixels, 32 for a retake) and its frames a second unless `--size` and
+`--fps` say otherwise. The kept part of a retake is decoded with the rest, so it is not the file's own to the bit.
+
+### For a sound, and a sound alone
+
+```
+diffuse video "A woman speaks to the camera in a sunlit kitchen" -o speech.mp4 --sound voice.wav --models <folder>
+diffuse sound "Rain on a tin roof, distant thunder" -o rain.wav --seconds 8 --models <folder>
+```
+
+`--sound FILE` makes a clip that goes with a sound (a voice, music; any file ffmpeg reads): the makers' audio to video.
+The clip is as long as the sound unless `--frames` says otherwise, and its sound is the file's own. `--image` and
+`--chunk` go with it.
+
+`diffuse sound` makes a sound without a video, up to 60 seconds, with the audio half of the transformer alone (6 GB of
+its weights): a WAV of 48 kHz, 24 bits.
+
+### The dev model, guided
+
+```
+diffuse video "A fox runs through snow at sunset" -o fox.mp4 --dev plain --models <folder>
+diffuse video "A fox runs through snow at sunset" -o fox.mp4 --dev fine --models <folder>
+```
+
+The distilled model makes a clip in 11 passes, and that is the default. `--dev` uses the model it was distilled from,
+which is slower and follows its prompt through guidance: each step runs the prompt, a negative prompt, and one or two
+passes that show it what to stay away from.
+
+| | First stage (half the size) | Second stage | Passes |
+|---|---|---|---:|
+| the distilled model | 8 steps | 3 steps | 11 |
+| `--dev plain` | 30 Euler steps of 4 passes | 3 steps, the distilled LoRA in the weights | 123 |
+| `--dev fine` | 15 second-order steps of 6 passes, the LoRA at 0.25 | 3 second-order steps, the LoRA at 0.5 | 100 |
+
+They are the makers' two pipelines (`TI2VidTwoStagesPipeline` and `TI2VidTwoStagesHQPipeline`) with their settings.
+`--steps`, `--guidance` (the video's, 3), `--sound-guidance` (7) and `--negative "what to avoid"` change them. Two more
+files of `Lightricks/LTX-2.5` are needed: `diffusion_models/ltx-2.5-22b-dev-transformer-bf16.safetensors` (42 GB) and
+`loras/ltx-2.5-22b-distilled-lora-450-bf16.safetensors` (8.9 GB; not with `--dev plain --stages 1`).
+
+`--image`, `--lora`, `--sound`, `--chunk`, `--extend` and, with `--dev plain`, `--retake` go with it; `--guide` and the 4-bit
+pack do not.
+
+### More detail, more frames a second: DFR
+
+```
+diffuse video "A fox runs through snow at sunset" -o fox.mp4 --dfr 1 --models <folder>
+diffuse video "A fox runs through snow at sunset" -o fox.mp4 --dfr 2 --models <folder>
+diffuse video "A fox runs through snow at sunset" -o fox.mp4 --dfr 2 --stages 3 --size 1920x1280 --models <folder>
+```
+
+`--dfr` makes the clip as its makers' `DFRPipeline` does, with the distilled model. Pictures of the clip about a second
+apart are made with it, each on its own (its keyframes), and the later stages follow them. The second stage has the
+makers' detailing LoRA and sees the first one's result. `--dfr 2` then doubles the frames a second, and `--dfr 4` doubles
+them twice: `--frames` and `--fps` are the clip's before that, so 73 frames at 24 a second become 145 at 48. With
+`--stages 3`, a last pass makes the clip at twice the size of the stages before it: `--size` is the size that comes out.
+
+Two more files of Lightricks' are needed: `loras/ltx-2.5-22b-ic-lora-pixel-spatial-upscaler-x2-1.0.safetensors`
+(`Lightricks/LTX-2.5-22b-IC-LoRA-Pixel-Spatial-Upscaler`) and, for `--dfr 2` and `4`,
+`latent_upscale_models/ltx-2.5-latent-temporal-upscaler-x2-bf16-1.0.safetensors` (`Lightricks/LTX-2.5`).
+
+`--image` and `--lora` go with it. `--guide`, `--dev`, `--tile`, `--chunk`, `--extend`, `--retake` and `--sound` do not.
+
+### LoRAs of LTX-2.5
+
+`--lora file[:strength]`, as many as wanted: each is merged into the transformer's weights as they load, for every
+stage, at no cost to a step. With `--guide`, that is every one after the first.
+
 ### From a video: IC-LoRAs
 
 ```
@@ -217,13 +420,34 @@ An IC-LoRA makes a clip from another one, the guide: Lightricks publishes them f
 IC-LoRA-*`: Refine-Details, Restore, Deblur, Colorization, Day-To-Night...), under the same Community License. The
 guide is read by ffmpeg, scaled to cover the size (lanczos) and cropped to it, and encoded by the video autoencoder's
 encoder; its tokens follow the clip's in every pass, clean and at the clip's places, with a timestep of their own
-(`--guide-strength`, 1 by default: they never change). `--lora` adds any LoRA of the transformer (`--lora-strength`,
-1 by default), merged into the weights just before each product, so the model's own stay as they are. By default
+(`--guide-strength`, 1 by default: they never change). The first `--lora file[:strength]` is the guide's IC-LoRA. A
+LoRA trained on a guide smaller or slower than the clip says so in its file, and is given one of that size. By default
 the makers' two stages run: the first at half the size with the LoRA and the guide, the second without, or with
 both when `--tile` splits the picture (a window would otherwise make its own picture). `--stages 1` samples once at
-the size from noise, as Refine-Details is run. A guide whose LoRA asks for a smaller or slower reference
-(`reference_downscale_factor`) is not supported yet. 1536 x 1024, 49 frames refined in 1024 x 576 windows in 320 s
+the size from noise, as Refine-Details is run. 1536 x 1024, 49 frames refined in 1024 x 576 windows in 320 s
 on a Quadro RTX 6000.
+
+### LTX-2.5 from a program
+
+`diffuse_models::ltx_pipeline::make` takes a `Request` and gives a `Clip`; `ltx_dfr::make` and `make_sound` are the other
+two ways. Each takes a `Watch` (`diffuse_models::progress`), which hears how far it is and may stop it:
+
+```rust
+let mut tell = |p: Progress| {
+    // p.stage: EncodeText, EncodeGuide, Load, Sample, Decode; p.done of p.total parts; within a step p.window
+    if closed() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+};
+match ltx_pipeline::make(&gpu, &files, &request, threads, &mut Watch::progress(&mut tell)) {
+    Err(e) if e.is::<Cancelled>() => ...,
+```
+
+To stop from another thread without waiting for a report, clone `gpu.stop` there and call `stop()`: whatever model runs
+ends in the same `Cancelled` before its next piece of work, inside a load too. `gpu.stop.again()` lets the GPU be used
+again. What the pipeline held of the card's memory is freed either way.
+
+An IC-LoRA's guide may be floats (`Frames::Floats`, values from 0 to 1 of what the model sees), and `make_floats` hands the
+clip's frames over as floats, one by one. `hdr::Space` converts: a scene-linear ACEScg plate goes in as
+`Space::Acescg.to(Space::Acescct, &plate)` for a LoRA trained on ACEScct, and comes back the other way.
 
 ### SDR to HDR
 

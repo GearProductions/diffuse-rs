@@ -867,6 +867,70 @@ impl Doubled {
     }
 }
 
+/// Every second frame and every second pixel of a spectrogram (a video of one-row pictures): frames 0, 2, 4...,
+/// pixels 1, 3, 5..., the ends zeros. After a causal 3 x 3 convolution, what the same convolution makes at a stride
+/// of 2 padded before in time and after in frequency. Buffers: the video; the result.
+#[derive(Clone, Copy, Debug)]
+pub struct Halved {
+    pub video: Video,
+    pub channels: u32,
+    pub elem: Elem,
+}
+
+impl Halved {
+    pub fn result(&self) -> Video {
+        Video::new(self.video.frames.div_ceil(2), 1, self.video.image.width / 2)
+    }
+
+    pub fn groups(&self) -> [u32; 3] {
+        let r = self.result();
+        walk_groups(r.image, self.channels, r.slots())
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        let (from, to) = (n.video, n.result());
+        assert!(from.image.height == 1, "a spectrogram's frame is one row");
+        let mut kb = Kb::new(THREADS);
+        let x = kb.storage(n.elem, true);
+        let out = kb.storage(n.elem, false);
+        let w = walk(&mut kb, to.image, n.channels);
+        let real = w.real;
+        kb.if_(real, |kb| {
+            let (y, px) = place(kb, to.image, w.pixel);
+            let picture = inside(kb, to.image, y, px);
+            let (frame, a_frame) = shown(kb, to, w.slot);
+            let keep = kb.and(picture, a_frame);
+            // The source: frame 2 f, pixel 2 (x - 1) + 1 of its row.
+            let (one, two, zero_u) = (kb.cu(1), kb.cu(2), kb.cu(0));
+            let sx = kb.sub(px, one);
+            let sx = kb.mul(sx, two);
+            let sx = kb.add(sx, one);
+            let sx = kb.uselect(keep, sx, zero_u);
+            let (per_slot, first) = (kb.cu(from.image.pixels()), kb.cu(from.image.at(0, 0)));
+            let slot = kb.mul(frame, two);
+            let slot = kb.add(slot, one);
+            let at = kb.mul(slot, per_slot);
+            let at = kb.add(at, first);
+            let at = kb.add(at, sx);
+            let cc = kb.cu(n.channels);
+            let at = kb.mul(at, cc);
+            let at = kb.add(at, w.channel);
+            let v = kb.load(x, at);
+            let zero = kb.cf(0.0);
+            let v = kb.fselect(keep, v, zero);
+            let (lead, to_slot) = (kb.cu(to.image.lead()), kb.cu(to.image.pixels()));
+            let o = kb.mul(w.slot, to_slot);
+            let o = kb.add(o, lead);
+            let o = kb.add(o, w.pixel);
+            let o = kb.mul(o, cc);
+            let o = kb.add(o, w.channel);
+            kb.store(out, o, v);
+        });
+        kb.finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -901,6 +965,8 @@ mod tests {
         assert_eq!((input.kernel().buffers, input.groups()), (3, [(3 * 18 * 16u32).div_ceil(256), 53, 1]));
         let doubled = Doubled { video: spectrum, channels: 512, elem };
         assert_eq!((doubled.kernel().buffers, doubled.result()), (2, Video::new(102, 1, 32)));
+        let halved = Halved { video: Video::new(101, 1, 32), channels: 512, elem };
+        assert_eq!((halved.kernel().buffers, halved.result()), (2, Video::new(51, 1, 16)));
         let d2s = DepthToSpace { video, channels: 512, time: 2, space: 2, dropped: 1, elem };
         assert_eq!((d2s.result(), d2s.kernel().buffers), (Video::new(13, 32, 48), 2));
     }

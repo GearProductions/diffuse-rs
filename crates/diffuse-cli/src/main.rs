@@ -1,10 +1,10 @@
 //! `diffuse`, the command.
 //!
-//!   diffuse image "a prompt" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram|krea2-turbo|krea2|flux3|flux3-base]
+//!   diffuse image "a prompt" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram|krea2-turbo|krea2|flux3|flux3-base|moss|moss-base]
 //!                 [--size 1024x1024] [--steps 4] [--guidance 4] [--distill 2|4] [--seed 1] [--count 1]
-//!                 [--products bf16|i8|f8] [--threads 8]
+//!                 [--products bf16|i8|f8] [--negative "a prompt"] [--sigmas 1,0.91] [--threads 8]
 //!
-//! `--products i8` (FLUX.2 Klein, Z-Image, Ideogram, Krea 2 and FLUX 3 Klein, on NVIDIA's cards from Ampere on) runs the transformer's large products in 8-bit
+//! `--products i8` (FLUX.2 Klein, Z-Image, Ideogram, Krea 2, FLUX 3 Klein and MOSS-Image, on NVIDIA's cards from Ampere on) runs the transformer's large products in 8-bit
 //! integers, a scale for each row of weights and each token, and its attentions' scores too (queries and keys in
 //! bytes, a scale for each token's head): faster (GeForce cards multiply them four times as fast as bf16) and half the
 //! weights' memory, and approximate (a pass is some times further from the reference than in bf16; docs/BENCH.md says
@@ -31,9 +31,18 @@
 //! where the law asks for it. No military, surveillance or biometric use, and neither the model nor its pictures may be
 //! used to improve another model that does what it does (NOTICE).
 //!
+//! `--reference` (Klein) shows the model pictures to make the image from; `--image` begins the sampling from one,
+//! `--strength` of the way to noise, and `--mask` (white: made anew) keeps the rest of it; `--control` (Z-Image)
+//! makes the image follow a pose, a depth map or edges.
+//!
+//! MOSS-Image (`--model moss`, the instruction-tuned one, or `moss-base`) is ComfyUI's files or its makers' folders. Its
+//! few-step LoRAs are given with `--lora`, `--guidance 1` (no second pass) and their steps; `--sigmas` gives the noise
+//! levels instead of the makers' schedule, for a LoRA trained at its own (the 2-step one: `--sigmas 1,0.91`).
+//! `--negative` is the prompt the guidance leads away from.
+//!
 //! With `--count 4` the pictures are of seeds 1 to 4, written as picture-1.png to picture-4.png: each model is
 //! loaded once for all of them.
-//!   diffuse upscale picture.png -o larger.png [--scale 4] [--creativity 4] [--models <folder>] [--threads 8]
+//!   diffuse upscale picture.png -o larger.png [--model 4b|flash] [--scale 4] [--creativity 4] [--models <folder>] [--threads 8]
 //!                                          a picture 1, 2 or 4 times larger (Kandinsky ImageSR 2.0; 1 corrects it)
 //!   diffuse music "a caption" -o song.wav [--lyrics lyrics.txt] [--seconds 60] [--bpm 120] [--key "C major"]
 //!                 [--time-signature 4] [--language en] [--seed 1] [--lm-bits 4|16] [--models <folder>] [--threads 8]
@@ -42,19 +51,38 @@
 //!                                          weights at 4 bits as its makers' runtime runs it, or at 16 as published
 //!   diffuse video "a prompt" -o clip.avi [--size 768x512] [--frames 121] [--fps 24] [--seed 1] [--group 128]
 //!                 [--tile 768x512] [--tile-overlap 384x256] [--tile-frames 49] [--frame-overlap 24]
-//!                 [--lora ic-lora.safetensors] [--lora-strength 1] [--guide clip.mp4] [--guide-strength 1]
-//!                 [--stages 2|1] [--stage1-steps 8] [--stage2-steps 3] [--models <folder>] [--threads 8]
+//!                 [--lora file.safetensors[:STRENGTH]]... [--guide clip.mp4] [--guide-strength 1]
+//!                 [--image picture.png@FRAME[:STRENGTH][:replace|:guide]]... [--image-crf 18]
+//!                 [--dev plain|fine] [--steps 30] [--guidance 3] [--sound-guidance 7] [--negative "what to avoid"]
+//!                 [--chunk 97] [--carry 25] [--extend clip.mp4] [--sound voice.wav]
+//!                 [--retake clip.mp4 --from 1.5 --to 3 [--keep picture|sound]] [--dfr 1|2|4]
+//!                 [--stages 2|1|3] [--stage1-steps 8] [--stage2-steps 3] [--models <folder>] [--threads 8]
 //!                                          a clip and its sound with LTX-2.5 (distilled, two stages): its
 //!                                          published files (`Lightricks/LTX-2.5`), under the LTX-2 Community
 //!                                          License. An AVI is written here (uncompressed); an MP4, MOV, MKV or
 //!                                          WebM by ffmpeg, when it is on the PATH. `--tile` samples the
 //!                                          second stage in windows of so many pixels, `--tile-frames` both
 //!                                          stages in windows of so many frames, fused at every step.
-//!                                          `--lora` adds a LoRA of the transformer; with `--guide`, an IC-LoRA
-//!                                          makes the clip from that video (read by ffmpeg, scaled to cover the
+//!                                          `--lora` adds LoRAs, as many as wanted; with `--guide`, the first is
+//!                                          an IC-LoRA that makes the clip from that video (read by ffmpeg, scaled to cover the
 //!                                          size and cropped), seen by the first stage and, when the windows
 //!                                          split the picture, by the second; `--stages 1` samples once at the
-//!                                          size, from noise (Refine-Details' recipe)
+//!                                          size, from noise (Refine-Details' recipe). `--image` makes it
+//!                                          from pictures, as many as wanted: one at frame 0 is its first
+//!                                          frame, one at any other frame (`@60`), time (`@2.5s`) or its end
+//!                                          (`@last`) guides it there, one before its start (`@-1s`) is a
+//!                                          reference it follows without showing it. `--chunk` makes a long
+//!                                          clip in chunks of so many frames, each going on from the last
+//!                                          `--carry` of the one before; `--extend` goes on from an existing
+//!                                          clip (`--frames`: how many are added); `--sound` makes the clip go
+//!                                          with a sound; `--retake` makes a part of an existing clip again,
+//!                                          its pictures, its sound (`--keep` the other as it is) or both.
+//!                                          `--dfr` is the makers' slower way for more detail (DFR), at so many
+//!                                          times the frames a second; with `--stages 3`, its last pass doubles
+//!                                          the size
+//!   diffuse sound "a prompt" -o sound.wav [--seconds 5] [--seed 1] [--lora file.safetensors[:STRENGTH]]...
+//!                 [--group 128] [--models <folder>] [--threads 8]
+//!                                          a sound without a video, with LTX-2.5's audio half
 //!   diffuse hdr clip.mp4 -o clip_hdr.mp4 [--input-colorspace srgb_gamma|srgb] [--exr-colorspace acescg|acescct|
 //!                 srgb_linear] [--exr-depth 16|32] [--frames 385] [--seed 10] [--group 128] [--tile 1024x576]
 //!                 [--tile-overlap 512x288] [--tile-frames 49] [--frame-overlap 24] [--models <folder>] [--threads 8]
@@ -78,17 +106,26 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use diffuse_models::flux2::{Klein, Products};
+use diffuse_models::flux2_vae::Latents;
 use diffuse_models::flux3::{self, Klein3};
-use diffuse_models::flux3_pipeline::{self, Picture};
+use diffuse_models::flux3_pipeline;
 use diffuse_models::ideogram;
 use diffuse_models::ideogram_pipeline;
+use diffuse_models::inputs::{self, Picture};
+use diffuse_models::kandinsky_flash;
 use diffuse_models::kandinsky_sr::KandinskySr;
 use diffuse_models::kandinsky_sr_pipeline::Upscaler;
 use diffuse_models::klein;
 use diffuse_models::krea2;
 use diffuse_models::krea2_pipeline;
 use diffuse_models::lora::{self, Lora};
+use diffuse_models::ltx_dfr::{self, Dfr};
+use diffuse_models::ltx_pipeline::{LoraWeights, Retake, Stereo, Taken};
+use diffuse_models::moss::Moss;
+use diffuse_models::moss_pipeline;
+use diffuse_models::progress::Watch;
 use diffuse_models::qwen3::Qwen3;
+use diffuse_models::sampler::{self, Kept, Sampler};
 use diffuse_models::zimage_pipeline;
 use diffuse_vk::Gpu;
 use diffuse_weights::WeightFile;
@@ -98,7 +135,7 @@ mod avi;
 use std::time::Instant;
 
 /// A model the command runs: its name here and its makers', its files (what each is, and its name as its
-/// makers ship it: a file, or a folder of a file's shards), and its makers' sampling: the steps, and the guidance,
+/// makers ship it: a file, or a folder of a file's shards; other names it goes by after a `|`), and its makers' sampling: the steps, and the guidance,
 /// which a model distilled to sample without one does not take.
 struct Model {
     name: &'static str,
@@ -117,10 +154,11 @@ enum Family {
     Ideogram,
     Krea2(krea2_pipeline::Variant),
     Flux3,
+    Moss,
 }
 
 /// The fastest first: it is the one run when no `--model` is given and its files are there.
-const MODELS: [Model; 8] = [
+const MODELS: [Model; 10] = [
     Model {
         name: "klein",
         title: "FLUX.2 Klein 4B",
@@ -219,7 +257,36 @@ const MODELS: [Model; 8] = [
         steps: flux3::BASE_STEPS,
         guidance: Some(flux3::BASE_GUIDANCE),
     },
+    // (OpenMOSS-Team/MOSS-Image-SFT and -Base, as ComfyUI's files or their makers' folders: their text encoder is
+    // Qwen3.5 9B's text tower, their autoencoder FLUX.2's with its small decoder.)
+    Model {
+        name: "moss",
+        title: "MOSS-Image (SFT)",
+        family: Family::Moss,
+        files: [
+            ("text encoder", "qwen3.5_9b_bf16.safetensors|MOSS-Image-SFT/text_encoder|MOSS-Image-Base/text_encoder"),
+            ("transformer", "moss_image_sft_bf16.safetensors|MOSS-Image-SFT/transformer"),
+            ("autoencoder", MOSS_VAE),
+        ],
+        steps: Moss::STEPS,
+        guidance: Some(Moss::GUIDANCE),
+    },
+    Model {
+        name: "moss-base",
+        title: "MOSS-Image (base)",
+        family: Family::Moss,
+        files: [
+            ("text encoder", "qwen3.5_9b_bf16.safetensors|MOSS-Image-Base/text_encoder|MOSS-Image-SFT/text_encoder"),
+            ("transformer", "moss_image_base_bf16.safetensors|MOSS-Image-Base/transformer"),
+            ("autoencoder", MOSS_VAE),
+        ],
+        steps: Moss::STEPS,
+        guidance: Some(Moss::GUIDANCE),
+    },
 ];
+
+const MOSS_VAE: &str =
+    "flux2-vae_small.safetensors|MOSS-Image-SFT/vae/diffusion_pytorch_model.safetensors|MOSS-Image-Base/vae/diffusion_pytorch_model.safetensors";
 
 /// LTX-2.5's files (Lightricks/LTX-2.5 as published), in the order `ltx_pipeline::make` takes them.
 const LTX: [(&str, &str); 5] = [
@@ -228,6 +295,16 @@ const LTX: [(&str, &str); 5] = [
     ("upsampler", "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"),
     ("video vae", "ltx-2.5-video-vae-conv-bf16.safetensors"),
     ("audio vae", "ltx-2.5-audio-vae-bf16.safetensors"),
+];
+
+/// What the dev model has of its own (`--dev`): its transformer, and the LoRA that makes the second stage distilled.
+const LTX_DEV: [(&str, &str); 2] =
+    [("dev transformer", "ltx-2.5-22b-dev-transformer-bf16.safetensors"), ("distilled LoRA", "ltx-2.5-22b-distilled-lora-450-bf16.safetensors")];
+
+/// What DFR has of its own (`--dfr`): the LoRA of its second stage and its last pass, and the upscaler of its rounds.
+const LTX_DFR: [(&str, &str); 2] = [
+    ("detailing LoRA", "ltx-2.5-22b-ic-lora-pixel-spatial-upscaler-x2-1.0.safetensors"),
+    ("temporal upscaler", "ltx-2.5-latent-temporal-upscaler-x2-bf16-1.0.safetensors"),
 ];
 
 /// The HDR pipeline's files: LTX-2.5's transformer and video autoencoder, the SDR-to-HDR IC-LoRA and its context
@@ -245,17 +322,31 @@ const UPSCALER: [(&str, &str); 2] = [
     ("autoencoder", "Kandinsky-ImageSR-2.0/vae/diffusion_pytorch_model.safetensors"),
 ];
 
-const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram|krea2-turbo|krea2|flux3|flux3-base] [--size 1024x1024] [--steps 4] [--guidance 4] [--distill 2|4] [--seed 1] [--count 1] [--products bf16|i8|f8]
-              [--lora style.safetensors[:0.8]]...
-diffuse upscale picture.png -o larger.png [--scale 4] [--creativity 4] [--models <folder>]
+/// The small one's (kandinskylab/Kandinsky-ImageSR-2.0-Flash as published); its autoencoder is the same file.
+const FLASH: [(&str, &str); 2] = [
+    ("transformer", "Kandinsky-ImageSR-2.0-Flash/transformer/diffusion_pytorch_model.safetensors"),
+    ("autoencoder", "Kandinsky-ImageSR-2.0-Flash/vae/diffusion_pytorch_model.safetensors"),
+];
+
+const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram|krea2-turbo|krea2|flux3|flux3-base|moss|moss-base] [--size 1024x1024] [--steps 4] [--guidance 4] [--distill 2|4] [--seed 1] [--count 1] [--products bf16|i8|f8]
+              [--lora style.safetensors[:0.8]]... [--sampler euler|euler-ancestral|lcm|er-sde|res-2s|res-2m] [--negative \"a prompt\"] [--sigmas 1,0.91]
+              [--reference picture.png]... [--image picture.png [--strength 0.6] [--mask mask.png]]
+              [--control pose.png [--control-strength 1] [--control-model <file>]]
+diffuse upscale picture.png -o larger.png [--model 4b|flash] [--scale 4] [--creativity 4] [--models <folder>]
 diffuse edit picture.png \"an instruction\" -o edited.png [--model 2511|2509] [--negative \" \"] [--steps 40] [--cfg 4] [--size 1024x1024] [--seed 1]
-             [--lora turbo.safetensors[:1]]... [--shift 3] [--group 128|32] [--models <folder>]
+             [--lora turbo.safetensors[:1]]... [--shift 3] [--sampler euler|...] [--group 128|32] [--models <folder>]
+             [--reference another.png]... [--mask mask.png]
 diffuse edit picture.png [more.png]... \"an instruction\" -o edited.png --model flux3|flux3-base [--steps 16] [--guidance 4] [--size 1024x1024] [--seed 1] [--count 1]
              [--products bf16|i8|f8] [--lora style.safetensors[:1]]... [--models <folder>]
 diffuse music \"a caption\" -o song.wav [--lyrics lyrics.txt|\"the lyrics\"] [--seconds 60] [--bpm 120] [--key \"C major\"] [--time-signature 4] [--language en] [--seed 1] [--lm-bits 4|16] [--models <folder>]
 diffuse video \"a prompt\" -o clip.avi|clip.mp4 [--size 768x512] [--frames 121] [--fps 24] [--seed 1] [--group 128|32] [--models <folder>]
               [--tile 768x512] [--tile-overlap 384x256] [--tile-frames 49] [--frame-overlap 24]
-              [--lora ic-lora.safetensors] [--lora-strength 1] [--guide clip.mp4] [--guide-strength 1] [--stages 2|1] [--stage1-steps 8] [--stage2-steps 3]
+              [--lora file.safetensors[:STRENGTH]]... [--guide clip.mp4] [--guide-strength 1]
+              [--image picture.png@FRAME[:STRENGTH][:replace|:guide]]... [--image-crf 18] [--stages 2|1] [--stage1-steps 8] [--stage2-steps 3]
+              [--dev plain|fine] [--steps 30] [--guidance 3] [--sound-guidance 7] [--negative \"what to avoid\"]
+              [--chunk 97] [--carry 25] [--extend clip.mp4] [--sound voice.wav] [--retake clip.mp4 --from 1.5 --to 3 [--keep picture|sound]]
+              [--dfr 1|2|4 [--stages 2|3]]
+diffuse sound \"a prompt\" -o sound.wav [--seconds 5] [--seed 1] [--lora file.safetensors[:STRENGTH]]... [--group 128|32] [--models <folder>]
 diffuse hdr clip.mp4 -o clip_hdr.mp4 [--input-colorspace srgb_gamma|srgb] [--exr-colorspace acescg|acescct|srgb_linear] [--exr-depth 16|32] [--frames 385] [--seed 10]
             [--group 128|32] [--tile 1024x576] [--tile-overlap 512x288] [--tile-frames 49] [--frame-overlap 24] [--models <folder>]
 diffuse models [--models <folder>]
@@ -277,8 +368,13 @@ impl Model {
     /// Its files under `folders`, in the order of `files`, or what is missing of them.
     fn found(&self, folders: &[PathBuf]) -> std::result::Result<Vec<PathBuf>, String> {
         let paths: Vec<Option<PathBuf>> = self.files.iter().map(|(_, name)| find_in(folders, name)).collect();
-        let missing: Vec<String> =
-            self.files.iter().zip(&paths).filter(|(_, path)| path.is_none()).map(|((what, name), _)| format!("the {what}'s file, {name}")).collect();
+        let missing: Vec<String> = self
+            .files
+            .iter()
+            .zip(&paths)
+            .filter(|(_, path)| path.is_none())
+            .map(|((what, name), _)| format!("the {what}'s file, {}", either(name)))
+            .collect();
         if missing.is_empty() { Ok(paths.into_iter().flatten().collect()) } else { Err(missing.join("; ")) }
     }
 
@@ -301,9 +397,15 @@ impl Model {
     }
 }
 
-/// The file of that name under the first of `folders` that holds it.
+/// The file of that name under the first of `folders` that holds it: of the first of its names, where it has several
+/// (`a|b`), that is there.
 fn find_in(folders: &[PathBuf], name: &str) -> Option<PathBuf> {
-    folders.iter().find_map(|folder| find(folder, name, 4))
+    name.split('|').find_map(|name| folders.iter().find_map(|folder| find(folder, name, 4)))
+}
+
+/// A file's names as they are said.
+fn either(name: &str) -> String {
+    name.replace('|', " or ")
 }
 
 fn shown(folders: &[PathBuf]) -> String {
@@ -363,6 +465,13 @@ impl Words {
         }
         Ok(loras)
     }
+    /// The pictures given by an option that may be given several times.
+    fn pictures(&self, name: &str) -> Result<Vec<Picture>> {
+        self.options.iter().filter(|(n, _)| n == name).map(|(_, path)| read_picture(path)).collect()
+    }
+    fn sampler(&self) -> Result<Sampler> {
+        self.option(&["--sampler"]).map_or(Ok(Sampler::Euler), Sampler::named)
+    }
     /// Refuses an option the command does not know, by name.
     /// `--products`: how the transformer's large products multiply.
     fn products(&self) -> Result<Products> {
@@ -405,6 +514,19 @@ fn size(text: &str) -> Result<(u32, u32)> {
     Ok((width, height))
 }
 
+/// `1,0.91` as a sampling's noise levels: from 1 down, the last step's end (0) added where it is not said.
+fn sigmas(text: &str) -> Result<Vec<f32>> {
+    let mut sigmas: Vec<f32> = text
+        .split(',')
+        .map(|s| s.trim().parse().ok().with_context(|| format!("noise levels are written 1,0.91, not {text}")))
+        .collect::<Result<_>>()?;
+    if sigmas.last() != Some(&0.0) {
+        sigmas.push(0.0);
+    }
+    ensure!(sigmas.len() >= 2 && sigmas[0] <= 1.0 && sigmas.windows(2).all(|p| p[0] > p[1]), "noise levels fall from 1 at most to 0: {text} do not");
+    Ok(sigmas)
+}
+
 /// Where each of `count` pictures is written: `out` itself for one, `out` with the picture's number before its
 /// extension for several (picture-1.png, picture-2.png).
 fn numbered(out: &str, count: u32) -> Vec<PathBuf> {
@@ -432,11 +554,25 @@ fn image(words: &Words) -> Result<()> {
         "--threads",
         "--distill",
         "--lora",
+        "--sampler",
+        "--image",
+        "--strength",
+        "--mask",
+        "--reference",
+        "--control",
+        "--control-strength",
+        "--control-model",
+        "--negative",
+        "--sigmas",
     ])?;
     ensure!(words.plain.len() == 2, "one prompt, in quotes\n{USAGE}");
     let (prompt, out) = (&words.plain[1], words.option(&["-o", "--out"]).context("say where to write the picture: -o picture.png")?);
-    let (width, height) = size(words.option(&["--size"]).unwrap_or("1024x1024"))?;
     let (model, paths) = Model::chosen(words.option(&["--model"]), &words.models()?)?;
+    let given = Given::read(words, model.family)?;
+    let (width, height) = match words.option(&["--size"]) {
+        Some(text) => size(text)?,
+        None => given.size(if model.family == Family::ZImage { 32 } else { 1 }),
+    };
     let distill = words.option(&["--distill"]);
     let adapter = if let Some(mode) = distill {
         ensure!(model.family == Family::ZImage && matches!(mode, "2" | "4"), "--distill 2 or 4 requires --model z-image");
@@ -452,25 +588,33 @@ fn image(words: &Words) -> Result<()> {
         words.number("--threads", 8)?,
         words.number("--seed", 1)?,
     );
+    let sampler = words.sampler()?;
     let count: u32 = words.number("--count", 1)?;
     ensure!(steps >= 1 && count >= 1, "at least one step and one picture");
     let products = words.products()?;
     let f8 = products.f8();
     ensure!(
-        !f8 || model.name.starts_with("klein") || matches!(model.family, Family::ZImage | Family::Ideogram | Family::Krea2(_) | Family::Flux3),
-        "8-bit products are for FLUX.2 Klein, Z-Image, Ideogram, Krea 2 and FLUX 3 Klein"
+        !f8 || model.name.starts_with("klein")
+            || matches!(model.family, Family::ZImage | Family::Ideogram | Family::Krea2(_) | Family::Flux3 | Family::Moss),
+        "8-bit products are for FLUX.2 Klein, Z-Image, Ideogram, Krea 2, FLUX 3 Klein and MOSS-Image"
     );
     let guidance = match model.guidance {
         Some(theirs) => Some(words.number("--guidance", theirs)?),
         None => {
             ensure!(
                 words.option(&["--guidance"]).is_none(),
-                "{} samples without guidance: --guidance is for klein-base, z-image, krea2 and flux3-base",
+                "{} samples without guidance: --guidance is for klein-base, z-image, krea2, flux3-base and moss",
                 model.title
             );
             None
         }
     };
+    ensure!(
+        model.family == Family::Moss || words.option(&["--negative", "--sigmas"]).is_none(),
+        "--negative and --sigmas are for moss and moss-base"
+    );
+    let sigmas = words.option(&["--sigmas"]).map(sigmas).transpose()?;
+    ensure!(sigmas.is_none() || words.option(&["--steps"]).is_none(), "--sigmas gives a noise level a step: --steps is not given with it");
     let mut files = paths.iter().map(|path| opened(path)).collect::<Result<Vec<_>>>()?;
     let loras = words.loras()?;
     ensure!(loras.is_empty() || adapter.is_none(), "--distill is a LoRA of its own: give it as one of the --lora instead");
@@ -486,29 +630,30 @@ fn image(words: &Words) -> Result<()> {
         ideogram_pipeline::check_size(width, height)?;
     }
     let (start, gpu) = (Instant::now(), Gpu::open()?);
-    eprintln!("{}, on {} (driver {})", model.title, gpu.caps.name, gpu.caps.driver);
+    let by = if sampler == Sampler::Euler { String::new() } else { format!(" by {}", sampler.name()) };
+    eprintln!("{}{by}, on {} (driver {})", model.title, gpu.caps.name, gpu.caps.driver);
+    let how = Sampling { steps, sampler, seed, threads, products };
+    let from = given.encoded(&gpu, &mut files, model.family, (width, height))?;
     if model.family == Family::Ideogram {
-        return ideogram(&gpu, &files, prompt, (rows, cols), steps, (seed, threads, products), outs, start);
+        return ideogram(&gpu, &files, prompt, (rows, cols), how, &from, outs, start);
     }
     if let Family::Krea2(kind) = model.family {
+        ensure!(sampler == Sampler::Euler, "Krea 2 is sampled by euler only, for now");
         return krea2(&gpu, &files, kind, prompt, (rows, cols), (steps, guidance), (seed, threads, products), outs, start);
     }
     if model.family == Family::Flux3 {
+        ensure!(sampler == Sampler::Euler, "FLUX 3 is sampled by euler only, for now");
         return flux3(&gpu, &files, prompt, &[], Some((rows, cols)), (steps, guidance), (seed, threads, products), outs, start);
     }
+    if model.family == Family::Moss {
+        ensure!(sampler == Sampler::Euler, "MOSS-Image is sampled by euler only, for now");
+        let sigmas = sigmas.unwrap_or_else(|| Moss::schedule(steps, Moss::SHIFT));
+        let prompts = [words.option(&["--negative"]).unwrap_or(""), prompt];
+        let guidance = guidance.filter(|g| *g != 1.0);
+        return moss(&gpu, &files, prompts, (rows, cols), sigmas, guidance, (seed, threads, products), outs, start);
+    }
     if model.family == Family::ZImage {
-        return z_image(
-            &gpu,
-            &files,
-            adapter.as_ref(),
-            prompt,
-            (rows, cols),
-            steps,
-            guidance.unwrap_or(zimage_pipeline::GUIDANCE),
-            (seed, threads, products),
-            outs,
-            start,
-        );
+        return z_image(&gpu, &files, adapter.as_ref(), prompt, (rows, cols), guidance.unwrap_or(zimage_pipeline::GUIDANCE), how, &from, outs, start);
     }
     // A guided step's two passes: the empty prompt's states first, then the prompt's.
     let prompts: &[&str] = if guidance.is_some() { &["", prompt] } else { &[prompt] };
@@ -524,21 +669,176 @@ fn image(words: &Words) -> Result<()> {
     eprintln!("the prompt read: {:.1} s", start.elapsed().as_secs_f64());
     let mut latents = Vec::new();
     {
-        let transformer = klein::Transformer::load(&gpu, &files[1][0], rows, cols, steps, guidance.is_some(), products, threads)?;
-        let schedule = Klein::schedule(steps, rows * cols);
+        let (file, calls, grids) = (&files[1][0], sampler.calls(steps), &from.references.1);
+        let transformer = klein::Transformer::with_references(&gpu, file, rows, cols, grids, calls, guidance.is_some(), products, threads)?;
+        if !grids.is_empty() {
+            transformer.references(&from.references.0)?;
+        }
+        let schedule = from.levels(steps, |steps| Klein::schedule(steps, rows * cols))?;
         for picture in 0..count as u64 {
             let noise = klein::noise(seed + picture, (rows * cols * Klein::LATENT) as usize);
-            let sampled = transformer.sample(&context, &noise, &schedule, guidance)?;
+            let sampled = match sampler {
+                Sampler::Euler if from.picture.is_none() => transformer.sample(&context, &noise, &schedule, guidance)?,
+                _ => {
+                    let (x, kept) = from.begun(schedule[0], &noise);
+                    transformer.walk(&context, &x, &sampler.moves(&schedule), guidance, kept.as_ref(), how.fresh(picture, noise.len()))?
+                }
+            };
             eprintln!("seed {}: {steps} steps in {:.2} s", seed + picture, sampled.took.as_secs_f64());
             latents.push(sampled.latents);
         }
     }
     let decoder = klein::Decoder::load(&gpu, &files[2][0], rows, cols)?;
     for (latents, out) in latents.iter().zip(outs) {
-        written(decoder.decode(latents)?, out)?;
+        written(from.finished(decoder.decode(latents)?), out)?;
     }
     eprintln!("{:.1} s in all", start.elapsed().as_secs_f64());
     Ok(())
+}
+
+/// The pictures a picture is asked to be made from, as they are given.
+struct Given {
+    /// What a sampling begins from, how far (1: from noise alone), and where it is made anew.
+    image: Option<(Picture, f64, Option<Picture>)>,
+    references: Vec<Picture>,
+    /// A control picture, or none for a control that inpaints alone, its model's file, and how much it counts.
+    control: Option<(Option<Picture>, PathBuf, f32)>,
+}
+
+impl Given {
+    fn read(words: &Words, family: Family) -> Result<Given> {
+        let mask = words.option(&["--mask"]).map(read_picture).transpose()?;
+        let strength: f64 = words.number("--strength", if mask.is_some() { 1.0 } else { 0.6 })?;
+        ensure!(strength > 0.0 && strength <= 1.0, "--strength is over 0 and up to 1, not {strength}");
+        let image = words.option(&["--image"]).map(read_picture).transpose()?;
+        ensure!(image.is_some() || (mask.is_none() && words.option(&["--strength"]).is_none()), "--mask and --strength go with --image");
+        if let (Some(image), Some(mask)) = (&image, &mask) {
+            let sizes = (image.width, image.height, mask.width, mask.height);
+            ensure!((sizes.0, sizes.1) == (sizes.2, sizes.3), "the mask is {} x {}, the picture {} x {}", sizes.2, sizes.3, sizes.0, sizes.1);
+        }
+        let references = words.pictures("--reference")?;
+        ensure!(
+            image.is_none() || !matches!(family, Family::Krea2(_) | Family::Flux3 | Family::Moss),
+            "--image is not for Krea 2, FLUX 3 and MOSS-Image yet"
+        );
+        ensure!(references.is_empty() || family == Family::Klein, "--reference is for klein and klein-base (and `diffuse edit`)");
+        ensure!(references.len() <= 4, "Klein is made from at most 4 references");
+        let (control, model) = (words.option(&["--control"]).map(read_picture).transpose()?, words.option(&["--control-model"]));
+        let control = if control.is_some() || (model.is_some() && mask.is_some()) {
+            ensure!(family == Family::ZImage, "--control and --control-model are for z-image");
+            let name = model.unwrap_or(CONTROL);
+            let file = if Path::new(name).is_file() { Some(PathBuf::from(name)) } else { find_in(&words.models()?, name) };
+            let file = file.with_context(|| format!("missing {name} (alibaba-pai/Z-Image-Fun-Controlnet-Union-2.1)"))?;
+            Some((control, file, words.number("--control-strength", 1.0)?))
+        } else {
+            ensure!(model.is_none(), "--control-model needs a control picture (--control) or a --mask to inpaint");
+            ensure!(words.option(&["--control-strength"]).is_none(), "--control gives the control picture");
+            None
+        };
+        Ok(Given { image: image.map(|image| (image, strength, mask)), references, control })
+    }
+
+    /// The size of what is made when none is asked for: the picture's it is made from, 1024 x 1024 without one.
+    fn size(&self, squares: u32) -> (u32, u32) {
+        let first = self.image.as_ref().map(|i| &i.0).or(self.control.as_ref().and_then(|c| c.0.as_ref())).or(self.references.first());
+        first.map_or((1024, 1024), |picture| picture.size(squares))
+    }
+
+    /// The pictures as the model's sampling takes them, by its autoencoder, on the card only here. A control's file becomes
+    /// one of the transformer's.
+    fn encoded(self, gpu: &Gpu, files: &mut [Vec<WeightFile>], family: Family, (width, height): (u32, u32)) -> Result<From> {
+        let latents = if family == Family::ZImage { Latents::Flux1 } else { Latents::Flux2 };
+        let load = |width, height| inputs::Encoder::load(gpu, &files[2][0], latents, width, height);
+        let mut from = From { picture: None, references: (Vec::new(), Vec::new()), control: None };
+        for picture in &self.references {
+            let picture = picture.reference()?;
+            from.references.0.extend(load(picture.width, picture.height)?.klein(&picture)?);
+            from.references.1.push((picture.height / 16, picture.width / 16));
+        }
+        if self.image.is_none() && self.control.is_none() {
+            return Ok(from);
+        }
+        let encoder = load(width, height)?;
+        if let Some((image, strength, mask)) = self.image {
+            let fitted = image.covering(width, height);
+            let latents = match family {
+                Family::Klein => encoder.klein(&fitted)?,
+                Family::ZImage => encoder.z_image(&fitted)?,
+                Family::Ideogram => encoder.ideogram(&fitted)?,
+                Family::Krea2(_) | Family::Flux3 | Family::Moss => bail!("--image is not for Krea 2, FLUX 3 and MOSS-Image yet"),
+            };
+            let pixels = mask.map(|mask| mask.covering(width, height).mask());
+            let mask = pixels.as_ref().map(|m| if family == Family::ZImage { inputs::channel_mask(m, width) } else { inputs::token_mask(m, width) });
+            from.picture = Some(Begun { fitted, strength, latents, pixels, mask });
+        }
+        if let Some((control, path, strength)) = self.control {
+            let file = zimage_pipeline::control(WeightFile::open(&path)?, strength)?;
+            let inpaint = from.picture.as_ref().and_then(|p| Some((&p.fitted, p.pixels.as_deref()?)));
+            from.control = Some(encoder.z_image_control(&file, control.map(|c| c.covering(width, height)).as_ref(), inpaint)?);
+            files[1].push(file);
+        }
+        Ok(from)
+    }
+}
+
+/// The control of Z-Image used unless another is named.
+const CONTROL: &str = "Z-Image-Fun-Controlnet-Union-2.1.safetensors";
+
+/// A picture a sampling begins from: fitted to the size, its latents laid out as the noise, and where it is made anew, by
+/// pixels and laid out as the latents.
+struct Begun {
+    fitted: Picture,
+    strength: f64,
+    latents: Vec<f32>,
+    pixels: Option<Vec<f32>>,
+    mask: Option<Vec<f32>>,
+}
+
+/// What the samplings take of the pictures given.
+struct From {
+    picture: Option<Begun>,
+    /// The references' tokens, and the rows and columns of each.
+    references: (Vec<f32>, Vec<(u32, u32)>),
+    control: Option<Vec<u8>>,
+}
+
+impl From {
+    fn levels(&self, steps: u32, schedule: impl Fn(u32) -> Vec<f64>) -> Result<Vec<f64>> {
+        sampler::levels(steps, self.picture.as_ref().map_or(1.0, |p| p.strength), schedule)
+    }
+
+    /// What a sampling begins with at its first level from a noise, and what it keeps of the picture.
+    fn begun(&self, level: f64, noise: &[f32]) -> (Vec<f32>, Option<Kept>) {
+        let Some(picture) = &self.picture else { return (noise.to_vec(), None) };
+        let kept = |mask: &Vec<f32>| Kept { latents: picture.latents.clone(), noise: noise.to_vec(), mask: mask.clone() };
+        (sampler::begun(level, noise, &picture.latents), picture.mask.as_ref().map(kept))
+    }
+
+    /// The decoded picture, the given one's own pixels where the mask keeps them.
+    fn finished(&self, mut decoded: klein::Decoded) -> klein::Decoded {
+        if let Some((picture, mask)) = self.picture.as_ref().and_then(|p| Some((&p.fitted, p.pixels.as_ref()?))) {
+            picture.under(&mut decoded.rgb, mask);
+        }
+        decoded
+    }
+}
+
+/// How the pictures are sampled: the steps, by what sampler, from which seed on, on how many threads, in what kind
+/// of products.
+#[derive(Clone, Copy)]
+struct Sampling {
+    steps: u32,
+    sampler: Sampler,
+    seed: u64,
+    threads: usize,
+    products: Products,
+}
+
+impl Sampling {
+    /// The fresh noises of the picture of that number, `count` numbers a call.
+    fn fresh(self, picture: u64, count: usize) -> impl FnMut(usize) -> Vec<f32> {
+        move |call| sampler::fresh(self.seed + picture, call, count)
+    }
 }
 
 /// What each LoRA changed, and what of it the model has no layer for.
@@ -549,6 +849,23 @@ fn said(loras: &[Lora], merged: &[lora::Merged]) {
             eprintln!("  {} of its layers are not in this model and do nothing ({first}...)", merged.unknown.len());
         }
     }
+}
+
+/// The dev model's way as the options have it: `how` is plain or fine.
+fn dev_of(words: &Words, how: &str, retaken: bool) -> Result<diffuse_models::ltx_pipeline::Dev> {
+    use diffuse_models::ltx_pipeline::Dev;
+    let fine = match how {
+        "plain" => false,
+        "fine" => true,
+        other => bail!("--dev is plain or fine, not {other}"),
+    };
+    ensure!(!fine || !retaken, "--retake with the dev model is --dev plain");
+    let mut guidance = Dev::guidance(fine);
+    guidance[0].prompt = words.number("--guidance", guidance[0].prompt)?;
+    guidance[1].prompt = words.number("--sound-guidance", guidance[1].prompt)?;
+    ensure!(guidance.iter().all(|g| (1.0..=30.0).contains(&g.prompt)), "a guidance is from 1 (none) to 30");
+    let negative = words.option(&["--negative"]).unwrap_or(Dev::NEGATIVE).to_string();
+    Ok(Dev { negative, guidance, steps: words.number("--steps", Dev::steps(fine))?, fine, refiner: None })
 }
 
 /// A model's file, or each of its shards in a folder (in the order of their names).
@@ -620,12 +937,13 @@ fn z_image(
     adapter: Option<&WeightFile>,
     prompt: &str,
     (rows, cols): (u32, u32),
-    steps: u32,
     guidance: f32,
-    (seed, threads, products): (u64, usize, Products),
+    how: Sampling,
+    from: &From,
     outs: Vec<Output>,
     start: Instant,
 ) -> Result<()> {
+    let Sampling { steps, sampler, seed, threads, products } = how;
     let (empty, states) = {
         let encoder = klein::TextEncoder::load_z_image(gpu, &files[0][0], threads, prompt)?;
         if encoder.parts() > 1 {
@@ -643,21 +961,83 @@ fn z_image(
             rows,
             cols,
             [tokens(&empty), tokens(&states)],
-            steps,
+            sampler.calls(steps),
             threads,
             adapter,
             products,
         )?;
         eprintln!("the transformer ready: {:.1} s", transformer.loading.ready.as_secs_f64());
+        if let Some(control) = &from.control {
+            transformer.controlled(control)?;
+        }
         for picture in 0..outs.len() as u64 {
             let noise = klein::noise(seed + picture, (16 * 4 * rows * cols) as usize);
-            let sampled = transformer.sample([&empty, &states], &noise, guidance)?;
+            let sampled = match sampler {
+                Sampler::Euler if from.picture.is_none() => transformer.sample([&empty, &states], &noise, guidance)?,
+                _ => {
+                    let levels = from.levels(steps, |steps| transformer.schedule(steps))?;
+                    let (x, kept) = from.begun(levels[0], &noise);
+                    transformer.walk([&empty, &states], &x, &sampler.moves(&levels), guidance, kept.as_ref(), how.fresh(picture, noise.len()))?
+                }
+            };
             let kind = if adapter.is_some() { "distilled" } else { "guided" };
             eprintln!("seed {}: {steps} {kind} steps in {:.2} s ({})", seed + picture, sampled.took.as_secs_f64(), sampled.slow_steps());
             latents.push(sampled.latents);
         }
     }
     let decoder = zimage_pipeline::Decoder::load(gpu, &files[2][0], rows, cols)?;
+    for (latents, out) in latents.iter().zip(outs) {
+        written(from.finished(decoder.decode(latents)?), out)?;
+    }
+    eprintln!("{:.1} s in all", start.elapsed().as_secs_f64());
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn moss(
+    gpu: &Gpu,
+    files: &[Vec<WeightFile>],
+    prompts: [&str; 2],
+    (rows, cols): (u32, u32),
+    sigmas: Vec<f32>,
+    guidance: Option<f32>,
+    (seed, threads, products): (u64, usize, Products),
+    outs: Vec<Output>,
+    start: Instant,
+) -> Result<()> {
+    // (Without guidance the negative prompt is not read.)
+    let ids = moss_pipeline::ids(if guidance.is_some() { &prompts } else { &prompts[1..] })?;
+    let states = {
+        let longest = ids.iter().map(Vec::len).max().unwrap_or(0);
+        let encoder = moss_pipeline::TextEncoder::load(gpu, &files[0], longest, threads)?;
+        if encoder.parts() > 1 {
+            eprintln!("Qwen3.5 loaded in {} parts per prompt", encoder.parts());
+        }
+        ids.iter().map(|ids| encoder.states(ids)).collect::<Result<Vec<_>>>()?
+    };
+    let states: Vec<&[u8]> = states.iter().map(Vec::as_slice).collect();
+    let tokens = |i: usize| ids[i].len() as u32;
+    let prompt = tokens(ids.len() - 1);
+    eprintln!("the prompt read ({prompt} tokens): {:.1} s", start.elapsed().as_secs_f64());
+    let steps = sigmas.len() - 1;
+    let mut latents = Vec::new();
+    {
+        let negative = guidance.map(|_| tokens(0));
+        let layout = moss_pipeline::Layout { rows, cols, negative, prompt, sigmas, skipped: Some(Moss::SKIPPED), products };
+        let transformer = moss_pipeline::Transformer::load(gpu, &files[1], layout, threads)?;
+        if let (blocks @ 1.., bytes) = transformer.streamed() {
+            eprintln!("{blocks} of the transformer's blocks ({:.1} GB) stay in the machine's memory", bytes as f64 / 1e9);
+        }
+        eprintln!("the transformer ready: {:.1} s", transformer.loading.ready.as_secs_f64());
+        for picture in 0..outs.len() as u64 {
+            let noise = klein::noise(seed + picture, (rows * cols * Moss::LATENT) as usize);
+            let sampled = transformer.sample(&states, &noise, guidance.unwrap_or(1.0))?;
+            let kind = if guidance.is_some() { "guided " } else { "" };
+            eprintln!("seed {}: {steps} {kind}steps in {:.2} s ({})", seed + picture, sampled.took.as_secs_f64(), sampled.slow_steps());
+            latents.push(sampled.latents);
+        }
+    }
+    let decoder = klein::Decoder::load(gpu, &files[2][0], rows, cols)?;
     for (latents, out) in latents.iter().zip(outs) {
         written(decoder.decode(latents)?, out)?;
     }
@@ -673,11 +1053,12 @@ fn ideogram(
     files: &[Vec<WeightFile>],
     prompt: &str,
     (rows, cols): (u32, u32),
-    steps: u32,
-    (seed, threads, products): (u64, usize, Products),
+    how: Sampling,
+    from: &From,
     outs: Vec<Output>,
     start: Instant,
 ) -> Result<()> {
+    let Sampling { steps, sampler, seed, threads, products } = how;
     let ids = ideogram_pipeline::ids(prompt)?;
     let encoder = ideogram_pipeline::TextEncoder::load(gpu, &files[0][0], ids.len() as u32, threads)?;
     let states = encoder.states(&ids)?;
@@ -689,18 +1070,26 @@ fn ideogram(
     eprintln!("the prompt read ({} tokens{parts}): {:.1} s", ids.len(), start.elapsed().as_secs_f64());
     let mut latents = Vec::new();
     {
-        let transformer = ideogram_pipeline::Transformer::load(gpu, &files[1], rows, cols, ids.len() as u32, steps, products, threads)?;
+        let transformer =
+            ideogram_pipeline::Transformer::load(gpu, &files[1], rows, cols, ids.len() as u32, sampler.calls(steps), products, threads)?;
         eprintln!("the transformer ready: {:.1} s", transformer.loading.ready.as_secs_f64());
         for picture in 0..outs.len() as u64 {
             let noise = klein::noise(seed + picture, (rows * cols * ideogram::Ideogram::LATENT) as usize);
-            let sampled = transformer.sample(&states, &noise)?;
+            let sampled = match sampler {
+                Sampler::Euler if from.picture.is_none() => transformer.sample(&states, &noise)?,
+                _ => {
+                    let levels = from.levels(steps, |steps| transformer.schedule(steps))?;
+                    let (x, kept) = from.begun(levels[0], &noise);
+                    transformer.walk(&states, &x, &sampler.moves(&levels), kept.as_ref(), how.fresh(picture, noise.len()))?
+                }
+            };
             eprintln!("seed {}: {steps} steps in {:.2} s ({})", seed + picture, sampled.took.as_secs_f64(), sampled.slow_steps());
             latents.push(sampled.latents);
         }
     }
     let decoder = ideogram_pipeline::Decoder::load(gpu, &files[2][0], rows, cols)?;
     for (latents, out) in latents.iter().zip(outs) {
-        written(decoder.decode(latents)?, out)?;
+        written(from.finished(decoder.decode(latents)?), out)?;
     }
     eprintln!("{:.1} s in all", start.elapsed().as_secs_f64());
     Ok(())
@@ -818,7 +1207,7 @@ fn flux3(
     for (latents, out) in latents.iter().zip(outs) {
         let mut decoded = decoder.decode(latents)?;
         if let Some(inside) = inside {
-            let cut = Picture { rgb: decoded.rgb, width: decoded.width, height: decoded.height }.cut(inside);
+            let cut = flux3_pipeline::cut(&Picture { rgb: decoded.rgb, width: decoded.width, height: decoded.height }, inside);
             (decoded.rgb, decoded.width, decoded.height, decoded.numbers) = (cut.rgb, cut.width, cut.height, Vec::new());
         }
         written(decoded, out)?;
@@ -854,7 +1243,7 @@ fn flux3_edit(words: &Words, model: &str) -> Result<()> {
     let (size, products) = (words.option(&["--size"]).map(size).transpose()?, words.products()?);
     let size = size.map(|(width, height)| (height / flux3_pipeline::TOKEN, width / flux3_pipeline::TOKEN));
     let (pictures, prompt) = (&words.plain[1..words.plain.len() - 1], &words.plain[words.plain.len() - 1]);
-    let pictures = pictures.iter().map(|path| picture(Path::new(path)).map(|(rgb, width, height)| Picture { rgb, width, height }));
+    let pictures = pictures.iter().map(|path| read_picture(path));
     let pictures = pictures.collect::<Result<Vec<_>>>()?;
     let mut files = paths.iter().map(|path| opened(path)).collect::<Result<Vec<_>>>()?;
     let loras = words.loras()?;
@@ -865,13 +1254,29 @@ fn flux3_edit(words: &Words, model: &str) -> Result<()> {
     flux3(&gpu, &files, prompt, &pictures, size, (steps, guidance), (seed, threads, products), outs, start)
 }
 
-/// A PNG as three bytes a pixel (red, green, blue): grey is made colour, a palette looked up, 16 bits cut to 8, and
-/// an alpha channel dropped (as the reference's `convert("RGB")`). Its colour profile, if it has one, is not applied.
+/// A PNG or a JPEG as three bytes a pixel (red, green, blue): grey is made colour, a palette looked up, 16 bits cut
+/// to 8, and an alpha channel dropped (as the reference's `convert("RGB")`). Its colour profile, if it has one, is
+/// not applied.
+fn read_picture(path: &str) -> Result<Picture> {
+    let (rgb, width, height) = picture(Path::new(path))?;
+    Picture::new(rgb, width, height)
+}
+
+/// The same as its bytes, width and height.
 fn picture(path: &Path) -> Result<(Vec<u8>, u32, u32)> {
-    let file = std::fs::File::open(path).with_context(|| format!("{} cannot be read", path.display()))?;
-    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    let file = std::fs::read(path).with_context(|| format!("{} cannot be read", path.display()))?;
+    if file.starts_with(&[0xff, 0xd8]) {
+        let options =
+            zune_jpeg::zune_core::options::DecoderOptions::default().jpeg_set_out_colorspace(zune_jpeg::zune_core::colorspace::ColorSpace::RGB);
+        let mut decoder = zune_jpeg::JpegDecoder::new_with_options(zune_jpeg::zune_core::bytestream::ZCursor::new(&file), options);
+        let rgb = decoder.decode().map_err(|e| anyhow::anyhow!("{}: {e:?}", path.display()))?;
+        let (width, height) = decoder.dimensions().context("a JPEG's size")?;
+        ensure!(rgb.len() == width * height * 3, "{}: {} bytes of a {width}x{height} JPEG", path.display(), rgb.len());
+        return Ok((rgb, width as u32, height as u32));
+    }
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(file));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().with_context(|| format!("{} is not a PNG", path.display()))?;
+    let mut reader = decoder.read_info().with_context(|| format!("{} is not a PNG or a JPEG", path.display()))?;
     let mut bytes = vec![0u8; reader.output_buffer_size().context("a picture too large to hold")?];
     let info = reader.next_frame(&mut bytes)?;
     let channels = match info.color_type {
@@ -891,26 +1296,117 @@ fn picture(path: &Path) -> Result<(Vec<u8>, u32, u32)> {
     Ok((rgb, info.width, info.height))
 }
 
+/// A picture through H.264 at a quality `crf` and back (ffmpeg's libx264), as LTX's makers prepare one: the model was
+/// trained on frames of videos, and moves a picture as clean as a photograph less. `None` without ffmpeg.
+fn recompressed(rgb: &[u8], width: u32, height: u32, crf: u32) -> Result<Option<(Vec<u8>, u32, u32)>> {
+    use std::process::{Command, Stdio};
+    // (Its video has even sides: the last odd row or column is left out.)
+    let (even_w, even_h) = (width / 2 * 2, height / 2 * 2);
+    let run = |args: &[&str], input: &[u8]| -> Result<Option<Vec<u8>>> {
+        let started = Command::new("ffmpeg").args(["-loglevel", "error"]).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn();
+        let mut child = match started {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            started => started.context("ffmpeg did not start")?,
+        };
+        let mut stdin = child.stdin.take().context("ffmpeg's input")?;
+        // (Written beside the reading, or both ends could wait on a full pipe.)
+        let output = std::thread::scope(|scope| {
+            scope.spawn(move || std::io::Write::write_all(&mut stdin, input));
+            child.wait_with_output()
+        })?;
+        ensure!(output.status.success(), "ffmpeg could not compress a picture of {width}x{height}");
+        Ok(Some(output.stdout))
+    };
+    let (size, crop, crf) = (format!("{width}x{height}"), format!("crop={even_w}:{even_h}:0:0"), crf.to_string());
+    #[rustfmt::skip]
+    let encode = [
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &size, "-r", "1", "-i", "-", "-vf", &crop, "-c:v", "libx264", "-crf", &crf,
+        "-preset", "veryfast", "-pix_fmt", "yuv420p", "-f", "h264", "-",
+    ];
+    let Some(video) = run(&encode, rgb)? else { return Ok(None) };
+    let decoded = run(&["-f", "h264", "-i", "-", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], &video)?.unwrap_or_default();
+    ensure!(decoded.len() == (even_w * even_h * 3) as usize, "ffmpeg gave {} bytes of a {even_w}x{even_h} picture", decoded.len());
+    Ok(Some((decoded, even_w, even_h)))
+}
+
+/// Where a picture goes in a clip, from `--image`'s words.
+#[derive(Debug, PartialEq)]
+struct Placed {
+    path: PathBuf,
+    frame: i32,
+    strength: f32,
+    /// In place of the frame, else a guide.
+    place: bool,
+}
+
+/// `picture.png[@FRAME[:STRENGTH][:replace|:guide]]`: a frame of the clip (`0`), or a time (`-1.0s`), or `last`; before
+/// the clip's start when negative. Without a frame, the clip's first. Frame 0 is held in place unless said
+/// otherwise, any other a guide.
+fn placed(text: &str, frames: u32, fps: f32) -> Result<Placed> {
+    // (A path may hold an `@` of its own: only what reads as a frame after the last one is one.)
+    let frame_of = |word: &str| -> Option<i32> {
+        match word.strip_suffix('s') {
+            _ if word == "last" => Some(frames as i32 - 1),
+            Some(seconds) => seconds.parse::<f32>().ok().filter(|s| s.is_finite()).map(|s| (s * fps).round() as i32),
+            None => word.parse().ok(),
+        }
+    };
+    let split = text.rsplit_once('@').and_then(|(path, at)| {
+        let mut words = at.split(':');
+        Some((path, frame_of(words.next()?)?, words.collect::<Vec<_>>()))
+    });
+    let (path, frame, rest) = split.unwrap_or((text, 0, Vec::new()));
+    let (mut strength, mut place) = (1.0f32, frame == 0);
+    for word in rest {
+        match word {
+            "replace" => place = true,
+            "guide" => place = false,
+            _ => strength = word.parse().ok().with_context(|| format!("--image {text}: {word} is not a strength, \"replace\" or \"guide\""))?,
+        }
+    }
+    ensure!((0.0..=1.0).contains(&strength), "--image {text}: a strength is from 0 to 1");
+    Ok(Placed { path: PathBuf::from(path), frame, strength, place })
+}
+
 fn upscale(words: &Words) -> Result<()> {
-    words.only(&["-o", "--out", "--models", "--scale", "--creativity", "--threads"])?;
+    words.only(&["-o", "--out", "--model", "--models", "--scale", "--creativity", "--threads"])?;
     ensure!(words.plain.len() == 2, "one picture to upscale\n{USAGE}");
     let out = words.option(&["-o", "--out"]).context("say where to write the picture: -o larger.png")?;
     let (factor, level, threads): (u32, u32, usize) = (words.number("--scale", 4)?, words.number("--creativity", 4)?, words.number("--threads", 8)?);
     let t =
         KandinskySr::creativity(factor, level).with_context(|| format!("--scale is 1, 2 or 4 and --creativity 0 to 8, not {factor} and {level}"))?;
     let folders = words.models()?;
-    let paths = UPSCALER
-        .iter()
-        .map(|(what, name)| find_in(&folders, name).with_context(|| format!("the upscaler's {what} is not under {}: {name}", shown(&folders))))
-        .collect::<Result<Vec<_>>>()?;
+    let flash = match words.option(&["--model"]) {
+        None | Some("4b") => false,
+        Some("flash") => true,
+        Some(name) => bail!("--model is 4b or flash, not {name}"),
+    };
+    let found = |(what, name): &(&str, &str)| {
+        // (Flash's autoencoder is the 4B model's, byte for byte.)
+        let same = (flash && *what == "autoencoder").then(|| find_in(&folders, UPSCALER[1].1)).flatten();
+        find_in(&folders, name).or(same).with_context(|| format!("the upscaler's {what} is not under {}: {name}", shown(&folders)))
+    };
+    let paths = if flash { &FLASH } else { &UPSCALER }.iter().map(found).collect::<Result<Vec<_>>>()?;
     let (rgb, width, height) = picture(Path::new(&words.plain[1]))?;
     let file = Output::begin(Path::new(out))?;
     let (model, vae) = (WeightFile::open(&paths[0])?, WeightFile::open(&paths[1])?);
     let (start, gpu) = (Instant::now(), Gpu::open()?);
-    eprintln!("Kandinsky ImageSR 2.0, x{factor} at creativity {level} (t = {t}), on {} (driver {})", gpu.caps.name, gpu.caps.driver);
-    let upscaler = Upscaler::load(&gpu, &model, &vae, t, threads)?;
-    eprintln!("ready: {:.1} s", upscaler.loading.ready.as_secs_f64());
-    let up = upscaler.upscale(&rgb, width, height, factor)?;
+    eprintln!(
+        "Kandinsky ImageSR 2.0{}, x{factor} at creativity {level} (t = {t}), on {} (driver {})",
+        if flash { " Flash" } else { "" },
+        gpu.caps.name,
+        gpu.caps.driver
+    );
+    let ready = |loading: &klein::Loading| eprintln!("ready: {:.1} s", loading.ready.as_secs_f64());
+    let up = if flash {
+        let upscaler = kandinsky_flash::Upscaler::load(&gpu, &model, &vae, t, (width * factor, height * factor), threads)?;
+        ready(&upscaler.loading);
+        upscaler.upscale(&rgb, width, height, factor)?
+    } else {
+        let upscaler = Upscaler::load(&gpu, &model, &vae, t, threads)?;
+        ready(&upscaler.loading);
+        upscaler.upscale(&rgb, width, height, factor)?
+    };
     let p = up.on_card;
     eprintln!(
         "{width} x {height} to {} x {}: {} tiles in {:.1} s (on the card: encoder {:.1} s, transformer {:.1} s, decoder {:.1} s)",
@@ -961,6 +1457,9 @@ fn edit(words: &Words) -> Result<()> {
         "--threads",
         "--lora",
         "--shift",
+        "--sampler",
+        "--reference",
+        "--mask",
     ])?;
     ensure!(words.plain.len() == 3, "a picture and an instruction\n{USAGE}");
     let out = words.option(&["-o", "--out"]).context("say where to write the picture: -o edited.png")?;
@@ -971,12 +1470,22 @@ fn edit(words: &Words) -> Result<()> {
         words.number("--group", 128)?,
         words.number("--threads", 8)?,
     );
-    ensure!((1..=120).contains(&steps), "--steps is 1 to 120");
+    let sampler = words.sampler()?;
+    let most = if sampler == Sampler::Res2s { 60 } else { 120 };
+    ensure!((1..=most).contains(&steps), "--steps is 1 to {most}");
     let (size, loras) = (words.option(&["--size"]).map(size).transpose()?, words.loras()?);
     let folders = words.models()?;
     let which = words.option(&["--model"]).unwrap_or("2511");
     let (folder, transformer) = qwen_edit_folders(&folders, which)?;
     let (rgb, width, height) = picture(Path::new(&words.plain[1]))?;
+    let more = words.pictures("--reference")?;
+    ensure!(more.len() <= 2, "an edit reads at most 3 pictures: the one edited and two --reference");
+    let mask = words.option(&["--mask"]).map(read_picture).transpose()?;
+    if let Some(mask) = &mask {
+        ensure!((mask.width, mask.height) == (width, height), "the mask is {} x {}, the picture {width} x {height}", mask.width, mask.height);
+        ensure!(size.is_none(), "a mask keeps the picture's size: not with --size");
+    }
+    let mask = mask.map(|mask| mask.mask());
     let file = Output::begin(Path::new(out))?;
     let (start, gpu) = (Instant::now(), Gpu::open()?);
     eprintln!("Qwen-Image-Edit-{which}, {steps} steps, true CFG {cfg}, on {} (driver {})", gpu.caps.name, gpu.caps.driver);
@@ -984,6 +1493,8 @@ fn edit(words: &Words) -> Result<()> {
         picture: &rgb,
         height,
         width,
+        more: &more,
+        mask: mask.as_deref(),
         prompt: &words.plain[2],
         negative: words.option(&["--negative"]).unwrap_or(" "),
         steps,
@@ -995,6 +1506,7 @@ fn edit(words: &Words) -> Result<()> {
         contexts: None,
         loras: &loras,
         shift: words.option(&["--shift"]).map(|_| words.number("--shift", 0f64)).transpose()?,
+        sampler,
     };
     let edited = diffuse_models::qwen_image_pipeline::edit(&gpu, &folder, &transformer, &request, threads)?;
     said(&loras, &edited.merged);
@@ -1129,12 +1641,27 @@ fn video(words: &Words) -> Result<()> {
         "--tile-frames",
         "--frame-overlap",
         "--lora",
-        "--lora-strength",
         "--guide",
         "--guide-strength",
+        "--image",
+        "--image-crf",
         "--stages",
         "--stage1-steps",
         "--stage2-steps",
+        "--chunk",
+        "--carry",
+        "--dev",
+        "--negative",
+        "--steps",
+        "--guidance",
+        "--sound-guidance",
+        "--dfr",
+        "--extend",
+        "--sound",
+        "--retake",
+        "--from",
+        "--to",
+        "--keep",
         "--models",
         "--threads",
     ])?;
@@ -1160,7 +1687,34 @@ fn video(words: &Words) -> Result<()> {
             })
             .transpose()
     };
-    let (width, height) = sides("--size")?.unwrap_or((768, 512));
+    let [extended, retaken, heard] = ["--extend", "--retake", "--sound"].map(|name| words.option(&[name]));
+    ensure!([extended, retaken].iter().flatten().count() < 2, "--extend goes on from a clip and --retake makes a part of one again: one of them");
+    ensure!(retaken.is_none() || heard.is_none(), "--retake keeps or makes the clip's own sound: without --sound");
+    for name in ["--from", "--to", "--keep"] {
+        ensure!(retaken.is_some() || words.option(&[name]).is_none(), "{name} goes with --retake");
+    }
+    let stages: u32 = words.number("--stages", if retaken.is_some() { 1 } else { 2 })?;
+    let dfr: Option<u32> = words.option(&["--dfr"]).map(str::parse).transpose().context("--dfr is 1, 2 or 4")?;
+    if let Some(times) = dfr {
+        ensure!([1, 2, 4].contains(&times), "--dfr is how many times the frames a second: 1, 2 or 4, not {times}");
+        ensure!(stages == 2 || stages == 3, "--dfr is made in 2 stages, or in 3 with a last one at twice the size");
+        let not = ["--tile", "--tile-frames", "--guide", "--chunk", "--extend", "--retake", "--sound", "--dev", "--stage1-steps", "--stage2-steps"];
+        for name in not {
+            ensure!(words.option(&[name]).is_none(), "--dfr goes without {name}");
+        }
+    } else {
+        ensure!(stages == 1 || stages == 2, "--stages is 1 or 2 (3 with --dfr), not {stages}");
+    }
+    ensure!(retaken.is_none() || stages == 1, "--retake is made in one stage");
+    // (An existing clip's size and rate are what goes on from it, or is made again in it, has.)
+    let existing = extended.or(retaken).map(|path| probed(path).map(|p| (path, p))).transpose()?;
+    let own = existing.map(|(_, (w, h, ..))| {
+        let cell = if stages == 1 { 32 } else { 64 };
+        (w / cell * cell, h / cell * cell)
+    });
+    let (width, height) = sides("--size")?.or(own).unwrap_or((768, 512));
+    ensure!(width > 0 && height > 0, "a clip of at least 128 x 128");
+    let fps: f32 = words.number("--fps", existing.map_or(24.0, |(_, (_, _, fps, _))| fps))?;
     // The sampling in windows: `--tile` of the video's pixels (the second stage's), `--tile-frames` of its frames
     // (both stages'), each sharing half by default.
     let (tile_width, tile_height) = sides("--tile")?.unwrap_or((0, 0));
@@ -1171,44 +1725,135 @@ fn video(words: &Words) -> Result<()> {
     }
     tiling.overlap[2] = words.number("--frame-overlap", tiling.overlap[2])?;
     let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64 % (1 << 32)).unwrap_or(1);
-    let stages: u32 = words.number("--stages", 2)?;
-    ensure!(stages == 1 || stages == 2, "--stages is 1 or 2, not {stages}");
-    let lora = match words.option(&["--lora"]) {
-        Some(path) => {
-            ensure!(Path::new(path).is_file(), "the LoRA {path} is not a file");
-            Some((PathBuf::from(path), words.number("--lora-strength", 1.0f32)?))
+    // (With a guide, the first LoRA is the IC-LoRA made for it, on where the guide is seen; the others, or all, are
+    // merged into the weights.)
+    let mut loras = words.loras()?;
+    let carry: u32 = words.number("--carry", 25)?;
+    // The existing clip's frames and sound, and the sound to go with, all of them.
+    let clip = existing.map(|(path, _)| Ok::<_, anyhow::Error>((every_frame(path, width, height)?, sound_of(path)?))).transpose()?;
+    let count = clip.as_ref().map_or(0, |(frames, _)| frames.len() / (width * height * 3) as usize) as u32;
+    let heard = heard.map(|path| sound_of(path)?.with_context(|| format!("{path} has no sound"))).transpose()?;
+    // (A length a clip can have, at most so many frames.)
+    let whole = |frames: u32| frames.saturating_sub(1) / 8 * 8 + 1;
+    let frames: u32 = match (extended, retaken, &heard) {
+        (Some(path), ..) => {
+            let added: u32 = words.number("--frames", 96)?;
+            ensure!(added > 0 && added.is_multiple_of(8), "--frames is how many are added to the clip, a multiple of 8: {added} is not");
+            ensure!(carry % 8 == 1 && carry >= 17, "--carry is 17 frames or more, one more than a multiple of 8: {carry} is not");
+            ensure!(count >= carry, "{path} has {count} frames: fewer than the {carry} that what is added goes on from (--carry)");
+            carry + added
+        }
+        (_, Some(path), _) => {
+            ensure!(words.option(&["--frames"]).is_none(), "a retake is as long as its clip: without --frames");
+            ensure!(count >= 9, "{path} has {count} frames: too few");
+            whole(count)
+        }
+        (.., Some(sound)) => words.number("--frames", whole((sound[0].len() as f64 / 48_000.0 * fps as f64) as u32).max(9))?,
+        _ => words.number("--frames", 121)?,
+    };
+    if retaken.is_some() && frames < count {
+        eprintln!("the clip's last {} frames are left out: its length is one more than a multiple of 8", count - frames);
+    }
+    // (What comes before what is made: the clip's frames but those it goes on from.)
+    let kept = if extended.is_some() { count - carry } else { 0 };
+    let samples = |frames: u32| (frames as f64 / fps as f64 * 48_000.0).round_ties_even() as usize;
+    let cut = |sound: &Stereo, from: u32, to: u32| {
+        [0, 1].map(|side| {
+            let mut part: Vec<f32> = sound[side].iter().skip(samples(from)).take(samples(to) - samples(from)).copied().collect();
+            part.resize(samples(to) - samples(from), 0.0);
+            part
+        })
+    };
+    let bytes = |frames: u32| frames as usize * (width * height * 3) as usize;
+    let taken = |from: u32, to: u32| {
+        clip.as_ref().map(|(all, sound)| Taken { frames: all[bytes(from)..bytes(to)].to_vec(), sound: sound.as_ref().map(|s| cut(s, from, to)) })
+    };
+    let before = if extended.is_some() { taken(kept, count) } else { None };
+    let retake = match retaken {
+        Some(_) => {
+            let (from, to) = (words.number("--from", 0.0f32)?, words.number("--to", f32::MAX)?);
+            let (video, sound) = match words.option(&["--keep"]) {
+                None => (true, true),
+                Some("sound") => (true, false),
+                Some("picture" | "pictures") => (false, true),
+                Some(other) => bail!("--keep is picture or sound, not {other}"),
+            };
+            taken(0, frames).map(|source| Retake { source, span: [from, to], video, sound })
         }
         None => None,
     };
-    let frames: u32 = words.number("--frames", 121)?;
     let guide = match words.option(&["--guide"]) {
         Some(path) => {
-            ensure!(lora.is_some(), "a guide video goes with the IC-LoRA trained on it: --lora");
-            let full = guide_frames(path, width, height, frames)?;
+            ensure!(existing.is_none(), "--extend and --retake go without --guide");
+            ensure!(!loras.is_empty(), "a guide video goes with the IC-LoRA trained on it: --lora");
+            let Lora { path: lora, strength } = loras.remove(0);
+            let lora = LoraWeights::open(&lora, strength)?;
+            let (w, h) = (width / lora.smaller, height / lora.smaller);
+            let full = guide_frames(path, w, h, frames)?;
             // (The first stage of two runs at half the size, and sees the guide there.)
-            let half = if stages == 2 { Some(guide_frames(path, width / 2, height / 2, frames)?) } else { None };
-            Some(diffuse_models::ltx_pipeline::Guide { frames: full, half, strength: words.number("--guide-strength", 1.0f32)? })
+            let half = if stages == 2 { Some(guide_frames(path, w / 2, h / 2, frames)?) } else { None };
+            Some(diffuse_models::ltx_pipeline::Guide {
+                lora,
+                frames: full.into(),
+                half: half.map(Into::into),
+                strength: words.number("--guide-strength", 1.0f32)?,
+            })
         }
         None => None,
     };
-    let request = diffuse_models::ltx_pipeline::Request {
+    let crf: u32 = words.number("--image-crf", 18)?;
+    let mut images = Vec::new();
+    for (_, text) in words.options.iter().filter(|(name, _)| name == "--image") {
+        // (In a clip that goes on from another, counted from the first frame added.)
+        let first = before.as_ref().map_or(0, |_| carry);
+        let Placed { path, frame, strength, place } = placed(text, frames - first, fps)?;
+        let frame = frame + first as i32;
+        let (mut rgb, mut width, mut height) = picture(&path)?;
+        if crf != 0 {
+            match recompressed(&rgb, width, height, crf)? {
+                Some(compressed) => (rgb, width, height) = compressed,
+                None => eprintln!("ffmpeg is not on the PATH: the pictures are used as they are, not compressed as the model's makers do"),
+            }
+        }
+        images.push(diffuse_models::ltx_pipeline::Still { rgb, width, height, frame, place, strength });
+    }
+    // The dev model, guided (`--dev`): its own first stage, and the distilled LoRA in the second's.
+    let dev = words.option(&["--dev"]).map(|how| dev_of(words, how, retaken.is_some())).transpose()?;
+    for name in ["--negative", "--steps", "--guidance", "--sound-guidance"] {
+        ensure!(dev.is_some() || words.option(&[name]).is_none(), "{name} goes with --dev: the distilled model is not guided");
+    }
+    ensure!(
+        dev.is_none() || ["--stage1-steps", "--stage2-steps"].iter().all(|name| words.option(&[name]).is_none()),
+        "--stage1-steps and --stage2-steps are the distilled model's: --steps is the dev model's"
+    );
+    let mut request = diffuse_models::ltx_pipeline::Request {
         prompt: words.plain[1].clone(),
         width,
         height,
         frames,
-        fps: words.number("--fps", 24.0)?,
+        fps,
         seed: words.number("--seed", clock)?,
         group: words.number("--group", diffuse_models::ltx_transformer::Transformer::GROUP)?,
         tiling,
-        lora,
         guide,
+        images,
         one_stage: stages == 1,
+        chunk: words.number("--chunk", 0)?,
+        carry,
+        before,
+        retake,
+        heard,
+        dev,
     };
     ensure!([32, 64, 128].contains(&request.group), "--group is 32, 64 or 128, not {}", request.group);
     let threads: usize = words.number("--threads", 8)?;
     let folders = words.models()?;
     let mut files = Vec::new();
-    for (what, name) in video_files(&folders) {
+    let mut names = video_files(&folders);
+    if request.dev.is_some() {
+        (names[0], names[1]) = (LTX[0], LTX_DEV[0]);
+    }
+    for (what, name) in names {
         let path = find_in(&folders, name).with_context(|| format!("LTX-2.5's {what} ({name}) is not under {}", shown(&folders)))?;
         files.push(WeightFile::open(&path).with_context(|| format!("{} cannot be read", path.display()))?);
     }
@@ -1216,21 +1861,110 @@ fn video(words: &Words) -> Result<()> {
         ensure!(words.option(&["--group"]).is_none(), "--group is for packing BF16 weights only");
         eprintln!("Approximate LTX-2.5 with prepacked 4-bit affine weights, groups of 64");
     }
+    // (The dev model's second stage: the same file again, with the distilled LoRA too. The makers' best way has a
+    // quarter of it in the first stage and a half in the second.)
+    if let Some(dev) = request.dev.as_mut().filter(|d| !request.one_stage || d.fine) {
+        let (what, name) = LTX_DEV[1];
+        let path = find_in(&folders, name).with_context(|| format!("LTX-2.5's {what} ({name}) is not under {}", shown(&folders)))?;
+        let with = |strength: f32| [loras.clone(), vec![Lora { path: path.clone(), strength }]].concat();
+        if !request.one_stage {
+            let mut refiner = [WeightFile::open(files[1].path())?];
+            lora::merge(&mut refiner, &with(if dev.fine { 0.5 } else { 1.0 }))?;
+            let [refiner] = refiner;
+            dev.refiner = Some(refiner);
+        }
+        if dev.fine {
+            loras = with(0.25);
+        }
+    }
+    let more = match dfr {
+        Some(times) => {
+            let open = |(what, name): (&str, &str)| {
+                find_in(&folders, name).with_context(|| format!("LTX-2.5's {what} ({name}) is not under {}", shown(&folders)))
+            };
+            let temporal = if times > 1 { Some(WeightFile::open(&open(LTX_DFR[1])?)?) } else { None };
+            Some((LoraWeights::open(&open(LTX_DFR[0])?, ltx_dfr::DETAILING)?, temporal))
+        }
+        None => None,
+    };
+    said(&loras, &lora::merge(&mut files[1..2], &loras)?);
     let files: [WeightFile; 5] = files.try_into().map_err(|_| anyhow::anyhow!("five files"))?;
     writable(out)?;
     let gpu = Gpu::open()?;
     eprintln!(
-        "LTX-2.5 distilled (the LTX-2 Community License), {}x{}, {} frames at {} a second, seed {}, on {} (driver {})",
-        request.width, request.height, request.frames, request.fps, request.seed, gpu.caps.name, gpu.caps.driver
+        "LTX-2.5 {} (the LTX-2 Community License), {}x{}, {} frames at {} a second, seed {}, on {} (driver {})",
+        request.dev.as_ref().map_or("distilled".to_string(), |d| format!("dev, {} {}steps", d.steps, if d.fine { "second-order " } else { "" })),
+        request.width,
+        request.height,
+        request.frames,
+        request.fps,
+        request.seed,
+        gpu.caps.name,
+        gpu.caps.driver
     );
-    if let Some((path, strength)) = &request.lora {
-        let guided =
-            request.guide.as_ref().map_or(String::new(), |g| format!(", guided by {} at {}", words.option(&["--guide"]).unwrap_or(""), g.strength));
-        eprintln!("with the LoRA {} at {strength}{guided}", path.display());
+    if let Some(guide) = &request.guide {
+        let (path, smaller) = (guide.lora.file.path().display(), guide.lora.smaller);
+        let size = if smaller > 1 { format!(", {smaller} times smaller") } else { String::new() };
+        let name = words.option(&["--guide"]).unwrap_or("");
+        eprintln!("with the IC-LoRA {path} at {}, guided by {name} at {}{size}", guide.lora.strength, guide.strength);
+    }
+    for image in &request.images {
+        let how = if image.place { "in place of" } else { "as a guide at" };
+        eprintln!("with a picture of {}x{} {how} frame {}, strength {}", image.width, image.height, image.frame, image.strength);
+    }
+    if let Some(retake) = &request.retake {
+        let what = if !retake.video {
+            "sound"
+        } else if !retake.sound {
+            "pictures"
+        } else {
+            "pictures and sound"
+        };
+        let to = retake.span[1].min(frames as f32 / fps);
+        eprintln!("the {what} of {} made again from {} s to {to:.2} s", retaken.unwrap_or(""), retake.span[0]);
+    }
+    if let Some(path) = extended {
+        eprintln!("going on from {path}: {} frames added to its {count}", frames - carry);
+    }
+    if let Some(path) = words.option(&["--sound"]) {
+        eprintln!("made to go with {path}");
+    }
+    let chunks = request.chunks()?.len();
+    if chunks > 1 {
+        eprintln!("in {chunks} chunks of at most {} frames, sharing {carry}", request.chunk);
     }
     let start = Instant::now();
     let steps = [words.number("--stage1-steps", 8usize)?, words.number("--stage2-steps", 3usize)?];
-    let clip = diffuse_models::ltx_pipeline::make_with_steps(&gpu, &files, &request, threads, steps, &mut |line| eprintln!("{line}"))?;
+    let mut log = |line| eprintln!("{line}");
+    let mut made = match (dfr, &more) {
+        (Some(times), Some((detail, temporal))) => {
+            let request = Dfr {
+                prompt: request.prompt,
+                width,
+                height,
+                frames,
+                fps,
+                seed: request.seed,
+                group: request.group,
+                images: request.images,
+                rounds: times.ilog2(),
+                larger: stages == 3,
+            };
+            let (count, rate) = request.result();
+            eprintln!("by DFR: {count} frames at {rate} a second");
+            ltx_dfr::make(&gpu, &files, temporal.as_ref(), detail, &request, threads, &mut Watch::text(&mut log))?
+        }
+        _ => diffuse_models::ltx_pipeline::make_with_steps(&gpu, &files, &request, threads, steps, &mut Watch::text(&mut log))?,
+    };
+    // (The existing clip's own frames and sound, up to those it went on from.)
+    if let (Some((mut all, sound)), true) = (clip, kept > 0) {
+        all.truncate(bytes(kept));
+        all.append(&mut made.frames);
+        let mut start = cut(&sound.unwrap_or_default(), 0, kept);
+        start.iter_mut().zip(&mut made.sound).for_each(|(all, new)| all.append(new));
+        (made.frames, made.sound, made.count) = (all, start, kept + made.count);
+    }
+    let clip = made;
     let bytes = avi::avi(&clip.frames, clip.width, clip.height, clip.count, clip.fps, &clip.sound, 48_000);
     // Written beside the clip, then renamed (or encoded) over it.
     let partial = PathBuf::from(format!("{out}.partial.avi"));
@@ -1473,17 +2207,24 @@ fn hdr(words: &Words) -> Result<()> {
             }
             Ok(n)
         });
-        let made = diffuse_models::ltx_pipeline::make_hdr(&gpu, &files, &request, threads, &mut |line| eprintln!("{line}"), &mut |t, codes| {
-            if t >= real as usize {
-                return Ok(());
-            }
-            // (Cropped back to the source's size.)
-            let mut cropped = Vec::with_capacity(w * h * 3);
-            for row in codes.chunks(gen_w as usize * 3).take(h) {
-                cropped.extend_from_slice(&row[..w * 3]);
-            }
-            tx.send((t, cropped)).map_err(|_| anyhow::anyhow!("the frames' writer stopped"))
-        });
+        let made = diffuse_models::ltx_pipeline::make_hdr(
+            &gpu,
+            &files,
+            &request,
+            threads,
+            &mut Watch::text(&mut |line| eprintln!("{line}")),
+            &mut |t, codes| {
+                if t >= real as usize {
+                    return Ok(());
+                }
+                // (Cropped back to the source's size.)
+                let mut cropped = Vec::with_capacity(w * h * 3);
+                for row in codes.chunks(gen_w as usize * 3).take(h) {
+                    cropped.extend_from_slice(&row[..w * 3]);
+                }
+                tx.send((t, cropped)).map_err(|_| anyhow::anyhow!("the frames' writer stopped"))
+            },
+        );
         drop(tx);
         let n = writer.join().map_err(|_| anyhow::anyhow!("the frames' writer failed"))??;
         made?;
@@ -1514,17 +2255,117 @@ fn hdr(words: &Words) -> Result<()> {
 /// A guide video's first `frames` frames as RGB bytes of `width x height`, read by ffmpeg as the makers prepare one
 /// (`resize_and_center_crop`): scaled to cover the size (lanczos, as Refine-Details' card asks), then its middle.
 fn guide_frames(path: &str, width: u32, height: u32, frames: u32) -> Result<Vec<u8>> {
-    ensure!(Path::new(path).is_file(), "the guide {path} is not a file");
+    let read = read_frames(path, width, height, Some(frames))?;
+    let got = read.len() / (width * height * 3) as usize;
+    ensure!(got >= frames as usize, "{path} has {got} frames, the clip {frames}");
+    Ok(read)
+}
+
+/// All of a video's frames, the same way.
+fn every_frame(path: &str, width: u32, height: u32) -> Result<Vec<u8>> {
+    read_frames(path, width, height, None)
+}
+
+fn read_frames(path: &str, width: u32, height: u32, frames: Option<u32>) -> Result<Vec<u8>> {
+    ensure!(Path::new(path).is_file(), "{path} is not a file");
     let scale = format!("scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,crop={width}:{height}");
-    let output = std::process::Command::new("ffmpeg")
-        .args(["-loglevel", "error", "-i", path, "-frames:v", &frames.to_string(), "-vf", &scale, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+    let mut command = std::process::Command::new("ffmpeg");
+    command.args(["-loglevel", "error", "-i", path]);
+    if let Some(frames) = frames {
+        command.args(["-frames:v", &frames.to_string()]);
+    }
+    let output = command
+        .args(["-vf", &scale, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
         .stderr(std::process::Stdio::inherit())
         .output()
-        .context("ffmpeg reads the guide video and is not on the PATH")?;
+        .context("ffmpeg reads the video and is not on the PATH")?;
     ensure!(output.status.success(), "ffmpeg could not read {path}");
-    let got = output.stdout.len() / (width * height * 3) as usize;
-    ensure!(got >= frames as usize, "{path} has {got} frames, the clip {frames}");
     Ok(output.stdout)
+}
+
+/// A file's sound, left and right at 48 kHz (one side twice if it has one), read by ffmpeg; none if it has none.
+fn sound_of(path: &str) -> Result<Option<Stereo>> {
+    ensure!(Path::new(path).is_file(), "{path} is not a file");
+    let streams = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=index", "-of", "csv=p=0", path])
+        .output()
+        .context("ffprobe reads the sound and is not on the PATH")?;
+    ensure!(streams.status.success(), "ffprobe could not read {path}");
+    if streams.stdout.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    let output = std::process::Command::new("ffmpeg")
+        .args(["-loglevel", "error", "-i", path, "-map", "0:a:0", "-ac", "2", "-ar", "48000", "-f", "f32le", "-"])
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .context("ffmpeg reads the sound and is not on the PATH")?;
+    ensure!(output.status.success(), "ffmpeg could not read the sound of {path}");
+    let mut sound = Stereo::default();
+    for both in output.stdout.as_chunks::<8>().0 {
+        let [a, b, c, d, e, f, g, h] = *both;
+        sound[0].push(f32::from_le_bytes([a, b, c, d]));
+        sound[1].push(f32::from_le_bytes([e, f, g, h]));
+    }
+    Ok((!sound[0].is_empty()).then_some(sound))
+}
+
+/// `diffuse sound`: a sound without a video.
+fn sound(words: &Words) -> Result<()> {
+    words.only(&["-o", "--out", "--seconds", "--seed", "--lora", "--group", "--models", "--threads"])?;
+    ensure!(words.plain.len() == 2, "one prompt, in quotes\n{USAGE}");
+    let out = words.option(&["-o", "--out"]).context("say where to write the sound: -o sound.wav")?;
+    let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64 % (1 << 32)).unwrap_or(1);
+    let request = diffuse_models::ltx_pipeline::SoundRequest {
+        prompt: words.plain[1].clone(),
+        seconds: words.number("--seconds", 5.0)?,
+        seed: words.number("--seed", clock)?,
+        group: words.number("--group", diffuse_models::ltx_transformer::Transformer::GROUP)?,
+    };
+    ensure!([32, 64, 128].contains(&request.group), "--group is 32, 64 or 128, not {}", request.group);
+    let threads: usize = words.number("--threads", 8)?;
+    let (folders, loras) = (words.models()?, words.loras()?);
+    let all = video_files(&folders);
+    let mut files = Vec::new();
+    for (what, name) in [all[0], all[1], all[4]] {
+        let path = find_in(&folders, name).with_context(|| format!("LTX-2.5's {what} ({name}) is not under {}", shown(&folders)))?;
+        files.push(WeightFile::open(&path).with_context(|| format!("{} cannot be read", path.display()))?);
+    }
+    said(&loras, &lora::merge(&mut files[1..2], &loras)?);
+    let files: [WeightFile; 3] = files.try_into().map_err(|_| anyhow::anyhow!("three files"))?;
+    writable(out)?;
+    let gpu = Gpu::open()?;
+    eprintln!(
+        "LTX-2.5 distilled, its sound alone (the LTX-2 Community License), {} s, seed {}, on {} (driver {})",
+        request.seconds, request.seed, gpu.caps.name, gpu.caps.driver
+    );
+    let start = Instant::now();
+    let sound = diffuse_models::ltx_pipeline::make_sound(&gpu, &files, &request, threads, &mut Watch::text(&mut |line| eprintln!("{line}")))?;
+    let partial = PathBuf::from(format!("{out}.partial"));
+    std::fs::write(&partial, wav(&sound)).with_context(|| format!("{} cannot be written", partial.display()))?;
+    std::fs::rename(&partial, out).with_context(|| format!("{out} cannot be written"))?;
+    eprintln!("{out}: {:.2} s of 48 kHz stereo, 24-bit, in {:.1} s", sound[0].len() as f64 / 48_000.0, start.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// A WAV file of a sound, 48 kHz, 24 bits.
+fn wav(sound: &Stereo) -> Vec<u8> {
+    let bytes = sound[0].len() as u32 * 6;
+    let mut out = Vec::with_capacity(44 + bytes as usize);
+    out.extend(b"RIFF");
+    out.extend((36 + bytes).to_le_bytes());
+    out.extend(b"WAVEfmt ");
+    out.extend(16u32.to_le_bytes());
+    out.extend([1u16, 2].map(u16::to_le_bytes).as_flattened());
+    out.extend([48_000u32, 288_000].map(u32::to_le_bytes).as_flattened());
+    out.extend([6u16, 24].map(u16::to_le_bytes).as_flattened());
+    out.extend(b"data");
+    out.extend(bytes.to_le_bytes());
+    for (l, r) in sound[0].iter().zip(&sound[1]) {
+        for v in [l, r] {
+            out.extend(&((v.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32).to_le_bytes()[..3]);
+        }
+    }
+    out
 }
 
 fn models(words: &Words) -> Result<()> {
@@ -1537,7 +2378,7 @@ fn models(words: &Words) -> Result<()> {
         for (what, name) in model.files {
             match find_in(&folders, name) {
                 Some(path) => println!("  {what:<13} {}", path.display()),
-                None => println!("  {what:<13} missing: {name}"),
+                None => println!("  {what:<13} missing: {}", either(name)),
             }
         }
     }
@@ -1595,6 +2436,7 @@ fn main() -> Result<()> {
         Some("edit") => edit(&words),
         Some("music") => music(&words),
         Some("video") => video(&words),
+        Some("sound") => sound(&words),
         Some("hdr") => hdr(&words),
         Some("--version" | "version") => {
             println!(
@@ -1614,6 +2456,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_picture_s_place_in_a_clip_is_a_frame_a_time_or_the_end() {
+        let of = |text: &str| placed(text, 121, 24.0).unwrap();
+        let at = |path: &str, frame: i32, strength: f32, place: bool| Placed { path: PathBuf::from(path), frame, strength, place };
+        assert_eq!(of("a.png"), at("a.png", 0, 1.0, true));
+        assert_eq!(of("C:\\a@b\\c.png"), at("C:\\a@b\\c.png", 0, 1.0, true));
+        assert_eq!(of("a.png@0:0.8"), at("a.png", 0, 0.8, true));
+        assert_eq!(of("a.png@0:guide"), at("a.png", 0, 1.0, false));
+        assert_eq!(of("a.png@-24"), at("a.png", -24, 1.0, false));
+        assert_eq!(of("a.png@-1s:0.5"), at("a.png", -24, 0.5, false));
+        assert_eq!(of("a.png@last"), at("a.png", 120, 1.0, false));
+        assert_eq!(of("a.png@41:1:replace"), at("a.png", 41, 1.0, true));
+        assert!(placed("a.png@3:1.5", 121, 24.0).is_err() && placed("a.png@3:held", 121, 24.0).is_err());
+    }
+
+    #[test]
     fn a_command_s_words_and_options() {
         let args: Vec<String> = ["image", "a fox", "-o", "fox.png", "--steps", "20"].map(String::from).to_vec();
         let words = Words::read(&args).unwrap();
@@ -1622,6 +2479,13 @@ mod tests {
         assert!(words.only(&["-o", "--steps"]).is_ok() && words.only(&["-o"]).is_err());
         assert!(Words::read(&["image".to_string(), "--steps".to_string()]).is_err());
         assert!(words.number::<u32>("-o", 1).is_err());
+    }
+
+    #[test]
+    fn a_sound_is_written_as_a_wav() {
+        let bytes = wav(&[vec![0.0, 1.0], vec![-1.0, 0.5]]);
+        assert_eq!((bytes.len(), &bytes[..4], &bytes[36..40], bytes[40]), (56, b"RIFF".as_slice(), b"data".as_slice(), 12));
+        assert_eq!((&bytes[44..47], &bytes[47..50], &bytes[50..53]), ([0u8; 3].as_slice(), [1, 0, 0x80].as_slice(), [0xff, 0xff, 0x7f].as_slice()));
     }
 
     #[test]
@@ -1642,12 +2506,22 @@ mod tests {
     }
 
     #[test]
+    fn noise_levels_are_read_and_refused() {
+        assert_eq!(sigmas("1, 0.91").unwrap(), [1.0, 0.91, 0.0]);
+        assert_eq!(sigmas("1,0.5,0").unwrap(), [1.0, 0.5, 0.0]);
+        for wrong in ["", "0", "a", "0.5,0.9", "2,1", "1,1", "1,nan"] {
+            assert!(sigmas(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
     fn a_model_s_file_is_found_in_a_folder_inside() {
         let root = std::env::temp_dir().join(format!("diffuse-cli-test-{}", std::process::id()));
         let inside = root.join("vae").join("deeper");
         std::fs::create_dir_all(&inside).unwrap();
         std::fs::write(inside.join("flux2-vae.safetensors"), b"x").unwrap();
         assert_eq!(find(&root, "flux2-vae.safetensors", 4), Some(inside.join("flux2-vae.safetensors")));
+        assert_eq!(find_in(std::slice::from_ref(&root), "other.safetensors|flux2-vae.safetensors"), Some(inside.join("flux2-vae.safetensors")));
         assert_eq!((find(&root, "flux2-vae.safetensors", 1), find(&root, "missing.safetensors", 4)), (None, None));
         // No model is whole yet, and each says what it misses.
         let (other, folders) = (root.join("vae"), [root.clone()]);

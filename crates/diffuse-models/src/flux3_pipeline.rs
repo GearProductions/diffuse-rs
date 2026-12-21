@@ -8,9 +8,10 @@
 //! one megapixel and cut to whole tokens.
 
 use crate::flux2::{self, Products, SingleBlock, from_bf16, to_bf16};
-use crate::flux2_vae::{self, Decoder};
+use crate::flux2_vae::Latents;
 use crate::flux3::{Klein3, Laid, Times};
 use crate::ideogram_pipeline::TextEncoder;
+use crate::inputs::{Encoder, Picture};
 use crate::klein::{Held, Loading, Sampled};
 use crate::load;
 use crate::qwen3::{Qwen3, Size};
@@ -60,31 +61,21 @@ pub fn tokens(context: &[u8]) -> u32 {
     (context.len() / (Klein3::CONTEXT as usize * 2)) as u32
 }
 
-/// A picture of three bytes a pixel, row after row.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Picture {
-    pub rgb: Vec<u8>,
-    pub width: u32,
-    pub height: u32,
-}
-
 /// A box in a picture: its left, top, width and height.
 pub type Inside = (u32, u32, u32, u32);
 
-impl Picture {
-    fn resized(&self, width: u32, height: u32) -> Picture {
-        if (width, height) == (self.width, self.height) {
-            return self.clone();
-        }
-        Picture { rgb: resize(&self.rgb, self.height, self.width, 3, height, width, Filter::Lanczos), width, height }
+fn resized(picture: &Picture, width: u32, height: u32) -> Picture {
+    if (width, height) == (picture.width, picture.height) {
+        return picture.clone();
     }
+    Picture { rgb: resize(&picture.rgb, picture.height, picture.width, 3, height, width, Filter::Lanczos), width, height }
+}
 
-    /// The part of the picture inside a box.
-    pub fn cut(&self, (left, top, width, height): Inside) -> Picture {
-        let row = |y: u32| ((y * self.width + left) * 3) as usize;
-        let rgb = (top..top + height).flat_map(|y| &self.rgb[row(y)..row(y) + width as usize * 3]).copied().collect();
-        Picture { rgb, width, height }
-    }
+/// The part of a picture inside a box.
+pub fn cut(picture: &Picture, (left, top, width, height): Inside) -> Picture {
+    let row = |y: u32| ((y * picture.width + left) * 3) as usize;
+    let rgb = (top..top + height).flat_map(|y| &picture.rgb[row(y)..row(y) + width as usize * 3]).copied().collect();
+    Picture { rgb, width, height }
 }
 
 /// The pictures given, as the transformer's references, and of one that was padded the box it lies in: what to cut a result of its size back to.
@@ -123,7 +114,7 @@ fn canvas(width: u32, height: u32) -> ((u32, u32), (u32, u32)) {
 /// One reference alone: fitted, and padded to its canvas by its own reflection.
 fn padded(picture: &Picture) -> (Picture, Option<Inside>) {
     let ((w, h), (width, height)) = canvas(picture.width, picture.height);
-    let fitted = picture.resized(w, h);
+    let fitted = resized(picture, w, h);
     if (w, h) == (width, height) {
         return (fitted, None);
     }
@@ -156,43 +147,22 @@ fn gridded(picture: &Picture) -> Result<Picture> {
     }
     let (width, height) = (w / TOKEN * TOKEN, h / TOKEN * TOKEN);
     ensure!(width > 0 && height > 0, "a picture of {} x {} is too small or too narrow", picture.width, picture.height);
-    Ok(picture.resized(w, h).cut(((w - width) / 2, (h - height) / 2, width, height)))
+    Ok(cut(&resized(picture, w, h), ((w - width) / 2, (h - height) / 2, width, height)))
 }
 
-/// The references as the transformer reads them, 128 floats a token, a picture's after another's: FLUX.2's encoder's
-/// means, each token its 32 channels' 2 x 2 pixels, normed by the file's running statistics. And the time it took.
+/// The references as the transformer reads them, a picture's tokens after another's: FLUX.2's encoder's means as Klein's
+/// tokens. And the time it took.
 pub fn encoded(gpu: &Gpu, file: &WeightFile, pictures: &[Picture]) -> Result<(Vec<f32>, Duration)> {
     let start = Instant::now();
-    let statistics = |name: &str| -> Result<Vec<f32>> {
-        let tensor = file.get(name).with_context(|| format!("{} is not FLUX.2's autoencoder: no {name}", file.path().display()))?;
-        ensure!(tensor.dtype == Dtype::F32 && tensor.len == 4 * Klein3::LATENT as u64, "{name} is not {} floats", Klein3::LATENT);
-        Ok(file.bytes(name)?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
-    };
-    let (mean, var) = (statistics("bn.running_mean")?, statistics("bn.running_var")?);
-    let mut tokens = Vec::new();
-    let mut held: Option<(flux2_vae::Encoder, Held)> = None;
+    let (mut tokens, mut held): (_, Option<((u32, u32), Encoder)>) = (Vec::new(), None);
     for picture in pictures {
-        let layout = flux2_vae::Encoder::flux2(picture.height, picture.width);
         // (The encoder is laid out for a size: pictures of the same one after another keep it.)
-        if held.as_ref().is_none_or(|(of, _)| (of.height, of.width) != (layout.height, layout.width)) {
+        let size = (picture.width, picture.height);
+        if held.as_ref().is_none_or(|(of, _)| *of != size) {
             drop(held.take());
-            let on_card = Held::new(gpu, layout.plan())?;
-            flux2_vae::weights(gpu, &on_card, file)?;
-            held = Some((layout, on_card));
+            held = Some((size, Encoder::load(gpu, file, Latents::Flux2, size.0, size.1)?));
         }
-        let loaded = &held.as_ref().expect("held above").1;
-        let numbers: Vec<f32> = picture.rgb.iter().map(|b| *b as f32 / 127.5 - 1.0).collect();
-        gpu.fill(loaded, "picture", &layout.given(&numbers))?;
-        gpu.run_plan(loaded, 0..loaded.plan.calls.len(), 1)?;
-        let latents = layout.mean(&gpu.read(loaded, "latents")?);
-        let (rows, cols) = ((picture.height / TOKEN) as usize, (picture.width / TOKEN) as usize);
-        for token in 0..rows * cols {
-            for n in 0..Klein3::LATENT as usize {
-                let (y, x) = (2 * (token / cols) + n % 4 / 2, 2 * (token % cols) + n % 2);
-                let v = latents[(n / 4 * 2 * rows + y) * 2 * cols + x];
-                tokens.push((v - mean[n]) / (var[n] + Decoder::LATENT_EPS).sqrt());
-            }
-        }
+        tokens.extend(held.as_ref().expect("held above").1.klein(picture)?);
     }
     Ok((tokens, start.elapsed()))
 }
@@ -446,7 +416,7 @@ mod tests {
         // The columns go 3 2 1 | 0 1 2 ... 249 | 248 247 246, the rows 4 3 2 1 | 0 ... 199 | 198 ...
         assert_eq!((at(0, 4), at(3, 4), at(252, 4), at(253, 4)), (&[3, 0][..], &[0, 0][..], &[249, 0][..], &[248, 0][..]));
         assert_eq!((at(3, 0), at(3, 204)), (&[0, 4][..], &[0, 198][..]));
-        assert_eq!(out[0].cut(inside.unwrap()), picture(250, 200));
+        assert_eq!(cut(&out[0], inside.unwrap()), picture(250, 200));
         // A picture of the grid is given as it is.
         assert_eq!(prepared(&[picture(256, 208)]).unwrap(), (vec![picture(256, 208)], None));
         assert!(prepared(&[picture(100, 100)]).is_err());

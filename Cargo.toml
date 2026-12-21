@@ -28,6 +28,8 @@ memmap2 = "0.9"
 miniz_oxide = "0.8"
 # The pictures the examples write.
 png = "0.18"
+# Pictures given as JPEG.
+zune-jpeg = "0.5"
 # SPIR-V written from Rust: the kernels need instructions no shading language front end in Rust emits yet
 # (bfloat16 and 8-bit float matrices on the tensor cores).
 rspirv = "0.13"

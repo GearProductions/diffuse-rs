@@ -16,7 +16,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use diffuse_models::flux2::{Products, from_bf16, to_bf16};
 use diffuse_models::flux3::{ALPHA, BASE_GUIDANCE, Klein3};
-use diffuse_models::flux3_pipeline::{Picture, Sizes, TOKEN, Transformer, context, encoded, ids, text_encoder, tokens};
+use diffuse_models::flux3_pipeline::{Sizes, TOKEN, Transformer, context, encoded, ids, text_encoder, tokens};
 use diffuse_models::klein::Decoder;
 use diffuse_vk::Gpu;
 use diffuse_weights::WeightFile;
@@ -59,18 +59,18 @@ fn context_of(given: &WeightFile, which: &str) -> Result<Vec<u8>> {
 }
 
 /// The references of a file: their pictures, and their tokens by the makers' encoder.
-fn references(reference: &WeightFile) -> Result<(Vec<Picture>, Vec<f32>)> {
+fn references(reference: &WeightFile) -> Result<(Vec<diffuse_models::inputs::Picture>, Vec<f32>)> {
     let (mut pictures, mut all) = (Vec::new(), Vec::new());
     while let Some(tensor) = reference.get(&format!("ref.{}.picture", pictures.len())) {
         let (height, width) = (tensor.shape[0] as u32, tensor.shape[1] as u32);
         all.extend(f32s(reference.bytes(&format!("ref.{}.tokens", pictures.len()))?));
-        pictures.push(Picture { rgb: reference.bytes(&format!("ref.{}.picture", pictures.len()))?.to_vec(), width, height });
+        pictures.push(diffuse_models::inputs::Picture { rgb: reference.bytes(&format!("ref.{}.picture", pictures.len()))?.to_vec(), width, height });
     }
     Ok((pictures, all))
 }
 
 /// The references' tokens made here against the makers'.
-fn encoder(gpu: &Gpu, autoencoder: &str, pictures: &[Picture], theirs: &[f32]) -> Result<Vec<f32>> {
+fn encoder(gpu: &Gpu, autoencoder: &str, pictures: &[diffuse_models::inputs::Picture], theirs: &[f32]) -> Result<Vec<f32>> {
     let (ours, took) = encoded(gpu, &WeightFile::open(autoencoder)?, pictures)?;
     let (off, worst) = apart(&ours, theirs);
     println!("the references' {} tokens (rms {:.3}): {off:.5} apart (worst {worst:.3}), {:.2} s", ours.len() / 128, rms(theirs), took.as_secs_f64());

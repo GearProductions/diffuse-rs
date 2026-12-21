@@ -20,6 +20,8 @@ type Object<T> = Retained<ProtocolObject<T>>;
 
 pub struct Gpu {
     pub caps: Caps,
+    /// Set from any thread to stop the work this device is given (`Stop`).
+    pub stop: crate::Stop,
     peak: AtomicU64,
     device: Object<dyn MTLDevice>,
     queue: Object<dyn MTLCommandQueue>,
@@ -88,7 +90,7 @@ impl Gpu {
             offset_align: 4,
             ..Default::default()
         };
-        Ok(Self { device, queue, caps, peak: AtomicU64::default() })
+        Ok(Self { device, queue, caps, stop: Default::default(), peak: AtomicU64::default() })
     }
     pub fn on_card(&self) -> Option<u64> {
         Some(self.device.currentAllocatedSize() as u64)
@@ -120,6 +122,7 @@ impl Gpu {
         Ok(Buffer { raw: Arc::new(Mutex::new(Allocation(raw))), size })
     }
     pub fn upload(&self, to: &Buffer, offset: u64, bytes: &[u8]) -> Result<()> {
+        self.stop.check()?;
         ensure!(offset <= to.size && bytes.len() as u64 <= to.size - offset, "upload out of bounds");
         to.write(|slice| {
             slice[offset as usize..][..bytes.len()].copy_from_slice(bytes);
@@ -145,6 +148,7 @@ impl Gpu {
     pub fn fill_through(&self, to: &[&Buffer], stage: u64, mut write: impl FnMut(&mut [(usize, &mut [u8])]) -> Result<()>) -> Result<()> {
         let mut i = 0;
         while i < to.len() {
+            self.stop.check()?;
             let first = i;
             let mut size = 0;
             let mut guards = Vec::new();
@@ -171,6 +175,7 @@ impl Gpu {
         mut after: impl FnMut(usize) -> Result<()>,
     ) -> Result<()> {
         for i in 0..count {
+            self.stop.check()?;
             to.write(|bytes| write(i, bytes))?;
             after(i)?;
         }
@@ -227,6 +232,7 @@ impl Gpu {
         let mut total = Duration::ZERO;
         for _ in 0..times {
             for chunk in steps.chunks(64) {
+                self.stop.check()?;
                 total += autoreleasepool(|_| -> Result<Duration> {
                     let mut locked = std::collections::HashMap::new();
                     for b in chunk.iter().flat_map(|s| s.buffers) {

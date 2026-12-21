@@ -17,6 +17,12 @@ fn main() -> Result<()> {
         ("f8 plain", eight(Product::new(4608, 9216, 3072)).ptx(), "product", 0),
         ("f8 pair", eight(Product { pair: 9216, w_at: 9216, out_stride: 12288, out_at: 3072, ..Product::new(4608, 9216, 3072) }).ptx(), "product", 0),
         ("f8 gated", eight(Product { gated: Some(6144), bn: 128, warps_n: 2, ..Product::new(4608, 3072, 12288) }).ptx(), "product", 0),
+        (
+            "f8 gated by level",
+            eight(Product { gated: Some(0), levels: Some(1 << 20), bn: 128, warps_n: 2, ..Product::new(4608, 3072, 12288) }).ptx(),
+            "product",
+            0,
+        ),
         ("i8 plain", Product { int8: true, ..eight(Product::new(4608, 9216, 3072)) }.ptx(), "product", 0),
         (
             "i8 gated",

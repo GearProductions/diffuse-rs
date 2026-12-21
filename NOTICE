@@ -4,6 +4,9 @@ from each model's published description and reference implementation; what it ca
 The Qwen3 tokenizer's files in assets/tokenizers/qwen3 (vocab.json, merges.txt, tokenizer_config.json) are byte
 for byte as the Qwen team publishes them with Qwen3-4B, under the Apache License 2.0.
 
+The Qwen3.5 tokenizer's files in assets/tokenizers/qwen3.5 (the same three) are byte for byte as the Qwen team publishes
+them with Qwen3.5-9B (at revision c2022362), under the Apache License 2.0.
+
 diffuse-rs ships no model weights: each model is read from its makers' published files, which the user downloads
 under the model's own licence. A distribution that carries a model's files with the engine carries that model's
 notices too. They are below, by model.
@@ -41,6 +44,12 @@ FLUX 3 Image Klein, distilled and base (Black Forest Labs), which `diffuse image
 
 Z-Image (Tongyi-MAI), which `diffuse image --model z-image` runs: its weights and code are under the Apache License
 2.0. It reads FLUX.1's autoencoder as Z-Image's folder publishes it.
+
+MOSS-Image SFT and Base (OpenMOSS), which `diffuse image --model moss` and `--model moss-base` run: their weights are
+under the Apache License 2.0, as their model pages say (OpenMOSS-Team/MOSS-Image-SFT at revision f972bd4b,
+OpenMOSS-Team/MOSS-Image-Base at revision 85975793), and so are ComfyUI's files of them (Comfy-Org/MOSS-Image at
+revision 2929efe3). They read their prompts with Qwen3.5 9B (the Qwen team) and decode with FLUX.2's small decoder
+(Black Forest Labs), which come with the models' files, both under the Apache License 2.0.
 
 Kandinsky ImageSR 2.0 (kandinskylab), which `diffuse upscale` runs: its weights and code are under the MIT License.
 The timesteps it samples at are read from its weight file.

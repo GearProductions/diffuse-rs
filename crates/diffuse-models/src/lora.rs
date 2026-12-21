@@ -65,44 +65,61 @@ impl Matrix {
 
 /// `out += scale up down`, for the rows `rows` of `up`.
 fn add_product(up: &Matrix, down: &Matrix, scale: f32, rows: Range<usize>, out: &mut [f32]) {
+    /// Columns by panels of 64, each of the rank's rows copied next to one another; then two rows' panels summed in
+    /// the processor's registers over the whole rank.
     #[inline(always)]
-    fn run(up: &Matrix, down: &Matrix, scale: f32, rows: Range<usize>, out: &mut [f32]) {
-        // Columns by tiles that stay in the cache for a block of rows, four of the rank's rows at once.
-        const TILE: usize = 1024;
+    fn run(up: &Matrix, down: &Matrix, scale: f32, rows: Range<usize>, out: &mut [f32], sum: impl Fn(f32, f32, f32) -> f32 + Copy) {
+        const WIDE: usize = 64;
+        const AT_ONCE: usize = 2;
         let k = down.cols;
-        for left in (0..k).step_by(TILE) {
-            let right = (left + TILE).min(k);
-            let part = |j: usize| &down.data[j * k + left..j * k + right];
-            for (i, row) in rows.clone().zip(out.chunks_exact_mut(k)) {
-                let (row, up) = (&mut row[left..right], up.row(i));
-                let mut j = 0;
-                while j + 4 <= up.len() {
-                    let c = [up[j] * scale, up[j + 1] * scale, up[j + 2] * scale, up[j + 3] * scale];
-                    let (d0, d1, d2, d3) = (part(j), part(j + 1), part(j + 2), part(j + 3));
-                    for ((((o, a), b), d), e) in row.iter_mut().zip(d0).zip(d1).zip(d2).zip(d3) {
-                        *o += c[0] * a + c[1] * b + c[2] * d + c[3] * e;
+        let mut panel = vec![[0f32; WIDE]; down.rows];
+        for left in (0..k).step_by(WIDE) {
+            let right = (left + WIDE).min(k);
+            for (j, part) in panel.iter_mut().enumerate() {
+                part[..right - left].copy_from_slice(&down.data[j * k + left..j * k + right]);
+            }
+            for (i, both) in rows.clone().step_by(AT_ONCE).zip(out.chunks_mut(AT_ONCE * k)) {
+                let mut sums = [[0f32; WIDE]; AT_ONCE];
+                let count = both.len() / k;
+                let (first, second) = (up.row(i), up.row(i + count - 1));
+                for ((part, a), b) in panel.iter().zip(first).zip(second) {
+                    for x in 0..WIDE {
+                        sums[0][x] = sum(*a, part[x], sums[0][x]);
                     }
-                    j += 4;
+                    for x in 0..WIDE {
+                        sums[1][x] = sum(*b, part[x], sums[1][x]);
+                    }
                 }
-                for (j, u) in up.iter().enumerate().skip(j) {
-                    let c = u * scale;
-                    row.iter_mut().zip(part(j)).for_each(|(o, a)| *o += c * a);
+                for (row, sums) in both.chunks_exact_mut(k).zip(&sums) {
+                    row[left..right].iter_mut().zip(sums).for_each(|(o, s)| *o += scale * s);
                 }
             }
         }
     }
     #[cfg(target_arch = "x86_64")]
     {
-        #[target_feature(enable = "avx2")]
-        fn wide(up: &Matrix, down: &Matrix, scale: f32, rows: Range<usize>, out: &mut [f32]) {
-            run(up, down, scale, rows, out)
+        #[target_feature(enable = "avx512f,fma")]
+        fn widest(up: &Matrix, down: &Matrix, scale: f32, rows: Range<usize>, out: &mut [f32]) {
+            run(up, down, scale, rows, out, |a, b, c| a.mul_add(b, c))
         }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: the processor has AVX2, asked just above.
-            return unsafe { wide(up, down, scale, rows, out) };
+        #[target_feature(enable = "avx2,fma")]
+        fn wide(up: &Matrix, down: &Matrix, scale: f32, rows: Range<usize>, out: &mut [f32]) {
+            run(up, down, scale, rows, out, |a, b, c| a.mul_add(b, c))
+        }
+        if std::arch::is_x86_feature_detected!("fma") {
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                // SAFETY: the processor has AVX-512 and fused multiply-adds, asked just above.
+                return unsafe { widest(up, down, scale, rows, out) };
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: the processor has AVX2 and fused multiply-adds, asked just above.
+                return unsafe { wide(up, down, scale, rows, out) };
+            }
         }
     }
-    run(up, down, scale, rows, out)
+    // (On ARM a fused multiply-add is one of the processor's own; elsewhere it would be a call.)
+    let each = |a: f32, b: f32, c: f32| if cfg!(target_arch = "aarch64") { a.mul_add(b, c) } else { a * b + c };
+    run(up, down, scale, rows, out, each)
 }
 
 /// What a LoRA adds to one layer, by its kind, the strength and the rank's scale folded into `scale`.
@@ -291,6 +308,11 @@ fn aliases(own: &str, rows: usize) -> Vec<(String, Range<usize>, usize)> {
         if let Some(block) = own.strip_suffix(part) {
             return vec![(format!("{block}.qkv"), 0..rows, i * rows)];
         }
+    }
+    // MOSS-Image's in ComfyUI's file, one tensor: a LoRA knows the three.
+    if let Some(block) = own.strip_suffix(".proj.qkv") {
+        let third = rows / 3;
+        return ["q", "k", "v"].iter().enumerate().map(|(i, q)| (format!("{block}.proj.{q}"), i * third..(i + 1) * third, 0)).collect();
     }
     if let Some(block) = own.strip_suffix(".to_out.0") {
         for name in ["out", "o", "to_out"] {
@@ -534,6 +556,17 @@ mod tests {
         up.chunks(r).flat_map(|u| (0..k).map(move |x| scale * (0..r).map(|j| u[j] * down[j * k + x]).sum::<f32>())).collect()
     }
 
+    /// How fast the product is on one thread: `cargo test --release -p diffuse-models merges_at -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn merges_at() {
+        let matrix = |rows: usize, cols: usize| Matrix { rows, cols, data: numbers(rows * cols, 3) };
+        let (up, down, mut out) = (matrix(512, 450), matrix(450, 4096), vec![0f32; 512 * 4096]);
+        let start = std::time::Instant::now();
+        (0..4).for_each(|_| add_product(&up, &down, 0.5, 0..512, &mut out));
+        println!("{:.1} GFLOPS a thread ({})", 4.0 * 2.0 * (512 * 450 * 4096) as f64 / start.elapsed().as_secs_f64() / 1e9, out[5]);
+    }
+
     #[test]
     fn a_strength_follows_the_path() {
         let of = |text: &str| (Lora::parse(text).path.display().to_string(), Lora::parse(text).strength);
@@ -610,6 +643,15 @@ mod tests {
             assert_eq!(read(lora, 1.0, &format!("layers.3.attention.{part}.weight")), sum(&split, &delta[i * 10..(i + 1) * 10]), "{part}");
         }
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn moss_image_s_layers_are_found_fused_and_apart() {
+        // A LoRA has the three; ComfyUI's file one tensor of the queries', keys' and values' rows, the makers' three.
+        let fused = aliases("layers.3.proj.qkv", 9216);
+        assert_eq!(fused.len(), 3);
+        assert_eq!(fused[1], ("layers.3.proj.k".to_string(), 3072..6144, 0));
+        assert!(aliases("layers.3.proj.k", 3072).iter().all(|(name, rows, _)| name == "layers.3.proj.k" || *rows == (0..3072)));
     }
 
     #[test]

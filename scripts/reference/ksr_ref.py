@@ -4,10 +4,13 @@
 #   python ksr_ref.py tile  <model folder> <package folder> <input.png> <out.safetensors> [factor] [creativity]
 #   python ksr_ref.py image <model folder> <package folder> <input.png> <out.png> [factor] [creativity]
 #   python ksr_ref.py image32 ...                    the same in f32
+#   python ksr_ref.py flash <Flash's folder> <package folder, 1.2.0> <input.png> <out.safetensors> [factor] [creativity]
 #   python ksr_ref.py compare <a.png> <b.png>        how far apart two pictures are
 # `tile`: the picture's first tile through the pipeline in bf16 as it runs, each part's result kept, and the same
 # again in f32 (each part on the bf16 path's input, and the whole tile on its own), for the ksr_tile example to
 # compare with. The f32 attention is plain SDPA in f32 (the package's rounds queries and keys to bf16 always).
+# `flash`: Kandinsky ImageSR 2.0 Flash over the whole picture, in bf16 as it runs and in f32: the latents, the velocity
+# (the f32 one from the bf16 path's latents) and the result, for the flash_check example.
 # `image`: the whole picture through the pipeline, timed on a second run, written as a PNG.
 import sys, time, torch
 import torch.nn.functional as F
@@ -80,6 +83,60 @@ def f32_attention(self, attn, hidden_states, encoder_hidden_states=None, rotary_
     o = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.float().transpose(1, 2)).transpose(1, 2)
     return attn.out_layer(o.flatten(-2, -1))
 
+
+def flash_f32(model, hidden, indices):
+    """`fast.predict` with every number in f32."""
+    from kandinsky_image_sr import fast
+    h, w = hidden.size(2) // 2, hidden.size(3) // 2
+    x = model.visual_embeddings(hidden).reshape(1, h * w, 2560)
+    rope = fast._rope(h, w, x.device)
+    turn = lambda t, norm: (rope * F.rms_norm(t, (128,), norm.weight, eps=norm.eps).unflatten(-1, (64, 2)).unsqueeze(-2)).sum(-1).flatten(-2)
+    normed = lambda x, shift, scale: F.layer_norm(x, (2560,)) * (1 + scale) + shift
+    for i, block in enumerate(model.visual_transformer_blocks):
+        if i == 35:
+            x = x + model.bridge(x) + model.bridge_bias
+        m = block.visual_modulation_table.index_select(0, indices).float().view(1, 1, -1).chunk(6, -1)
+        a = block.self_attention
+        q, k, v = (p.reshape(1, h * w, -1, 128) for p in a.qkv(normed(x, m[0], m[1])).chunk(3, -1))
+        q, k = turn(q, a.query_norm), turn(k, a.key_norm)
+        y = fast.neighborhood_sdpa(*(t.unflatten(1, (h, w)) for t in (q, k, v)), min(31, h, w) - (1 - min(31, h, w) % 2))
+        x = x + m[2] * a.out_layer(y.reshape(1, h * w, -1)) + block.xattn_bias_table.index_select(0, indices).view(1, 1, -1)
+        x = x + m[5] * block.feed_forward(normed(x, m[3], m[4]))
+    return model.out_layer(x.reshape(1, 1, h, w, 2560), None, model.time_embed_table.index_select(0, indices))
+
+
+if mode == "flash":
+    from safetensors.torch import save_file
+    from kandinsky_image_sr import fast
+    device, tensors = torch.device(dev), {}
+    image = image_to_tensor(inp)
+    kept = {}
+    with torch.inference_mode():
+        for kind, name in ((bf16, "bf16"), (torch.float32, "exact")):
+            pipe = load(kind)
+            t = pipe._resolve_timestep(factor, None, creativity)
+            index = pipe.transformer._timestep_indices(torch.tensor([t * 1000.0])).to(dev)
+            if kind == bf16:
+                velocity = lambda lq: ((lq - type(pipe)._predict_latents(pipe, lq, t, device, index)) / t)
+            else:
+                velocity = lambda lq: flash_f32(pipe.transformer, lq.permute(0, 2, 3, 1).unsqueeze(1), index).squeeze(1).permute(0, 3, 1, 2)
+            whole = lambda lq: kept.setdefault("latents." + name, lq) - t * kept.setdefault("own." + name, velocity(lq))
+            pipe._predict_latents = lambda lq, *a: whole(lq)
+            tensors["picture." + name] = fast.run_flash(pipe, image, factor, t, index, device, 1024, 0.25)[0]
+            del pipe._predict_latents
+            tensors["velocity." + name] = velocity(kept["latents.bf16"])[0]
+            if kind == bf16:
+                pipe(inp, upscale_factor=factor, creativity=creativity, output_type="pt")
+                torch.cuda.synchronize(); start = time.perf_counter()
+                pipe(inp, upscale_factor=factor, creativity=creativity, output_type="pt")
+                torch.cuda.synchronize(); print(f"the pipeline in bf16, a second run: {time.perf_counter() - start:.3f} s", flush=True)
+            del pipe
+            torch.cuda.empty_cache()
+    tensors |= {"low": (image[0] * 255).round().to(torch.uint8).permute(1, 2, 0), "latents.bf16": kept["latents.bf16"][0], "latents.exact": kept["latents.exact"][0]}
+    save_file({k: v.contiguous().cpu() if v.dtype == torch.uint8 else v.float().contiguous().cpu() for k, v in tensors.items()}, out_path,
+              metadata={"factor": str(factor), "t": repr(t)})
+    print(f"written: {out_path}", {k: tuple(v.shape) for k, v in tensors.items()})
+    sys.exit(0)
 
 if mode in ("image", "image32"):
     # In f32 (`image32`): the same pipeline with f32 weights, f32 attention and the forward without its check.

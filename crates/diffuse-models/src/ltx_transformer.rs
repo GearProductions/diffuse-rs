@@ -103,6 +103,13 @@ pub struct Sparse {
 impl Sparse {
     /// Tokens under which a video's attention is not worth sparing.
     pub const LEAST: u32 = 4096;
+
+    /// How a stage of `levels` noise levels over scenes of `tokens` tokens at least attends, asked for at `tau`: whole
+    /// without tokens enough, and from noise whole over the first fifth of its levels, where the picture is laid out.
+    pub fn of(tau: Option<f32>, tokens: u32, levels: u32, from_noise: bool) -> Option<Sparse> {
+        let whole = if from_noise { levels.div_ceil(5) } else { 0 };
+        tau.filter(|_| tokens >= Self::LEAST).map(|tau| Sparse { tau, whole })
+    }
 }
 
 /// The passes of a guided step.

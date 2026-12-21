@@ -369,6 +369,23 @@ Two more files of Lightricks' are needed: `loras/ltx-2.5-22b-ic-lora-pixel-spati
 
 `--image` and `--lora` go with it. `--guide`, `--dev`, `--tile`, `--chunk`, `--extend`, `--retake` and `--sound` do not.
 
+### Large and long clips faster: sparse attention
+
+```
+diffuse video "A fox runs through snow at sunset" -o fox.mp4 --size 1920x1088 --sparse 1 --models <folder>
+```
+
+In a large clip each token looks at tens of thousands of others, most of which hardly count for it. With `--sparse`, each
+group of 64 neighbouring tokens looks exactly at the groups that matter to it and at the others by their averages. The
+number says how far above the mean a group's score must be to be looked at exactly, in standard deviations: were the scores
+spread as a bell curve, `0` would keep half of the groups, `1` a sixth and `1.3` a tenth. Higher is faster and further from
+the whole attention's clip; past 1 little time is left to gain.
+
+It is off unless asked for, and it is an approximation: the clip is of the same scene, moves and framing, but details of it
+come out differently, as with another seed (docs/BENCH.md has the distances). The first stage, which lays the clip out, is
+always whole, and so are stages of fewer than 4096 tokens, where there is nothing to gain. It goes with every mode of LTX-2.5,
+`--dfr` among them.
+
 ### LoRAs of LTX-2.5
 
 `--lora file[:strength]`, as many as wanted: each is merged into the transformer's weights as they load, for every

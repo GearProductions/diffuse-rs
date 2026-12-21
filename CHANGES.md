@@ -4,6 +4,11 @@
 
 ### Features
 
+- LTX-2.5's large stages can attend sparsely (`diffuse video --sparse 1`, `Request::sparse`), off by default: each block of
+  64 tokens attends exactly to the blocks whose score stands out and to the others by their means (Sol-Attn,
+  arXiv 2607.24027, written from the paper), over an order of tokens that keeps neighbours in space and time together. A
+  second-stage step of 121 frames of 1920 x 1088 takes 5.7 s where it took 9.8 s, on an RTX 5090. The clip is another one,
+  of the same scene. The kernels (`diffuse_spirv::sparse`) are checked against the processor by `sparse_check`.
 - The library takes an IC-LoRA's guide as floats and gives LTX-2.5's frames as floats (`ltx_pipeline::Frames`,
   `make_floats`), so an HDR plate goes through without a stop at 8 bits. `hdr::Space` takes RGB floats between
   scene-linear ACEScg, scene-linear Rec.709, ACEScct codes and display values: the model sees the last two.

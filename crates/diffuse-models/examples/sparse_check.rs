@@ -196,16 +196,20 @@ fn run(gpu: &Gpu, heads: u32, tokens: u32, count: u32, taus: &[f32], check: bool
         let (ours, kept, took) = card.sparse(&s, count)?;
         let blocks = count.div_ceil(BLOCK) as usize;
         let share = kept as f64 / (heads as usize * blocks * blocks) as f64;
-        println!(
-            "  tau {tau}: {:.1} % of the blocks kept, {:.2} ms (means {:.2}, scores {:.2}, choice {:.2}, attention {:.2}), {:.4} of rms from the whole",
-            100.0 * share,
-            took.iter().sum::<f64>(),
-            took[0],
-            took[1],
-            took[2],
-            took[3],
-            apart(&ours[..seen], &whole[..seen]),
-        );
+        // (The few tokens of the check are too few to time.)
+        let time = if check {
+            String::new()
+        } else {
+            format!(
+                " {:.2} ms (means {:.2}, scores {:.2}, choice {:.2}, attention {:.2}),",
+                took.iter().sum::<f64>(),
+                took[0],
+                took[1],
+                took[2],
+                took[3]
+            )
+        };
+        println!("  tau {tau}: {:.1} % of the blocks kept,{time} {:.4} of rms from the whole", 100.0 * share, apart(&ours[..seen], &whole[..seen]));
         if tau < -100.0 {
             ensure!(share == 1.0 && apart(&ours[..seen], &whole[..seen]) < 0.004, "WRONG: with every block kept, not the whole attention");
         }

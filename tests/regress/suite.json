@@ -28,6 +28,23 @@
    }
   },
   {
+   "name": "sparse",
+   "machines": [
+    "blackwell",
+    "turing"
+   ],
+   "needs": [
+    "BIN"
+   ],
+   "run": "$BIN/examples/sparse_check.exe",
+   "errors": {
+    "written out": ": ([\\d.]+) of rms from the processor's"
+   },
+   "times": {
+    "sparse ms": "tau 1: .*? kept, ([\\d.]+) ms"
+   }
+  },
+  {
    "name": "klein-pass",
    "machines": [
     "blackwell",

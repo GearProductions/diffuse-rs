@@ -70,7 +70,8 @@
 //!                                          its pictures, its sound (`--keep` the other as it is) or both.
 //!                                          `--dfr` is the makers' slower way for more detail (DFR), at so many
 //!                                          times the frames a second; with `--stages 3`, its last pass doubles
-//!                                          the size
+//!                                          the size. `--sparse 1` spares the attention of the full-size
+//!                                          stages, for large and long clips: faster, and another clip
 //!   diffuse sound "a prompt" -o sound.wav [--seconds 5] [--seed 1] [--lora file.safetensors[:STRENGTH]]...
 //!                 [--group 128] [--models <folder>] [--threads 8]
 //!                                          a sound without a video, with LTX-2.5's audio half
@@ -1538,7 +1539,6 @@ fn video(words: &Words) -> Result<()> {
             "--retake",
             "--sound",
             "--dev",
-            "--sparse",
             "--stage1-steps",
             "--stage2-steps",
         ];
@@ -1795,6 +1795,7 @@ fn video(words: &Words) -> Result<()> {
                 images: request.images,
                 rounds: times.ilog2(),
                 larger: stages == 3,
+                sparse: request.sparse,
             };
             let (count, rate) = request.result();
             eprintln!("by DFR: {count} frames at {rate} a second");

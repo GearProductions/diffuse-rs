@@ -29,7 +29,7 @@ use crate::ltx_pipeline::{
     Upsampler, Way, encoder_for, lasting, noised, read_prompt, sampled,
 };
 use crate::ltx_tokens::{Scene, TOKEN, Tokens};
-use crate::ltx_transformer::Transformer as Layout;
+use crate::ltx_transformer::{Sparse, Transformer as Layout};
 use crate::ltx_video::{Upsampler as UpsamplerPlan, VideoDecoder};
 use crate::progress::{self, Watch};
 use crate::tiles::Grid;
@@ -62,6 +62,8 @@ pub struct Dfr {
     pub rounds: u32,
     /// The first two stages at half the size, and a last pass at the size.
     pub larger: bool,
+    /// The passes after the first attend sparsely (`Request::sparse`).
+    pub sparse: Option<f32>,
 }
 
 /// The detailing LoRA's strength (`DETAILING_LORA_STRENGTH`).
@@ -628,7 +630,11 @@ pub fn render(
     }
     let layout = |pass: &Pass| {
         let lora = if pass.detail { detail.lora } else { Default::default() };
-        Layout { lora, ..Layout::of(pass.sigmas.len() as u32 - 1, request.group) }
+        let steps = pass.sigmas.len() as u32 - 1;
+        // (The first stage, at half the size, whole.)
+        let tokens = pass.scene.layout(Layout::of(steps, 0)).sequence();
+        let sparse = Sparse::of(request.sparse.filter(|_| pass.sigmas[0] != 1.0), tokens, steps, false);
+        Layout { lora, sparse, ..Layout::of(steps, request.group) }
     };
     let mut sizes = Sizes { layout: &layout, seen: Vec::new(), steps: 0 };
     Walk { request, pictures: &pictures, smaller: detail.smaller, models: &mut sizes }.run()?;
@@ -700,7 +706,19 @@ mod tests {
     }
 
     fn request(rounds: u32, larger: bool) -> Dfr {
-        Dfr { prompt: String::new(), width: 768, height: 512, frames: 49, fps: 24.0, seed: 1, group: 128, images: Vec::new(), rounds, larger }
+        Dfr {
+            prompt: String::new(),
+            width: 768,
+            height: 512,
+            frames: 49,
+            fps: 24.0,
+            seed: 1,
+            group: 128,
+            images: Vec::new(),
+            rounds,
+            larger,
+            sparse: None,
+        }
     }
 
     fn sizes(request: &Dfr) -> (Vec<Layout>, Rendered) {

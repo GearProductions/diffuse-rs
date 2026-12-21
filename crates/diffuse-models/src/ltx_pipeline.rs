@@ -7,7 +7,7 @@ use crate::load;
 use crate::ltx::{Connector, PromptPath};
 use crate::ltx_chunks::{Chunk, Joined, chunks, latent_frames, sound_frames};
 use crate::ltx_tokens::{Scene, TOKEN, Tokens};
-use crate::ltx_transformer::{Lora, Pass, Transformer as Layout};
+use crate::ltx_transformer::{Lora, Pass, Sparse, Transformer as Layout};
 use crate::ltx_video::{Upsampler as UpsamplerPlan, VideoDecoder, VideoEncoder};
 use crate::progress::{self, Watch};
 use crate::tiles::{Grid, Span};
@@ -2446,15 +2446,13 @@ fn made(
     let layout = |run: &Run| {
         let lora = request.guide.as_ref().filter(|_| run.guided).map(|g| g.lora.lora).unwrap_or_default();
         let steps = run.how.levels(&run.sigmas).len() as u32;
-        // (Sparse at the full size, where there are tokens enough: and from noise, whole over the first fifth of the
-        // levels, where the picture is laid out.)
-        let long = run.scenes.iter().all(|s| s.layout(Layout::of(steps, 0)).sequence() >= crate::ltx_transformer::Sparse::LEAST);
-        let whole = if run.sigmas[0] == 1.0 { steps.div_ceil(5) } else { 0 };
-        let sparse = request.sparse.filter(|_| !run.half && long).map(|tau| crate::ltx_transformer::Sparse { tau, whole });
+        // (Sparse at the full size.)
+        let tokens = run.scenes.iter().map(|s| s.layout(Layout::of(steps, 0)).sequence()).min().unwrap_or(0);
+        let sparse = Sparse::of(request.sparse.filter(|_| !run.half), tokens, steps, run.sigmas[0] == 1.0);
         Layout { lora, guided: run.how.guidance.is_some(), sparse, ..Layout::of(steps, request.group) }
     };
     if request.sparse.is_some() && runs.iter().all(|run| layout(run).sparse.is_none()) {
-        watch.say(format!("(attending whole all the same: fewer than {} tokens at the full size)", crate::ltx_transformer::Sparse::LEAST));
+        watch.say(format!("(attending whole all the same: fewer than {} tokens at the full size)", Sparse::LEAST));
     }
     for (i, run) in runs.iter().enumerate() {
         let (scene, n) = (&run.scenes[0], run.scenes[0].windows.len());

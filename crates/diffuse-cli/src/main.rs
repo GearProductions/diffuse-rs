@@ -1,10 +1,10 @@
 //! `diffuse`, the command.
 //!
-//!   diffuse image "a prompt" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram]
+//!   diffuse image "a prompt" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram|krea2-turbo|krea2]
 //!                 [--size 1024x1024] [--steps 4] [--guidance 4] [--distill 2|4] [--seed 1] [--count 1]
 //!                 [--products bf16|i8|f8] [--threads 8]
 //!
-//! `--products i8` (FLUX.2 Klein, Z-Image and Ideogram, on NVIDIA's cards from Ampere on) runs the transformer's large products in 8-bit
+//! `--products i8` (FLUX.2 Klein, Z-Image, Ideogram and Krea 2, on NVIDIA's cards from Ampere on) runs the transformer's large products in 8-bit
 //! integers, a scale for each row of weights and each token, and its attentions' scores too (queries and keys in
 //! bytes, a scale for each token's head): faster (GeForce cards multiply them four times as fast as bf16) and half the
 //! weights' memory, and approximate (a pass is some times further from the reference than in bf16; docs/BENCH.md says
@@ -14,6 +14,13 @@
 //! Ideogram 4.6 dev (`--model ideogram`) is its makers' folder, `Ideogram-4.6-dev`, as published; its weights are
 //! under the Ideogram Non-Commercial Model Agreement (NOTICE). The prompt is read as written: the makers' "magic
 //! prompt", which rewrites it as a JSON caption first, is not run.
+//!
+//! Krea 2 (`--model krea2-turbo`, 8 steps, or `--model krea2`, the Raw model's 52 guided steps) is ComfyUI's files of it
+//! (`Comfy-Org/Krea-2`). Krea 2 is licensed under the Krea 2 Community License Agreement. For more information, visit
+//! https://krea.ai/krea-2-licensing. Commercial use is free only for a company (with its affiliates) whose yearly
+//! revenue is under US$1M; whoever runs it must have content filters in place, or review what it makes, against
+//! unlawful and prohibited pictures (this command has none of its own), say that a picture is made by AI where the law
+//! asks for it, and follow Krea's Acceptable Use Policy (NOTICE).
 //!
 //! With `--count 4` the pictures are of seeds 1 to 4, written as picture-1.png to picture-4.png: each model is
 //! loaded once for all of them.
@@ -72,6 +79,8 @@ use diffuse_models::ideogram_pipeline;
 use diffuse_models::kandinsky_sr::KandinskySr;
 use diffuse_models::kandinsky_sr_pipeline::Upscaler;
 use diffuse_models::klein;
+use diffuse_models::krea2;
+use diffuse_models::krea2_pipeline;
 use diffuse_models::lora::{self, Lora};
 use diffuse_models::ltx_pipeline::LoraWeights;
 use diffuse_models::qwen3::Qwen3;
@@ -101,10 +110,11 @@ enum Family {
     Klein,
     ZImage,
     Ideogram,
+    Krea2(krea2_pipeline::Variant),
 }
 
 /// The fastest first: it is the one run when no `--model` is given and its files are there.
-const MODELS: [Model; 4] = [
+const MODELS: [Model; 6] = [
     Model {
         name: "klein",
         title: "FLUX.2 Klein 4B",
@@ -152,6 +162,31 @@ const MODELS: [Model; 4] = [
         steps: ideogram::STEPS,
         guidance: None,
     },
+    // (Comfy-Org/Krea-2 as published: Qwen3-VL-4B, the transformer, Qwen-Image's autoencoder.)
+    Model {
+        name: "krea2-turbo",
+        title: "Krea 2 Turbo",
+        family: Family::Krea2(krea2_pipeline::Variant::Turbo),
+        files: [
+            ("text encoder", "qwen3vl_4b_bf16.safetensors"),
+            ("transformer", "krea2_turbo_bf16.safetensors"),
+            ("autoencoder", "qwen_image_vae.safetensors"),
+        ],
+        steps: krea2::TURBO_STEPS,
+        guidance: None,
+    },
+    Model {
+        name: "krea2",
+        title: "Krea 2 Raw",
+        family: Family::Krea2(krea2_pipeline::Variant::Raw),
+        files: [
+            ("text encoder", "qwen3vl_4b_bf16.safetensors"),
+            ("transformer", "krea2_raw_bf16.safetensors"),
+            ("autoencoder", "qwen_image_vae.safetensors"),
+        ],
+        steps: krea2::RAW_STEPS,
+        guidance: Some(krea2::RAW_GUIDANCE),
+    },
 ];
 
 /// LTX-2.5's files (Lightricks/LTX-2.5 as published), in the order `ltx_pipeline::make` takes them.
@@ -178,7 +213,7 @@ const UPSCALER: [(&str, &str); 2] = [
     ("autoencoder", "Kandinsky-ImageSR-2.0/vae/diffusion_pytorch_model.safetensors"),
 ];
 
-const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram] [--size 1024x1024] [--steps 4] [--guidance 4] [--distill 2|4] [--seed 1] [--count 1] [--products bf16|i8|f8]
+const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram|krea2-turbo|krea2] [--size 1024x1024] [--steps 4] [--guidance 4] [--distill 2|4] [--seed 1] [--count 1] [--products bf16|i8|f8]
               [--lora style.safetensors[:0.8]]...
 diffuse upscale picture.png -o larger.png [--scale 4] [--creativity 4] [--models <folder>]
 diffuse edit picture.png \"an instruction\" -o edited.png [--model 2511|2509] [--negative \" \"] [--steps 40] [--cfg 4] [--size 1024x1024] [--seed 1]
@@ -195,6 +230,10 @@ diffuse gpu
 
 Music by ACE Music V1 Flash: \"ACE Music\", https://acemusic.ai (the ACE Music v1 Flash Community License Agreement).
 Ideogram 4.6 dev's weights are under the Ideogram Non-Commercial Model Agreement, Copyright (c) Ideogram, Inc.
+Krea 2 is licensed under the Krea 2 Community License Agreement. For more information, visit https://krea.ai/krea-2-licensing.
+  Commercial use only under US$1M of yearly revenue (the whole company's); you must filter or review what it makes for unlawful
+  and prohibited content (this command does not), say that pictures are made by AI where the law asks, and follow Krea's
+  Acceptable Use Policy.
 LTX-2.5's weights are under the LTX-2 Community License (Lightricks): free under US$10M of yearly revenue.";
 
 impl Model {
@@ -375,13 +414,17 @@ fn image(words: &Words) -> Result<()> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ensure!(!f8, "8-bit image products require NVIDIA kernels. Use --products bf16 on Apple Silicon.");
     ensure!(
-        !f8 || model.name.starts_with("klein") || matches!(model.family, Family::ZImage | Family::Ideogram),
-        "8-bit products are for FLUX.2 Klein, Z-Image and Ideogram"
+        !f8 || model.name.starts_with("klein") || matches!(model.family, Family::ZImage | Family::Ideogram | Family::Krea2(_)),
+        "8-bit products are for FLUX.2 Klein, Z-Image, Ideogram and Krea 2"
     );
     let guidance = match model.guidance {
         Some(theirs) => Some(words.number("--guidance", theirs)?),
         None => {
-            ensure!(words.option(&["--guidance"]).is_none(), "{} samples without guidance: --guidance is for klein-base and z-image", model.title);
+            ensure!(
+                words.option(&["--guidance"]).is_none(),
+                "{} samples without guidance: --guidance is for klein-base, z-image and krea2",
+                model.title
+            );
             None
         }
     };
@@ -403,6 +446,9 @@ fn image(words: &Words) -> Result<()> {
     eprintln!("{}, on {} (driver {})", model.title, gpu.caps.name, gpu.caps.driver);
     if model.family == Family::Ideogram {
         return ideogram(&gpu, &files, prompt, (rows, cols), steps, (seed, threads, products), outs, start);
+    }
+    if let Family::Krea2(kind) = model.family {
+        return krea2(&gpu, &files, kind, prompt, (rows, cols), (steps, guidance), (seed, threads, products), outs, start);
     }
     if model.family == Family::ZImage {
         return z_image(
@@ -607,6 +653,56 @@ fn ideogram(
         }
     }
     let decoder = ideogram_pipeline::Decoder::load(gpu, &files[2][0], rows, cols)?;
+    for (latents, out) in latents.iter().zip(outs) {
+        written(decoder.decode(latents)?, out)?;
+    }
+    eprintln!("{:.1} s in all", start.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// Krea 2's pictures: the prompt's states (and the empty prompt's, for a guided sampling), the samplings, the
+/// decodings.
+#[allow(clippy::too_many_arguments)]
+fn krea2(
+    gpu: &Gpu,
+    files: &[Vec<WeightFile>],
+    kind: krea2_pipeline::Variant,
+    prompt: &str,
+    (rows, cols): (u32, u32),
+    (steps, guidance): (u32, Option<f32>),
+    (seed, threads, products): (u64, usize, Products),
+    outs: Vec<Output>,
+    start: Instant,
+) -> Result<()> {
+    // A guided step's two passes: the empty prompt's first, then the prompt's.
+    let prompts: &[&str] = if guidance.is_some() { &["", prompt] } else { &[prompt] };
+    let ids = prompts.iter().map(|prompt| krea2_pipeline::ids(prompt)).collect::<Result<Vec<_>>>()?;
+    let encoder = krea2_pipeline::text_encoder(gpu, &files[0][0], ids.iter().map(Vec::len).max().unwrap_or(0), threads)?;
+    let states = ids.iter().map(|ids| krea2_pipeline::states(&encoder, ids)).collect::<Result<Vec<_>>>()?;
+    let parts = match encoder.parts() {
+        1 => String::new(),
+        n => format!(", the encoder in {n} parts"),
+    };
+    drop(encoder);
+    let tokens: Vec<u32> = states.iter().map(|states| krea2_pipeline::tokens(states)).collect();
+    eprintln!("the prompt read ({} tokens{parts}): {:.1} s", tokens[tokens.len() - 1], start.elapsed().as_secs_f64());
+    let mut latents = Vec::new();
+    {
+        let times = kind.times(steps, rows * cols);
+        let transformer = krea2_pipeline::Transformer::load(gpu, &files[1], rows, cols, &tokens, &times, products, threads)?;
+        let (blocks, bytes) = transformer.streamed();
+        if blocks > 0 {
+            eprintln!("{blocks} of the transformer's blocks, {:.1} GB, streamed from the machine's memory", bytes as f64 / 1e9);
+        }
+        eprintln!("the transformer ready: {:.1} s", transformer.loading.ready.as_secs_f64());
+        for picture in 0..outs.len() as u64 {
+            let noise = klein::noise(seed + picture, (rows * cols * krea2::Krea2::LATENT) as usize);
+            let sampled = transformer.sample(&states, &noise, guidance.unwrap_or(0.0))?;
+            eprintln!("seed {}: {steps} steps in {:.2} s ({})", seed + picture, sampled.took.as_secs_f64(), sampled.slow_steps());
+            latents.push(sampled.latents);
+        }
+    }
+    let decoder = krea2_pipeline::Decoder::load(gpu, &files[2][0], rows, cols)?;
     for (latents, out) in latents.iter().zip(outs) {
         written(decoder.decode(latents)?, out)?;
     }

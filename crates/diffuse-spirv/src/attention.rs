@@ -81,8 +81,8 @@ pub struct Attention {
     /// Queries and keys are signed bytes, each token's head with a scale of its own (`QkRope::codes`), and the
     /// scores are their products summed in 32-bit integers, times both scales: GeForce cards multiply bytes four
     /// times as fast as bf16 with float sums. The scales are two more buffers, last, of floats: the queries' and
-    /// the keys', a token's head at `token * heads + head`, the keys' going on for `slack()` tokens. The values stay
-    /// `elem`. Not with `parts`, `kv_group` or `kv_tokens`.
+    /// the keys', a token's head at `token * heads + head` (the keys' of their own `heads / kv_group` heads), the keys'
+    /// going on for `slack()` tokens. The values stay `elem`. Not with `parts` or `kv_tokens`.
     pub int8: bool,
 }
 
@@ -110,7 +110,7 @@ impl Attention {
         assert!(a.tokens >= a.rows, "a block of queries must fit the tokens");
         assert!(a.parts >= 1 && (a.parts == 1 || a.reload), "a wide head's queries are read part by part");
         assert!(a.kv_tokens == 0 || !a.causal, "a causal attention's keys are its queries'");
-        assert!(!a.int8 || (a.parts == 1 && a.kv_group == 1 && a.kv_tokens == 0), "bytes of queries and keys are a token's own heads");
+        assert!(!a.int8 || (a.parts == 1 && a.kv_tokens == 0), "bytes of queries and keys are a token's own heads");
         let mut kb = Kb::new(a.threads);
         let qk_elem = if a.int8 { Elem::I8 } else { a.elem };
         let q = kb.storage(qk_elem, true);
@@ -170,15 +170,21 @@ impl Attention {
         };
         // A score times the scale, and with bytes the query's and the key's: (row, column, score, first key,
         // first query, keys[, head]).
-        let heads = a.heads;
+        let (heads, group) = (a.heads, a.kv_group);
         let scaled = move |kb: &mut Kb, p: &[u32]| {
             let by = kb.cf(scale);
             let by = match scales {
                 Some((qs, ks)) => {
-                    let heads = kb.cu(heads);
+                    let q_heads = kb.cu(heads);
+                    let (k_heads, k_head) = if group > 1 {
+                        let by = kb.cu(group);
+                        (kb.cu(heads / group), kb.udiv(p[6], by))
+                    } else {
+                        (q_heads, p[6])
+                    };
                     let (query, key) = (kb.add(p[0], p[4]), kb.add(p[1], p[3]));
-                    let (query, key) = (kb.mul(query, heads), kb.mul(key, heads));
-                    let (query, key) = (kb.add(query, p[6]), kb.add(key, p[6]));
+                    let (query, key) = (kb.mul(query, q_heads), kb.mul(key, k_heads));
+                    let (query, key) = (kb.add(query, p[6]), kb.add(key, k_head));
                     let (sq, sk) = (kb.load(qs, query), kb.load(ks, key));
                     let s = kb.fmul(sq, sk);
                     kb.fmul(s, by)
@@ -440,6 +446,9 @@ mod tests {
             let k = Attention { int8: true, bounded, ..eights }.kernel();
             assert_eq!(k.buffers, 6);
             assert!(k.needs.coop2 && k.needs.bf16);
+            // (Keys shared by four heads, a prompt's length read: a buffer more.)
+            let shared = Attention { int8: true, bounded, kv_group: 4, limit: true, v_at: 3840, ..eights }.kernel();
+            assert_eq!(shared.buffers, 7);
         }
     }
 }

@@ -13,6 +13,16 @@
   they load, so they cost a step nothing; with `--guide`, the first is the guide's IC-LoRA. A guide smaller or slower than
   the clip is made as its IC-LoRA asks (`reference_downscale_factor`, `reference_temporal_scale_factor`), as for
   Lightricks' Pixel-Spatial-Upscaler.
+- Krea 2 (`diffuse image --model krea2-turbo`, 8 steps; `--model krea2`, the Raw model, 52 guided steps), from the files
+  ComfyUI uses, with `--products i8|f8`, `--lora` and streaming. On an RTX PRO 5000 Blackwell a 1024 x 1024 Turbo picture
+  samples in 14.4 s in bf16 and 8.6 s in 8-bit floats, against ComfyUI's 15.5 and 9.4 s, and ends 2.4 times closer to f32
+  than the makers' code in bf16. It runs on a 16 GB card in bf16 and a 12 GB one in 8 bits at the same speed. Its weights
+  are under the Krea 2 Community License: commercial use under US$1M of yearly revenue only, content filters required
+  (`NOTICE`).
+- Attention keeps its precision where a key's channel is far larger than the rest: the keys are counted from one token's
+  (`QkRope::kernel_less_origin`), which a softmax does not see. Krea 2's first block has one, which in bf16 alone moves
+  the velocity by a quarter of its size.
+- 8-bit scores for attentions whose heads share keys (`Attention::int8` with `kv_group`).
 - LoRAs on every image model (`diffuse image --lora file[:strength]`, `diffuse edit --lora`), any number at once: merged
   into the transformer's weights as they load, so a step costs nothing more and 8-bit products and streaming work
   as before. LoRA, LoKr, LoHa and whole differences, under the makers' names, diffusers' or kohya's; few-step ones

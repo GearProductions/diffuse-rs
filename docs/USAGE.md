@@ -63,6 +63,23 @@ without their magic prompt. Its weights are under the Ideogram Non-Commercial Mo
 affiliates', is under US$1M, and no hosted model service without Ideogram's own agreement; `NOTICE` says what a
 distribution carries. Their safety notes expect a filter on what is served to others; the engine adds none.
 
+`--model krea2-turbo` runs Krea 2 Turbo (8 steps, no guidance) and `--model krea2` Krea 2 Raw (52 steps, guidance 3.5 as
+its makers count it, which is ComfyUI's cfg 4.5), from the files ComfyUI uses (`Comfy-Org/Krea-2`:
+`krea2_turbo_bf16.safetensors` or `krea2_raw_bf16.safetensors`, `qwen3vl_4b_bf16.safetensors`, `qwen_image_vae.safetensors`).
+Raw is the model to train on, Turbo the one for pictures; Raw with the makers' Turbo LoRA (`--lora
+krea2_turbo_lora_rank_64_bf16.safetensors --steps 8 --guidance 0`) samples in 8 steps too. Sides are multiples of 16; a prompt
+is read up to 512 tokens. The transformer is 25 GB in bf16, 13 GB with `--products f8` and 16 GB with `i8`, and streams what the
+card cannot hold: in bf16 it runs on a 16 GB card and in 8 bits on a 12 GB one, at the same speed.
+
+Krea 2's weights are under the Krea 2 Community License Agreement (https://krea.ai/krea-2-licensing), not this engine's
+licence:
+
+- Commercial use is allowed only while your company's whole yearly revenue, affiliates included, is under US$1M.
+- You must have content filters: something, or someone, that catches prohibited, harmful or unlawful pictures. The engine
+  adds none.
+- You must say that a picture is made by AI where the law or a platform asks for it, and follow Krea's Acceptable Use Policy.
+- Krea may end the licence on 30 days' notice. `NOTICE` says what a distribution carries.
+
 ### LoRAs
 
 ```

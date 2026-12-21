@@ -15,6 +15,8 @@ pub mod ideogram_pipeline;
 pub mod kandinsky_sr;
 pub mod kandinsky_sr_pipeline;
 pub mod klein;
+pub mod krea2;
+pub mod krea2_pipeline;
 pub mod load;
 pub mod lora;
 pub mod ltx;

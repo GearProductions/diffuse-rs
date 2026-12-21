@@ -365,6 +365,8 @@ impl Encoder {
 pub fn weights(gpu: &Gpu, loaded: &Loaded, file: &WeightFile) -> Result<Duration> {
     let start = Instant::now();
     let floats = |name: &str| -> Result<(Vec<f32>, Vec<u64>)> {
+        let theirs = if file.get(name).is_some() { name.to_string() } else { wan_name(name) };
+        let name = theirs.as_str();
         let tensor = file.get(name).with_context(|| format!("{}: the file has no tensor named {name}", file.path().display()))?;
         let bytes = file.bytes(name)?;
         let numbers = match tensor.dtype {
@@ -408,6 +410,39 @@ pub fn weights(gpu: &Gpu, loaded: &Loaded, file: &WeightFile) -> Result<Duration
     Ok(start.elapsed())
 }
 
+/// A tensor's name in the files that keep Wan 2.1's own names (ComfyUI's `qwen_image_vae.safetensors`), from its
+/// name in diffusers' (the plans'). The same numbers under other names.
+fn wan_name(name: &str) -> String {
+    for (ours, theirs) in [("post_quant_conv.", "conv2."), ("quant_conv.", "conv1.")] {
+        if let Some(rest) = name.strip_prefix(ours) {
+            return format!("{theirs}{rest}");
+        }
+    }
+    let Some((half, rest)) = name.split_once('.') else { return name.to_string() };
+    for (ours, theirs) in [("conv_in.", "conv1."), ("norm_out.", "head.0."), ("conv_out.", "head.2.")] {
+        if let Some(rest) = rest.strip_prefix(ours) {
+            return format!("{half}.{theirs}{rest}");
+        }
+    }
+    let parts: Vec<&str> = rest.split('.').collect();
+    let number = |i: usize| parts.get(i).and_then(|p| p.parse::<usize>().ok()).unwrap_or(0);
+    // (Where the layer is, and how many parts of the name say so. A level of the decoder is three blocks and what
+    // doubles the picture, one after another there.)
+    let (at, taken) = match parts[..] {
+        ["mid_block", "resnets", ..] => (format!("middle.{}", 2 * number(2)), 3),
+        ["mid_block", "attentions", ..] => ("middle.1".to_string(), 3),
+        ["up_blocks", _, "resnets", ..] => (format!("upsamples.{}", 4 * number(1) + number(3)), 4),
+        ["up_blocks", _, "upsamplers", ..] => (format!("upsamples.{}", 4 * number(1) + 3), 4),
+        ["down_blocks", ..] => (format!("downsamples.{}", number(1)), 2),
+        _ => return name.to_string(),
+    };
+    let layer = parts[taken..].join(".");
+    let renamed =
+        [("norm1.", "residual.0."), ("conv1.", "residual.2."), ("norm2.", "residual.3."), ("conv2.", "residual.6."), ("conv_shortcut.", "shortcut.")];
+    let layer = renamed.iter().find_map(|(ours, theirs)| layer.strip_prefix(ours).map(|rest| format!("{theirs}{rest}"))).unwrap_or(layer);
+    format!("{half}.{at}.{layer}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,6 +463,25 @@ mod tests {
         assert_eq!(names.len(), 4 * 3 * 6 + 2 + 3 * 2 + 2 * 6 + 5 + 2 + 1 + 2 + 2);
         assert!(names.contains(&"decoder.up_blocks.1.resnets.0.conv_shortcut.weight".to_string()));
         assert!(!names.iter().any(|n| n.contains("time_conv")));
+    }
+
+    #[test]
+    fn the_layers_are_found_under_wans_names_too() {
+        for (ours, theirs) in [
+            ("post_quant_conv.weight", "conv2.weight"),
+            ("quant_conv.bias", "conv1.bias"),
+            ("decoder.conv_in.weight", "decoder.conv1.weight"),
+            ("decoder.mid_block.resnets.1.norm2.gamma", "decoder.middle.2.residual.3.gamma"),
+            ("decoder.mid_block.attentions.0.to_qkv.weight", "decoder.middle.1.to_qkv.weight"),
+            ("decoder.up_blocks.1.resnets.0.conv_shortcut.weight", "decoder.upsamples.4.shortcut.weight"),
+            ("decoder.up_blocks.3.resnets.2.conv2.bias", "decoder.upsamples.14.residual.6.bias"),
+            ("decoder.up_blocks.2.upsamplers.0.resample.1.weight", "decoder.upsamples.11.resample.1.weight"),
+            ("decoder.norm_out.gamma", "decoder.head.0.gamma"),
+            ("encoder.conv_out.weight", "encoder.head.2.weight"),
+            ("encoder.down_blocks.4.conv1.weight", "encoder.downsamples.4.residual.2.weight"),
+        ] {
+            assert_eq!(wan_name(ours), theirs);
+        }
     }
 
     #[test]

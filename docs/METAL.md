@@ -129,13 +129,22 @@ None of this has run on a Mac. Every kernel the models' unit tests plan was put 
 (`crates/diffuse-vk/src/metal`) on another machine, which says what they refuse, not whether what they take is right.
 
 - Attention over a number of tokens that is not a multiple of 32 is refused. Klein with some picture sizes and
-  references, Ideogram, Krea 2, Qwen-Image-Edit's vision encoder, ACE's diffusion transformer and FLUX.2's autoencoder
+  references, FLUX 3 Klein, Ideogram, Krea 2, Qwen-Image-Edit's vision encoder, ACE's diffusion transformer and FLUX.2's autoencoder
   plan some. Either their layouts pad on macOS or `matrix::attention` takes a last tile cut short.
 - Kandinsky ImageSR 2.0 Flash's attention over windows (`diffuse_spirv::nearby`) has no Metal form.
+- LTX-2.5's sparse attention (`--sparse`, `diffuse_spirv::sparse`) has no Metal form: the translators refuse the blocks' scores
+  and the attention itself.
+- LTX-2.5's diffusion decoder (`--decoder diffusion`) has a window kernel written for Metal 4 and never compiled there. Run
+  `ltx_check diffusion` before the command; suspect first the products over 12 keys and those that take a threadgroup's
+  tensor with a device's.
+- Metal runs a plan's calls one after another and ignores `Plan::beside`: FLUX 3 Klein is right without it, and slower.
+- Steps skipped (`--cache`) bring no kernel, but their loops on the host's side (`walk`) are untested there: run `cache_check`, and
+  `walk_check` for MOSS-Image and Krea 2.
 - The products and attention in 8 bits (`--products i8|f8`) are for NVIDIA's cards.
 - Attention whose heads share keys (`kv_group`), its limits and its parts, which only Krea 2, Ideogram and FLUX.2's autoencoder ask for are translated
   and untested.
 - The steps kept exact on Vulkan by `NoContraction` (the division in the packing of 8-bit weights) have no equivalent in
   the translation: macOS packs on the processor, and should go on doing so.
 - To try first, each against its reference: LoRAs, samplers and `--image` on Klein and Z-Image, then LTX-2.5's `--image`,
-  `--lora`, `--chunk`, `--retake`, `--extend`, `--sound`, `--dev` and `--dfr`, then MOSS-Image and Krea 2, and `Gpu::stop`.
+  `--lora`, `--chunk`, `--retake`, `--extend`, `--sound`, `--dev` and `--dfr`, then MOSS-Image, Krea 2 and FLUX 3 Klein, and
+  `Gpu::stop`.

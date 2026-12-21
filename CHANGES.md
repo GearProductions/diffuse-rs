@@ -5,9 +5,9 @@
 ### Features
 
 - Krea 2 (`diffuse image --model krea2-turbo`, 8 steps; `--model krea2`, the Raw model, 52 guided steps), from the files
-  ComfyUI uses, with `--products i8|f8`, `--lora` and streaming. On an RTX PRO 5000 Blackwell a 1024 x 1024 Turbo picture
-  samples in 14.4 s in bf16 and 8.6 s in 8-bit floats, against ComfyUI's 15.5 and 9.4 s, and ends 2.4 times closer to f32
-  than the makers' code in bf16. It runs on a 16 GB card in bf16 and a 12 GB one in 8 bits at the same speed. Its weights
+  ComfyUI uses, with `--products i8|f8`, `--lora` and streaming. On an RTX 5090 a 1024 x 1024 Turbo picture samples in 3.90 s in
+  bf16 and 1.73 s in 8-bit integers, against ComfyUI's 4.40 and 2.61 s (8-bit floats), and in bf16 ends 2.4 times closer to
+  f32 than the makers' code. Streaming, it fits a 16 GB card in bf16 and a 12 GB one in 8 bits. Its weights
   are under the Krea 2 Community License: commercial use under US$1M of yearly revenue only, content filters required
   (`NOTICE`).
 - Attention keeps its precision where a key's channel is far larger than the rest: the keys are counted from one token's

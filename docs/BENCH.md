@@ -10,20 +10,38 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
-## 21 December 2026, later: Krea 2 (Turbo's 8 steps in 14.4 s against ComfyUI's 15.5; in 8-bit floats 8.6 against 9.4)
+## 21 December 2026, later: Krea 2 (on an RTX 5090, Turbo's 8 steps in 3.90 s against ComfyUI's 4.40; in 8 bits 1.73 against 2.61)
 
-One rented RTX PRO 5000 Blackwell 48 GB (300 W; driver 580.196.07, Linux). The files of `Comfy-Org/Krea-2` at `588feaf9`,
-in bf16. ComfyUI at `12bf1e3`, PyTorch 2.14.1+cu130, `scripts/reference/comfy/krea2_turbo.json` through `comfy_bench.py`, the
-runs after the first. 1024 x 1024, 8 steps, a prompt of 29 tokens.
+The files of `Comfy-Org/Krea-2` at `588feaf9`, in bf16. ComfyUI at `12bf1e3`, PyTorch 2.14.1+cu130,
+`scripts/reference/comfy/krea2_turbo.json` through `comfy_bench.py`, the runs after the first. 1024 x 1024, 8 steps, a prompt
+of 29 tokens, on two rented cards, on Linux.
+
+An RTX 5090 (570 W, driver 620.70.06):
 
 | | diffuse-rs | ComfyUI |
 |---|---:|---:|
-| bf16, a step | **1797 ms** | 1940 ms |
-| bf16, 8 steps | **14.4 s** | 15.5 s |
-| 8-bit floats, a step | **1067 ms** (`--products f8`) | 1180 ms (`fp8_e4m3fn_fast`) |
-| 8-bit floats, 8 steps | **8.6 s** | 9.4 s |
+| bf16, 8 steps | **3.90 s** (485 ms a step) | 4.40 s |
+| bf16, with the decoding | **3.96 s** | 4.56 s |
+| 8 bits, 8 steps | **1.73 s** (215 ms, `--products i8`), 2.34 s (`f8`) | 2.61 s (`fp8_e4m3fn_fast`) |
+| 8 bits, with the decoding | **1.79 s** (`i8`), 2.40 s (`f8`) | 2.79 s |
+
+The card's most used through the command: 28.6 GB in bf16, 16.5 GB in `f8`, 13.5 GB in `i8`. (The steps' times are ComfyUI's own
+rate, 1.82 and 3.06 steps a second.)
+
+An RTX PRO 5000 Blackwell 48 GB (300 W; driver 580.196.07), **held back by its machine**: the driver reported "HW power brake
+slowdown" active, and had for 7.7 days, so it ran at a fraction of its speed. Both programs ran under it, but these times say
+nothing about that card:
+
+| | diffuse-rs | ComfyUI |
+|---|---:|---:|
+| bf16, a step | 1797 ms | 1940 ms |
+| bf16, 8 steps | 14.4 s | 15.5 s |
+| 8-bit floats, a step | 1067 ms (`--products f8`) | 1180 ms (`fp8_e4m3fn_fast`) |
+| 8-bit floats, 8 steps | 8.6 s | 9.4 s |
 | 8-bit integers, a step | 1230 ms (`--products i8`) | |
-| the whole command, everything loaded from disk, bf16 | **18.7 s** | 34.8 s (the first run) |
+| the whole command, everything loaded from disk, bf16 | 18.7 s | 34.8 s (the first run) |
+
+The rest of this section was measured on this second card, its speeds with the same caution.
 
 - This driver has no 8-bit floats in Vulkan, so with `i8` the MLP's second layer ran in bf16 (375 ms of the 1230).
 - Raw's 52 guided steps take 189 s in bf16 (3.6 s a step of two passes).
@@ -48,6 +66,7 @@ text states are ComfyUI's, which it computes in f32 from bf16 weights.
   otherwise, moves Turbo's velocity by 0.323; every other intermediate alone moves it by under 0.05. A softmax does not see a
   vector taken from all the keys, so in the 2 blocks whose scores have no bound (0 and 26) the keys are counted from the
   picture's last token's before they are rounded.
+- On the RTX 5090 the latents end 0.032 from f32 in bf16, 0.190 in `i8` and 0.151 in `f8`: the 8-bit paths differ from card to card.
 - With that in all 28 blocks Turbo's pass is nearer still in bf16 (0.039) and further in f8 (0.247), its finished latents are the
   same distance (0.034, and 0.116 in f8), and the step 2.5 to 5 % slower: it stays in the two. A single Turbo pass on pure noise
   is a jumpy measure; the suite's bounds are on Raw's.

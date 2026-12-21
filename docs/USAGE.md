@@ -69,7 +69,7 @@ its makers count it, which is ComfyUI's cfg 4.5), from the files ComfyUI uses (`
 Raw is the model to train on, Turbo the one for pictures; Raw with the makers' Turbo LoRA (`--lora
 krea2_turbo_lora_rank_64_bf16.safetensors --steps 8 --guidance 0`) samples in 8 steps too. Sides are multiples of 16; a prompt
 is read up to 512 tokens. The transformer is 25 GB in bf16, 13 GB with `--products f8` and 16 GB with `i8`, and streams what the
-card cannot hold: in bf16 it runs on a 16 GB card and in 8 bits on a 12 GB one, at the same speed.
+card cannot hold: in bf16 it fits a 16 GB card and in 8 bits a 12 GB one.
 
 Krea 2's weights are under the Krea 2 Community License Agreement (https://krea.ai/krea-2-licensing), not this engine's
 licence:

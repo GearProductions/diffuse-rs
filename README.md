@@ -16,7 +16,7 @@ and LTX-2.5 with stereo sound. The comparisons below use NVIDIA GPUs.
 | FLUX.2 Klein 4B, 4 steps (Blackwell) | `diffuse image` | 0.69 s | 1.22 to 1.31 s | **1.8x** | Apache-2.0 |
 | Z-Image | `diffuse image --model z-image` | 28 s | 192 s | **6.9x** | Apache-2.0 |
 | Ideogram 4.6 dev | `diffuse image --model ideogram` | 28 s | 264 s | **9.4x** | Non-commercial; commercial use under US$1M revenue only |
-| Krea 2 Turbo, 8 steps (RTX PRO 5000 Blackwell) | `diffuse image --model krea2-turbo` | 14.7 s; 8.9 s in 8 bits | 16.1 s; 9.9 s (ComfyUI\*\*) | **1.1x** | Krea 2 Community: commercial use under US$1M revenue only, content filters required |
+| Krea 2 Turbo, 8 steps (RTX 5090) | `diffuse image --model krea2-turbo` | 4.0 s; 1.8 s in 8 bits | 4.6 s; 2.8 s (ComfyUI\*\*) | **1.2x; 1.6x** | Krea 2 Community: commercial use under US$1M revenue only, content filters required |
 | Kandinsky ImageSR 2.0 | `diffuse upscale` | 11.1 s | 79 s | **7.1x** | MIT |
 | ACE Music V1 Flash, by [ACE Music](https://acemusic.ai) | `diffuse music` | 21 to 26 s, 3.0 GB | 68 to 74 s, 9.6 GB | **2.6x** | ACE Music community licence |
 | LTX-2.5: video with sound, IC-LoRAs, SDR to HDR, tiled | `diffuse video`, `diffuse hdr` | 98 s | 203 s\* | **2.1x** | LTX-2.x Community (free under US$10M revenue) |
@@ -27,7 +27,7 @@ Times are on a Quadro RTX 6000 (Turing) unless noted, on the same machine and da
 code each model's makers publish (diffusers where that is what they publish), in bf16. Turing has no bf16 tensor
 cores, which slows a bf16 reference. \*The bf16 weights do not fit the card, so the reference streams them from the
 CPU while the engine holds them in 8 bits. \*\*Measured against ComfyUI, sampling and decoding, the models loaded: bf16
-against bf16, 8-bit floats against its fastest 8-bit floats. Every model's parts match its makers' code number for number;
+against bf16, 8-bit integers against its fastest 8-bit floats. Every model's parts match its makers' code number for number;
 [`docs/BENCH.md`](docs/BENCH.md) has every measurement and how it was taken.
 
 ## Ahead of ComfyUI too
@@ -60,8 +60,8 @@ Z-Image and Ideogram take `--products i8` too, which puts them on 12 GB cards: a
 1024 picture in 152 s and Ideogram's in 41 s; an RTX 5060 Ti, Z-Image's in 66 s against 136 s in bf16.
 
 On Blackwell the engine's own matrix products beat cuBLAS on every Klein layer (257 to 279 TFLOPS against 255 to
-271); on Turing they are still 12 % behind. Krea 2 Turbo's 8 steps take 14.4 s against ComfyUI's 15.5 on an RTX PRO 5000
-Blackwell, 8.6 against 9.4 in 8-bit floats. The other models are not yet measured against ComfyUI.
+271); on Turing they are still 12 % behind. On an RTX 5090 Krea 2 Turbo's 8 steps
+take 3.90 s against ComfyUI's 4.40, and 1.73 against 2.61 in 8 bits. The other models are not yet measured against ComfyUI.
 
 ## Quick start
 

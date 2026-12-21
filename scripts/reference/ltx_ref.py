@@ -947,10 +947,153 @@ def dfr(folder: str, prompt_file: str, out: str, height: str, width: str, frames
     save_file(saved, out)
 
 
+def decode(folder: str, dfr_file: str, out: str) -> None:
+    """The diffusion decoder (`DiffusionVideoDecoder`, untiled) on pieces of a `dfr` dump's `t1`, in float32: `large`
+    (5 x 8 x 10 latent cells, wider than every window) and `small` (1 x 3 x 4, padded to the windows), each without
+    keyframes and (`.keys`) with those of `t1.keyframes`. Saved for each: the `latent`, the `noise` (and `noise.keys`,
+    the keyframes'), what each stage and the blocks 0, 3 and 7 make (`stage.1`..`stage.4`, `block.N`; `.keys` of the
+    keyframes; tokens in frames, rows, columns), the `pixels` in -1..1, and `pixels.bf16`, a bf16 run's on that noise."""
+    from ltx_core.model.video_vae import diffusion_video_decoder as dvd
+    from ltx_core.model.video_vae.keyframes import DecodeKeyframes
+    from ltx_pipelines.utils.blocks.video_decoder import VideoDecoder
+    from safetensors.torch import load_file
+
+    windows_host_buffers()
+    vae = f"{folder.rstrip('/')}/vae/ltx-2.5-video-vae-bf16.safetensors"
+    dumped = load_file(dfr_file)
+    device = torch.device("cuda")
+    saved: dict[str, torch.Tensor] = {}
+    latent, planes, places = dumped["t1"], dumped["t1.keyframes"], dumped["t1.positions"]
+    print("keyframes at", places.tolist())
+    cases = {"large": latent[:, :5, 4:12, 6:16], "small": latent[:, 2:3, 5:8, 7:11]}
+    crops = {"large": planes[:, :, 4:12, 6:16], "small": planes[:, :, 5:8, 7:11]}
+    keep: dict[str, torch.Tensor] | None = None
+    noises: list[torch.Tensor] = []
+    real_randn = torch.randn
+
+    def randn(size, *, dtype=None, generator=None, device=None, **kwargs):
+        made = real_randn(tuple(size), generator=torch.Generator().manual_seed(100 + len(noises)))
+        noises.append(made)
+        return made.to(dtype=dtype, device=device)
+
+    def note(name, tensor):
+        if keep is not None:
+            keep[name] = tensor[0].detach().float().cpu().contiguous().clone()
+
+    with torch.inference_mode():
+        for dtype in (torch.float32, torch.bfloat16):
+            decoder = VideoDecoder(vae, dtype, device)._prepared_builder().build(device=device, dtype=dtype).eval()
+            block = decoder.diff_blocks[0]
+            print(type(decoder).__name__, type(block).__name__, type(block.attn.attention_function).__name__, "x0 steps", decoder.default_inference_timesteps.tolist())
+            print("least latent", decoder.stage_min_tile_sizes, "least stage-4 tile", decoder.tile_min_sizes, "halos", decoder.tile_halos)
+            for i in range(3):
+                calls = []
+
+                def hook(module, args, result, i=i, calls=calls):
+                    calls.append(result)
+                    if keep is not None and result.shape[0] == 1 and f"stage.{i + 1}" not in keep:
+                        note(f"stage.{i + 1}", result)
+                    elif keep is not None:
+                        keep[f"stage.{i + 1}.keys"] = result[:, 0].detach().float().cpu().contiguous().clone()
+
+                decoder.upsamples[i].register_forward_hook(hook)
+            four, four_keys = decoder.forward_stage_4, decoder.forward_stage_4_with_keyframes
+
+            def stage4(*args, **kwargs):
+                result = four(*args, **kwargs)
+                note("stage.4", result)
+                return result
+
+            def stage4_keys(*args, **kwargs):
+                result, stream = four_keys(*args, **kwargs)
+                note("stage.4", result)
+                note("stage.4.keys", stream.x)
+                return result, stream
+
+            decoder.forward_stage_4, decoder.forward_stage_4_with_keyframes = stage4, stage4_keys
+            for i in (0, 3, 7):
+                one, two = decoder.diff_blocks[i].forward_x_ctx, decoder.diff_blocks[i].forward_x_ctx_with_keyframes
+
+                def plain(*args, one=one, i=i, **kwargs):
+                    result = one(*args, **kwargs)
+                    note(f"block.{i}", result)
+                    return result
+
+                def joint(*args, two=two, i=i, **kwargs):
+                    result, keys = two(*args, **kwargs)
+                    note(f"block.{i}", result)
+                    note(f"block.{i}.keys", keys)
+                    return result, keys
+
+                decoder.diff_blocks[i].forward_x_ctx, decoder.diff_blocks[i].forward_x_ctx_with_keyframes = plain, joint
+            for name in cases:
+                for keys in (False, True):
+                    label = f"{name}.with" if keys else name
+                    keep = {} if dtype == torch.float32 else None
+                    noises.clear()
+                    torch.randn = randn
+                    z = cases[name][None].to(device, dtype)
+                    if keys:
+                        frames = DecodeKeyframes(latents=crops[name][None].to(device, dtype), pixel_frame_indices=places.long())
+                        pixels = torch.cat(list(decoder._decode_pixels_with_keyframes(z, frames)), dim=2)
+                    else:
+                        pixels = torch.cat(list(decoder._decode_pixels(z)), dim=2)
+                    torch.randn = real_randn
+                    pixels = pixels[0].float().cpu().contiguous()
+                    if keep is None:
+                        exact = saved[f"{label}.pixels"]
+                        print(f"{label}: bf16 {((pixels - exact).pow(2).mean().sqrt() / exact.pow(2).mean().sqrt()).item():.4f} of rms from f32")
+                        saved[f"{label}.pixels.bf16"] = pixels
+                        continue
+                    keep["latent"], keep["pixels"], keep["noise"] = cases[name].contiguous().clone(), pixels, noises[0][0].contiguous()
+                    if keys:
+                        keep["keys"], keep["positions"], keep["noise.keys"] = crops[name].contiguous().clone(), places.clone(), noises[1][0].contiguous()
+                    saved.update({f"{label}.{k}": v for k, v in keep.items()})
+            keep = None
+    for name, tensor in saved.items():
+        print(name, tuple(tensor.shape), tensor.dtype)
+    save_file(saved, out)
+
+
+def decode_time(folder: str, dfr_file: str, mode: str = "chunked_eager") -> None:
+    """The makers' time and memory for decoding clips by the diffusion decoder, tiled as their pipelines tile them."""
+    from ltx_core.model.video_vae.keyframes import DecodeKeyframes
+    from ltx_core.model.video_vae.transformer import DiffVAEMode
+    from ltx_pipelines.utils.blocks.video_decoder import VideoDecoder
+    from ltx_pipelines.utils.helpers import tiling_config_for_vae
+    from safetensors.torch import load_file
+
+    windows_host_buffers()
+    vae = f"{folder.rstrip('/')}/vae/ltx-2.5-video-vae-bf16.safetensors"
+    device, dtype = torch.device("cuda"), torch.bfloat16
+    source = load_file(dfr_file)["t1"][None].to(device, dtype)
+    how = DiffVAEMode(mode)
+    with torch.inference_mode():
+        decoder = VideoDecoder(vae, dtype, device, diffvae_optimization=how)._prepared_builder().build(device=device, dtype=dtype).eval()
+        print(mode, type(decoder.diff_blocks[0] if hasattr(decoder.diff_blocks, "__getitem__") else decoder.diff_blocks).__name__)
+        for height, width, frames in ((640, 960, 73), (1088, 1920, 121)):
+            cells = ((frames + 7) // 8, height // 32, width // 32)
+            z = source.repeat(1, 1, 2, 3, 3)[:, :, : cells[0], : cells[1], : cells[2]]
+            for keys in (False, True):
+                tiling = tiling_config_for_vae(vae, height=height, width=width, num_frames=frames, diffvae_optimization=how, device=device, keyframes=keys)
+                extra = {}
+                if keys:
+                    places = torch.arange(24, frames, 24)
+                    extra["keyframes"] = DecodeKeyframes(latents=z[:, :, places // 8], pixel_frame_indices=places)
+                for turn in range(2):
+                    torch.cuda.synchronize()
+                    torch.cuda.reset_peak_memory_stats()
+                    begun = time.time()
+                    count = sum(chunk.shape[0] for chunk in decoder.decode_video(z, tiling, torch.Generator(device).manual_seed(1), **extra))
+                    torch.cuda.synchronize()
+                    took = time.time() - begun
+                print(f"{width}x{height}, {count} frames{', keyframes' if keys else ''}: {took:.2f} s, {torch.cuda.max_memory_allocated() / 1e9:.1f} GB at most, tiles {tiling.frames.tile_size} x {tiling.height.tile_size} x {tiling.width.tile_size}", flush=True)
+
+
 if __name__ == "__main__":
     mode, *args = sys.argv[1:]
     if "--tile" in args:
         i = args.index("--tile")
         TILE = [int(v) for v in args[i + 1].split(",")]
         del args[i : i + 2]
-    {"states": states, "video": video, "exact": exact, "audio": audio, "encode": encode, "iclora": iclora, "images": images, "hdr": hdr, "listen": listen, "retake": retake, "sound": sound, "guided": guided, "dfr": dfr}[mode](*args)
+    {"states": states, "video": video, "exact": exact, "audio": audio, "encode": encode, "iclora": iclora, "images": images, "hdr": hdr, "listen": listen, "retake": retake, "sound": sound, "guided": guided, "dfr": dfr, "decode": decode, "decode-time": decode_time}[mode](*args)

@@ -140,7 +140,7 @@ A LoRA has its own licence, and its model's.
 
 ### Samplers
 
-`--sampler`, on every image model and `diffuse edit`, chooses how the steps go from the noise to the picture:
+`--sampler`, on every image model but Krea 2 and MOSS-Image, and with `diffuse edit`, chooses how the steps go from the noise to the picture:
 
 | Name | What it does | Model calls a step |
 |---|---|---|
@@ -156,6 +156,9 @@ A LoRA has its own licence, and its model's.
 They are ComfyUI's samplers of the same names, number for number from the same noise (`res-2s` is RES4LYF's, without its
 added noise). The noise itself is this engine's, so a seed is not the same picture as in ComfyUI. The names are taken
 with `_` too.
+
+FLUX 3 Klein distilled is told at each call which noise level it lands on, the next call's, as ComfyUI tells it; its makers
+sample it by `euler`. `res-2s` with it was not compared with another program's.
 
 ## A picture from pictures
 
@@ -175,14 +178,14 @@ an instruction or a description. Each is shrunk to 1024 x 1024 pixels' worth at 
 an RTX 4090 a step takes 2 times as long with one at 1024 x 768 and 2.6 times with a second at 640 x 512. `diffuse edit`
 takes them too, two beside the picture edited, which the prompt calls picture 1, picture 2 and picture 3.
 
-**A start** (`--image`, every model): the sampling begins from the picture, noised, in place of noise alone. `--strength` is
+**A start** (`--image`, every model but Krea 2 and MOSS-Image): the sampling begins from the picture, noised, in place of noise alone. `--strength` is
 how far from it the result may go, over 0 and up to 1 (0.6 by default): the end of a longer schedule is run, always in as many
 steps as asked (ComfyUI's `denoise`). Klein in its 4 steps changes a picture's style little this way; a reference does it better.
 
 **A mask** (`--mask`, with `--image`, or with `diffuse edit`): a picture of the same size, white where the result is made anew,
 black where the picture is kept, greys in between. The pixels under black are the picture's own, not decoded again.
 `--strength` is then 1 unless said. A model shown only its own noise blends poorly at the edges; two ways blend well:
-with Klein, give the same picture as a `--reference` as well; with Z-Image, add
+with Klein, give the same picture as a `--reference` as well; with FLUX 3 Klein, use `diffuse edit --mask`; with Z-Image, add
 `--control-model Z-Image-Fun-Controlnet-Union-2.1.safetensors`, which was trained to inpaint.
 
 **A control** (`--control`, `z-image`): the result follows a control picture, made beforehand by a tool of your own: a pose, a
@@ -234,7 +237,8 @@ diffuse edit person.png jacket.png "The person from the first image wearing the 
 
 One picture alone is read at its size (up to 4 megapixels) and the result has that size; several are each fitted under one
 megapixel, and the result has the first one's shape, unless `--size` says otherwise. `--steps`, `--guidance` (base only),
-`--seed`, `--count`, `--products` and `--lora` are as for `diffuse image`. Its licence is not Apache's: the terms are
+`--seed`, `--count`, `--products`, `--lora` and `--sampler` are as for `diffuse image`. `--mask` limits the edit to a part of the first
+picture, of whose size it is (not with `--size`). Its licence is not Apache's: the terms are
 [above](#a-picture).
 
 ## A song

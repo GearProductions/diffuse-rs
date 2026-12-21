@@ -13,6 +13,10 @@ needs PyTorch, and the weights, which are behind a licence to accept.
       the makers' sampling from seeded noise (distilled: 16 jumps; base: 50 steps, guidance 4), in bf16 and again in
       f32; the latents each ends with, and bf16's decoded by the makers' autoencoder in f32
 
+  python flux3_ref.py samplers <models folder> <states.safetensors> <out.safetensors> <distilled|base>
+      ComfyUI's model and samplers from seeded noises, 512x512 in 8 steps (base: guidance 4), in bf16 and again in f32, with
+      the fresh noises they drew; and Euler's steps from a picture's latents at a strength of 0.6, a part of them kept
+
 The makers round a step's time and its sines and cosines to bf16; the f32 runs are given the same rounded ones."""
 import contextlib, os, sys, time
 
@@ -47,9 +51,75 @@ def states(out, prompt):
     save_file(saved, out)
 
 
+def samplers(given, out, which, side=32, steps=8, seeds=3):
+    sys.argv = [sys.argv[0], "--disable-dynamic-vram"]
+    sys.path.insert(0, os.environ["COMFY"])
+    import comfy.k_diffusion.sampling as k
+    import comfy.model_management
+    import comfy.samplers
+    import comfy.sd
+
+    given = load_file(given)
+    level = lambda u: 16.0 * u / (1.0 + 15.0 * u)
+    sigmas = torch.tensor([level(1 - i / steps) for i in range(steps + 1)], dtype=torch.float64)
+    finer = int(steps / 0.6)
+    late = torch.tensor([level(1 - i / finer) for i in range(finer + 1)], dtype=torch.float64)[-(steps + 1):]
+    picture = lambda t: t.reshape(1, side, side, 128).permute(0, 3, 1, 2)
+    tokens = lambda t: t.permute(0, 2, 3, 1).reshape(side * side, 128)
+    drawn = lambda generator: torch.randn(side * side, 128, generator=generator)
+    # A picture's latents: smooth, of a picture's spread. Kept outside the middle, half at its edge.
+    latents = torch.nn.functional.interpolate(torch.randn(1, 128, 4, 4, generator=torch.Generator().manual_seed(99)), (side, side), mode="bicubic")
+    mask = torch.zeros(side, side)
+    mask[6:26, 6:26], mask[8:24, 8:24] = 0.5, 1.0
+    saved = {"side": torch.tensor([side], dtype=torch.int32), "sigmas": sigmas, "kept.sigmas": late}
+    saved |= {"kept.latents": tokens(latents), "kept.mask": mask.flatten()}
+    for seed in range(seeds):
+        saved[f"{seed}.noise"] = drawn(torch.Generator().manual_seed(seed + 40))
+    # (Not `res-2s`: ComfyUI has none, and a jump's landing time has no one meaning in it.)
+    ways = {"euler": (k.sample_euler, False), "euler-ancestral": (k.sample_euler_ancestral_RF, True), "lcm": (k.sample_lcm, True),
+            "er-sde": (k.sample_er_sde, True), "res-2m": (k.sample_res_multistep, False), "kept": (k.sample_euler, False)}
+    for dtype, kind in [(bf16, "out"), (f32, "exact")]:
+        patcher = comfy.sd.load_diffusion_model(found(FILES[which]), model_options={"dtype": dtype})
+        for seed in range(seeds):
+            for name, (function, draws) in ways.items():
+                generator, count = torch.Generator().manual_seed(1000 * seed + len(name) + 7), [0]
+
+                def fresh(sigma, sigma_next):
+                    noise = drawn(generator)
+                    saved[f"{seed}.{name}.noise.{count[0]}"] = noise
+                    count[0] += 1
+                    return picture(noise).to(dev)
+
+                guider = comfy.samplers.CFGGuider(patcher)
+                conds = {"positive": [[given["exact"][None].float(), {}]]}
+                if which == "base":
+                    conds["negative"] = [[given["empty.exact"][None].float(), {}]]
+                guider.inner_set_conds(conds)
+                guider.set_cfg(4.0 if which == "base" else 1.0)
+                levels = (late if name == "kept" else sigmas).float()
+                noise, start = picture(saved[f"{seed}.noise"]), torch.zeros(1, 128, side, side)
+                if name == "er-sde":
+                    levels[0] = 1 - 1e-4  # (what the engine calls pure noise)
+                    noise = noise / levels[0].item()
+                options = {"noise_sampler": fresh} if draws else {}
+                more = {"denoise_mask": mask[None, None]} if name == "kept" else {}
+                start = patcher.model.process_latent_out(latents.to(dev)).cpu() if name == "kept" else start
+                result = guider.sample(noise, start, comfy.samplers.KSAMPLER(function, extra_options=options), levels, disable_pbar=True, seed=1, **more)
+                saved[f"{seed}.{name}.{kind}"] = tokens(patcher.model.process_latent_in(result.to(dev)).cpu().float())
+                print(kind, seed, name, f"{saved[f'{seed}.{name}.{kind}'].square().mean().sqrt():.4f}", flush=True)
+        del patcher, guider
+        comfy.model_management.unload_all_models()
+        comfy.model_management.soft_empty_cache()
+    save_file({n: t.contiguous().clone() for n, t in saved.items()}, out)
+    print("written to", out, flush=True)
+    os._exit(0)  # (its own hooks fail as Python ends)
+
+
 if mode == "states":
     states(rest[0], rest[1])
     sys.exit(0)
+if mode == "samplers":
+    samplers(*rest[:3])
 
 sys.path.insert(0, os.environ["FLUX3_CODE"])
 import flux3.dit as dit

@@ -337,7 +337,7 @@ diffuse edit picture.png \"an instruction\" -o edited.png [--model 2511|2509] [-
              [--lora turbo.safetensors[:1]]... [--shift 3] [--sampler euler|...] [--group 128|32] [--models <folder>]
              [--reference another.png]... [--mask mask.png]
 diffuse edit picture.png [more.png]... \"an instruction\" -o edited.png --model flux3|flux3-base [--steps 16] [--guidance 4] [--size 1024x1024] [--seed 1] [--count 1]
-             [--products bf16|i8|f8] [--lora style.safetensors[:1]]... [--models <folder>]
+             [--products bf16|i8|f8] [--lora style.safetensors[:1]]... [--sampler euler|...] [--mask mask.png] [--models <folder>]
 diffuse music \"a caption\" -o song.wav [--lyrics lyrics.txt|\"the lyrics\"] [--seconds 60] [--bpm 120] [--key \"C major\"] [--time-signature 4] [--language en] [--seed 1] [--lm-bits 4|16] [--models <folder>]
 diffuse video \"a prompt\" -o clip.avi|clip.mp4 [--size 768x512] [--frames 121] [--fps 24] [--seed 1] [--group 128|32] [--models <folder>]
               [--tile 768x512] [--tile-overlap 384x256] [--tile-frames 49] [--frame-overlap 24]
@@ -642,8 +642,7 @@ fn image(words: &Words) -> Result<()> {
         return krea2(&gpu, &files, kind, prompt, (rows, cols), (steps, guidance), (seed, threads, products), outs, start);
     }
     if model.family == Family::Flux3 {
-        ensure!(sampler == Sampler::Euler, "FLUX 3 is sampled by euler only, for now");
-        return flux3(&gpu, &files, prompt, &[], Some((rows, cols)), (steps, guidance), (seed, threads, products), outs, start);
+        return flux3(&gpu, &files, prompt, &[], Some((rows, cols)), guidance, how, from, outs, start);
     }
     if model.family == Family::Moss {
         ensure!(sampler == Sampler::Euler, "MOSS-Image is sampled by euler only, for now");
@@ -717,10 +716,7 @@ impl Given {
             ensure!((sizes.0, sizes.1) == (sizes.2, sizes.3), "the mask is {} x {}, the picture {} x {}", sizes.2, sizes.3, sizes.0, sizes.1);
         }
         let references = words.pictures("--reference")?;
-        ensure!(
-            image.is_none() || !matches!(family, Family::Krea2(_) | Family::Flux3 | Family::Moss),
-            "--image is not for Krea 2, FLUX 3 and MOSS-Image yet"
-        );
+        ensure!(image.is_none() || !matches!(family, Family::Krea2(_) | Family::Moss), "--image is not for Krea 2 and MOSS-Image yet");
         ensure!(references.is_empty() || family == Family::Klein, "--reference is for klein and klein-base (and `diffuse edit`)");
         ensure!(references.len() <= 4, "Klein is made from at most 4 references");
         let (control, model) = (words.option(&["--control"]).map(read_picture).transpose()?, words.option(&["--control-model"]));
@@ -762,10 +758,10 @@ impl Given {
         if let Some((image, strength, mask)) = self.image {
             let fitted = image.covering(width, height);
             let latents = match family {
-                Family::Klein => encoder.klein(&fitted)?,
+                Family::Klein | Family::Flux3 => encoder.klein(&fitted)?,
                 Family::ZImage => encoder.z_image(&fitted)?,
                 Family::Ideogram => encoder.ideogram(&fitted)?,
-                Family::Krea2(_) | Family::Flux3 | Family::Moss => bail!("--image is not for Krea 2, FLUX 3 and MOSS-Image yet"),
+                Family::Krea2(_) | Family::Moss => bail!("--image is not for Krea 2 and MOSS-Image yet"),
             };
             let pixels = mask.map(|mask| mask.covering(width, height).mask());
             let mask = pixels.as_ref().map(|m| if family == Family::ZImage { inputs::channel_mask(m, width) } else { inputs::token_mask(m, width) });
@@ -1146,7 +1142,8 @@ fn krea2(
 }
 
 /// FLUX 3 Klein's pictures of a prompt, or of an instruction and the pictures it is about (`given`): of `size` (rows and
-/// columns of tokens), or where it is not said, of the first picture's, cut back to it if it was padded.
+/// columns of tokens), or where it is not said, of the first picture's, cut back to it if it was padded. `from`: what the
+/// sampling begins from and keeps, if anything.
 #[allow(clippy::too_many_arguments)]
 fn flux3(
     gpu: &Gpu,
@@ -1154,12 +1151,13 @@ fn flux3(
     prompt: &str,
     given: &[Picture],
     size: Option<(u32, u32)>,
-    (steps, guidance): (u32, Option<f32>),
-    (seed, threads, products): (u64, usize, Products),
+    guidance: Option<f32>,
+    how: Sampling,
+    from: From,
     outs: Vec<Output>,
     start: Instant,
 ) -> Result<()> {
-    let token = flux3_pipeline::TOKEN;
+    let (token, Sampling { steps, sampler, seed, threads, products }) = (flux3_pipeline::TOKEN, how);
     let (references, inside) = flux3_pipeline::prepared(given)?;
     let sizes: Vec<(u32, u32)> = references.iter().map(|r| (r.height / token, r.width / token)).collect();
     let (rows, cols) = size.or(sizes.first().copied()).context("no size, and no picture to take it from")?;
@@ -1189,8 +1187,10 @@ fn flux3(
     {
         let tokens: Vec<u32> = contexts.iter().map(|context| flux3_pipeline::tokens(context)).collect();
         let sizes = flux3_pipeline::Sizes { picture: (rows, cols), refs: &sizes, prompts: &tokens };
-        let schedule = Klein3::schedule(steps, flux3::ALPHA);
-        let transformer = flux3_pipeline::Transformer::load(gpu, &files[1], sizes, &schedule, products, threads)?;
+        let schedule = from.levels(steps, |steps| Klein3::schedule(steps, flux3::ALPHA))?;
+        let moves = sampler.moves(&schedule);
+        let levels = flux3_pipeline::called(&moves, &schedule);
+        let transformer = flux3_pipeline::Transformer::load(gpu, &files[1], sizes, &levels, products, threads)?;
         let (blocks, bytes) = transformer.streamed();
         if blocks > 0 {
             eprintln!("{blocks} of the transformer's blocks, {:.1} GB, streamed from the machine's memory", bytes as f64 / 1e9);
@@ -1198,14 +1198,21 @@ fn flux3(
         eprintln!("the transformer ready: {:.1} s", transformer.loading.ready.as_secs_f64());
         for picture in 0..outs.len() as u64 {
             let noise = klein::noise(seed + picture, (rows * cols * Klein3::LATENT) as usize);
-            let sampled = transformer.sample(&contexts, &refs, &noise, guidance.unwrap_or(1.0))?;
+            let guidance = guidance.unwrap_or(1.0);
+            let sampled = match sampler {
+                Sampler::Euler if from.picture.is_none() => transformer.sample(&contexts, &refs, &noise, guidance)?,
+                _ => {
+                    let (x, kept) = from.begun(schedule[0], &noise);
+                    transformer.walk(&contexts, &refs, &x, &moves, guidance, kept.as_ref(), how.fresh(picture, noise.len()))?
+                }
+            };
             eprintln!("seed {}: {steps} steps in {:.2} s ({})", seed + picture, sampled.took.as_secs_f64(), sampled.slow_steps());
             latents.push(sampled.latents);
         }
     }
     let decoder = klein::Decoder::load(gpu, &files[2][0], rows, cols)?;
     for (latents, out) in latents.iter().zip(outs) {
-        let mut decoded = decoder.decode(latents)?;
+        let mut decoded = from.finished(decoder.decode(latents)?);
         if let Some(inside) = inside {
             let cut = flux3_pipeline::cut(&Picture { rgb: decoded.rgb, width: decoded.width, height: decoded.height }, inside);
             (decoded.rgb, decoded.width, decoded.height, decoded.numbers) = (cut.rgb, cut.width, cut.height, Vec::new());
@@ -1231,6 +1238,8 @@ fn flux3_edit(words: &Words, model: &str) -> Result<()> {
         "--models",
         "--threads",
         "--lora",
+        "--sampler",
+        "--mask",
     ])?;
     ensure!(words.plain.len() >= 3, "a picture or several, then an instruction\n{USAGE}");
     let out = words.option(&["-o", "--out"]).context("say where to write the picture: -o edited.png")?;
@@ -1245,13 +1254,33 @@ fn flux3_edit(words: &Words, model: &str) -> Result<()> {
     let (pictures, prompt) = (&words.plain[1..words.plain.len() - 1], &words.plain[words.plain.len() - 1]);
     let pictures = pictures.iter().map(|path| read_picture(path));
     let pictures = pictures.collect::<Result<Vec<_>>>()?;
+    let (sampler, mask) = (words.sampler()?, words.option(&["--mask"]).map(read_picture).transpose()?);
+    if let Some(mask) = &mask {
+        let of = (pictures[0].width, pictures[0].height);
+        ensure!((mask.width, mask.height) == of, "the mask is {} x {}, the picture {} x {}", mask.width, mask.height, of.0, of.1);
+        ensure!(size.is_none(), "a mask keeps the picture's size: not with --size");
+    }
     let mut files = paths.iter().map(|path| opened(path)).collect::<Result<Vec<_>>>()?;
     let loras = words.loras()?;
     said(&loras, &lora::merge(&mut files[1], &loras)?);
     let outs = numbered(out, count).iter().map(|path| Output::begin(path)).collect::<Result<Vec<_>>>()?;
     let (start, gpu) = (Instant::now(), Gpu::open()?);
-    eprintln!("{}, on {} (driver {})", model.title, gpu.caps.name, gpu.caps.driver);
-    flux3(&gpu, &files, prompt, &pictures, size, (steps, guidance), (seed, threads, products), outs, start)
+    let by = if sampler == Sampler::Euler { String::new() } else { format!(" by {}", sampler.name()) };
+    eprintln!("{}{by}, on {} (driver {})", model.title, gpu.caps.name, gpu.caps.driver);
+    // (The mask is laid over the picture's reference as that is prepared: the result is made from noise and keeps the rest.)
+    let mut from = From { picture: None, references: (Vec::new(), Vec::new()), control: None };
+    if let Some(mask) = mask {
+        let first = |one: &Picture| -> Result<Picture> {
+            let all: Vec<Picture> = std::iter::once(one).chain(&pictures[1..]).cloned().collect();
+            Ok(flux3_pipeline::prepared(&all)?.0.swap_remove(0))
+        };
+        let (fitted, pixels) = (first(&pictures[0])?, first(&mask)?.mask());
+        let (latents, _) = flux3_pipeline::encoded(&gpu, &files[2][0], std::slice::from_ref(&fitted))?;
+        let mask = Some(inputs::token_mask(&pixels, fitted.width));
+        from.picture = Some(Begun { fitted, strength: 1.0, latents, pixels: Some(pixels), mask });
+    }
+    let how = Sampling { steps, sampler, seed, threads, products };
+    flux3(&gpu, &files, prompt, &pictures, size, guidance, how, from, outs, start)
 }
 
 /// A PNG or a JPEG as three bytes a pixel (red, green, blue): grey is made colour, a palette looked up, 16 bits cut

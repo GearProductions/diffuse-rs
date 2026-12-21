@@ -983,6 +983,16 @@
    }
   },
   {
+   "name": "flux3-samplers",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "FLUX3_COMFY"
+   ],
+   "run": "$BIN/examples/flux3_check.exe samplers $FLUX3_COMFY/diffusion_models/flux3-image-klein-bf16.safetensors $REFS/flux3/states.safetensors $REFS/flux3/samplers.safetensors"
+  },
+  {
    "name": "flux3-image-streamed",
    "machines": [
     "blackwell"

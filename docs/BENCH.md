@@ -136,6 +136,22 @@ schedule's times within 6e-8.
 **LoRAs.** Merged against ComfyUI's own merge (`lora_check`, 48 layers of the first 2 blocks): 0.1885 of what the LoRA adds, which is
 bf16's own rounding.
 
+**Samplers, and a picture kept in part** (`flux3_check samplers`, against ComfyUI at `12bf1e3` from the same noises: 512 x 512, 8 steps, three
+noises; an RTX 5090, driver 610.57.04). The rms of the final latents from ComfyUI's in f32, beside that of ComfyUI's own in bf16:
+
+| | distilled | ComfyUI, bf16 | base, guidance 4 | ComfyUI, bf16 |
+|---|---:|---:|---:|---:|
+| `euler` | 0.116 | 0.133 | 0.178 | 0.183 |
+| `euler-ancestral` | 0.190 | 0.117 | 0.103 | 0.118 |
+| `lcm` | 0.330 | 0.273 | 0.305 | 0.308 |
+| `er-sde` | 0.360 | 0.369 | 0.319 | 0.218 |
+| `res-2m` | 0.077 | 0.168 | 0.183 | 0.191 |
+| from a picture at 0.6, a part kept | 0.087 | 0.089 | 0.077 | 0.076 |
+
+A single noise moves these a lot (`lcm` 0.10 to 0.69): the averages of three do not rank the two programs. The nearest other sampler is
+0.28 to 1.0 away. ComfyUI has no `res-2s`, so that one was only looked at. Outside a mask the pixels are the given picture's, every
+one.
+
 ## 21 December 2026, later: Krea 2 (on an RTX 5090, Turbo's 8 steps in 3.90 s against ComfyUI's 4.40; in 8 bits 1.73 against 2.61)
 
 The files of `Comfy-Org/Krea-2` at `588feaf9`, in bf16. ComfyUI at `12bf1e3`, PyTorch 2.14.1+cu130,

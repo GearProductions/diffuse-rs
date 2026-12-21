@@ -9,6 +9,9 @@
 //!     the calls whose label holds each word cost; with `--size`, a pass of that size to time only
 //! `... -- picture <transformer.safetensors> <states.safetensors> <picture.safetensors> <flux2-vae.safetensors> [out.png]`
 //!     the sampling from the reference's noise, states and references, its final latents, the decoded picture
+//! `... -- samplers <transformer.safetensors> <states.safetensors> <samplers.safetensors>`
+//!     every sampler, and a sampling that begins from a picture and keeps a part of it, against ComfyUI's from the same
+//!     noises: a distance is of the final latents from ComfyUI's in f32, beside that of ComfyUI's own in bf16
 //!
 //! `--i8` (or `--f8`): the transformer's large products in 8-bit integers (floats). It holds up to 16 GB of the card's
 //! memory and loads it for seconds: not for a machine whose GPU drives a display.
@@ -16,8 +19,9 @@
 use anyhow::{Context, Result, bail, ensure};
 use diffuse_models::flux2::{Products, from_bf16, to_bf16};
 use diffuse_models::flux3::{ALPHA, BASE_GUIDANCE, Klein3};
-use diffuse_models::flux3_pipeline::{Sizes, TOKEN, Transformer, context, encoded, ids, text_encoder, tokens};
+use diffuse_models::flux3_pipeline::{Sizes, TOKEN, Transformer, called, context, encoded, ids, text_encoder, tokens};
 use diffuse_models::klein::Decoder;
+use diffuse_models::sampler::{Kept, Sampler, begun};
 use diffuse_vk::Gpu;
 use diffuse_weights::WeightFile;
 use std::time::Instant;
@@ -263,7 +267,68 @@ fn main() -> Result<()> {
                 encoder.write_header()?.write_image_data(&mine.rgb)?;
             }
         }
-        other => bail!("{other}: states, pass or picture"),
+        "samplers" => {
+            let reference = WeightFile::open(args.get(3).context("the samplers' file")?)?;
+            let floats = |name: &str| reference.bytes(name).map(f32s);
+            let side = whole(reference.bytes("side")?)[0];
+            let guided = files[0].get("ref_time_in.in_layer.weight").is_none();
+            let mut contexts = vec![context_of(&given, "exact")?];
+            if guided {
+                contexts.insert(0, context_of(&given, "empty.exact")?);
+            }
+            let lengths: Vec<u32> = contexts.iter().map(|c| tokens(c)).collect();
+            let guidance = if guided { BASE_GUIDANCE } else { 1.0 };
+            let load = |levels: &[f64]| {
+                Transformer::load(&gpu, &files, Sizes { picture: (side, side), refs: &[], prompts: &lengths }, levels, products, threads)
+            };
+            let schedule = f64s(reference.bytes("sigmas")?);
+            let noises: Vec<Vec<f32>> = (0..).map_while(|seed| floats(&format!("{seed}.noise")).ok()).collect();
+            let mut wrong = false;
+            for (name, sampler) in Sampler::ALL.into_iter().filter(|(name, _)| reference.get(&format!("0.{name}.exact")).is_some()) {
+                let moves = sampler.moves(&schedule);
+                let transformer = load(&called(&moves, &schedule))?;
+                let (mut each, mut us, mut them, mut other) = (Vec::new(), 0.0, 0.0, f64::INFINITY);
+                for (seed, noise) in noises.iter().enumerate() {
+                    let exact = floats(&format!("{seed}.{name}.exact"))?;
+                    let mut drawn = (0..).map_while(|i| floats(&format!("{seed}.{name}.noise.{i}")).ok());
+                    let ours = transformer.walk(&contexts, &[], noise, &moves, guidance, None, |_| drawn.next().unwrap_or_default())?;
+                    if sampler == Sampler::Euler {
+                        let whole = transformer.sample(&contexts, &[], noise, guidance)?;
+                        println!("seed {seed}: euler step by step {:.5} from the same on the card", apart(&ours.latents, &whole.latents).0);
+                    }
+                    let (a, b) = (apart(&ours.latents, &exact).0, apart(&floats(&format!("{seed}.{name}.out"))?, &exact).0);
+                    each.push(format!("{a:.3}/{b:.3}"));
+                    (us, them) = (us + a / noises.len() as f64, them + b / noises.len() as f64);
+                    for (another, _) in Sampler::ALL.iter().filter(|(another, _)| *another != name) {
+                        if let Ok(theirs) = floats(&format!("{seed}.{another}.exact")) {
+                            other = other.min(apart(&theirs, &exact).0);
+                        }
+                    }
+                }
+                let right = us <= 1.5 * them || us <= other / 2.0;
+                wrong |= !right;
+                println!(
+                    "{name}: diffuse-rs {us:.4}, ComfyUI bf16 {them:.4}, another sampler {other:.3} at least ({}): {}",
+                    each.join(" "),
+                    if right { "right" } else { "WRONG" }
+                );
+            }
+            let (schedule, latents, mask) = (f64s(reference.bytes("kept.sigmas")?), floats("kept.latents")?, floats("kept.mask")?);
+            let mask: Vec<f32> = mask.iter().flat_map(|m| std::iter::repeat_n(*m, Klein3::LATENT as usize)).collect();
+            let moves = Sampler::Euler.moves(&schedule);
+            let transformer = load(&called(&moves, &schedule))?;
+            for (seed, noise) in noises.iter().enumerate() {
+                let kept = Kept { latents: latents.clone(), noise: noise.clone(), mask: mask.clone() };
+                let x = begun(schedule[0], noise, &latents);
+                let ours = transformer.walk(&contexts, &[], &x, &moves, guidance, Some(&kept), |_| Vec::new())?;
+                let exact = floats(&format!("{seed}.kept.exact"))?;
+                let (a, b) = (apart(&ours.latents, &exact).0, apart(&floats(&format!("{seed}.kept.out"))?, &exact).0);
+                wrong |= a > 1.5 * b;
+                println!("kept, seed {seed}: diffuse-rs {a:.4}, ComfyUI bf16 {b:.4}, the picture given {:.3}", apart(&latents, &exact).0);
+            }
+            println!("the samplers: {}", if wrong { "WRONG" } else { "right" });
+        }
+        other => bail!("{other}: states, pass, picture or samplers"),
     }
     Ok(())
 }

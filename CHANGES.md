@@ -9,6 +9,8 @@
   `--products i8|f8`, `--lora` and streaming. On an RTX 5090 a 1024 x 1024 picture samples in 3.02 s in bf16 and 1.39 s in 8-bit
   integers, against ComfyUI's 2.96 and 1.95 s (8-bit floats). Its weights are under the FLUX Kommunity License: commercial use
   under US$5M of yearly revenue only, with content filters or a review of the pictures (`NOTICE` has all the terms).
+- FLUX 3 Image Klein takes the samplers (`--sampler`), a picture to begin from (`--image`, `--strength`) and a mask (`--mask`, with
+  `diffuse edit` too), checked against ComfyUI's (`flux3_check samplers`).
 - Calls of a plan that touch nothing of each other's can run at the same time (`Plan::beside`, `Plan::alongside`): 7 % off a pass of
   FLUX 3 Image Klein on an RTX 5090.
 - The library takes an IC-LoRA's guide as floats and gives LTX-2.5's frames as floats (`ltx_pipeline::Frames`,

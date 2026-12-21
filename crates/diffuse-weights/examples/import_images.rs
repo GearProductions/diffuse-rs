@@ -117,6 +117,8 @@ fn convert(root: &Path, out: &Path, kind: &str, target: &str) -> Result<()> {
                     }
                     name.replace(".to_out.weight", ".to_out.0.weight")
                         .replace(".to_out.bias", ".to_out.0.bias")
+                        .replace("conv_in.conv2d.", "conv_in.")
+                        .replace("conv_out.conv2d.", "conv_out.")
                         .replace("conv_in.conv.", "conv_in.")
                         .replace("conv_out.conv.", "conv_out.")
                         .replace("conv_norm_out.norm.", "conv_norm_out.")

@@ -820,6 +820,51 @@ Rented for about 2.1 dollars in all.
 
 ## Apple M5
 
+### 21 December 2026, Mac compatibility after #58
+
+Apple M5, 10 GPU cores, 32 GB unified memory, macOS 26.3 system Metal 4
+driver, Rust 1.100 release, on battery. Use the [weights and prompts](METAL.md)
+with the default memory budget. Each command starts a fresh process.
+Wall time includes loading and writing the result.
+
+```sh
+/usr/bin/time -p scripts/metal/diffuse image "$prompt" --size 512x512 --steps 2 -o out/fox512.png
+/usr/bin/time -p scripts/metal/diffuse image "$prompt" --model z-image --size 512x512 --distill 2 -o out/z512.png
+/usr/bin/time -p scripts/metal/diffuse video "$motion" --size 768x512 --frames 49 --seed 10 --stage1-steps 5 --stage2-steps 1 -o out/short.mp4
+```
+
+| Approximate preview | Main at `d0303c4`, wall | Mac changes, wall | Output compared with main |
+|---|---:|---:|---|
+| Klein, 2 steps | 6.33 s | 5.43 s | Identical PNG |
+| Z-Image, 2-step adapter | 10.10 s | 7.69 s | Identical PNG |
+| LTX-2.5 Q4, 5 + 1 steps | 48.60 s | 43.27 s | Identical MP4 including stereo audio |
+
+These single runs check for regressions. Main ran first, file caches
+could differ and the second set overlapped a weight download. The times
+do not establish a speedup. At 528 × 528 the main build refused Klein's
+1,601 tokens. Metal now handles the final query without padding the whole image.
+
+With the downloads finished, we enlarged the same Klein PNG from 512 × 512
+to 2048 × 2048. Each model ran once in its own process, Flash first.
+Processing includes the encoder, transformer, decoder and readback.
+Both PNGs decoded at the expected size.
+
+```sh
+/usr/bin/time -p scripts/metal/diffuse upscale out/fox512.png --model flash --scale 4 --creativity 4 -o out/flash4x.png
+/usr/bin/time -p scripts/metal/diffuse upscale out/fox512.png --model 4b --scale 4 --creativity 4 -o out/4b4x.png
+```
+
+| Kandinsky ImageSR 2.0 | Processing | Wall |
+|---|---:|---:|
+| Flash, `18fa6a87` | 18.9 s | 22.59 s |
+| 4B, `8282a763` | 54.9 s | 56.73 s |
+
+Flash took about 40% of the 4B wall time on this input. The two models
+produce different images. For Flash, the Metal window kernel was also
+checked against a CPU softmax over the nearest 31 × 31 window on a
+37 × 51 grid with two heads. The largest absolute difference at the
+sampled positions was 0.000237.
+
 ### 20 December 2026, prompt encoding
 
 10 GPU cores, 32 GB unified memory, macOS 26.3 system Metal 4 driver,

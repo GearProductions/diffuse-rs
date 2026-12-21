@@ -82,4 +82,5 @@ pub enum Matrix {
     Affine4(gemm::Gemm),
     Attention(attention::Attention),
     Window(window::WindowAttention),
+    Nearby(nearby::Nearby),
 }

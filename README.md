@@ -5,8 +5,8 @@
 No Python, no PyTorch, no CUDA toolkit: one binary and the display driver. The engine writes its own GPU kernels
 in Rust and runs them through Vulkan or Metal. It works as a command and as a library.
 
-**On a Mac?** Start with the [Apple Silicon quick start](#apple-silicon) for FLUX.2 Klein, Z-Image
-and LTX-2.5 with stereo sound. The comparisons below use NVIDIA GPUs.
+**On a Mac?** Start with the [Apple Silicon quick start](#apple-silicon) for FLUX.2 Klein, Z-Image,
+Kandinsky ImageSR and LTX-2.5 with stereo sound. The comparisons below use NVIDIA GPUs.
 [Mac benchmarks](docs/BENCH.md#apple-m5) report end-to-end times and prompt memory separately.
 
 ## Against the official code
@@ -109,15 +109,26 @@ scripts/metal/diffuse image "A red fox asleep on a mossy stone wall at dawn" -o 
 
 | Tested model | Mac options |
 |---|---|
-| FLUX.2 Klein 4B | Defaults to 1024 × 1024 and four steps. Add `--size 512x512 --steps 2` for a quick preview. |
-| Z-Image | Add `--model z-image` for 50 guided steps. With the optional adapters, `--distill 2` or `--distill 4` makes an approximate preview. |
-| LTX-2.5 with stereo sound | Use the [4-bit pack](docs/METAL.md#import-tested-snapshots) for approximate generation. MP4 needs FFmpeg. Use `.avi` for Rust-only output. |
+| FLUX.2 Klein 4B | Defaults to 1024 × 1024 and four steps. Add `--size 512x512 --steps 2` for a quick preview. Use `--reference` for a guide or `--image` to edit. |
+| Z-Image | Add `--model z-image` for 50 guided steps. Supports `--image` and LoRAs. The optional adapters give approximate previews with `--distill 2` or `--distill 4`. |
+| Kandinsky ImageSR 2.0 | Enlarge a PNG with `upscale --model flash` or `--model 4b`. Each has a separate download. |
+| LTX-2.5 with stereo sound | Use the [4-bit pack](docs/METAL.md#import-tested-snapshots) for approximate video or standalone sound. MP4 needs FFmpeg. Use `.avi` for Rust-only output. |
+
+To enlarge `fox.png`, download Flash once (4.24 GB). It runs directly from those files.
+
+```sh
+scripts/metal/download.sh flash
+scripts/metal/diffuse upscale fox.png --model flash --scale 2 -o fox-2x.png
+```
 
 After importing the LTX-2.5 weights, try a 49-frame clip.
 
 ```sh
 scripts/metal/diffuse video "A fox running through snow" --size 768x512 --frames 49 -o fox.mp4
 ```
+
+See the [Mac examples](docs/METAL.md#editing-upscaling-and-sound) for editing, starting
+a clip from a picture, extending a video and generating a WAV.
 
 When memory is tight, prefix a command with `DIFFUSE_MEMORY=3` to load the text encoder in parts.
 This lowers [prompt memory](docs/METAL.md#prompt-memory) and can add loading time. The transformer

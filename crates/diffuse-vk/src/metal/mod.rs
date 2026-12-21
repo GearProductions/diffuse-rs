@@ -22,6 +22,7 @@ pub struct Gpu {
     pub caps: Caps,
     /// Set from any thread to stop the work this device is given (`Stop`).
     pub stop: crate::Stop,
+    held: Arc<AtomicU64>,
     peak: AtomicU64,
     device: Object<dyn MTLDevice>,
     queue: Object<dyn MTLCommandQueue>,
@@ -90,13 +91,15 @@ impl Gpu {
             offset_align: 4,
             ..Default::default()
         };
-        Ok(Self { device, queue, caps, stop: Default::default(), peak: AtomicU64::default() })
+        Ok(Self { device, queue, caps, stop: Default::default(), held: Arc::default(), peak: AtomicU64::default() })
     }
     pub fn on_card(&self) -> Option<u64> {
         Some(self.device.currentAllocatedSize() as u64)
     }
+    /// Live and peak buffer bytes for this Gpu. Metal's device-wide count
+    /// includes driver allocations that can survive a cancelled run.
     pub fn held(&self) -> (u64, u64) {
-        (self.device.currentAllocatedSize() as u64, self.peak.load(Ordering::Relaxed))
+        (self.held.load(Ordering::Relaxed), self.peak.load(Ordering::Relaxed))
     }
     pub fn heaps(&self) -> Option<Vec<(bool, u64)>> {
         None
@@ -118,8 +121,9 @@ impl Gpu {
     pub fn buffer(&self, size: u64) -> Result<Buffer> {
         ensure!(size > 0 && size <= self.caps.max_binding, "invalid Metal allocation of {size} bytes");
         let raw = self.device.newBufferWithLength_options(size as usize, MTLResourceOptions::StorageModeShared).context("Metal allocation failed")?;
-        self.peak.fetch_max(self.device.currentAllocatedSize() as u64, Ordering::Relaxed);
-        Ok(Buffer { raw: Arc::new(Mutex::new(Allocation(raw))), size })
+        let held = self.held.fetch_add(size, Ordering::Relaxed) + size;
+        self.peak.fetch_max(held, Ordering::Relaxed);
+        Ok(Buffer { raw: Arc::new(Mutex::new(Allocation(raw, self.held.clone()))), size })
     }
     pub fn upload(&self, to: &Buffer, offset: u64, bytes: &[u8]) -> Result<()> {
         self.stop.check()?;
@@ -188,11 +192,13 @@ impl Gpu {
     }
 
     pub fn pipeline(&self, k: &Kernel) -> Result<Pipeline> {
+        self.stop.check()?;
         let shader = match k.matrix.as_deref() {
             Some(Matrix::Product(g)) => matrix::product(*g, false)?,
             Some(Matrix::Affine4(g)) => matrix::product(*g, true)?,
             Some(Matrix::Attention(a)) => matrix::attention(*a)?,
             Some(Matrix::Window(w)) => matrix::window(w.window)?,
+            Some(Matrix::Nearby(a)) => matrix::nearby(*a)?,
             None => scalar::translate(k)?,
         };
         autoreleasepool(|_| {
@@ -309,19 +315,53 @@ impl Repeated<'_> {
 
 // SAFETY: Metal resources may be retained and released on any thread. Access
 // to their contents, including during GPU execution, is serialized by raw.
-struct Allocation(Object<dyn MTLBuffer>);
+struct Allocation(Object<dyn MTLBuffer>, Arc<AtomicU64>);
 unsafe impl Send for Allocation {}
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        self.1.fetch_sub(self.0.length() as u64, Ordering::Relaxed);
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn random_bf16(gpu: &Gpu, seed: &mut u32, n: u32) -> Result<(Vec<half::bf16>, Buffer)> {
+        let x: Vec<_> = (0..n)
+            .map(|_| {
+                *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                half::bf16::from_f32(*seed as f32 / 2147483648. - 1.)
+            })
+            .collect();
+        let b = gpu.buffer(2 * u64::from(n))?;
+        gpu.upload(&b, 0, bytemuck::cast_slice(&x))?;
+        Ok((x, b))
+    }
+
+    #[test]
+    #[ignore = "requires a Metal 4 GPU"]
+    fn buffer_lifetime() -> Result<()> {
+        let gpu = Gpu::open()?;
+        let a = gpu.buffer(123)?;
+        let alias = a.clone();
+        let b = gpu.buffer(512)?;
+        drop(a);
+        assert_eq!(gpu.held(), (635, 635));
+        drop(alias);
+        assert_eq!(gpu.held(), (512, 635));
+        drop(b);
+        assert_eq!(gpu.held(), (0, 635));
+        Ok(())
+    }
     #[test]
     #[ignore = "requires a Metal 4 GPU"]
     fn attention() -> Result<()> {
+        use diffuse_spirv::attention::Attention;
         use half::bf16;
         let gpu = Gpu::open()?;
         let (tokens, dim) = (128, 128);
-        let mut att = diffuse_spirv::attention::Attention {
+        let base = Attention {
             heads: 1,
             tokens,
             dim,
@@ -349,48 +389,117 @@ mod tests {
             kv_stride: 0,
             int8: false,
         };
-        let count = (tokens * dim) as usize;
-        let mut seed = 17u32;
-        let mut values = || -> Vec<bf16> {
-            (0..count)
-                .map(|_| {
-                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                    bf16::from_f32(seed as f32 / 2147483648. - 1.)
-                })
-                .collect()
-        };
-        let (q, k, v) = (values(), values(), values());
-        let upload = |x: &[bf16]| -> Result<Buffer> {
-            let b = gpu.buffer(2 * count as u64)?;
-            gpu.upload(&b, 0, bytemuck::cast_slice(x))?;
-            Ok(b)
-        };
-        let (qb, kb, vb) = (upload(&q)?, upload(&k)?, upload(&v)?);
-        let out = gpu.buffer(2 * count as u64)?;
-        let valid = gpu.buffer(4)?;
-        gpu.upload(&valid, 0, &101u32.to_le_bytes())?;
-        for causal in [false, true] {
-            att.causal = causal;
+        for att in [
+            base,
+            Attention { causal: true, ..base },
+            Attention { tokens: 129, causal: true, limit: false, ..base },
+            Attention { tokens: 145, kv_tokens: 117, heads: 4, kv_group: 2, stride: 512, kv_stride: 256, out_stride: 512, ..base },
+            Attention { tokens: 143, parts: 4, reload: true, scale: 0.04419417, stride: 512, out_stride: 512, limit: false, ..base },
+        ] {
+            let count = att.tokens * att.stride;
+            let kv = (att.keys_count() + att.slack()) * if att.kv_stride == 0 { att.stride } else { att.kv_stride };
+            let mut seed = 17u32;
+            let mut values = |n| random_bf16(&gpu, &mut seed, n);
+            let ((q, qb), (k, kb), (v, vb)) = (values(count)?, values(kv)?, values(kv)?);
+            let out = gpu.buffer(2 * (count + 32 * att.out_stride) as u64)?;
+            gpu.upload(&out, 0, &vec![0xff; out.size as usize])?;
+            let valid = gpu.buffer(4)?;
+            gpu.upload(&valid, 0, &101u32.to_le_bytes())?;
+            let buffers = [&qb, &kb, &vb, &out, &valid];
             let p = gpu.pipeline(&att.kernel())?;
-            gpu.run(&[Step { pipeline: &p, buffers: &[&qb, &kb, &vb, &out, &valid], groups: att.groups(), offsets: &[], beside: false }], 1)?;
+            gpu.run(&[Step { pipeline: &p, buffers: &buffers[..4 + usize::from(att.limit)], groups: att.groups(), offsets: &[], beside: false }], 1)?;
             let bytes = gpu.download(&out, 0, out.size)?;
-            let d = dim as usize;
+            assert!(bytes[2 * count as usize..].iter().all(|b| *b == 0xff));
+            let d = (dim * att.parts) as usize;
             let mut max = 0f32;
-            for row in 0..tokens as usize {
-                let end = if causal { 101.min(row + 1) } else { 101 };
-                let weights: Vec<_> =
-                    (0..end).map(|s| ((0..d).map(|j| q[row * d + j].to_f32() * k[s * d + j].to_f32()).sum::<f32>() * att.scale).exp()).collect();
-                for j in 0..d {
-                    let expected = (0..end).map(|s| weights[s] * v[s * d + j].to_f32()).sum::<f32>() / weights.iter().sum::<f32>();
-                    let i = 2 * (row * d + j);
-                    let actual = bf16::from_le_bytes([bytes[i], bytes[i + 1]]).to_f32();
-                    assert!(actual.is_finite());
-                    max = max.max((expected - actual).abs());
+            for row in 0..att.tokens {
+                let end = if att.limit { 101 } else { att.keys_count() };
+                let end = if att.causal { end.min(row + 1) } else { end };
+                for h in 0..att.heads {
+                    let at = (row * att.heads + h) as usize * d;
+                    let key = |s: u32| ((s * att.heads + h) / att.kv_group) as usize * d;
+                    let weights: Vec<_> =
+                        (0..end).map(|s| ((0..d).map(|j| q[at + j].to_f32() * k[key(s) + j].to_f32()).sum::<f32>() * att.scale).exp()).collect();
+                    let sum = weights.iter().sum::<f32>();
+                    for j in 0..d {
+                        let expected = (0..end).map(|s| weights[s as usize] * v[key(s) + j].to_f32()).sum::<f32>() / sum;
+                        let i = 2 * (at + j);
+                        let actual = bf16::from_le_bytes([bytes[i], bytes[i + 1]]).to_f32();
+                        assert!(actual.is_finite());
+                        max = max.max((expected - actual).abs());
+                    }
                 }
             }
-            eprintln!("causal {causal}, max {max}");
-            assert!(max < 0.005);
+            eprintln!("{} tokens, causal {}, max {max}", att.tokens, att.causal);
+            assert!(max < 0.005, "{att:?}");
         }
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires a Metal 4 GPU"]
+    fn nearby() -> Result<()> {
+        use diffuse_spirv::nearby::Nearby;
+        use half::bf16;
+        let gpu = Gpu::open()?;
+        let a = Nearby {
+            heads: 2,
+            dim: 128,
+            down: 37,
+            across: 51,
+            window: 31,
+            cells: 2,
+            elem: Elem::Bf16,
+            scale: 0.08838835,
+            shift: 3.,
+            stride: 768,
+            q_at: 0,
+            k_at: 256,
+            v_at: 512,
+            out_stride: 256,
+            threads: 256,
+            narrow: 32,
+        };
+        let (qkv, x) = random_bf16(&gpu, &mut 17, a.tokens() * a.stride)?;
+        let out = gpu.buffer(2 * u64::from(a.tokens() * a.out_stride))?;
+        let p = gpu.pipeline(&a.kernel())?;
+        gpu.run(&[Step { pipeline: &p, buffers: &[&x, &x, &x, &out], groups: a.groups(), offsets: &[], beside: false }], 1)?;
+        let bytes = gpu.download(&out, 0, out.size)?;
+        let order = a.order();
+        // Compare both heads, including corners, cell boundaries and interior windows.
+        let mut max = 0f32;
+        for (row, pixel) in order.iter().enumerate() {
+            let Some((y, x)) = *pixel else { continue };
+            if ![0, 7, 8, 17, a.down - 1].contains(&y) || ![0, 15, 16, 25, a.across - 1].contains(&x) {
+                continue;
+            }
+            let top = y.saturating_sub(a.window / 2).min(a.down - a.window);
+            let left = x.saturating_sub(a.window / 2).min(a.across - a.window);
+            for h in 0..a.heads {
+                let read = |r: usize, at: u32, j: u32| qkv[r * a.stride as usize + (h * a.dim + at + j) as usize].to_f32();
+                let mut sum = 0.;
+                let mut weighted = vec![0.; a.dim as usize];
+                for (s, key) in order.iter().enumerate() {
+                    let Some((ky, kx)) = *key else { continue };
+                    if !(top..top + a.window).contains(&ky) || !(left..left + a.window).contains(&kx) {
+                        continue;
+                    }
+                    let score = (0..a.dim).map(|j| read(row, a.q_at, j) * read(s, a.k_at, j)).sum::<f32>();
+                    let w = (score * a.scale).exp();
+                    sum += w;
+                    for j in 0..a.dim {
+                        weighted[j as usize] += w * read(s, a.v_at, j);
+                    }
+                }
+                for (j, w) in weighted.into_iter().enumerate() {
+                    let i = 2 * (row * a.out_stride as usize + (h * a.dim) as usize + j);
+                    let actual = bf16::from_le_bytes([bytes[i], bytes[i + 1]]).to_f32();
+                    assert!(actual.is_finite());
+                    max = max.max((actual - w / sum).abs());
+                }
+            }
+        }
+        eprintln!("window attention max {max}");
+        assert!(max < 0.005);
         Ok(())
     }
     #[test]

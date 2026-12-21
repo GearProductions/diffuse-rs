@@ -91,7 +91,12 @@ The product kernel walks the inner dimension and applies bias, activation and
 residuals on the accumulator. The very wide Gemma projection stages 64-column
 slices in threadgroup memory. Attention keeps a running maximum and sum per
 query, multiplying each tile of probabilities by the corresponding values.
-The scores need space for only 16 queries by 32 keys per SIMD group.
+Global attention uses 16 queries by 32 keys per SIMD group. The last
+query tensor and its stores stop at the actual row count. The plan pads
+the keys and values, and the score mask excludes the extra rows.
+Kandinsky Flash uses a 16 by 64 tile. Each SIMD group walks the 8 × 8
+cells touched by two rows of queries, masks keys outside each query's
+window and sums the bounded weights with the model's softmax shift.
 Short affine Q4 products unpack a 32 × 128 tile into threadgroup memory.
 Four SIMD groups reuse that tile across 128 rows. Taller products unpack
 the weight matrix once and share a BF16 scratch buffer across projections.

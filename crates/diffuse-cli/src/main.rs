@@ -1482,6 +1482,11 @@ fn placed(text: &str, frames: u32, fps: f32) -> Result<Placed> {
     Ok(Placed { path: PathBuf::from(path), frame, strength, place })
 }
 
+fn upscaler_file(folders: &[PathBuf], name: &str) -> Option<PathBuf> {
+    // Flash's autoencoder is the 4B model's, byte for byte.
+    find_in(folders, name).or_else(|| if name == FLASH[1].1 { find_in(folders, UPSCALER[1].1) } else { None })
+}
+
 fn upscale(words: &Words) -> Result<()> {
     words.only(&["-o", "--out", "--model", "--models", "--scale", "--creativity", "--threads"])?;
     ensure!(words.plain.len() == 2, "one picture to upscale\n{USAGE}");
@@ -1496,9 +1501,7 @@ fn upscale(words: &Words) -> Result<()> {
         Some(name) => bail!("--model is 4b or flash, not {name}"),
     };
     let found = |(what, name): &(&str, &str)| {
-        // (Flash's autoencoder is the 4B model's, byte for byte.)
-        let same = (flash && *what == "autoencoder").then(|| find_in(&folders, UPSCALER[1].1)).flatten();
-        find_in(&folders, name).or(same).with_context(|| format!("the upscaler's {what} is not under {}: {name}", shown(&folders)))
+        upscaler_file(&folders, name).with_context(|| format!("the upscaler's {what} is not under {}: {name}", shown(&folders)))
     };
     let paths = if flash { &FLASH } else { &UPSCALER }.iter().map(found).collect::<Result<Vec<_>>>()?;
     let (rgb, width, height) = picture(Path::new(&words.plain[1]))?;
@@ -1745,6 +1748,14 @@ fn video_files(folders: &[PathBuf]) -> [(&'static str, &'static str); 5] {
         files[1].1 = "ltx-2.5-distilled-q4.safetensors";
     }
     files
+}
+
+fn check_ltx_packing(words: &Words, transformer: &WeightFile) -> Result<()> {
+    if transformer.metadata().contains_key("diffuse.quantization") {
+        ensure!(words.option(&["--group"]).is_none(), "--group is for packing BF16 weights only");
+        eprintln!("Approximate LTX-2.5 with prepacked 4-bit affine weights, groups of 64");
+    }
+    Ok(())
 }
 
 fn video(words: &Words) -> Result<()> {
@@ -1994,10 +2005,7 @@ fn video(words: &Words) -> Result<()> {
         let path = find_in(&folders, name).with_context(|| format!("LTX-2.5's {what} ({name}) is not under {}", shown(&folders)))?;
         request.diffusion = Some(WeightFile::open(&path).with_context(|| format!("{} cannot be read", path.display()))?);
     }
-    if files[1].metadata().contains_key("diffuse.quantization") {
-        ensure!(words.option(&["--group"]).is_none(), "--group is for packing BF16 weights only");
-        eprintln!("Approximate LTX-2.5 with prepacked 4-bit affine weights, groups of 64");
-    }
+    check_ltx_packing(words, &files[1])?;
     // (The dev model's second stage: the same file again, with the distilled LoRA too. The makers' best way has a
     // quarter of it in the first stage and a half in the second.)
     if let Some(dev) = request.dev.as_mut().filter(|d| !request.one_stage || d.fine) {
@@ -2469,6 +2477,7 @@ fn sound(words: &Words) -> Result<()> {
         let path = find_in(&folders, name).with_context(|| format!("LTX-2.5's {what} ({name}) is not under {}", shown(&folders)))?;
         files.push(WeightFile::open(&path).with_context(|| format!("{} cannot be read", path.display()))?);
     }
+    check_ltx_packing(words, &files[1])?;
     said(&loras, &lora::merge(&mut files[1..2], &loras)?);
     let files: [WeightFile; 3] = files.try_into().map_err(|_| anyhow::anyhow!("three files"))?;
     writable(out)?;
@@ -2546,11 +2555,13 @@ fn models(words: &Words) -> Result<()> {
             None => println!("  {name:<21} missing: {name}/transformer"),
         }
     }
-    println!("upscale (Kandinsky ImageSR 2.0): x1, x2 or x4, creativity 0 to 8");
-    for (what, name) in UPSCALER {
-        match find_in(&folders, name) {
-            Some(path) => println!("  {what:<13} {}", path.display()),
-            None => println!("  {what:<13} missing: {name}"),
+    for (variant, files) in [("", UPSCALER), (" Flash", FLASH)] {
+        println!("upscale (Kandinsky ImageSR 2.0{variant}): x1, x2 or x4, creativity 0 to 8");
+        for (what, name) in files {
+            match upscaler_file(&folders, name) {
+                Some(path) => println!("  {what:<13} {}", path.display()),
+                None => println!("  {what:<13} missing: {name}"),
+            }
         }
     }
     Ok(())

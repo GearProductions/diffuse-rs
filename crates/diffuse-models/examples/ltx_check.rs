@@ -1209,16 +1209,18 @@ fn main() -> Result<()> {
                 let start = std::time::Instant::now();
                 let decoder = Decoder::load(&gpu, &file, shape, &places)?;
                 let loaded = start.elapsed();
+                let begun = std::time::Instant::now();
                 let (frames, card) = decoder.decode(&latent, &keys, 7)?;
-                let all = start.elapsed();
+                let (all, decoding) = (start.elapsed(), begun.elapsed());
                 let near = first.as_ref().map_or(f64::INFINITY, |f| {
                     let off: f64 = f.iter().zip(&frames).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum::<f64>() / f.len() as f64;
                     10.0 * (255.0f64.powi(2) / off).log10()
                 });
                 println!(
-                    "  {gb} GB: tiles {:?}, {:.3} s on the card, {:.2} s in all (loading {:.2}); {near:.1} dB from the whole's",
+                    "  {gb} GB: tiles {:?}, {:.3} s on the card, {:.2} s to decode, {:.2} s in all (loading {:.2}); {near:.1} dB from the whole's",
                     decoder.tiles(),
                     card.as_secs_f64(),
+                    decoding.as_secs_f64(),
                     all.as_secs_f64(),
                     loaded.as_secs_f64()
                 );
@@ -1302,10 +1304,7 @@ fn main() -> Result<()> {
                     }
                     let (v, s) = numbers(name)?;
                     let cells = s[1] * s[2] * s[3];
-                    Ok((0..cells)
-                        .flat_map(|i| (0..3).map(move |c| c * cells + i))
-                        .map(|at| ((v[at] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8)
-                        .collect())
+                    Ok((0..cells).flat_map(|i| (0..3).map(move |c| c * cells + i)).map(|at| diffuse_models::ltx_video::byte(v[at])).collect())
                 };
                 let psnr = |a: &[u8], b: &[u8]| {
                     let sum: f64 = a.iter().zip(b).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum();

@@ -4,6 +4,11 @@
 
 ### Features
 
+- LTX-2.5's diffusion decoder (`diffuse video --decoder diffusion`), for plain clips and for `--dfr`, whose keyframes it sees.
+  The convolutional decoder stays the default. Underneath, attention inside windows of 11 x 11 x 11 tokens (`window`, in PTX
+  and SPIR-V; written for Metal and not run there), a clip held in chunks of frames that a block walks in time, and tiles for
+  a card that cannot hold the clip, on noise that depends on a pixel's place in the clip, so that a tiled decode gives the
+  whole one's pictures. Against the makers' code by `ltx_check diffusion`; 1.6 to 4.3 times faster than it on an RTX 4090.
 - LTX-2.5 by DFR (`diffuse video --dfr 1|2|4`), its makers' slower way for more detail: keyframes made with the clip, the
   detailing LoRA in the second stage, then up to two rounds that each double the frames a second, and with `--stages 3`
   a last pass that doubles the size. Underneath, generated keyframes as tokens (`Tokens::slots`), the temporal upscaler,

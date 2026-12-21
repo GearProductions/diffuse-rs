@@ -342,6 +342,25 @@ Two more files of Lightricks' are needed: `loras/ltx-2.5-22b-ic-lora-pixel-spati
 
 `--image` and `--lora` go with it. `--guide`, `--dev`, `--tile`, `--chunk`, `--extend`, `--retake` and `--sound` do not.
 
+### The diffusion decoder
+
+```
+diffuse video "..." -o clip.mp4 --decoder diffusion --models <folder>
+diffuse video "..." -o clip.mp4 --dfr 2 --decoder diffusion --models <folder>
+```
+
+LTX-2.5 has two decoders for its pictures. The convolutional one is the default. `--decoder diffusion` decodes with the other,
+a small diffusion transformer that makes the pictures from noise in one step, the one the makers' own examples run. After
+`--dfr` it also sees the clip's keyframes, which the convolutional one cannot. On the one clip compared side by side (768 x 512, a
+fox in snow) its pictures are a little softer than the convolutional decoder's and as detailed as the makers' run of it.
+
+It needs one more file, `vae/ltx-2.5-video-vae-bf16.safetensors` (`Lightricks/LTX-2.5`), besides the convolutional decoder's.
+97 frames of 768 x 512 take 0.9 s on an RTX 4090 (0.8 s by the convolutional decoder), 121 frames of 1920 x 1088 5.8 s and
+19.3 GB. A card that cannot hold the clip decodes it in tiles, chosen by the memory it has; each tile starts from the noise its
+place in the clip has, so the tiles agree with each other.
+
+`diffuse hdr` always uses the convolutional decoder. On a Mac this decoder has not been run yet.
+
 ### LoRAs of LTX-2.5
 
 `--lora file[:strength]`, as many as wanted: each is merged into the transformer's weights as they load, for every
@@ -383,8 +402,8 @@ code 1 is about 10 units of light). Out come a BT.2020 HLG master (10-bit HEVC b
 and its EXR frames beside it (`source_hdr_acescg_exr/frame_00000.exr`, half floats with ZIP, ACEScg by default).
 A long clip goes through windows of frames fused at every step (`--tile-frames`); `--tile` splits the picture too.
 768 x 512, 49 frames in 72 s on a Quadro RTX 6000 against their pipeline's 274 s; 241 frames in fused windows hold
-their exposure as the whole clip does (docs/BENCH.md). The seam keyframes of their default recipe, and the diffusion
-decoder that reads them, are not done yet.
+their exposure as the whole clip does (docs/BENCH.md). The seam keyframes of their default recipe, and this
+pipeline's decode by the diffusion decoder that reads them, are not done yet.
 
 ## Linux
 

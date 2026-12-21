@@ -621,6 +621,45 @@
    }
   },
   {
+   "name": "ltx-diffusion-decoder",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "LTX"
+   ],
+   "run": "$BIN/examples/ltx_check.exe diffusion $LTX/vae/ltx-2.5-video-vae-bf16.safetensors $REFS/diffusion_ref.safetensors large.with small clip",
+   "timeout": 600,
+   "errors": {
+    "layer": "^  (?:stage|block)\\.\\d\\S*\\s+([\\d.]+) of rms"
+   },
+   "scores": {
+    "frames": "the frames: ([\\d.]+) dB from theirs"
+   },
+   "times": {
+    "clip s": "^clip: .*\\n  the frames: .*; ([\\d.]+) s on the card"
+   },
+   "slower": 0.15
+  },
+  {
+   "name": "ltx-diffusion-tiles",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "LTX"
+   ],
+   "run": "$BIN/examples/ltx_check.exe diffusion-tiles $LTX/vae/ltx-2.5-video-vae-bf16.safetensors $REFS/diffusion_ref.safetensors clip 4",
+   "timeout": 600,
+   "scores": {
+    "tiled from whole": "4 GB: .*; ([\\d.]+) dB from the whole's"
+   },
+   "times": {
+    "tiled s": "4 GB: tiles .*, ([\\d.]+) s on the card"
+   },
+   "slower": 0.15
+  },
+  {
    "name": "ltx-guided",
    "machines": [
     "blackwell"

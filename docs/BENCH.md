@@ -10,6 +10,54 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 21 December 2026, later still: LTX-2.5's diffusion decoder (1.45 s against its makers' 2.35 to 3.66)
+
+One rented RTX 4090 24 GB (driver 615.71.09, Linux). The decoder alone, loaded, on latents of each size, in bf16. The makers' code at
+`c3a7efb` with natten 0.21.7, its second run: `chunked_eager` is their default, `combined_compile` their fastest way. Theirs is the
+wall clock of the decode, its frames left on the card; "to decode" is the same here with the frames in the system's memory, and
+"on the card" the card's own time, the lowest of five runs.
+
+| | on the card | to decode | `chunked_eager` | `combined_compile` |
+|---|---:|---:|---:|---:|
+| 960 x 640, 73 frames | 1.05 s | **1.45 s**, 5.3 GB | 3.66 s, 7.0 GB | 2.35 s, 13.5 GB |
+| the same with keyframes (4; the makers' run: 3) | 1.18 s | not measured, 5.8 GB | 4.79 s, 6.9 GB | refuses: no tile fits |
+| 1920 x 1088, 121 frames | 5.8 s | **7.1 s**, 19.3 GB, whole | 30.3 s, 14.2 GB, in tiles | not measured |
+| the same with keyframes (4; the makers' run: 5) | 6.3 s | not measured, 21.0 GB, whole | refuses: no tile fits | not measured |
+
+- In SPIR-V alone (`DIFFUSE_PTX=0`) the first line is 1.24 s on the card and the third 6.9 s.
+- On a Quadro RTX 6000 24 GB (driver 581.42, Windows), SPIR-V, the first line is 4.0 s on the card; the makers' code was not run
+  there. The whole `diffuse video --decoder diffusion` of 49 frames of 768 x 512 takes 83.8 s there, 8.8 s of it decoding (the
+  kernels' first compiling included), and by `--dfr 1` 94.6 s.
+- The memory is what the plan holds; the makers' is PyTorch's peak.
+- The first run of a size compiles its kernels, up to 26 s; later ones find them in the driver's cache and are ready in 2 to 3 s.
+
+**In tiles.** 1920 x 1088, 121 frames, planned as for a smaller card (`DIFFUSE_MEMORY`), the time on the card and in all, loading and
+copies through the system's memory included:
+
+| planned for | tiles | on the card | in all |
+|---|---:|---:|---:|
+| 24 GB | whole | 6.0 s | 10.0 s |
+| 16 GB | 2 | 6.8 s | 22.2 s |
+| 12 GB | 3 | 7.9 s | 24.9 s |
+| 8 GB | 4 | 7.9 s | 24.4 s |
+
+The tiled frames are 60.7 dB or more from the whole decode's (59 to 60 on 768 x 512 clips). The makers' tiles each draw their own noise: theirs of a
+768 x 512 clip are 33 dB from their whole decode.
+
+**Accuracy** (`ltx_check diffusion`, against the makers' code in f32, in `combined_compile`'s way of attending, not compiled): 33
+frames of 320 x 256 with 4 keyframes. The makers' `chunked` ways pad the clip's left and right borders with copies, which their
+code calls an approximation; the first and last 5 columns of tokens differ there, and are not what this was checked against.
+
+| rms from f32 | diffuse-rs | the makers' code, bf16 |
+|---|---:|---:|
+| after the first stage | **0.0043** | 0.0054 |
+| the second | **0.0073** | 0.0087 |
+| the third | **0.0054** | 0.0060 |
+| the diffusion's first block | **0.0046** | 0.0059 |
+| its fourth | **0.0077** | 0.0092 |
+| its last | **0.0066** | 0.0078 |
+| the frames | **56.1 dB** | 55.3 dB |
+
 ## 21 December 2026, later: Krea 2 (Turbo's 8 steps in 14.4 s against ComfyUI's 15.5; in 8-bit floats 8.6 against 9.4)
 
 One rented RTX PRO 5000 Blackwell 48 GB (300 W; driver 580.196.07, Linux). The files of `Comfy-Org/Krea-2` at `588feaf9`,

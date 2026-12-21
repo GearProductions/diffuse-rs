@@ -259,5 +259,32 @@
   "error 1": 0.91939,
   "error 2": 0.4753,
   "time encoder ms": 67.36
+ },
+ "ltx-diffusion-decoder": {
+  "time clip s": 3.39,
+  "error layer": 0.00425,
+  "error layer 2": 0.00412,
+  "error layer 3": 0.00724,
+  "error layer 4": 0.00646,
+  "error layer 5": 0.00538,
+  "error layer 6": 0.00514,
+  "error layer 7": 0.0046,
+  "error layer 8": 0.00457,
+  "error layer 9": 0.0075,
+  "error layer 10": 0.00718,
+  "error layer 11": 0.0065,
+  "error layer 12": 0.00421,
+  "error layer 13": 0.00686,
+  "error layer 14": 0.00505,
+  "error layer 15": 0.00461,
+  "error layer 16": 0.00712,
+  "error layer 17": 0.00586,
+  "score frames": 56.2,
+  "score frames 2": 56.7,
+  "score frames 3": 52.1
+ },
+ "ltx-diffusion-tiles": {
+  "time tiled s": 4.296,
+  "score tiled from whole": 60.2
  }
 }

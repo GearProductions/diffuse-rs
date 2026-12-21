@@ -54,10 +54,14 @@ fn bf16s(bytes: &[u8]) -> Vec<f32> {
 
 /// Says how far bf16 numbers are from the reference's.
 fn compare(label: &str, ours: &[u8], want: &[u8]) {
-    let (o, w) = (bf16s(ours), bf16s(want));
-    let same = o.iter().zip(&w).filter(|(a, b)| a == b).count();
-    let (d, worst) = apart(&o, &w);
-    println!("  {label}: {:.4} of rms apart (worst {worst:.3}), {:.1} % the same", d / rms(&w), 100.0 * same as f64 / w.len() as f64);
+    near(label, &bf16s(ours), &bf16s(want));
+}
+
+/// The same of numbers.
+fn near(label: &str, o: &[f32], w: &[f32]) {
+    let same = o.iter().zip(w).filter(|(a, b)| a == b).count();
+    let (d, worst) = apart(o, w);
+    println!("  {label}: {:.4} of rms apart (worst {worst:.3}), {:.1} % the same", d / rms(w), 100.0 * same as f64 / w.len() as f64);
 }
 
 /// Whether a scene's tokens, in one tile, are at the places and masks that the reference gave its own at a step.
@@ -1044,6 +1048,38 @@ fn main() -> Result<()> {
                     }
                 }
             }
+        }
+        "listen" => {
+            // listen <audio vae> <sound reference>: a sound resampled, its spectrogram, and its latent tokens, each against
+            // the makers' (`ltx_ref.py listen`), each from the reference's step before and then from the sound itself.
+            let (file, reference) = (WeightFile::open(&args[1])?, WeightFile::open(&args[2])?);
+            let floats =
+                |name: &str| -> Result<Vec<f32>> { Ok(reference.bytes(name)?.as_chunks::<4>().0.iter().map(|x| f32::from_le_bytes(*x)).collect()) };
+            let stereo = |v: Vec<f32>| -> [Vec<f32>; 2] { [v[..v.len() / 2].to_vec(), v[v.len() / 2..].to_vec()] };
+            let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
+            let rate = u32::from_le_bytes(reference.bytes("rate")?.try_into()?);
+            let (sound, want16) = (stereo(floats("sound")?), floats("sound16")?);
+            println!("{} samples a side at {rate} Hz", sound[0].len());
+            let ours = [0, 1].map(|s| diffuse_models::ltx_listen::resampled(&sound[s], rate, 16000)).concat();
+            near("at 16 kHz", &ours, &want16);
+            // (Theirs is sides x rows x bins; ours a row's two sides.)
+            let mel = floats("mel")?;
+            let rows = mel.len() / 128;
+            let theirs: Vec<f32> = (0..rows).flat_map(|r| [0, rows].map(|s| (s + r) * 64)).flat_map(|at| mel[at..at + 64].to_vec()).collect();
+            let ours = diffuse_models::ltx_listen::log_mel(&stereo(want16), threads)?;
+            near("the spectrogram", &ours, &theirs);
+            let gpu = Gpu::open()?;
+            println!("{} (driver {})", gpu.caps.name, gpu.caps.driver);
+            let bf16 = |bytes: &[u8]| -> Vec<f32> {
+                bytes.as_chunks::<2>().0.iter().map(|b| diffuse_models::flux2::from_bf16(u16::from_le_bytes(*b))).collect()
+            };
+            let (latent, exact) = (bf16(reference.bytes("latent")?), floats("latent.float")?);
+            near("their bf16 encoder against their f32", &latent, &exact);
+            near("the encoder", &bf16(&diffuse_models::ltx_listen::encode_mel(&gpu, &file, &theirs)?), &exact);
+            let start = std::time::Instant::now();
+            let ours = diffuse_models::ltx_listen::encode(&gpu, &file, &sound, rate, threads)?;
+            println!("the sound to tokens in {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
+            near("from the sound", &bf16(&ours), &exact);
         }
         "sound" => {
             // sound <audio vae> <video reference> [<audio reference>] [--snake-bf16] [--single]: the last audio latent decoded,

@@ -24,7 +24,7 @@ use diffuse_spirv::Elem;
 use diffuse_spirv::gemm::{Conv, Gemm, Plus, Tiling, Window};
 use diffuse_spirv::line::{Activation, Line, Mean, SpectrumOut};
 use diffuse_spirv::plan::{Kind, Plan};
-use diffuse_spirv::video::{Doubled, Ends, PixelNorm, SpectrumIn, Video};
+use diffuse_spirv::video::{Doubled, Ends, Halved, PixelNorm, SpectrumIn, Video};
 use diffuse_vk::{Gpu, Loaded};
 use diffuse_weights::{Dtype, WeightFile};
 use std::time::{Duration, Instant};
@@ -389,7 +389,13 @@ impl Build {
     }
 }
 
-/// The decoder's spectrogram buffers.
+/// Bytes for two rows of zeros and a lead before the first row of each of these spectrograms (and their channels).
+fn room(uses: &[(Video, u32)]) -> u64 {
+    let most = uses.iter().map(|(v, c)| (2 * v.image.pixels() + v.image.lead()) as u64 * *c as u64 * BF.bytes() as u64).max().unwrap();
+    most.next_multiple_of(256)
+}
+
+/// The decoder's (or the encoder's) spectrogram buffers.
 struct Maps {
     normed: usize,
     hidden: usize,
@@ -451,8 +457,7 @@ impl AudioDecoder {
             (Video::new(4 * t - 3, 1, 4 * BINS), 128),
             (Video::new(4 * t - 3, 1, 4 * BINS), SIDES_WIDE),
         ];
-        let most = uses.iter().map(|(v, c)| (2 * v.image.pixels() + v.image.lead()) as u64 * *c as u64 * BF.bytes() as u64).max().unwrap();
-        most.next_multiple_of(256)
+        room(&uses)
     }
 
     fn build(&self) -> Build {
@@ -564,6 +569,85 @@ impl AudioDecoder {
             }
         }
         bytes
+    }
+}
+
+/// LTX-2.5's sound encoder for a spectrogram of `rows` rows (100 a second, `ltx_listen::log_mel`): the decoder's mirror,
+/// two residual blocks a level and two halvings in time and frequency, to a quarter as many latent tokens.
+#[derive(Clone, Copy, Debug)]
+pub struct AudioEncoder {
+    pub rows: u32,
+}
+
+impl AudioEncoder {
+    /// The latent tokens it makes.
+    pub fn tokens(&self) -> u32 {
+        self.rows.div_ceil(2).div_ceil(2)
+    }
+
+    /// The result in its buffer: a frame a token, a picture one row of 16 bins.
+    pub fn result(&self) -> Video {
+        Video::new(self.tokens(), 1, BINS)
+    }
+
+    /// The first byte of the result's first slot, bound as a `Video`, and its channels (the first 8 the means).
+    pub fn result_at(&self) -> (u64, u32) {
+        (self.build().at(self.result(), LATENT_WIDE, 1), LATENT_WIDE)
+    }
+
+    fn build(&self) -> Build {
+        let [v0, v1, v2] = [(self.rows, MELS), (self.rows.div_ceil(2), MELS / 2), (self.tokens(), BINS)].map(|(t, bins)| Video::new(t, 1, bins));
+        let uses = [(v0, SIDES_WIDE), (v0, 128), (v1, 128), (v1, 256), (v2, 256), (v2, 512), (v2, LATENT_WIDE)];
+        Build { p: Plan::new(), recipes: Vec::new(), zero: room(&uses), snake_rounded: false, split: false }
+    }
+
+    /// The encoder: Inputs `mel` (each row's 64 log-mel bins of the left then of the right, bf16) and `as_is` (128
+    /// ones then 128 zeros, floats), Output `encoded` (`result`, bound at `result_at`; not normalized).
+    pub fn encoder(&self) -> Built {
+        assert!(self.tokens() >= 5, "a sound of {} rows is too short to encode (17 at least)", self.rows);
+        let mut b = self.build();
+        let mel = b.p.buffer("mel", (self.rows * 2 * MELS) as u64 * 2, Kind::Input);
+        let as_is = b.p.buffer("as_is", (4 * MELS) as u64 * 4, Kind::Input);
+        let [x0, x1, normed, hidden, shortcut, whole] =
+            ["x0", "x1", "normed", "hidden", "shortcut", "whole"].map(|n| b.scratch(&format!("spectrum.{n}")));
+        let encoded = b.p.buffer("encoded", 0, Kind::Output);
+        for buffer in [x0, x1, normed, hidden, shortcut, whole] {
+            b.p.zeros_from(buffer, 0);
+        }
+        let maps = Maps { normed, hidden, shortcut };
+        let mut v = Video::new(self.rows, 1, MELS);
+        b.grow(x0, b.end(v, SIDES_WIDE));
+        let k = SpectrumIn { video: v, latent: 2, channels: SIDES_WIDE, elem: BF };
+        let at = b.at(v, SIDES_WIDE, 1);
+        b.p.call("audio: spectrogram in", k.kernel(), k.groups(), &[(mel, 0), (as_is, 0), (x0, at)], 0.0);
+        let e = "audio_vae.encoder";
+        b.causal(&format!("{e}.conv_in"), v, SIDES_WIDE, 128, x0, 0, x1, None);
+        let (mut cur, mut other, mut ins) = (x1, x0, 128);
+        for (level, outs) in [128, 256, 512].into_iter().enumerate() {
+            for block in 0..2 {
+                b.block(&format!("{e}.down.{level}.block.{block}"), v, ins, outs, cur, other, &maps);
+                std::mem::swap(&mut cur, &mut other);
+                ins = outs;
+            }
+            if level < 2 {
+                let name = format!("{e}.down.{level}.downsample");
+                b.causal(&name, v, ins, ins, cur, 0, whole, None);
+                let k = Halved { video: v, channels: ins, elem: BF };
+                let half = k.result();
+                b.grow(other, b.end(half, ins));
+                let binds = [(whole, b.at(v, ins, 1)), (other, b.at(half, ins, 1))];
+                b.p.call(format!("{name}: halved"), k.kernel(), k.groups(), &binds, 0.0);
+                std::mem::swap(&mut cur, &mut other);
+                v = half;
+            }
+        }
+        for name in ["mid.block_1", "mid.block_2"] {
+            b.block(&format!("{e}.{name}"), v, ins, ins, cur, other, &maps);
+            std::mem::swap(&mut cur, &mut other);
+        }
+        b.pixel_norm(&format!("{e}.norm_out"), v, ins, cur, normed);
+        b.causal(&format!("{e}.conv_out"), v, ins, LATENT_WIDE, normed, 0, encoded, None);
+        Built { plan: b.p, recipes: Recipes(b.recipes) }
     }
 }
 
@@ -751,6 +835,16 @@ mod tests {
         assert_eq!((d.rows(), d.samples16(), d.samples(), d.extension_rows()), (201, 32160, 96480, 402));
         assert_eq!((VOCODER.upsampling(), EXTENSION.upsampling()), (160, 240));
         assert_eq!((VOCODER.channels(None), VOCODER.channels(Some(0)), VOCODER.channels(Some(5)), EXTENSION.channels(Some(4))), (1536, 768, 32, 16));
+    }
+
+    #[test]
+    fn the_encoder_s_sizes_and_weights() {
+        let e = AudioEncoder { rows: 205 };
+        assert_eq!((e.tokens(), e.result()), (52, Video::new(52, 1, 16)));
+        let built = e.encoder();
+        // Each of its 22 convolutions' weights and bias.
+        assert_eq!(built.plan.buffers.iter().filter(|b| b.kind == Kind::Weight).count(), 2 * 22);
+        assert!(built.plan.buffers.iter().find(|b| b.name == "encoded").unwrap().bytes >= e.result_at().0 + e.result().bytes(16, BF));
     }
 
     #[test]

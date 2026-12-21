@@ -670,10 +670,41 @@ def audio(folder: str, video_file: str, out: str) -> None:
     save_file(saved, out)
 
 
+def listen(folder: str, sound: str, seconds: str, out: str) -> None:
+    """The audio encoder on the first seconds of a file's sound, as audio-to-video and retake read it
+    (`decode_audio_from_file`, `encode_audio`): `sound` and `rate` (as decoded), `sound16` (resampled to 16 kHz), `mel`
+    (the log-mel spectrogram: sides x rows x bins), `latent` (tokens x 128), and `latent.float`, the encoder made
+    float32 throughout."""
+    from ltx_core.model.audio_vae.ops import AudioProcessor
+    from ltx_pipelines.utils.blocks.audio_conditioner import AudioConditioner
+    from ltx_pipelines.utils.media_io import decode_audio_from_file
+
+    device = torch.device("cuda")
+    block = AudioConditioner(f"{folder.rstrip('/')}/vae/ltx-2.5-audio-vae-bf16.safetensors", torch.bfloat16, device)
+    audio = decode_audio_from_file(sound, device, 0.0, float(seconds))
+    saved = {"sound": audio.waveform[0].float().cpu().contiguous(), "rate": torch.tensor([audio.sampling_rate], dtype=torch.int32)}
+
+    def run(encoder):
+        for name, dtype in (("latent", torch.bfloat16), ("latent.float", torch.float32)):
+            encoder = encoder.to(dtype)
+            processor = AudioProcessor(encoder.sample_rate, encoder.mel_bins, encoder.mel_hop_length, encoder.n_fft).to(device)
+            mel = processor.waveform_to_mel(audio)
+            latent = encoder(mel.to(dtype))
+            saved[name] = latent[0].permute(1, 0, 2).flatten(1).cpu().contiguous()
+        saved["sound16"] = processor.resample_audio(audio).waveform[0].float().cpu().contiguous()
+        saved["mel"] = mel[0].float().cpu().contiguous()
+
+    with torch.inference_mode():
+        block(run)
+    for k, v in saved.items():
+        print(k, tuple(v.shape))
+    save_file(saved, out)
+
+
 if __name__ == "__main__":
     mode, *args = sys.argv[1:]
     if "--tile" in args:
         i = args.index("--tile")
         TILE = [int(v) for v in args[i + 1].split(",")]
         del args[i : i + 2]
-    {"states": states, "video": video, "exact": exact, "audio": audio, "encode": encode, "iclora": iclora, "images": images, "hdr": hdr}[mode](*args)
+    {"states": states, "video": video, "exact": exact, "audio": audio, "encode": encode, "iclora": iclora, "images": images, "hdr": hdr, "listen": listen}[mode](*args)

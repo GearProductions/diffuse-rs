@@ -499,6 +499,20 @@
    }
   },
   {
+   "name": "flash-upscale",
+   "machines": [
+    "blackwell",
+    "turing"
+   ],
+   "needs": [
+    "KSR_FLASH"
+   ],
+   "run": "$BIN/examples/flash_check.exe $KSR_FLASH/transformer/diffusion_pytorch_model.safetensors $KSR_FLASH/vae/diffusion_pytorch_model.safetensors $REFS/flash_small.safetensors && $BIN/examples/flash_check.exe $KSR_FLASH/transformer/diffusion_pytorch_model.safetensors $KSR_FLASH/vae/diffusion_pytorch_model.safetensors $REFS/flash_wide.safetensors",
+   "times": {
+    "small picture ms": "a picture, settled: ([\\d.]+) ms"
+   }
+  },
+  {
    "name": "flux3-pass",
    "machines": [
     "turing"

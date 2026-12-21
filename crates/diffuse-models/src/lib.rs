@@ -13,6 +13,7 @@ pub mod hdr;
 pub mod ideogram;
 pub mod ideogram_pipeline;
 pub mod inputs;
+pub mod kandinsky_flash;
 pub mod kandinsky_sr;
 pub mod kandinsky_sr_pipeline;
 pub mod klein;

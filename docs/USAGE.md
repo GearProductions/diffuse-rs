@@ -145,6 +145,14 @@ its makers' pipeline blends them. `--creativity` (0 to 8) is how much the model 
 default. PNG in and out; a picture's colour profile, if it has one, is not applied. The same is a library
 (`diffuse_models::kandinsky_sr_pipeline::Upscaler`).
 
+`--model flash` runs Kandinsky ImageSR 2.0 Flash (December 2026, MIT; `Kandinsky-ImageSR-2.0-Flash/transformer`, 4.1 GB,
+under `--models`; its autoencoder is the 4B model's, taken from either folder): half the size and about
+twice as fast. Its transformer sees the whole picture at once, each token its
+neighbourhood, so only the autoencoder goes by tiles, and the low frequencies of the result are put back to the
+original's, which keeps its colours. The same scales and `--creativity`. A result of 4096 x 4096 pixels takes about 11.5 GB
+of the card's memory; 8192 x 8192 is the most, and the 4B model has no such limit
+(`diffuse_models::kandinsky_flash::Upscaler`).
+
 ## A picture edited
 
 ```

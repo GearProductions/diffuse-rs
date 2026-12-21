@@ -28,6 +28,9 @@ cores, which slows a bf16 reference. \*The bf16 weights do not fit the card, so 
 CPU while the engine holds them in 8 bits. Every model's parts match its makers' code number for number;
 [`docs/BENCH.md`](docs/BENCH.md) has every measurement and how it was taken.
 
+Kandinsky ImageSR 2.0 Flash (MIT) runs too, with `diffuse upscale --model flash`: twice as fast as the 4B model, and level
+with its makers' own fast code at 2048 x 2048 ([docs/BENCH.md](docs/BENCH.md)).
+
 Pictures go in as well as prompts: up to four references for Klein and three for Qwen-Image-Edit, image to image and
 inpainting on every image model, and pose, depth or edge control for Z-Image
 ([docs/USAGE.md](docs/USAGE.md#a-picture-from-pictures)).

@@ -10,6 +10,38 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 21 December 2026: sparse attention in LTX-2.5's large stages (`--sparse`)
+
+A rented RTX 5090 (Linux, driver 595.71.05), the distilled model in 8 bits with a scale for each 128 numbers, 1920 x 1088, 8 steps
+at half the size, always whole, then 3 at the size. The number is how far above the mean a block's score must be for the block
+to be attended to exactly. Times are of one step at the size, the least and the most of three.
+
+| Clip | Whole | `--sparse 1` | `--sparse 1.3` |
+|---|---:|---:|---:|
+| 121 frames | 9.5 to 9.9 s | 5.7 to 5.8 s | 5.4 to 5.5 s |
+| 241 frames | 28.2 to 29.4 s | 12.8 to 13.1 s | |
+
+The sampling of the 241 frames took 126 s in place of 197. A whole command gains less, as reading the prompt, loading, the first stage
+and decoding are what they were: 130 s in place of 140 for the 121 frames of the fisherman.
+
+What it costs, against the whole attention's clip of the same seed (the paper has 25.69 dB and 0.870 for LTX-2.3):
+
+| Clip | `--sparse 1`: PSNR, SSIM | `--sparse 1.3` |
+|---|---:|---:|
+| A fisherman talks to the camera, 121 frames | 29.2 dB, 0.900 | |
+| A fox walks through snow, 121 frames | 25.9 dB, 0.868 | 25.2 dB, 0.859 |
+| A crowded night market, 121 frames | 22.5 dB, 0.720 | 21.9 dB, 0.701 |
+| The market, 241 frames | 23.3 dB, 0.739 | |
+
+- These say that the clip is another one, not that it is worse. In the frames looked at (two or fewer of each clip) the scene, the
+  framing and the people are the same and as sharp; what a hand holds, a sign's letters or a plant may differ. No one has
+  compared the clips side by side in motion.
+- The mean change from a frame to the next is not larger than the whole attention's (fox 7.4 and 7.0 against 9.2, market 8.7 and 8.5
+  against 9.0 of 255), so there is no added flicker; the fox moves a little less.
+- The attention alone, 32,768 tokens of 32 heads of made-up numbers: 98.7 ms whole, 13.8 ms at 1, 12.6 ms at 1.3. With every block
+  kept it is the whole attention's result to the last digit shown, and 0.0017 of rms from the same written out on the processor
+  (`sparse_check`).
+
 ## 21 December 2026, last: LTX-2.5's dev model, retakes, sounds and DFR
 
 A rented RTX PRO 6000 Blackwell Server Edition (Linux), `Lightricks/LTX-2.5` at `69ecadd4`, 8-bit weights with a scale for

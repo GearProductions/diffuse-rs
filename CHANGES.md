@@ -4,6 +4,11 @@
 
 ### Features
 
+- LoRAs on every image model (`diffuse image --lora file[:strength]`, `diffuse edit --lora`), any number at once: merged
+  into the transformer's weights as they load, so a step costs nothing more and 8-bit products and streaming work
+  as before. LoRA, LoKr, LoHa and whole differences, under the makers' names, diffusers' or kohya's; few-step ones
+  included (Ideogram 4.6 in 2 steps, Qwen-Image-Edit-2511 in 4 with `--shift 3`). The merged weights are ComfyUI's to
+  bf16's rounding (`lora_check`, against `scripts/reference/lora_ref.py`). The library: `diffuse_models::lora`.
 - Apple Silicon can load Klein, Z-Image and LTX-2.5 text encoders in parts when they exceed the Metal budget.
   `DIFFUSE_MEMORY` can lower that budget. The command reports the number of parts used.
 - Z-Image skips unused rows of prompt padding on Metal. The image command flags NVIDIA-only 8-bit products

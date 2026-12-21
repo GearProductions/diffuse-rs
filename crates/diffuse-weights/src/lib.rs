@@ -11,6 +11,7 @@ mod direct;
 mod dtype;
 mod file;
 mod header;
+mod patch;
 mod pread;
 mod write;
 
@@ -18,4 +19,5 @@ pub use bulk::{ReadOptions, ReadReport};
 pub use direct::{DIRECT_ALIGN, direct_padding};
 pub use dtype::Dtype;
 pub use file::{TensorInfo, WeightFile};
+pub use patch::{AddRows, to_floats};
 pub use write::{TensorData, write_safetensors};

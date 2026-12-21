@@ -63,6 +63,23 @@ without their magic prompt. Its weights are under the Ideogram Non-Commercial Mo
 affiliates', is under US$1M, and no hosted model service without Ideogram's own agreement; `NOTICE` says what a
 distribution carries. Their safety notes expect a filter on what is served to others; the engine adds none.
 
+### LoRAs
+
+```
+diffuse image "a knight at a castle gate, pixel art" --model klein --lora pixel.safetensors:0.8 --lora anime.safetensors:0.5 -o knight.png
+diffuse image "an owl family in the forest" --model ideogram --steps 2 --lora ideogram-dmd2-2steps.safetensors -o owls.png
+diffuse edit photo.png "make it a watercolour painting" --steps 4 --cfg 1 --shift 3 \
+    --lora Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors -o edited.png
+```
+
+`--lora file[:strength]` adds a LoRA to the transformer of any image model, `diffuse edit`'s included, as many times as
+wanted (strength 1 by default; a negative one takes the LoRA away). It is merged into the weights as they load, so a
+step costs the same as without, in bf16, 8 bits or streamed. LoRAs, LoKrs, LoHas and whole differences are read, under the
+makers' names, diffusers' or kohya's. The command says how many layers each changed, and which of its layers the model
+does not have; a LoRA of another model is refused, as is a DoRA. A few-step LoRA wants its own settings: the steps
+it was made for, no guidance (`--guidance 1` or `--cfg 1`), and for the Qwen-Image-Edit Lightning ones `--shift 3`.
+A LoRA has its own licence, and its model's.
+
 ## A picture made larger
 
 ```

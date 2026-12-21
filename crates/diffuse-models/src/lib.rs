@@ -16,6 +16,7 @@ pub mod kandinsky_sr;
 pub mod kandinsky_sr_pipeline;
 pub mod klein;
 pub mod load;
+pub mod lora;
 pub mod ltx;
 pub mod ltx_audio;
 pub mod ltx_pipeline;

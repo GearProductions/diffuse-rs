@@ -16,6 +16,7 @@ diffuse-vk.workspace = true
 diffuse-weights.workspace = true
 half.workspace = true
 miniz_oxide.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 png.workspace = true

@@ -10,6 +10,52 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 21 December 2026, last: LTX-2.5's dev model, retakes, sounds and DFR
+
+A rented RTX PRO 6000 Blackwell Server Edition (Linux), `Lightricks/LTX-2.5` at `69ecadd4`, 8-bit weights with a scale for
+each 128 numbers. The references are the makers' code at `c3a7efb` in bf16 (`scripts/reference/ltx_ref.py`), at 768 x 512 and
+49 frames; a distance is of the predictions for the same latents, as a share of their rms, the video's then the sound's.
+Every reference's tokens, places, masks and marks are the engine's exactly.
+
+| | step | video | sound |
+|---|---|---:|---:|
+| Dev model, guided, Euler (four passes a step) | 0 | 0.0444 | 0.0296 |
+| | 2 | 0.0634 | 0.0595 |
+| Dev model, guided, second order | the second evaluation | 0.1186 | 0.0496 |
+| Retake of a part of a clip | 0 | 0.0333 | 0.0189 |
+| | a later one | 0.0260 | 0.0113 |
+| Retake of the pictures, the sound kept | 0 | 0.0278 | |
+| A sound without a video | 0 | | 0.0098 |
+| DFR, first stage | 0 | 0.0781, keyframes 0.0799 | 0.0151 |
+| | 6 | 0.0284, keyframes 0.0350 | 0.0063 |
+| DFR, second stage with the detailing LoRA | 8 | 0.0393, keyframes 0.0640 | 0.0083 |
+| DFR, a round of twice the frames | 11 | 0.0818, keyframes 0.1376 | |
+| | 15 | 0.0299, keyframes 0.0880 | |
+
+The guidance itself, the levels and the loops are the makers' to the last bit of bf16 (unit tests). The temporal upscaler is
+0.0577 from theirs in bf16; the sound's encoder 0.0787.
+
+Whole clips, on the same card, `diffuse video`:
+
+| | took |
+|---|---:|
+| 960 x 640, 73 frames, distilled | 99.8 s |
+| the same, `--dev plain` | 172.4 s |
+| the same, a part made again by the dev model (`--dev plain --retake`) | 181.7 s |
+| the same, `--dev fine` | 407.8 s |
+| the same, `--dfr 1` | 60.5 s to 72.7 s |
+| 960 x 640, `--dfr 2`: 145 frames, 48 a second | 127.9 s |
+| 1920 x 1280, `--dfr 2 --stages 3`: 145 frames | 235.5 s |
+
+- The times are of whole commands, loading included, on a machine that ran other work beside them: they say what a clip
+  costs, not which mode is faster. The distilled clip's has 36 s of decoding, most of it the decoder's kernels compiled
+  for the first time (9 to 10 s in the clips after it); `--dev fine`'s is from before the LoRA merge below, which took
+  64 s in place of 127 s in `--dev plain`.
+- Packing the 8-bit weights on the card takes 15.4 s in place of 133 s on that machine's processor, and gives the same
+  bits. On the Quadro RTX 6000's driver it first did not (0.05 % of the codes one apart, 1 to 3 % of the scales in their
+  last bits): the driver simplified the correction of a division. It is now kept as written, and `pack_check` is in the suite.
+- LoRAs merge at 36.1 GFLOPS a thread in place of 9.2.
+
 ## 21 December 2026: Kandinsky ImageSR 2.0 Flash
 
 A rented RTX 4090 (Linux, driver 580.82), bf16, x4 at creativity 4. The reference is the makers' package (1.2.0) from the

@@ -393,6 +393,28 @@ both when `--tile` splits the picture (a window would otherwise make its own pic
 the size from noise, as Refine-Details is run. 1536 x 1024, 49 frames refined in 1024 x 576 windows in 320 s
 on a Quadro RTX 6000.
 
+### LTX-2.5 from a program
+
+`diffuse_models::ltx_pipeline::make` takes a `Request` and gives a `Clip`; `ltx_dfr::make` and `make_sound` are the other
+two ways. Each takes a `Watch` (`diffuse_models::progress`), which hears how far it is and may stop it:
+
+```rust
+let mut tell = |p: Progress| {
+    // p.stage: EncodeText, EncodeGuide, Load, Sample, Decode; p.done of p.total parts; within a step p.window
+    if closed() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+};
+match ltx_pipeline::make(&gpu, &files, &request, threads, &mut Watch::progress(&mut tell)) {
+    Err(e) if e.is::<Cancelled>() => ...,
+```
+
+To stop from another thread without waiting for a report, clone `gpu.stop` there and call `stop()`: whatever model runs
+ends in the same `Cancelled` before its next piece of work, inside a load too. `gpu.stop.again()` lets the GPU be used
+again. What the pipeline held of the card's memory is freed either way.
+
+An IC-LoRA's guide may be floats (`Frames::Floats`, values from 0 to 1 of what the model sees), and `make_floats` hands the
+clip's frames over as floats, one by one. `hdr::Space` converts: a scene-linear ACEScg plate goes in as
+`Space::Acescg.to(Space::Acescct, &plate)` for a LoRA trained on ACEScct, and comes back the other way.
+
 ### SDR to HDR
 
 ```

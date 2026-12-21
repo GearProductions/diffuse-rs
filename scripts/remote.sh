@@ -25,9 +25,17 @@ remote() {
         ssh "${ssh_opts[@]}" "$DIFFUSE_REMOTE" "$1"
     fi
 }
+# Cargo builds again what is newer than the last build. The dates of this tree say nothing there: a file that another tree sent
+# last, and this one has older, would stay built as the other's. So the copy there is brought up to date in place: what
+# differs is written anew, with the date of now, and the rest keeps the date it was last written there.
+update="cd $root && if [ -f src/.dated ]; then diff -rq src src.new | while IFS= read -r line; do case \$line in
+    Files*) f=\${line#Files src/}; f=\${f%% and src.new/*}; cp src.new/\$f src/\$f;;
+    *src.new*) f=\${line#Only in src.new}; f=\${f%%: *}/\${f#*: }; cp -r src.new\$f src\$f;;
+    *) f=\${line#Only in src}; f=\${f%%: *}/\${f#*: }; [ \$f = /.dated ] || rm -rf src\$f;;
+    esac || exit 1; done && rm -rf src.new; else rm -rf src && mv src.new src && find src -type f -exec touch {} + && touch src/.dated; fi"
 git ls-files -z --cached --others --exclude-standard |
     tar czf - --null -T - |
-    remote "mkdir -p $root/src.new && tar xzf - -C $root/src.new && rm -rf $root/src.old && { [ ! -d $root/src ] || mv $root/src $root/src.old; } && mv $root/src.new $root/src"
+    remote "rm -rf $root/src.new && mkdir -p $root/src.new && tar xzf - -C $root/src.new && $update"
 quoted=""
 for a in "$@"; do quoted+=" $(printf '%q' "$a")"; done
 remote "cd $root/src && CARGO_TARGET_DIR=$root/target cargo$quoted"

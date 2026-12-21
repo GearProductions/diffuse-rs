@@ -24,6 +24,10 @@ to be attended to exactly. Times are of one step at the size, the least and the 
 The sampling of the 241 frames took 126 s in place of 197. A whole command gains less, as reading the prompt, loading, the first stage
 and decoding are what they were: 130 s in place of 140 for the 121 frames of the fisherman.
 
+With `--dfr 2`, 121 frames made into 241 at 48 a second, every pass after the first is sparse: the second stage's steps take 9.8 to 10.0 s in
+place of 19.5 to 20.2, the round's two parts 10.0 to 10.2 and 7.7 to 7.8 s in place of 20.3 to 20.7 and 14.4 to 14.6, the whole command
+244 s in place of 341 (22.1 dB and 0.707 from the whole attention's clip, of the market).
+
 What it costs, against the whole attention's clip of the same seed (the paper has 25.69 dB and 0.870 for LTX-2.3):
 
 | Clip | `--sparse 1`: PSNR, SSIM | `--sparse 1.3` |

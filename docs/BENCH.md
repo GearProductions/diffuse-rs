@@ -54,6 +54,9 @@ Distance from the makers' code in f32, as a share of the result's rms:
 - Weights on the card: 10.16 GB in bf16, 5.42 GB in 8 bits. The text encoder reads a prompt in 45 ms (PyTorch: 41 to 46).
   With `DIFFUSE_MEMORY=12` it runs in 2 parts (the same distances, 2.3 s a prompt), and 3 of the transformer's blocks are
   streamed at the same speed (139.9 ms a step against 139.6 at 512 x 512).
+- On Windows, an RTX PRO 6000 Blackwell Max-Q (driver 621.61): a guided pass at 1024 x 1024 is 387.5 ms in bf16 and
+  252.2 ms in 8-bit integers, settled (distances 0.0205 and 0.0420), 50 steps in integers 13.4 s; at 512 x 512, 90.1 and
+  55.4 ms, and 107.2 ms in bf16 with the SPIR-V products (`DIFFUSE_PTX=0`). A prompt is read in 27 ms, 5.7 s in 2 parts.
 - Few-step LoRAs are merged as ComfyUI merges them, to bf16's rounding (`lora_check`, the first 2 blocks: 0.551082 for the
   4-step one and 0.946573 for the 8-step one, the rounding's own numbers). Their pictures, and the base model's, were
   looked at.

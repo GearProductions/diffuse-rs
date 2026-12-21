@@ -881,7 +881,7 @@ impl Modulate {
         let (width, step) = (kb.cu(n.width), kb.cu(THREADS));
         let base = kb.mul(token, width);
         let vectors = levels.map(|(levels, apart)| {
-            let (level, apart) = (kb.load(levels, token), kb.cu(apart));
+            let (level, apart) = (kb.load_u32(levels, token), kb.cu(apart));
             kb.mul(level, apart)
         });
         let f32t = kb.ty(Elem::F32);

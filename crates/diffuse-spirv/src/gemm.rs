@@ -694,7 +694,7 @@ impl Gemm {
                 let mut at = kb.add(p[1], p[4]);
                 if let Some((levels, apart)) = levels {
                     let row = kb.add(p[0], p[p.len() - 1]);
-                    let (level, apart) = (kb.load(levels, row), kb.cu(apart));
+                    let (level, apart) = (kb.load_u32(levels, row), kb.cu(apart));
                     let by = kb.mul(level, apart);
                     at = kb.add(at, by);
                 }

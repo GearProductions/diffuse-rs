@@ -208,7 +208,9 @@ impl Kb {
     }
 
     /// One number of a buffer, as a float whatever the buffer holds.
+    /// (A buffer of whole numbers is read by `load_u32`: as floats, the driver refuses the kernel.)
     pub fn load(&mut self, buf: crate::Buf, index: Word) -> Word {
+        assert!(buf.elem != crate::Elem::U32, "whole numbers are read by load_u32");
         let (t, f) = (self.ty(buf.elem), self.f32());
         let ptr = self.at(buf, index);
         let v = self.b.load(t, None, ptr, None, []).unwrap();

@@ -952,10 +952,13 @@ def decode(folder: str, dfr_file: str, out: str) -> None:
     (5 x 8 x 10 latent cells, wider than every window) and `small` (1 x 3 x 4, padded to the windows), each without
     keyframes and (`.keys`) with those of `t1.keyframes`. Saved for each: the `latent`, the `noise` (and `noise.keys`,
     the keyframes'), what each stage and the blocks 0, 3 and 7 make (`stage.1`..`stage.4`, `block.N`; `.keys` of the
-    keyframes; tokens in frames, rows, columns), the `pixels` in -1..1, and `pixels.bf16`, a bf16 run's on that noise."""
+    keyframes; tokens in frames, rows, columns), the `pixels` in -1..1, and `pixels.bf16`, a bf16 run's on that noise.
+    The layers' results are saved in bf16. `clip` is the whole `t1` in bf16: latent, noise and pixels only (as bytes), and
+    `clip.tiled` its pixels by their pipelines' tiling, on noise of its own."""
     from ltx_core.model.video_vae import diffusion_video_decoder as dvd
     from ltx_core.model.video_vae.keyframes import DecodeKeyframes
     from ltx_pipelines.utils.blocks.video_decoder import VideoDecoder
+    from ltx_pipelines.utils.helpers import tiling_config_for_vae
     from safetensors.torch import load_file
 
     windows_host_buffers()
@@ -1045,11 +1048,31 @@ def decode(folder: str, dfr_file: str, out: str) -> None:
                         print(f"{label}: bf16 {((pixels - exact).pow(2).mean().sqrt() / exact.pow(2).mean().sqrt()).item():.4f} of rms from f32")
                         saved[f"{label}.pixels.bf16"] = pixels
                         continue
+                    keep = {k: v.to(torch.bfloat16) for k, v in keep.items()}
                     keep["latent"], keep["pixels"], keep["noise"] = cases[name].contiguous().clone(), pixels, noises[0][0].contiguous()
                     if keys:
                         keep["keys"], keep["positions"], keep["noise.keys"] = crops[name].contiguous().clone(), places.clone(), noises[1][0].contiguous()
                     saved.update({f"{label}.{k}": v for k, v in keep.items()})
             keep = None
+            torch.cuda.empty_cache()
+        z, crop = latent[None].to(device, dtype), planes[None].to(device, dtype)
+        tiling = tiling_config_for_vae(vae, height=latent.shape[2] * 32, width=latent.shape[3] * 32, num_frames=latent.shape[1] * 8 - 7, device=device)
+        for keys in (False, True):
+            label = "clip.with" if keys else "clip"
+            noises.clear()
+            torch.randn = randn
+            frames = DecodeKeyframes(latents=crop, pixel_frame_indices=places.long())
+            made = decoder._decode_pixels_with_keyframes(z, frames) if keys else decoder._decode_pixels(z)
+            pixels = torch.cat([chunk.cpu() for chunk in made], dim=2)
+            torch.randn = real_randn
+            saved[f"{label}.noise"] = noises[0][0].to(torch.bfloat16).contiguous()
+            if keys:
+                saved[f"{label}.noise.keys"] = noises[1][0].contiguous()
+            tiled = torch.cat([chunk.cpu() for chunk in decoder.decode_video(z, tiling, torch.Generator(device).manual_seed(1), keyframes=frames if keys else None)])
+            for name, frames in ((f"{label}.pixels", pixels[0].permute(1, 2, 3, 0).float() * 0.5 + 0.5), (f"{label}.tiled", tiled.float())):
+                saved[name] = (frames.clamp(0, 1) * 255).round().to(torch.uint8).contiguous()
+            print(label, "tiles", tiling.frames.tile_size, tiling.height.tile_size, tiling.width.tile_size)
+        saved["clip.latent"], saved["clip.keys"], saved["clip.positions"] = latent.clone(), planes.clone(), places.clone()
     for name, tensor in saved.items():
         print(name, tuple(tensor.shape), tensor.dtype)
     save_file(saved, out)

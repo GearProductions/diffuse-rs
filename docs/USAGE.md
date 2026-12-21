@@ -80,6 +80,25 @@ does not have; a LoRA of another model is refused, as is a DoRA. A few-step LoRA
 it was made for, no guidance (`--guidance 1` or `--cfg 1`), and for the Qwen-Image-Edit Lightning ones `--shift 3`.
 A LoRA has its own licence, and its model's.
 
+### Samplers
+
+`--sampler`, on every image model and `diffuse edit`, chooses how the steps go from the noise to the picture:
+
+| Name | What it does | Model calls a step |
+|---|---|---|
+| `euler` | A straight line along each prediction: the default, what the makers use | 1 |
+| `euler-ancestral` | Fresh noise at every step: more variation, no settling as steps are added | 1 |
+| `lcm` | Each prediction noised afresh to the next level: for LCM-type few-step LoRAs | 1 |
+| `er-sde` | The third order with fresh noise | 1 |
+| `res-2m` | The second order from the prediction before (ComfyUI's `res_multistep`) | 1 |
+| `res-2s` | The second order in two calls a step, the last step one | 2 |
+
+`lcm` is for models distilled to few steps: with Z-Image's 50-step model and its guidance it burns the colours.
+
+They are ComfyUI's samplers of the same names, number for number from the same noise (`res-2s` is RES4LYF's, without its
+added noise). The noise itself is this engine's, so a seed is not the same picture as in ComfyUI. The names are taken
+with `_` too.
+
 ## A picture made larger
 
 ```

@@ -235,6 +235,7 @@ fn edit(args: &[String]) -> Result<()> {
         contexts: None,
         loras: &[],
         shift: None,
+        sampler: Default::default(),
     };
     // First the sampling alone, on the pipeline's prompt states; then all of it.
     let theirs_context = |name: &str| -> Result<Vec<u8>> {

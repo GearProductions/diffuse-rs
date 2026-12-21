@@ -8,6 +8,7 @@ use crate::flux2::{Klein, Products, SingleBlock, TimeIn, to_bf16};
 use crate::flux2_vae;
 use crate::load;
 use crate::qwen3::{Qwen3, Size};
+use crate::sampler::{self, Move};
 use anyhow::{Result, ensure};
 use diffuse_spirv::plan::{Kind, Plan};
 use diffuse_text::Tokenizer;
@@ -271,22 +272,13 @@ impl<'a> Transformer<'a> {
     /// prompt's states alone and no guidance. Everything a step reads is on the card before the first step, and
     /// the latents are read once at the end.
     pub fn sample(&self, context: &[u8], noise: &[f32], schedule: &[f64], guidance: Option<f32>) -> Result<Sampled> {
-        let (gpu, loaded, steps, passes, start) = (self.held.gpu, &*self.held, self.steps, self.passes, Instant::now());
+        let (gpu, loaded, steps, start) = (self.held.gpu, &*self.held, self.steps, Instant::now());
         ensure!(
             schedule.len() == steps as usize + 1,
             "the transformer is laid out for {steps} steps, the schedule is of {}",
             schedule.len().max(1) - 1
         );
-        ensure!(guidance.is_some() == (passes == 2), "a guidance is given to a guided sampling, and only to one");
-        let numbers = (self.rows * self.cols * Klein::LATENT) as usize;
-        ensure!(noise.len() == numbers, "the noise is not {} x {} tokens of {}", self.rows, self.cols, Klein::LATENT);
-        ensure!(context.len() == (passes * TEXT * Klein::CONTEXT * 2) as usize, "the context is not the states of {passes} prompts");
-        gpu.fill(loaded, "context", context)?;
-        let vecs: Vec<u8> = std::thread::scope(|threads| {
-            let started: Vec<_> = schedule[..steps as usize].iter().map(|t| threads.spawn(|| self.time_in.vec(*t as f32))).collect();
-            started.into_iter().flat_map(|t| t.join().expect("a timestep's vector")).collect()
-        });
-        gpu.fill(loaded, "vec", &vecs)?;
+        self.given(context, noise, &schedule[..steps as usize], guidance)?;
         gpu.fill(loaded, "steps", &Klein::steps(schedule, guidance.unwrap_or(0.0)))?;
         gpu.fill(loaded, "state", &noise.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
         gpu.fill(loaded, "latents", &noise.iter().flat_map(|v| to_bf16(*v).to_le_bytes()).collect::<Vec<u8>>())?;
@@ -299,6 +291,86 @@ impl<'a> Transformer<'a> {
         let running = each.iter().sum();
         let latents = gpu.read(loaded, "state")?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
         Ok(Sampled { latents, took: start.elapsed(), on_card: running, flops: self.step_flops * steps as f64, held, steps: each })
+    }
+
+    /// What every pass of a sampling reads, put on the card: the prompts' states and each noise level's vector.
+    fn given(&self, context: &[u8], noise: &[f32], levels: &[f64], guidance: Option<f32>) -> Result<()> {
+        let (gpu, loaded, passes) = (self.held.gpu, &*self.held, self.passes);
+        ensure!(guidance.is_some() == (passes == 2), "a guidance is given to a guided sampling, and only to one");
+        let numbers = (self.rows * self.cols * Klein::LATENT) as usize;
+        ensure!(noise.len() == numbers, "the noise is not {} x {} tokens of {}", self.rows, self.cols, Klein::LATENT);
+        ensure!(context.len() == (passes * TEXT * Klein::CONTEXT * 2) as usize, "the context is not the states of {passes} prompts");
+        gpu.fill(loaded, "context", context)?;
+        gpu.fill(loaded, "vec", &vectors(levels, self.steps, |t| self.time_in.vec(t)))
+    }
+
+    /// The same by any sampler: `moves` (`Sampler::moves` of a schedule), of as many calls as the steps the
+    /// transformer was laid out for or fewer. `fresh` draws a call's noise where the sampler asks for one, laid out
+    /// as the latents.
+    pub fn walk(
+        &self,
+        context: &[u8],
+        noise: &[f32],
+        moves: &[Move],
+        guidance: Option<f32>,
+        fresh: impl FnMut(usize) -> Vec<f32>,
+    ) -> Result<Sampled> {
+        let (start, levels) = (Instant::now(), moves.iter().map(|m| m.sigma).collect::<Vec<_>>());
+        ensure!(!moves.is_empty() && moves.len() <= self.steps as usize, "the transformer is laid out for {} calls, not {}", self.steps, moves.len());
+        self.given(context, noise, &levels, guidance)?;
+        let mut passes = Passes::new(&self.held, 0, Klein::VEC_STEP, (1.0, guidance.unwrap_or(0.0)))?;
+        let latents = sampler::walk(moves, noise.to_vec(), |call, x| passes.velocity(call, x), fresh)?;
+        Ok(passes.sampled(latents, start, self.step_flops))
+    }
+}
+
+/// The vectors of noise levels, one after another, in a buffer laid out for `steps` of them.
+pub(crate) fn vectors(levels: &[f64], steps: u32, vec: impl Fn(f32) -> Vec<u8> + Sync) -> Vec<u8> {
+    let mut all: Vec<u8> = std::thread::scope(|threads| {
+        let started: Vec<_> = levels.iter().map(|t| threads.spawn(|| vec(*t as f32))).collect();
+        started.into_iter().flat_map(|t| t.join().expect("a timestep's vector")).collect()
+    });
+    all.resize(all.len() / levels.len().max(1) * steps as usize, 0);
+    all
+}
+
+/// A plan whose last call is a step along the prediction, run for the prediction alone: the step is taken from
+/// zeros, over the whole of the time, and so holds the velocity (guided, where there are two passes).
+pub(crate) struct Passes<'a, 'b> {
+    held: &'a Held<'b>,
+    /// The first of a step's calls (the ones before are the prompt's).
+    from: usize,
+    vec_step: u64,
+    each: Vec<Duration>,
+    on_card: Vec<u64>,
+}
+
+impl<'a, 'b> Passes<'a, 'b> {
+    /// `(along, guidance)`: a row of the plan's `steps`, 1 or -1 as the prediction is the velocity or its opposite.
+    pub(crate) fn new(held: &'a Held<'b>, from: usize, vec_step: u64, (along, guidance): (f32, f32)) -> Result<Self> {
+        let mut row = vec![0u8; held.plan.buffers.iter().find(|b| b.name == "steps").map_or(0, |b| b.bytes as usize)];
+        ensure!(row.len() >= 8, "the plan has no step");
+        row[..4].copy_from_slice(&along.to_le_bytes());
+        row[4..8].copy_from_slice(&guidance.to_le_bytes());
+        held.gpu.fill(held, "steps", &row)?;
+        Ok(Passes { held, from, vec_step, each: Vec::new(), on_card: Vec::new() })
+    }
+
+    /// The velocity at the noise level of a call (its place in `vec`) of the latents `x`.
+    pub(crate) fn velocity(&mut self, call: usize, x: &[f32]) -> Result<Vec<f32>> {
+        let (gpu, loaded) = (self.held.gpu, &**self.held);
+        let mut bytes = vec![0u8; x.len() * 2];
+        bytes.as_chunks_mut::<2>().0.iter_mut().zip(x).for_each(|(b, v)| *b = to_bf16(*v).to_le_bytes());
+        gpu.fill(loaded, "latents", &bytes)?;
+        gpu.fill(loaded, "state", &vec![0u8; x.len() * 4])?;
+        self.each.push(gpu.run_plan_shifted(loaded, self.from..loaded.plan.calls.len(), 1, &[("vec", call as u64 * self.vec_step)])?);
+        self.on_card.extend(gpu.on_card());
+        Ok(gpu.read(loaded, "state")?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
+    }
+
+    pub(crate) fn sampled(self, latents: Vec<f32>, start: Instant, step_flops: f64) -> Sampled {
+        let flops = step_flops * self.each.len() as f64;
+        Sampled { latents, took: start.elapsed(), on_card: self.each.iter().sum(), flops, held: self.on_card, steps: self.each }
     }
 }
 

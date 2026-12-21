@@ -3,8 +3,9 @@
 
 use crate::flux2::{Products, SingleBlock, from_bf16, to_bf16};
 use crate::flux2_vae;
-use crate::klein::{Decoded, Held, Loading, Sampled};
+use crate::klein::{Decoded, Held, Loading, Passes, Sampled, vectors};
 use crate::load;
+use crate::sampler::{self, Move};
 use crate::zimage::{TimeEmbed, ZImage};
 use anyhow::{Context, Result, ensure};
 use diffuse_spirv::plan::Kind;
@@ -117,18 +118,9 @@ impl<'a> Transformer<'a> {
     pub fn sample(&self, states: [&[u8]; 2], noise: &[f32], guidance: f32) -> Result<Sampled> {
         let (gpu, loaded, start) = (self.held.gpu, &*self.held, Instant::now());
         let (height, width) = (2 * self.rows, 2 * self.cols);
-        ensure!(noise.len() == (ZImage::CHANNELS * height * width) as usize, "the noise is not 16 channels of {height} x {width}");
-        let single = self.model.batch == 1;
-        let sigmas = ZImage::schedule(self.steps, if single { 3.0 } else { SHIFT });
-        let states = if single { [states[1], &[][..]] } else { states };
-        gpu.fill(loaded, "context", &self.model.context(&states))?;
-        let vecs: Vec<u8> = std::thread::scope(|threads| {
-            let started: Vec<_> = sigmas[..self.steps as usize].iter().map(|s| threads.spawn(|| self.time.vec(*s as f32))).collect();
-            started.into_iter().flat_map(|t| t.join().expect("a timestep's vector")).collect()
-        });
-        gpu.fill(loaded, "vec", &vecs)?;
+        let sigmas = self.schedule(self.steps);
+        let x = self.given(states, noise, &sigmas[..self.steps as usize])?;
         gpu.fill(loaded, "steps", &ZImage::steps(&sigmas, guidance))?;
-        let x = ZImage::pack(noise, height, width);
         gpu.fill(loaded, "state", &x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
         gpu.fill(loaded, "latents", &x.iter().flat_map(|v| to_bf16(*v).to_le_bytes()).collect::<Vec<u8>>())?;
         let calls = loaded.plan.calls.len();
@@ -144,6 +136,45 @@ impl<'a> Transformer<'a> {
         let latents = ZImage::unpack(&tokens, height, width);
         let flops = self.step_flops * self.steps as f64;
         Ok(Sampled { latents, took: start.elapsed(), on_card, flops, held, steps: each[1..].to_vec() })
+    }
+
+    /// The noise levels of a sampling in so many steps, from 1 to 0: moved towards the noise by the model's shift, or
+    /// the distillation adapter's.
+    pub fn schedule(&self, steps: u32) -> Vec<f64> {
+        ZImage::schedule(steps, if self.model.batch == 1 { 3.0 } else { SHIFT })
+    }
+
+    /// What every pass of a sampling reads, put on the card: the prompts' states and each noise level's vector. The
+    /// noise as the model's tokens.
+    fn given(&self, states: [&[u8]; 2], noise: &[f32], levels: &[f64]) -> Result<Vec<f32>> {
+        let (gpu, loaded, height, width) = (self.held.gpu, &*self.held, 2 * self.rows, 2 * self.cols);
+        ensure!(noise.len() == (ZImage::CHANNELS * height * width) as usize, "the noise is not 16 channels of {height} x {width}");
+        let states = if self.model.batch == 1 { [states[1], &[][..]] } else { states };
+        gpu.fill(loaded, "context", &self.model.context(&states))?;
+        gpu.fill(loaded, "vec", &vectors(levels, self.steps, |s| self.time.vec(s)))?;
+        Ok(ZImage::pack(noise, height, width))
+    }
+
+    /// The same by any sampler: `moves` (`Sampler::moves` of a `schedule`), of as many calls as the steps the
+    /// transformer was laid out for or fewer. `fresh` draws a call's noise where the sampler asks for one, laid out
+    /// as the noise.
+    pub fn walk(
+        &self,
+        states: [&[u8]; 2],
+        noise: &[f32],
+        moves: &[Move],
+        guidance: f32,
+        mut fresh: impl FnMut(usize) -> Vec<f32>,
+    ) -> Result<Sampled> {
+        let (start, levels) = (Instant::now(), moves.iter().map(|m| m.sigma).collect::<Vec<_>>());
+        ensure!(!moves.is_empty() && moves.len() <= self.steps as usize, "the transformer is laid out for {} calls, not {}", self.steps, moves.len());
+        let (height, width) = (2 * self.rows, 2 * self.cols);
+        let x = self.given(states, noise, &levels)?;
+        self.held.gpu.run_plan(&self.held, 0..self.prompt_calls, 1)?;
+        // (The model predicts the picture less the noise: the velocity's opposite.)
+        let mut passes = Passes::new(&self.held, self.prompt_calls, ZImage::VEC_STEP, (-1.0, 1.0 + guidance))?;
+        let tokens = sampler::walk(moves, x, |call, x| passes.velocity(call, x), |call| ZImage::pack(&fresh(call), height, width))?;
+        Ok(passes.sampled(ZImage::unpack(&tokens, height, width), start, self.step_flops))
     }
 }
 

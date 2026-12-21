@@ -69,6 +69,7 @@ use diffuse_models::kandinsky_sr_pipeline::Upscaler;
 use diffuse_models::klein;
 use diffuse_models::lora::{self, Lora};
 use diffuse_models::qwen3::Qwen3;
+use diffuse_models::sampler::{self, Sampler};
 use diffuse_models::zimage_pipeline;
 use diffuse_vk::Gpu;
 use diffuse_weights::WeightFile;
@@ -173,10 +174,10 @@ const UPSCALER: [(&str, &str); 2] = [
 ];
 
 const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram] [--size 1024x1024] [--steps 4] [--guidance 4] [--distill 2|4] [--seed 1] [--count 1] [--products bf16|i8|f8]
-              [--lora style.safetensors[:0.8]]...
+              [--lora style.safetensors[:0.8]]... [--sampler euler|euler-ancestral|lcm|er-sde|res-2s|res-2m]
 diffuse upscale picture.png -o larger.png [--scale 4] [--creativity 4] [--models <folder>]
 diffuse edit picture.png \"an instruction\" -o edited.png [--model 2511|2509] [--negative \" \"] [--steps 40] [--cfg 4] [--size 1024x1024] [--seed 1]
-             [--lora turbo.safetensors[:1]]... [--shift 3] [--group 128|32] [--models <folder>]
+             [--lora turbo.safetensors[:1]]... [--shift 3] [--sampler euler|...] [--group 128|32] [--models <folder>]
 diffuse music \"a caption\" -o song.wav [--lyrics lyrics.txt|\"the lyrics\"] [--seconds 60] [--bpm 120] [--key \"C major\"] [--time-signature 4] [--language en] [--seed 1] [--lm-bits 4|16] [--models <folder>]
 diffuse video \"a prompt\" -o clip.avi|clip.mp4 [--size 768x512] [--frames 121] [--fps 24] [--seed 1] [--group 128|32] [--models <folder>]
               [--tile 768x512] [--tile-overlap 384x256] [--tile-frames 49] [--frame-overlap 24]
@@ -280,6 +281,9 @@ impl Words {
         }
         Ok(loras)
     }
+    fn sampler(&self) -> Result<Sampler> {
+        self.option(&["--sampler"]).map_or(Ok(Sampler::Euler), Sampler::named)
+    }
     /// Refuses an option the command does not know, by name.
     fn only(&self, known: &[&str]) -> Result<()> {
         match self.options.iter().find(|(name, _)| !known.contains(&name.as_str())) {
@@ -336,6 +340,7 @@ fn image(words: &Words) -> Result<()> {
         "--threads",
         "--distill",
         "--lora",
+        "--sampler",
     ])?;
     ensure!(words.plain.len() == 2, "one prompt, in quotes\n{USAGE}");
     let (prompt, out) = (&words.plain[1], words.option(&["-o", "--out"]).context("say where to write the picture: -o picture.png")?);
@@ -356,6 +361,7 @@ fn image(words: &Words) -> Result<()> {
         words.number("--threads", 8)?,
         words.number("--seed", 1)?,
     );
+    let sampler = words.sampler()?;
     let count: u32 = words.number("--count", 1)?;
     ensure!(steps >= 1 && count >= 1, "at least one step and one picture");
     let products = match words.option(&["--products"]).unwrap_or("bf16") {
@@ -393,23 +399,14 @@ fn image(words: &Words) -> Result<()> {
         ideogram_pipeline::check_size(width, height)?;
     }
     let (start, gpu) = (Instant::now(), Gpu::open()?);
-    eprintln!("{}, on {} (driver {})", model.title, gpu.caps.name, gpu.caps.driver);
+    let by = if sampler == Sampler::Euler { String::new() } else { format!(" by {}", sampler.name()) };
+    eprintln!("{}{by}, on {} (driver {})", model.title, gpu.caps.name, gpu.caps.driver);
+    let how = Sampling { steps, sampler, seed, threads, products };
     if model.family == Family::Ideogram {
-        return ideogram(&gpu, &files, prompt, (rows, cols), steps, (seed, threads, products), outs, start);
+        return ideogram(&gpu, &files, prompt, (rows, cols), how, outs, start);
     }
     if model.family == Family::ZImage {
-        return z_image(
-            &gpu,
-            &files,
-            adapter.as_ref(),
-            prompt,
-            (rows, cols),
-            steps,
-            guidance.unwrap_or(zimage_pipeline::GUIDANCE),
-            (seed, threads, products),
-            outs,
-            start,
-        );
+        return z_image(&gpu, &files, adapter.as_ref(), prompt, (rows, cols), guidance.unwrap_or(zimage_pipeline::GUIDANCE), how, outs, start);
     }
     // A guided step's two passes: the empty prompt's states first, then the prompt's.
     let prompts: &[&str] = if guidance.is_some() { &["", prompt] } else { &[prompt] };
@@ -425,11 +422,14 @@ fn image(words: &Words) -> Result<()> {
     eprintln!("the prompt read: {:.1} s", start.elapsed().as_secs_f64());
     let mut latents = Vec::new();
     {
-        let transformer = klein::Transformer::load(&gpu, &files[1][0], rows, cols, steps, guidance.is_some(), products, threads)?;
+        let transformer = klein::Transformer::load(&gpu, &files[1][0], rows, cols, sampler.calls(steps), guidance.is_some(), products, threads)?;
         let schedule = Klein::schedule(steps, rows * cols);
         for picture in 0..count as u64 {
             let noise = klein::noise(seed + picture, (rows * cols * Klein::LATENT) as usize);
-            let sampled = transformer.sample(&context, &noise, &schedule, guidance)?;
+            let sampled = match sampler {
+                Sampler::Euler => transformer.sample(&context, &noise, &schedule, guidance)?,
+                _ => transformer.walk(&context, &noise, &sampler.moves(&schedule), guidance, how.fresh(picture, noise.len()))?,
+            };
             eprintln!("seed {}: {steps} steps in {:.2} s", seed + picture, sampled.took.as_secs_f64());
             latents.push(sampled.latents);
         }
@@ -440,6 +440,24 @@ fn image(words: &Words) -> Result<()> {
     }
     eprintln!("{:.1} s in all", start.elapsed().as_secs_f64());
     Ok(())
+}
+
+/// How the pictures are sampled: the steps, by what sampler, from which seed on, on how many threads, in what kind
+/// of products.
+#[derive(Clone, Copy)]
+struct Sampling {
+    steps: u32,
+    sampler: Sampler,
+    seed: u64,
+    threads: usize,
+    products: Products,
+}
+
+impl Sampling {
+    /// The fresh noises of the picture of that number, `count` numbers a call.
+    fn fresh(self, picture: u64, count: usize) -> impl FnMut(usize) -> Vec<f32> {
+        move |call| sampler::fresh(self.seed + picture, call, count)
+    }
 }
 
 /// What each LoRA changed, and what of it the model has no layer for.
@@ -521,12 +539,12 @@ fn z_image(
     adapter: Option<&WeightFile>,
     prompt: &str,
     (rows, cols): (u32, u32),
-    steps: u32,
     guidance: f32,
-    (seed, threads, products): (u64, usize, Products),
+    how: Sampling,
     outs: Vec<Output>,
     start: Instant,
 ) -> Result<()> {
+    let Sampling { steps, sampler, seed, threads, products } = how;
     let (empty, states) = {
         let encoder = klein::TextEncoder::load_z_image(gpu, &files[0][0], threads, prompt)?;
         if encoder.parts() > 1 {
@@ -544,7 +562,7 @@ fn z_image(
             rows,
             cols,
             [tokens(&empty), tokens(&states)],
-            steps,
+            sampler.calls(steps),
             threads,
             adapter,
             products,
@@ -552,7 +570,13 @@ fn z_image(
         eprintln!("the transformer ready: {:.1} s", transformer.loading.ready.as_secs_f64());
         for picture in 0..outs.len() as u64 {
             let noise = klein::noise(seed + picture, (16 * 4 * rows * cols) as usize);
-            let sampled = transformer.sample([&empty, &states], &noise, guidance)?;
+            let sampled = match sampler {
+                Sampler::Euler => transformer.sample([&empty, &states], &noise, guidance)?,
+                _ => {
+                    let moves = sampler.moves(&transformer.schedule(steps));
+                    transformer.walk([&empty, &states], &noise, &moves, guidance, how.fresh(picture, noise.len()))?
+                }
+            };
             let kind = if adapter.is_some() { "distilled" } else { "guided" };
             eprintln!("seed {}: {steps} {kind} steps in {:.2} s ({})", seed + picture, sampled.took.as_secs_f64(), sampled.slow_steps());
             latents.push(sampled.latents);
@@ -574,11 +598,11 @@ fn ideogram(
     files: &[Vec<WeightFile>],
     prompt: &str,
     (rows, cols): (u32, u32),
-    steps: u32,
-    (seed, threads, products): (u64, usize, Products),
+    how: Sampling,
     outs: Vec<Output>,
     start: Instant,
 ) -> Result<()> {
+    let Sampling { steps, sampler, seed, threads, products } = how;
     let ids = ideogram_pipeline::ids(prompt)?;
     let encoder = ideogram_pipeline::TextEncoder::load(gpu, &files[0][0], ids.len() as u32, threads)?;
     let states = encoder.states(&ids)?;
@@ -590,11 +614,15 @@ fn ideogram(
     eprintln!("the prompt read ({} tokens{parts}): {:.1} s", ids.len(), start.elapsed().as_secs_f64());
     let mut latents = Vec::new();
     {
-        let transformer = ideogram_pipeline::Transformer::load(gpu, &files[1], rows, cols, ids.len() as u32, steps, products, threads)?;
+        let transformer =
+            ideogram_pipeline::Transformer::load(gpu, &files[1], rows, cols, ids.len() as u32, sampler.calls(steps), products, threads)?;
         eprintln!("the transformer ready: {:.1} s", transformer.loading.ready.as_secs_f64());
         for picture in 0..outs.len() as u64 {
             let noise = klein::noise(seed + picture, (rows * cols * ideogram::Ideogram::LATENT) as usize);
-            let sampled = transformer.sample(&states, &noise)?;
+            let sampled = match sampler {
+                Sampler::Euler => transformer.sample(&states, &noise)?,
+                _ => transformer.walk(&states, &noise, &sampler.moves(&transformer.schedule(steps)), how.fresh(picture, noise.len()))?,
+            };
             eprintln!("seed {}: {steps} steps in {:.2} s ({})", seed + picture, sampled.took.as_secs_f64(), sampled.slow_steps());
             latents.push(sampled.latents);
         }
@@ -700,6 +728,7 @@ fn edit(words: &Words) -> Result<()> {
         "--threads",
         "--lora",
         "--shift",
+        "--sampler",
     ])?;
     ensure!(words.plain.len() == 3, "a picture and an instruction\n{USAGE}");
     let out = words.option(&["-o", "--out"]).context("say where to write the picture: -o edited.png")?;
@@ -710,7 +739,9 @@ fn edit(words: &Words) -> Result<()> {
         words.number("--group", 128)?,
         words.number("--threads", 8)?,
     );
-    ensure!((1..=120).contains(&steps), "--steps is 1 to 120");
+    let sampler = words.sampler()?;
+    let most = if sampler == Sampler::Res2s { 60 } else { 120 };
+    ensure!((1..=most).contains(&steps), "--steps is 1 to {most}");
     let (size, loras) = (words.option(&["--size"]).map(size).transpose()?, words.loras()?);
     let folders = words.models()?;
     let which = words.option(&["--model"]).unwrap_or("2511");
@@ -734,6 +765,7 @@ fn edit(words: &Words) -> Result<()> {
         contexts: None,
         loras: &loras,
         shift: words.option(&["--shift"]).map(|_| words.number("--shift", 0f64)).transpose()?,
+        sampler,
     };
     let edited = diffuse_models::qwen_image_pipeline::edit(&gpu, &folder, &transformer, &request, threads)?;
     said(&loras, &edited.merged);

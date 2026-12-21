@@ -310,6 +310,7 @@ pub struct EditRequest<'a> {
     /// The noise levels' shift, the same for every size and with no last level but 0 (the Lightning LoRAs': 3); by
     /// default the pipeline's, which grows with the size.
     pub shift: Option<f64>,
+    pub sampler: crate::sampler::Sampler,
 }
 
 /// An edit's result: 8-bit red, green and blue, and what each stage took.
@@ -382,7 +383,9 @@ pub fn edit(gpu: &Gpu, folder: &Path, transformer: &Path, request: &EditRequest,
         Some(shift) => shifted(request.steps, shift),
         None => sigmas(request.steps, noise_grid.0 * noise_grid.1),
     };
-    let mut wanted = levels[..request.steps as usize].to_vec();
+    // (Each call's level, and 0 last.)
+    let moves = request.sampler.moves(&levels.iter().map(|l| *l as f64).collect::<Vec<_>>());
+    let mut wanted: Vec<f32> = moves.iter().map(|m| m.sigma as f32).collect();
     wanted.push(0.0);
     let table = modulation(gpu, &files, &wanted, threads)?;
     stages.push(("the modulation".to_string(), begun.elapsed()));
@@ -418,14 +421,14 @@ pub fn edit(gpu: &Gpu, folder: &Path, transformer: &Path, request: &EditRequest,
     let bf = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| crate::flux2::to_bf16(*x).to_le_bytes()).collect() };
     let floats = |b: &[u8]| -> Vec<f32> { b.as_chunks::<2>().0.iter().map(|x| crate::flux2::from_bf16(u16::from_le_bytes(*x))).collect() };
     let picture_bytes = bf(&picture_tokens);
-    let zero = request.steps as usize;
-    for step in 0..request.steps as usize {
-        let mods = QwenImage::mods(&table, step, zero);
-        let mut given = bf(&latents);
+    let zero = moves.len();
+    let velocity = |call: usize, latents: &[f32]| -> Result<Vec<f32>> {
+        let mods = QwenImage::mods(&table, call, zero);
+        let mut given = bf(latents);
         given.extend_from_slice(&picture_bytes);
         let (cond, _) = transformer.pass(&given, &context, &mods)?;
         let cond = floats(&cond);
-        let velocity = match &negative {
+        Ok(match &negative {
             Some(negative) => {
                 let (neg, _) = transformer.pass(&given, negative, &mods)?;
                 let neg = floats(&neg);
@@ -444,13 +447,17 @@ pub fn edit(gpu: &Gpu, folder: &Path, transformer: &Path, request: &EditRequest,
                 out
             }
             None => cond,
-        };
-        let dt = levels[step + 1] - levels[step];
-        for (x, v) in latents.iter_mut().zip(&velocity) {
-            *x += dt * v;
+        })
+    };
+    if request.sampler == crate::sampler::Sampler::Euler {
+        for step in 0..request.steps as usize {
+            let (dt, velocity) = (levels[step + 1] - levels[step], velocity(step, &latents)?);
+            latents.iter_mut().zip(&velocity).for_each(|(x, v)| *x += dt * v);
         }
+    } else {
+        latents = crate::sampler::walk(&moves, latents, velocity, |call| crate::sampler::fresh(request.seed, call, numbers))?;
     }
-    let passes = request.steps * if guided { 2 } else { 1 };
+    let passes = moves.len() * if guided { 2 } else { 1 };
     stages.push((format!("{} steps ({passes} passes)", request.steps), begun.elapsed()));
     drop(transformer);
 

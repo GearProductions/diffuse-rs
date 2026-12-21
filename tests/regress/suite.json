@@ -512,6 +512,19 @@
    }
   },
   {
+   "name": "samplers",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "KLEIN"
+   ],
+   "run": "$BIN/examples/sampler_check.exe $KLEIN $REFS/samplers_ref.safetensors",
+   "times": {
+    "euler call ms": "euler: 4 calls, ([\\d.]+) ms a call"
+   }
+  },
+  {
    "name": "lora-klein",
    "machines": [
     "blackwell"

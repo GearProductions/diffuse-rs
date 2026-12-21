@@ -4,6 +4,10 @@
 
 ### Features
 
+- Samplers for every image model (`diffuse image --sampler`, `diffuse edit --sampler`): `euler` (the default, unchanged),
+  `euler-ancestral`, `lcm`, `er-sde`, `res-2m` and `res-2s`, checked against ComfyUI's functions (`sampler_check`, against
+  `scripts/reference/sampler_ref.py`). Each is a table of weights made before the first step
+  (`diffuse_models::sampler`), which any model trained on straight paths can follow.
 - LoRAs on every image model (`diffuse image --lora file[:strength]`, `diffuse edit --lora`), any number at once: merged
   into the transformer's weights as they load, so a step costs nothing more and 8-bit products and streaming work
   as before. LoRA, LoKr, LoHa and whole differences, under the makers' names, diffusers' or kohya's; few-step ones

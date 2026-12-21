@@ -6,10 +6,11 @@
 use crate::flux2::{Products, SingleBlock, from_bf16, to_bf16};
 use crate::flux2_vae;
 use crate::ideogram::{Ideogram, TimeEmbed};
-use crate::klein::{Decoded, Held, Loading, Sampled};
+use crate::klein::{Decoded, Held, Loading, Passes, Sampled, vectors};
 use crate::load;
 use crate::parts::{self, Parted};
 use crate::qwen3::{Qwen3, Size};
+use crate::sampler::{self, Move};
 use anyhow::{Context, Result, ensure};
 use diffuse_spirv::plan::Kind;
 use diffuse_text::Tokenizer;
@@ -203,15 +204,8 @@ impl<'a> Transformer<'a> {
     /// laid out as the noise.
     pub fn sample(&self, states: &[Vec<u8>], noise: &[f32]) -> Result<Sampled> {
         let (gpu, loaded, start) = (self.held.gpu, &*self.held, Instant::now());
-        ensure!(noise.len() == (self.model.img * Ideogram::LATENT) as usize, "the noise is not {} tokens of 128", self.model.img);
-        let states: Vec<&[u8]> = states.iter().map(|s| s.as_slice()).collect();
-        gpu.fill(loaded, "context", &self.model.context(&states))?;
         let times = Ideogram::schedule(self.steps, 16 * self.rows, 16 * self.cols);
-        let vecs: Vec<u8> = std::thread::scope(|threads| {
-            let started: Vec<_> = times[..self.steps as usize].iter().map(|t| threads.spawn(|| self.time.vec(*t))).collect();
-            started.into_iter().flat_map(|t| t.join().expect("a timestep's vector")).collect()
-        });
-        gpu.fill(loaded, "vec", &vecs)?;
+        self.given(states, noise, &times[..self.steps as usize].iter().map(|t| *t as f64).collect::<Vec<_>>())?;
         gpu.fill(loaded, "steps", &Ideogram::steps(&times))?;
         gpu.fill(loaded, "state", &noise.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
         gpu.fill(loaded, "latents", &noise.iter().flat_map(|v| to_bf16(*v).to_le_bytes()).collect::<Vec<u8>>())?;
@@ -227,6 +221,35 @@ impl<'a> Transformer<'a> {
         let latents = gpu.read(loaded, "state")?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
         let flops = self.step_flops * self.steps as f64;
         Ok(Sampled { latents, took: start.elapsed(), on_card, flops, held, steps: each[1..].to_vec() })
+    }
+
+    /// What every pass of a sampling reads, put on the card: the prompt's states and each time's vector.
+    fn given(&self, states: &[Vec<u8>], noise: &[f32], times: &[f64]) -> Result<()> {
+        let (gpu, loaded) = (self.held.gpu, &*self.held);
+        ensure!(noise.len() == (self.model.img * Ideogram::LATENT) as usize, "the noise is not {} tokens of 128", self.model.img);
+        let states: Vec<&[u8]> = states.iter().map(|s| s.as_slice()).collect();
+        gpu.fill(loaded, "context", &self.model.context(&states))?;
+        gpu.fill(loaded, "vec", &vectors(times, self.steps, |t| self.time.vec(t)))
+    }
+
+    /// The noise levels of the makers' schedule in so many steps for the picture's size: its times are how much of
+    /// the picture is there, 1 less the noise. (The last is a hair over 0, as theirs.)
+    pub fn schedule(&self, steps: u32) -> Vec<f64> {
+        Ideogram::schedule(steps, 16 * self.rows, 16 * self.cols).iter().map(|t| 1.0 - *t as f64).collect()
+    }
+
+    /// The same by any sampler: `moves` (`Sampler::moves` of a `schedule`), of as many calls as the steps the
+    /// transformer was laid out for or fewer. `fresh` draws a call's noise where the sampler asks for one, laid out
+    /// as the latents.
+    pub fn walk(&self, states: &[Vec<u8>], noise: &[f32], moves: &[Move], fresh: impl FnMut(usize) -> Vec<f32>) -> Result<Sampled> {
+        let (start, times) = (Instant::now(), moves.iter().map(|m| 1.0 - m.sigma).collect::<Vec<_>>());
+        ensure!(!moves.is_empty() && moves.len() <= self.steps as usize, "the transformer is laid out for {} calls, not {}", self.steps, moves.len());
+        self.given(states, noise, &times)?;
+        self.held.gpu.run_plan(&self.held, 0..self.prompt_calls, 1)?;
+        // (The model's time runs towards the picture: its velocity is the opposite of the noise levels'.)
+        let mut passes = Passes::new(&self.held, self.prompt_calls, Ideogram::VEC_STEP, (-1.0, 1.0))?;
+        let latents = sampler::walk(moves, noise.to_vec(), |call, x| passes.velocity(call, x), fresh)?;
+        Ok(passes.sampled(latents, start, self.step_flops))
     }
 
     /// One pass at time `t` on the picture's tokens `x` (bf16 as the model takes them) with the prompt's states:

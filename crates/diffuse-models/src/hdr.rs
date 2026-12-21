@@ -59,6 +59,12 @@ pub fn srgb_eotf(x: f32) -> f32 {
     if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
 }
 
+/// Its inverse: display-linear light, held to `[0, 1]`, to an encoded value.
+pub fn srgb_oetf(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    if x <= 0.003_130_8 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 }
+}
+
 /// Linear ACEScg to ACEScct codes, held to `[0, 1]`.
 pub fn acescct(x: f32) -> f32 {
     let x = x.max(0.0);
@@ -104,6 +110,62 @@ pub fn working_frames(source: Source, rgb: &[u8]) -> Vec<f32> {
         }
     });
     out
+}
+
+/// What RGB floats are. The model sees display values (`Srgb`), or ACEScct codes with a LoRA trained on them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Space {
+    /// Display values of Rec.709, sRGB's curve, from 0 to 1.
+    Srgb,
+    /// Scene-linear light in Rec.709.
+    Rec709,
+    /// Scene-linear light in ACEScg.
+    Acescg,
+    /// ACEScct codes, from 0 to 1.
+    Acescct,
+}
+
+impl Space {
+    /// RGB floats of this space in another, on the machine's threads; the same floats when it is the same space.
+    /// What has no code from 0 to 1 in display values or ACEScct is held to the nearest that has.
+    pub fn to(self, other: Space, rgb: &[f32]) -> Vec<f32> {
+        if self == other {
+            return rgb.to_vec();
+        }
+        let (rec709, ap1) = ([Space::Srgb, Space::Rec709], [Space::Acescg, Space::Acescct]);
+        let convert = move |v: [f32; 3]| {
+            let light = match self {
+                Space::Srgb => v.map(srgb_eotf),
+                Space::Acescct => v.map(acescct_inverse),
+                Space::Rec709 | Space::Acescg => v,
+            };
+            let light = if rec709.contains(&self) && ap1.contains(&other) {
+                times(&REC709_TO_AP1, light)
+            } else if ap1.contains(&self) && rec709.contains(&other) {
+                times(&AP1_TO_REC709, light)
+            } else {
+                light
+            };
+            match other {
+                Space::Srgb => light.map(srgb_oetf),
+                Space::Acescct => light.map(acescct),
+                Space::Rec709 | Space::Acescg => light,
+            }
+        };
+        let mut out = vec![0f32; rgb.len()];
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
+        let per = (rgb.len() / 3).div_ceil(threads).max(1) * 3;
+        std::thread::scope(|scope| {
+            for (to, from) in out.chunks_mut(per).zip(rgb.chunks(per)) {
+                scope.spawn(move || {
+                    for (o, p) in to.as_chunks_mut::<3>().0.iter_mut().zip(from.as_chunks::<3>().0) {
+                        *o = convert(*p);
+                    }
+                });
+            }
+        });
+        out
+    }
 }
 
 /// What the EXR frames hold (`--exr-colorspace`): scene-linear ACEScg (the makers' default), ACEScct codes, or
@@ -294,6 +356,21 @@ mod tests {
         }
         // The top code is 222.86 linear.
         assert!((acescct_inverse(1.0) - 222.86).abs() < 0.01);
+    }
+
+    #[test]
+    fn floats_go_from_a_space_to_another_and_back() {
+        let light = [0.18, 0.5, 2.0, 0.0, 12.0, 0.03];
+        let near = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 2e-4 * b.abs().max(1.0));
+        let there = |a: Space, b: Space, v: &[f32]| b.to(a, &a.to(b, v));
+        assert!(near(&there(Space::Acescg, Space::Acescct, &light), &light) && near(&there(Space::Acescg, Space::Rec709, &light), &light));
+        let shown = [0.0, 0.5, 1.0, 0.02, 0.25, 0.75];
+        assert!(near(&there(Space::Srgb, Space::Acescct, &shown), &shown));
+        // As the makers' SDR to ACEScct of bytes.
+        let codes = Space::Srgb.to(Space::Acescct, &[118.0 / 255.0, 0.2, 1.0]);
+        assert!(near(&codes, &working(Source::SrgbGamma, [118, 51, 255])));
+        // (Light over 1 has no display value.)
+        assert!(near(&Space::Acescg.to(Space::Srgb, &[4.0; 3]), &[1.0; 3]));
     }
 
     #[test]

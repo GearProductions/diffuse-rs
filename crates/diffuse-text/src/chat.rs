@@ -17,6 +17,14 @@ pub const KREA_TEMPLATE: &str = "<|im_start|>system\nDescribe the image by detai
 /// The tokens of [`KREA_TEMPLATE`] before the prompt.
 pub const KREA_DROPPED: usize = 34;
 
+/// MOSS-Image's form of a prompt: Qwen3.5's chat template with thinking on, which opens the thinking.
+pub const MOSS_TEMPLATE: &str = "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n";
+
+/// A prompt in MOSS-Image's form (the template trims it).
+pub fn moss_prompt(text: &str) -> String {
+    MOSS_TEMPLATE.replacen("{}", text.trim(), 1)
+}
+
 /// A prompt in Z-Image's form.
 pub fn z_image_prompt(text: &str) -> String {
     Z_IMAGE_TEMPLATE.replacen("{}", text, 1)

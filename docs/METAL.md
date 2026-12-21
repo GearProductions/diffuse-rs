@@ -122,3 +122,20 @@ for full model measurements and their limitations.
 ```sh
 CARGO_TARGET_DIR=target/metal cargo test --release -p diffuse-vk -p diffuse-models --lib -- --include-ignored --test-threads=1
 ```
+
+## What the newer models and modes still need
+
+None of this has run on a Mac. Every kernel the models' unit tests plan was put through the two translators
+(`crates/diffuse-vk/src/metal`) on another machine, which says what they refuse, not whether what they take is right.
+
+- Attention over a number of tokens that is not a multiple of 32 is refused. Klein with some picture sizes and
+  references, Ideogram, Krea 2, Qwen-Image-Edit's vision encoder, ACE's diffusion transformer and FLUX.2's autoencoder
+  plan some. Either their layouts pad on macOS or `matrix::attention` takes a last tile cut short.
+- Kandinsky ImageSR 2.0 Flash's attention over windows (`diffuse_spirv::nearby`) has no Metal form.
+- The products and attention in 8 bits (`--products i8|f8`) are for NVIDIA's cards.
+- Attention whose heads share keys (`kv_group`), its limits and its parts, which only Krea 2, Ideogram and FLUX.2's autoencoder ask for are translated
+  and untested.
+- The steps kept exact on Vulkan by `NoContraction` (the division in the packing of 8-bit weights) have no equivalent in
+  the translation: macOS packs on the processor, and should go on doing so.
+- To try first, each against its reference: LoRAs, samplers and `--image` on Klein and Z-Image, then LTX-2.5's `--image`,
+  `--lora`, `--chunk`, `--retake`, `--extend`, `--sound`, `--dev` and `--dfr`, then MOSS-Image and Krea 2, and `Gpu::stop`.

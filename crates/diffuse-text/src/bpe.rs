@@ -72,6 +72,16 @@ impl Tokenizer {
         .context("the built-in Qwen3 vocabulary does not load")
     }
 
+    /// The tokenizer of Qwen3.5, the text encoder of MOSS-Image, from the vocabulary built into the binary.
+    pub fn qwen35() -> Result<Tokenizer> {
+        Tokenizer::new(
+            include_str!("../../../assets/tokenizers/qwen3.5/vocab.json"),
+            include_str!("../../../assets/tokenizers/qwen3.5/merges.txt"),
+            include_str!("../../../assets/tokenizers/qwen3.5/tokenizer_config.json"),
+        )
+        .context("the built-in Qwen3.5 vocabulary does not load")
+    }
+
     /// A tokenizer from a model's `vocab.json`, `merges.txt` and `tokenizer_config.json` on disk.
     pub fn from_files(vocab: &Path, merges: &Path, config: &Path) -> Result<Tokenizer> {
         let read = |path: &Path| std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()));
@@ -119,7 +129,11 @@ impl Tokenizer {
     /// A tokenizer from the contents of `vocab.json` (token to id), `merges.txt` (one merge a line, first learnt
     /// first) and `tokenizer_config.json` (the added tokens and the pad token).
     pub fn new(vocab: &str, merges: &str, config: &str) -> Result<Tokenizer> {
-        let vocab: HashMap<String, u32> = serde_json::from_str(vocab).map_err(|e| anyhow!("vocab.json is not a JSON object of token to id: {e}"))?;
+        let vocab = serde_json::from_str(vocab).map_err(|e| anyhow!("vocab.json is not a JSON object of token to id: {e}"))?;
+        Tokenizer::with_vocab(vocab, merges, config)
+    }
+
+    fn with_vocab(vocab: HashMap<String, u32>, merges: &str, config: &str) -> Result<Tokenizer> {
         let config: Value = serde_json::from_str(config).map_err(|e| anyhow!("tokenizer_config.json is not JSON: {e}"))?;
 
         // The bytes of each token, by id.

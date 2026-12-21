@@ -418,7 +418,7 @@ impl ZImage {
         let opening = |p: &mut Plan, label: &str, norm: &str, scale_at: u32, x: usize| {
             let weights = weight(p, &of(norm), rows_of(1, w));
             if modulated {
-                let k = RmsScale { tokens: count, width: w, elem: bf, weights: bf, scale_at, eps: Self::EPS };
+                let k = RmsScale { tokens: count, width: w, elem: bf, weights: bf, scale_at, shift_at: None, eps: Self::EPS };
                 p.call(format!("{name}: {label}"), k.kernel(), k.groups(), &[(x, at(w)), (weights, 0), (b.mods, 0), (b.normed, at(w))], 0.0);
             } else {
                 let k = RmsNorm { tokens: count, width: w, elem: bf, weights: bf, eps: Self::EPS };

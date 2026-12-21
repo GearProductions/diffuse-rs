@@ -40,7 +40,12 @@ impl Kb {
         let minus = self.fsub(none, q);
         let left = self.fma(minus, b, a);
         let more = self.fdiv(left, b);
-        self.fadd(q, more)
+        let sum = self.fadd(q, more);
+        // (Each as it is written: a driver may otherwise take what is left, `a - a / b * b`, to be nothing.)
+        for id in [q, minus, left, more, sum] {
+            self.b.decorate(id, Decoration::NoContraction, []);
+        }
+        sum
     }
     pub fn fmax(&mut self, a: Word, b: Word) -> Word {
         // GLSL.std.450 FMax.
@@ -102,6 +107,21 @@ impl Kb {
         let e1 = self.fadd(e, one);
         let part = self.fdiv(two, e1);
         self.fsub(one, part)
+    }
+    /// MOSS-Image's activation of a gated MLP, both sides softly capped:
+    /// `25 tanh(hidden / 25) * 4 tanh(gate / 4) * sigmoid(gate)`.
+    pub fn situ(&mut self, hidden: Word, gate: Word) -> Word {
+        let (cap, by) = (self.cf(25.0), self.cf(1.0 / 25.0));
+        let h = self.fmul(hidden, by);
+        let h = self.tanh(h);
+        let h = self.fmul(h, cap);
+        let (cap, by) = (self.cf(4.0), self.cf(0.25));
+        let g = self.fmul(gate, by);
+        let g = self.tanh(g);
+        let g = self.fmul(g, cap);
+        let s = self.sigmoid(gate);
+        let g = self.fmul(g, s);
+        self.fmul(h, g)
     }
     pub fn fabs(&mut self, a: Word) -> Word {
         // GLSL.std.450 FAbs.
@@ -195,7 +215,7 @@ impl Kb {
         let ptr = self.at(buf, index);
         self.b.load(t, None, ptr, None, []).unwrap()
     }
-    /// One number written to a buffer of unsigned integers, as it is.
+    /// One number written to a buffer of unsigned integers.
     pub fn store_u32(&mut self, buf: crate::Buf, index: Word, value: Word) {
         assert!(buf.elem == Elem::U32, "the buffer holds unsigned integers");
         let ptr = self.at(buf, index);

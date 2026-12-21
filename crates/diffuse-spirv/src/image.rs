@@ -60,6 +60,52 @@ impl Image {
     }
 }
 
+/// The first `kept` numbers of every pixel of an image (`held` a pixel), pixel after pixel and row after row, without
+/// the border: what is read back of a picture. Buffers: the image, the numbers.
+#[derive(Clone, Copy, Debug)]
+pub struct Packed {
+    pub image: Image,
+    pub held: u32,
+    pub kept: u32,
+    pub elem: Elem,
+}
+
+impl Packed {
+    const THREADS: u32 = 64;
+
+    pub fn groups(&self) -> [u32; 3] {
+        [self.image.width.div_ceil(Self::THREADS), self.image.height, 1]
+    }
+    pub fn bytes(&self) -> u64 {
+        (self.image.height * self.image.width * self.kept) as u64 * self.elem.bytes() as u64
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        let mut kb = Kb::new(Self::THREADS);
+        let (from, to) = (kb.storage(n.elem, true), kb.storage(n.elem, false));
+        let (group, y, me) = (kb.workgroup_id(0), kb.workgroup_id(1), kb.local_index());
+        let (threads, width) = (kb.cu(Self::THREADS), kb.cu(n.image.width));
+        let first = kb.mul(group, threads);
+        let x = kb.add(first, me);
+        let inside = kb.ult(x, width);
+        kb.if_(inside, |kb| {
+            let (row, lead, held, kept) = (kb.cu(n.image.row), kb.cu(n.image.at(0, 0)), kb.cu(n.held), kb.cu(n.kept));
+            let (line, out) = (kb.mul(y, row), kb.mul(y, width));
+            let pixel = kb.add(line, lead);
+            let (pixel, out) = (kb.add(pixel, x), kb.add(out, x));
+            let (pixel, out) = (kb.mul(pixel, held), kb.mul(out, kept));
+            for c in 0..n.kept {
+                let c = kb.cu(c);
+                let (at, to_at) = (kb.add(pixel, c), kb.add(out, c));
+                let v = kb.load(from, at);
+                kb.store(to, to_at, v);
+            }
+        });
+        kb.finish()
+    }
+}
+
 /// A thread's run of numbers in one row of an image, border included: what the kernels below walk. A run stays
 /// inside one pixel (a pixel's numbers are a multiple of `RUN`), so that a pixel's place is worked out once a
 /// thread and the loop over its numbers only reads, computes and writes.

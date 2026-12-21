@@ -448,6 +448,7 @@ fn layer(b: &mut Build, pass: Pass, visit: u32, physical: u32, from: usize, to: 
         let carry = if one { Carry::Step } else { Carry::Keep };
         let input = Elem::F16;
         let prep = DeltaPrep {
+            share: 1,
             tokens,
             heads,
             dim,

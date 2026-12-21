@@ -29,9 +29,14 @@ impl Norm {
     }
 
     pub fn kernel(&self) -> Kernel {
+        self.kernel_of(self.elem)
+    }
+
+    /// The kernel for tokens held in another type than the result's (a stream kept in floats).
+    pub fn kernel_of(&self, tokens: Elem) -> Kernel {
         let n = *self;
         let mut kb = Kb::new(THREADS);
-        let x = kb.storage(n.elem, true);
+        let x = kb.storage(tokens, true);
         let mods = kb.storage(n.mods, true);
         let out = kb.storage(n.elem, false);
         let f32t = kb.ty(Elem::F32);
@@ -188,8 +193,8 @@ impl RmsNorm {
 }
 
 /// A norm by the root mean square with a learnt weight, times the timestep's `1 + scale`: what opens each half of
-/// a Z-Image block. Buffers: the tokens, the weights (`width` numbers), the modulation (the scale at `scale_at`),
-/// the result.
+/// a Z-Image block; plus its shift in a MOSS-Image block. Buffers: the tokens, the weights (`width` numbers), the
+/// modulation (the scale at `scale_at`, the shift, if there is one, at `shift_at`), the result.
 #[derive(Clone, Copy, Debug)]
 pub struct RmsScale {
     pub tokens: u32,
@@ -199,6 +204,7 @@ pub struct RmsScale {
     /// The type of the weights and of the modulation.
     pub weights: Elem,
     pub scale_at: u32,
+    pub shift_at: Option<u32>,
     pub eps: f32,
 }
 
@@ -227,7 +233,13 @@ impl RmsScale {
             let s = kb.fadd(one, s);
             let v = kb.fmul(v, by);
             let v = kb.fmul(v, w);
-            let v = kb.fmul(v, s);
+            let mut v = kb.fmul(v, s);
+            if let Some(shift_at) = n.shift_at {
+                let at = kb.cu(shift_at);
+                let at = kb.add(at, i);
+                let shift = kb.load(mods, at);
+                v = kb.fadd(v, shift);
+            }
             kb.store(out, at, v);
         });
         kb.finish()
@@ -826,10 +838,15 @@ impl GateAdd {
     }
 
     pub fn kernel(&self) -> Kernel {
+        self.kernel_of(self.elem)
+    }
+
+    /// The kernel for an `a` of another type than the stream's.
+    pub fn kernel_of(&self, added: Elem) -> Kernel {
         let n = *self;
         let mut kb = Kb::new(THREADS);
         let x = kb.storage(n.elem, true);
-        let a = kb.storage(n.elem, true);
+        let a = kb.storage(added, true);
         let gates = kb.storage(n.gates, true);
         let bias = kb.storage(Elem::F32, true);
         let out = kb.storage(n.elem, false);
@@ -869,9 +886,14 @@ impl Copy {
     }
 
     pub fn kernel(&self) -> Kernel {
+        self.kernel_of(self.elem)
+    }
+
+    /// The kernel for rows of another type than what they are written in.
+    pub fn kernel_of(&self, rows: Elem) -> Kernel {
         let n = *self;
         let mut kb = Kb::new(THREADS);
-        let from = kb.storage(n.elem, true);
+        let from = kb.storage(rows, true);
         let out = kb.storage(n.elem, false);
         let (chunk, token, me) = (kb.workgroup_id(0), kb.workgroup_id(1), kb.local_index());
         let (per_group, run, width, one) = (kb.cu(THREADS * RUN), kb.cu(RUN), kb.cu(n.width), kb.cu(1));
@@ -1561,6 +1583,44 @@ impl GatedNorm {
     }
 }
 
+/// MOSS-Image's gated activation (`Kb::situ`), number by number, of two layers' results. Buffers: the hidden
+/// numbers (`tokens` x `width`), their gates (the same), the result.
+#[derive(Clone, Copy, Debug)]
+pub struct Situ {
+    pub tokens: u32,
+    pub width: u32,
+    pub elem: Elem,
+}
+
+impl Situ {
+    pub fn groups(&self) -> [u32; 3] {
+        [self.width.div_ceil(THREADS * RUN), self.tokens, 1]
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        let mut kb = Kb::new(THREADS);
+        let hidden = kb.storage(n.elem, true);
+        let gates = kb.storage(n.elem, true);
+        let out = kb.storage(n.elem, false);
+        let (chunk, token, me) = (kb.workgroup_id(0), kb.workgroup_id(1), kb.local_index());
+        let (per_group, run, width, one) = (kb.cu(THREADS * RUN), kb.cu(RUN), kb.cu(n.width), kb.cu(1));
+        let first = kb.mul(chunk, per_group);
+        let mine = kb.mul(me, run);
+        let first = kb.add(first, mine);
+        let end = kb.add(first, run);
+        let end = kb.umin(end, width);
+        let row = kb.mul(token, width);
+        kb.for_range(first, end, one, |kb, i| {
+            let at = kb.add(row, i);
+            let (h, g) = (kb.load(hidden, at), kb.load(gates, at));
+            let v = kb.situ(h, g);
+            kb.store(out, at, v);
+        });
+        kb.finish()
+    }
+}
+
 /// An attention's result gated, number by number: `x * sigmoid(gate)` (Qwen3.5's gated attention), the gates at
 /// `gate_at` of rows of `stride`. Buffers: the result (`tokens` x `width`), the gates' rows, where it goes.
 #[derive(Clone, Copy, Debug)]
@@ -1756,8 +1816,12 @@ mod tests {
         let plain = Guided { passes: 1, ..guided };
         assert_eq!((plain.kernel().buffers, plain.groups()), (4, [2048, 1, 1]));
         assert!(plain.kernel().words.len() < guided.kernel().words.len());
-        let scale = RmsScale { tokens: 4128, width: 3840, elem: Elem::Bf16, weights: Elem::Bf16, scale_at: 0, eps: 1e-5 };
+        let scale = RmsScale { tokens: 4128, width: 3840, elem: Elem::Bf16, weights: Elem::Bf16, scale_at: 0, shift_at: None, eps: 1e-5 };
         assert_eq!((scale.kernel().buffers, scale.groups()), (4, [4128, 1, 1]));
+        let shifted = RmsScale { shift_at: Some(3840), ..scale };
+        assert!(shifted.kernel().buffers == 4 && shifted.kernel().words.len() > scale.kernel().words.len());
+        let situ = Situ { tokens: 128, width: 8192, elem: Elem::Bf16 };
+        assert_eq!((situ.kernel().buffers, situ.groups()), (3, [32, 128, 1]));
         let gated = NormGateAdd { tokens: 4128, width: 3840, elem: Elem::Bf16, weights: Elem::Bf16, gate_at: Some(3840), eps: 1e-5 };
         let plain = NormGateAdd { gate_at: None, ..gated };
         assert_eq!((gated.kernel().buffers, plain.kernel().buffers), (5, 4));

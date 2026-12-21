@@ -6,8 +6,10 @@
 
 mod caps;
 mod plan;
+mod stop;
 pub use caps::{Caps, Coop2, CoopKind, FlexKind, Number};
 pub use plan::{Loaded, block_calls};
+pub use stop::{Cancelled, Stop};
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod metal;

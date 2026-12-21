@@ -133,6 +133,7 @@ pub(super) fn translate(k: &Kernel) -> Result<Shader> {
                 IsNan => format!("isnan({})", v(0)),
                 Select => format!("{} ? {} : {}", v(0), v(1), v(2)),
                 GroupNonUniformFAdd => format!("simd_sum({})", v(2)),
+                GroupNonUniformFMax => format!("simd_max({})", v(2)),
                 GroupNonUniformShuffleXor => format!("simd_shuffle_xor({}, ushort({}))", v(1), v(2)),
                 GroupNonUniformShuffle => format!("simd_shuffle({}, ushort({}))", v(1), v(2)),
                 ExtInst => {
@@ -147,7 +148,7 @@ pub(super) fn translate(k: &Kernel) -> Result<Shader> {
                         29 => "exp2",
                         31 => "sqrt",
                         32 => "rsqrt",
-                        38 => "min",
+                        37 | 38 => "min",
                         40 => "max",
                         n => bail!("unsupported scalar function {n}"),
                     };

@@ -17,9 +17,10 @@ and LTX-2.5 with stereo sound. The comparisons below use NVIDIA GPUs.
 | Z-Image | `diffuse image --model z-image` | 28 s | 192 s | **6.9x** | Apache-2.0 |
 | Ideogram 4.6 dev | `diffuse image --model ideogram` | 28 s | 264 s | **9.4x** | Non-commercial; commercial use under US$1M revenue only |
 | Krea 2 Turbo, 8 steps (RTX PRO 5000 Blackwell) | `diffuse image --model krea2-turbo` | 14.7 s; 8.9 s in 8 bits | 16.1 s; 9.9 s (ComfyUI\*\*) | **1.1x** | Krea 2 Community: commercial use under US$1M revenue only, content filters required |
+| MOSS-Image, 50 steps (RTX 5090) | `diffuse image --model moss` | 27.7 s; 12.6 s in 8 bits | 35.0 s | **1.3x**; 2.8x in 8 bits | Apache-2.0 |
 | Kandinsky ImageSR 2.0 | `diffuse upscale` | 11.1 s | 79 s | **7.1x** | MIT |
 | ACE Music V1 Flash, by [ACE Music](https://acemusic.ai) | `diffuse music` | 21 to 26 s, 3.0 GB | 68 to 74 s, 9.6 GB | **2.6x** | ACE Music community licence |
-| LTX-2.5: video with sound, from pictures at any frame, LoRAs and IC-LoRAs, SDR to HDR, tiled | `diffuse video`, `diffuse hdr` | 98 s | 203 s\* | **2.1x** | LTX-2.x Community (free under US$10M revenue) |
+| LTX-2.5: video with sound; the distilled and dev models, DFR, pictures at any frame, LoRAs and IC-LoRAs, retakes, longer clips, SDR to HDR | `diffuse video`, `diffuse hdr` | 98 s | 203 s\* | **2.1x** | LTX-2.x Community (free under US$10M revenue) |
 | Qwen-Image-Edit 2511 and 2509 | `diffuse edit` | 76 s | 1041 s\* | **13.7x** | Apache-2.0 |
 | FLUX 3 Image Klein (one pass) | transformer only (examples) | 714 ms | 6341 ms | **8.9x** | FLUX Kommunity (free under US$5M revenue) |
 
@@ -29,6 +30,9 @@ cores, which slows a bf16 reference. \*The bf16 weights do not fit the card, so 
 CPU while the engine holds them in 8 bits. \*\*Measured against ComfyUI, sampling and decoding, the models loaded: bf16
 against bf16, 8-bit floats against its fastest 8-bit floats. Every model's parts match its makers' code number for number;
 [`docs/BENCH.md`](docs/BENCH.md) has every measurement and how it was taken.
+
+Kandinsky ImageSR 2.0 Flash (MIT) runs too, with `diffuse upscale --model flash`: twice as fast as the 4B model, and level
+with its makers' own fast code at 2048 x 2048 ([docs/BENCH.md](docs/BENCH.md)).
 
 Pictures go in as well as prompts: up to four references for Klein and three for Qwen-Image-Edit, image to image and
 inpainting on every image model, and pose, depth or edge control for Z-Image
@@ -68,7 +72,11 @@ Z-Image and Ideogram take `--products i8` too, which puts them on 12 GB cards: a
 
 On Blackwell the engine's own matrix products beat cuBLAS on every Klein layer (257 to 279 TFLOPS against 255 to
 271); on Turing they are still 12 % behind. Krea 2 Turbo's 8 steps take 14.4 s against ComfyUI's 15.5 on an RTX PRO 5000
-Blackwell, 8.6 against 9.4 in 8-bit floats. The other models are not yet measured against ComfyUI.
+Blackwell, 8.6 against 9.4 in 8-bit floats.
+
+MOSS-Image on an RTX 5090, 1024 x 1024, against ComfyUI 0.49.0: in bf16 27.6 s against 30.4 s for 50 steps, and 1.3 s
+against 1.5 s for 4 steps with a LoRA. In 8 bits ComfyUI is ahead, 10.6 s against 12.7 s for 50 steps (0.7 s each for 4):
+its attention computes the values in integers too. The other models are not yet measured against ComfyUI.
 
 ## Quick start
 

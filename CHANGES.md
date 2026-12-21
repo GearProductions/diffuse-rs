@@ -4,6 +4,20 @@
 
 ### Features
 
+- LTX-2.5's large stages can attend sparsely (`diffuse video --sparse 1`, `Request::sparse`), off by default: each block of
+  64 tokens attends exactly to the blocks whose score stands out and to the others by their means (Sol-Attn,
+  arXiv 2607.24027, written from the paper), over an order of tokens that keeps neighbours in space and time together. A
+  second-stage step of 121 frames of 1920 x 1088 takes 5.7 s where it took 9.8 s, on an RTX 5090. The clip is another one,
+  of the same scene. The kernels (`diffuse_spirv::sparse`) are checked against the processor by `sparse_check`.
+- The library takes an IC-LoRA's guide as floats and gives LTX-2.5's frames as floats (`ltx_pipeline::Frames`,
+  `make_floats`), so an HDR plate goes through without a stop at 8 bits. `hdr::Space` takes RGB floats between
+  scene-linear ACEScg, scene-linear Rec.709, ACEScct codes and display values: the model sees the last two.
+- The library's LTX-2.5 pipelines say how far they are and can be stopped. They take a `Watch` (`diffuse_models::progress`)
+  in place of a function of text: `Progress { stage, done, total, window, took }` at every step, every window and guided
+  pass within it, every decoded tile, and around the prompt, the guide and the load; answered with `ControlFlow::Break`,
+  the pipeline ends in the error `Cancelled`. For any model, `Gpu::stop` stops the work from another thread, between two
+  submissions to the card or two batches of weights. Either way what the pipeline held of the card's memory is freed, and
+  the GPU can be used again (`ltx_check progress`).
 - LTX-2.5's diffusion decoder (`diffuse video --decoder diffusion`), for plain clips and for `--dfr`, whose keyframes it sees.
   The convolutional decoder stays the default. Underneath, attention inside windows of 11 x 11 x 11 tokens (`window`, in PTX
   and SPIR-V; written for Metal and not run there), a clip held in chunks of frames that a block walks in time, and tiles for
@@ -44,6 +58,9 @@
   (`QkRope::kernel_less_origin`), which a softmax does not see. Krea 2's first block has one, which in bf16 alone moves
   the velocity by a quarter of its size.
 - 8-bit scores for attentions whose heads share keys (`Attention::int8` with `kv_group`).
+- `diffuse upscale --model flash`: Kandinsky ImageSR 2.0 Flash (MIT), the one-step upscaler with 2B parameters, about twice
+  as fast as the 4B model. Its tokens attend to the 31 x 31 about them by a kernel of its own (`diffuse_spirv::nearby`),
+  so the transformer runs once over the whole picture. Checked against its makers' pipeline (`flash_check`).
 - Pictures as inputs of the image models: up to four references for FLUX.2 Klein and three pictures for Qwen-Image-Edit
   (`--reference`), image to image on every model (`--image`, `--strength`), inpainting (`--mask`, `diffuse edit --mask` too),
   and control pictures for Z-Image (`--control`, `alibaba-pai/Z-Image-Fun-Controlnet-Union-2.1`). Checked against ComfyUI and
@@ -52,6 +69,14 @@
   `euler-ancestral`, `lcm`, `er-sde`, `res-2m` and `res-2s`, checked against ComfyUI's functions (`sampler_check`, against
   `scripts/reference/sampler_ref.py`). Each is a table of weights made before the first step
   (`diffuse_models::sampler`), which any model trained on straight paths can follow.
+- MOSS-Image (`diffuse image --model moss`, the instruction-tuned one, or `moss-base`; 5B, Apache-2.0), from ComfyUI's
+  files or its makers' folders, in bf16 or 8 bits, any size, with a negative prompt (`--negative`) and its few-step
+  LoRAs (`--sigmas` gives the noise levels one was trained at). On an RTX 5090 a 1024 x 1024 picture of 50 guided steps
+  takes 27.6 s in bf16 against ComfyUI's 30.4 s, and 4 steps with a LoRA 1.3 s against 1.5 s. In 8 bits it takes 12.7 s,
+  behind the 10.6 s of ComfyUI's int8 file; 4 steps take 0.7 s on both. A pass in bf16 is as near the makers' f32 as
+  PyTorch's bf16 pass. The library: `diffuse_models::moss_pipeline`. Not run on Apple Silicon yet.
+- Qwen3.5 9B's text tower as a text encoder, whole or in parts on a card that cannot hold it, and Qwen3.5's tokenizer;
+  FLUX.2's small decoder.
 - LoRAs on every image model (`diffuse image --lora file[:strength]`, `diffuse edit --lora`), any number at once: merged
   into the transformer's weights as they load, so a step costs nothing more and 8-bit products and streaming work
   as before. LoRA, LoKr, LoHa and whole differences, under the makers' names, diffusers' or kohya's; few-step ones

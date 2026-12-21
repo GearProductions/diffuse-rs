@@ -80,6 +80,25 @@ licence:
 - You must say that a picture is made by AI where the law or a platform asks for it, and follow Krea's Acceptable Use Policy.
 - Krea may end the licence on 30 days' notice. `NOTICE` says what a distribution carries.
 
+`--model moss` runs MOSS-Image SFT (5B, Apache-2.0) and `--model moss-base` the model before its instruction tuning, 50
+steps with guidance 3 by default. The files are ComfyUI's (`moss_image_sft_bf16.safetensors` or
+`moss_image_base_bf16.safetensors`, `qwen3.5_9b_bf16.safetensors`, `flux2-vae_small.safetensors`) or the makers' folders
+(`MOSS-Image-SFT`, `MOSS-Image-Base`). `--negative` is what the guidance leads away from (nothing by default).
+`--products i8` samples 2.2 times as fast as bf16 on an RTX 5090, in half the memory (5.4 GB of weights), a pass 1.7 to
+1.9 times as far from the reference; `f8` is slower there and further. The text encoder (13.8 GB) runs in parts on a card
+that cannot hold it.
+
+Few-step LoRAs make a picture in 2 to 8 steps, without guidance:
+
+```
+diffuse image "a fox by a stream" --model moss --steps 4 --guidance 1 --lora moss_sft_4step_rank_64_lora.safetensors -o fox.png
+diffuse image "a fox by a stream" --model moss --sigmas 1,0.91 --guidance 1 --lora <the 2-step one> -o fox.png
+```
+
+`--sigmas` gives the noise level of each step, from 1 down (the last step goes to 0), in place of the makers' schedule: a
+LoRA's page says whether it needs its own. Three were tried: `lvladikov/MOSS-SFT-Distill-4step-LoRA`,
+`lvladikov/MOSS-SFT-Distill-2step-LoRA` (the levels above) and `lodestones/MOSS-Image-SFT-8-steps-dmd`.
+
 ### LoRAs
 
 ```
@@ -161,6 +180,14 @@ makes a picture 2 or 4 times larger, or corrects it at its size (`--scale 1`), i
 its makers' pipeline blends them. `--creativity` (0 to 8) is how much the model may invent; 4 is its makers'
 default. PNG in and out; a picture's colour profile, if it has one, is not applied. The same is a library
 (`diffuse_models::kandinsky_sr_pipeline::Upscaler`).
+
+`--model flash` runs Kandinsky ImageSR 2.0 Flash (December 2026, MIT; `Kandinsky-ImageSR-2.0-Flash/transformer`, 4.1 GB,
+under `--models`; its autoencoder is the 4B model's, taken from either folder): half the size and about
+twice as fast. Its transformer sees the whole picture at once, each token its
+neighbourhood, so only the autoencoder goes by tiles, and the low frequencies of the result are put back to the
+original's, which keeps its colours. The same scales and `--creativity`. A result of 4096 x 4096 pixels takes about 11.5 GB
+of the card's memory; 8192 x 8192 is the most, and the 4B model has no such limit
+(`diffuse_models::kandinsky_flash::Upscaler`).
 
 ## A picture edited
 
@@ -360,6 +387,22 @@ It needs one more file, `vae/ltx-2.5-video-vae-bf16.safetensors` (`Lightricks/LT
 place in the clip has, so the tiles agree with each other.
 
 `diffuse hdr` always uses the convolutional decoder. On a Mac this decoder has not been run yet.
+### Large and long clips faster: sparse attention
+
+```
+diffuse video "A fox runs through snow at sunset" -o fox.mp4 --size 1920x1088 --sparse 1 --models <folder>
+```
+
+In a large clip each token looks at tens of thousands of others, most of which hardly count for it. With `--sparse`, each
+group of 64 neighbouring tokens looks exactly at the groups that matter to it and at the others by their averages. The
+number says how far above the mean a group's score must be to be looked at exactly, in standard deviations: were the scores
+spread as a bell curve, `0` would keep half of the groups, `1` a sixth and `1.3` a tenth. Higher is faster and further from
+the whole attention's clip; past 1 little time is left to gain.
+
+It is off unless asked for, and it is an approximation: the clip is of the same scene, moves and framing, but details of it
+come out differently, as with another seed (docs/BENCH.md has the distances). The first stage, which lays the clip out, is
+always whole, and so are stages of fewer than 4096 tokens, where there is nothing to gain. It goes with every mode of LTX-2.5,
+`--dfr` among them.
 
 ### LoRAs of LTX-2.5
 
@@ -384,6 +427,28 @@ the makers' two stages run: the first at half the size with the LoRA and the gui
 both when `--tile` splits the picture (a window would otherwise make its own picture). `--stages 1` samples once at
 the size from noise, as Refine-Details is run. 1536 x 1024, 49 frames refined in 1024 x 576 windows in 320 s
 on a Quadro RTX 6000.
+
+### LTX-2.5 from a program
+
+`diffuse_models::ltx_pipeline::make` takes a `Request` and gives a `Clip`; `ltx_dfr::make` and `make_sound` are the other
+two ways. Each takes a `Watch` (`diffuse_models::progress`), which hears how far it is and may stop it:
+
+```rust
+let mut tell = |p: Progress| {
+    // p.stage: EncodeText, EncodeGuide, Load, Sample, Decode; p.done of p.total parts; within a step p.window
+    if closed() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+};
+match ltx_pipeline::make(&gpu, &files, &request, threads, &mut Watch::progress(&mut tell)) {
+    Err(e) if e.is::<Cancelled>() => ...,
+```
+
+To stop from another thread without waiting for a report, clone `gpu.stop` there and call `stop()`: whatever model runs
+ends in the same `Cancelled` before its next piece of work, inside a load too. `gpu.stop.again()` lets the GPU be used
+again. What the pipeline held of the card's memory is freed either way.
+
+An IC-LoRA's guide may be floats (`Frames::Floats`, values from 0 to 1 of what the model sees), and `make_floats` hands the
+clip's frames over as floats, one by one. `hdr::Space` converts: a scene-linear ACEScg plate goes in as
+`Space::Acescg.to(Space::Acescct, &plate)` for a LoRA trained on ACEScct, and comes back the other way.
 
 ### SDR to HDR
 
@@ -420,7 +485,7 @@ libraries:
   same version's user-space libraries, taken from NVIDIA's installer, make up for it:
 
 ```
-V=$(sed -n 's/.*Kernel Module *\([0-9.]*\).*/\1/p' /proc/driver/nvidia/version)
+V=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1)
 curl -fLO https://us.download.nvidia.com/XFree86/Linux-x86_64/$V/NVIDIA-Linux-x86_64-$V.run
 sh NVIDIA-Linux-x86_64-$V.run --extract-only --target nv && cd nv
 for f in libGLX_nvidia libEGL_nvidia libnvidia-glcore libnvidia-eglcore libnvidia-glsi libnvidia-glvkspirv libnvidia-gpucomp libnvidia-tls; do

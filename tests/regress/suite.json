@@ -13,6 +13,38 @@
  ],
  "checks": [
   {
+   "name": "pack",
+   "machines": [
+    "blackwell",
+    "turing"
+   ],
+   "needs": [
+    "BIN"
+   ],
+   "run": "$BIN/examples/pack_check.exe",
+   "errors": {
+    "codes": ": (\\d+) codes and",
+    "scales": "codes and (\\d+) scales"
+   }
+  },
+  {
+   "name": "sparse",
+   "machines": [
+    "blackwell",
+    "turing"
+   ],
+   "needs": [
+    "BIN"
+   ],
+   "run": "$BIN/examples/sparse_check.exe",
+   "errors": {
+    "written out": ": ([\\d.]+) of rms from the processor's"
+   },
+   "times": {
+    "sparse ms": "tau 1: .*? kept, ([\\d.]+) ms"
+   }
+  },
+  {
    "name": "klein-pass",
    "machines": [
     "blackwell",
@@ -364,6 +396,69 @@
    "slower": 0.15
   },
   {
+   "name": "moss-states",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "MOSS"
+   ],
+   "run": "$BIN/examples/moss_check.exe states $MOSS/diffusion_models/moss_image_sft_bf16.safetensors $MOSS/text_encoders/qwen3.5_9b_bf16.safetensors $MOSS/vae/flux2-vae_small.safetensors $REFS/moss/states.safetensors",
+   "times": {
+    "prompt ms": "first time, ([\\d.]+) ms settled"
+   },
+   "slower": 0.15
+  },
+  {
+   "name": "moss-states-parts",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "MOSS"
+   ],
+   "run": "mkdir -p regress\nDIFFUSE_MEMORY=12 $BIN/examples/moss_check.exe states $MOSS/diffusion_models/moss_image_sft_bf16.safetensors $MOSS/text_encoders/qwen3.5_9b_bf16.safetensors $MOSS/vae/flux2-vae_small.safetensors $REFS/moss/states.safetensors > regress/moss_parts.txt; code=$?\ncat regress/moss_parts.txt\ngrep -q 'in 2 part(s)' regress/moss_parts.txt || echo 'WRONG: the encoder did not run in parts'\nexit $code"
+  },
+  {
+   "name": "moss-pass",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "MOSS"
+   ],
+   "run": "$BIN/examples/moss_check.exe pass $MOSS/diffusion_models/moss_image_sft_bf16.safetensors $MOSS/text_encoders/qwen3.5_9b_bf16.safetensors $MOSS/vae/flux2-vae_small.safetensors $REFS/moss/states.safetensors $REFS/moss/pass512.safetensors",
+   "times": {
+    "pass ms": "a guided pass: ([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "moss-pass-i8",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "MOSS"
+   ],
+   "run": "$BIN/examples/moss_check.exe pass $MOSS/diffusion_models/moss_image_sft_bf16.safetensors $MOSS/text_encoders/qwen3.5_9b_bf16.safetensors $MOSS/vae/flux2-vae_small.safetensors $REFS/moss/states.safetensors $REFS/moss/pass512.safetensors --i8",
+   "times": {
+    "pass ms": "a guided pass: ([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "moss-sample",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "MOSS"
+   ],
+   "run": "$BIN/examples/moss_check.exe picture $MOSS/diffusion_models/moss_image_sft_bf16.safetensors $MOSS/text_encoders/qwen3.5_9b_bf16.safetensors $MOSS/vae/flux2-vae_small.safetensors $REFS/moss/states.safetensors $REFS/moss/pic512.safetensors --exact $REFS/moss/pic512_exact.safetensors",
+   "times": {
+    "step ms": "the sampling: [\\d.]+ s, ([\\d.]+) ms a step"
+   }
+  },
+  {
    "name": "krea2-states",
    "machines": [
     "blackwell",
@@ -602,6 +697,38 @@
    "slower": 0.5
   },
   {
+   "name": "ltx-progress",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "LTX"
+   ],
+   "run": "$BIN/examples/ltx_check.exe progress $LTX/text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors $LTX/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors $LTX/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors $LTX/vae/ltx-2.5-video-vae-conv-bf16.safetensors $LTX/vae/ltx-2.5-audio-vae-bf16.safetensors",
+   "timeout": 1800,
+   "errors": {
+    "bytes held": "(\\d+) bytes still held"
+   },
+   "times": {
+    "stop ms": "ended (\\d+) ms later"
+   },
+   "slower": 2.0
+  },
+  {
+   "name": "ltx-floats",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "LTX"
+   ],
+   "run": "$BIN/examples/ltx_check.exe floats $LTX/text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors $LTX/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors $LTX/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors $LTX/vae/ltx-2.5-video-vae-conv-bf16.safetensors $LTX/vae/ltx-2.5-audio-vae-bf16.safetensors $LTX/loras/ltx-2.5-22b-ic-lora-pixel-spatial-upscaler-x2-1.0.safetensors",
+   "timeout": 1800,
+   "errors": {
+    "floats": "against the bytes: ([\\d.]+) of 255"
+   }
+  },
+  {
    "name": "ltx-dfr",
    "machines": [
     "turing"
@@ -776,6 +903,20 @@
    },
    "times": {
     "tile ms": "a tile, settled: ([\\d.]+) ms"
+   }
+  },
+  {
+   "name": "flash-upscale",
+   "machines": [
+    "blackwell",
+    "turing"
+   ],
+   "needs": [
+    "KSR_FLASH"
+   ],
+   "run": "$BIN/examples/flash_check.exe $KSR_FLASH/transformer/diffusion_pytorch_model.safetensors $KSR_FLASH/vae/diffusion_pytorch_model.safetensors $REFS/flash_small.safetensors && $BIN/examples/flash_check.exe $KSR_FLASH/transformer/diffusion_pytorch_model.safetensors $KSR_FLASH/vae/diffusion_pytorch_model.safetensors $REFS/flash_wide.safetensors",
+   "times": {
+    "small picture ms": "a picture, settled: ([\\d.]+) ms"
    }
   },
   {

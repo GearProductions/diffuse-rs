@@ -29,8 +29,9 @@ use crate::ltx_pipeline::{
     Upsampler, Way, encoder_for, lasting, noised, read_prompt, sampled,
 };
 use crate::ltx_tokens::{Scene, TOKEN, Tokens};
-use crate::ltx_transformer::Transformer as Layout;
+use crate::ltx_transformer::{Sparse, Transformer as Layout};
 use crate::ltx_video::{Upsampler as UpsamplerPlan, VideoDecoder};
+use crate::progress::{self, Watch};
 use crate::tiles::Grid;
 
 /// How strongly a round holds the keyframes it was given.
@@ -64,6 +65,8 @@ pub struct Dfr {
     /// The diffusion decoder's file, to decode the pictures with it, which sees the keyframes, rather than with the
     /// convolutional one.
     pub diffusion: Option<WeightFile>,
+    /// The passes after the first attend sparsely (`Request::sparse`).
+    pub sparse: Option<f32>,
 }
 
 /// The detailing LoRA's strength (`DETAILING_LORA_STRENGTH`).
@@ -485,11 +488,13 @@ fn begun(begins: &Option<Lead>, part: &Part, planes: &Planes, whole: &[u8], plan
 struct Sizes<'a> {
     layout: &'a dyn Fn(&Pass) -> Layout,
     seen: Vec<Layout>,
+    steps: usize,
 }
 
 impl Models for Sizes<'_> {
     fn sample(&mut self, pass: Pass) -> Result<(Vec<u8>, Vec<u8>)> {
         let layout = pass.scene.layout((self.layout)(&pass));
+        self.steps += pass.sigmas.len() - 1;
         if !self.seen.contains(&layout) {
             self.seen.push(layout);
         }
@@ -506,7 +511,7 @@ impl Models for Sizes<'_> {
 }
 
 /// The models on the card.
-struct Card<'a, 'g> {
+struct Card<'a, 'g, 'w> {
     gpu: &'g Gpu,
     files: &'a [WeightFile; 5],
     temporal: Option<&'a WeightFile>,
@@ -519,10 +524,12 @@ struct Card<'a, 'g> {
     passes: u64,
     transformer: Option<Transformer<'g>>,
     start: Instant,
-    log: &'a mut dyn FnMut(String),
+    watch: &'a mut Watch<'w>,
+    /// The steps of all the passes.
+    steps: usize,
 }
 
-impl Models for Card<'_, '_> {
+impl Models for Card<'_, '_, '_> {
     fn sample(&mut self, pass: Pass) -> Result<(Vec<u8>, Vec<u8>)> {
         let like = (self.layout)(&pass);
         self.passes += 1;
@@ -530,19 +537,22 @@ impl Models for Card<'_, '_> {
         match &mut self.transformer {
             Some(transformer) => transformer.restage(pass.scene, like)?,
             None => {
-                let loaded = Transformer::load_staged(self.gpu, &self.files[1], pass.scene, like, &self.later, &self.context, self.threads)?;
-                loaded.told(self.start.elapsed(), self.log);
-                self.transformer = Some(loaded);
+                self.transformer = Some(self.watch.loading(|watch| {
+                    let loaded = Transformer::load_staged(self.gpu, &self.files[1], pass.scene, like, &self.later, &self.context, self.threads)?;
+                    loaded.told(self.start.elapsed(), watch);
+                    Ok(loaded)
+                })?);
+                self.watch.begin(progress::Stage::Sample, self.steps)?;
             }
         }
         let transformer = self.transformer.as_ref().context("the transformer")?;
         if pass.detail {
             transformer.lora(self.detail)?;
         }
-        (self.log)(pass.what);
+        self.watch.say(pass.what);
         let (video, audio) = noised(&transformer.scene, [Some(&pass.video), pass.sound.as_deref()], pass.sigmas[0], &mut noise);
         let how = Sampling { way: Way::Ancestral(pass.eta), guidance: None };
-        sampled(transformer, &how, pass.sigmas, video, audio, &mut noise, self.log)
+        sampled(transformer, &how, pass.sigmas, video, audio, &mut noise, self.watch)
     }
 
     fn upscale(&mut self, latent: &[u8], [frames, rows, cols]: [u32; 3], time: bool) -> Result<Vec<u8>> {
@@ -573,29 +583,36 @@ pub fn make(
     detail: &LoraWeights,
     request: &Dfr,
     threads: usize,
-    log: &mut dyn FnMut(String),
+    watch: &mut Watch,
 ) -> Result<Clip> {
-    let rendered = render(gpu, files, temporal, detail, request, threads, log)?;
+    let rendered = render(gpu, files, temporal, detail, request, threads, watch)?;
     let start = Instant::now();
     let ((frames, fps), [rows, cols]) = (request.result(), request.cells(1 + u32::from(request.larger)));
     let shape = [latent_frames(frames), rows, cols];
     let (pictures, count) = match &request.diffusion {
         Some(file) => {
+            watch.begin(progress::Stage::Decode, 2)?;
             let places: Vec<u32> = rendered.planes.keys().copied().collect();
             let planes: Vec<u8> = rendered.planes.values().flatten().copied().collect();
             let decoder = crate::ltx_diffusion_vae::Decoder::load(gpu, file, shape, &places)?;
-            (decoder.decode(&rendered.video, &planes, request.seed)?.0, decoder.tiles().0)
+            let (pictures, took) = decoder.decode(&rendered.video, &planes, request.seed)?;
+            watch.done(took)?;
+            (pictures, decoder.tiles().0)
         }
         None => {
             let tiles = Grid::new(shape, DECODE_TILE, DECODE_OVERLAP)?;
             let [f, r, c] = tiles.tile();
+            let count = tiles.tiles().len();
+            watch.begin(progress::Stage::Decode, count + 1)?;
             let decoder = Decoder::load(gpu, &files[3], VideoDecoder { frames: f, rows: r, cols: c })?;
-            (decoder.decode_tiled(&rendered.video, &tiles)?.0, tiles.tiles().len())
+            (decoder.decode_tiled_watched(&rendered.video, &tiles, watch)?.0, count)
         }
     };
+    let sounding = Instant::now();
     let tokens = (rendered.sound.len() / TOKEN) as u32;
     let sound = SoundDecoder::load(gpu, &files[4], crate::ltx_audio::AudioDecoder::new(tokens), threads)?.decode(&rendered.sound)?.samples;
-    log(format!("decoded in {:.1} s{}", start.elapsed().as_secs_f64(), if count > 1 { format!(" ({count} tiles)") } else { String::new() }));
+    watch.done(sounding.elapsed())?;
+    watch.say(format!("decoded in {:.1} s{}", start.elapsed().as_secs_f64(), if count > 1 { format!(" ({count} tiles)") } else { String::new() }));
     Ok(Clip { frames: pictures, width: request.width, height: request.height, count: frames, fps, sound: lasting(sound, frames, fps) })
 }
 
@@ -607,29 +624,36 @@ pub fn render(
     detail: &LoraWeights,
     request: &Dfr,
     threads: usize,
-    log: &mut dyn FnMut(String),
+    watch: &mut Watch,
 ) -> Result<Rendered> {
     request.check()?;
     ensure!(request.rounds == 0 || temporal.is_some(), "more frames a second need the temporal upscaler's file");
     ensure!(detail.smaller == 2 && detail.slower == 1, "the detailing LoRA reads a guide of half the size (the Pixel-Spatial-Upscaler)");
-    let context = read_prompt(gpu, &files[..2], &request.prompt, threads, log)?;
+    let context = read_prompt(gpu, &files[..2], &request.prompt, threads, watch)?;
     let start = Instant::now();
     let mut pictures: Pictures = Default::default();
     if !request.images.is_empty() {
+        watch.begin(progress::Stage::EncodeGuide, request.images.len() * (2 + usize::from(request.larger)))?;
         for (stage, latents) in pictures.iter_mut().enumerate().take(2 + usize::from(request.larger)) {
             let [rows, cols] = request.cells(stage as u32);
             let (encoder, tiles) = encoder_for(gpu, &files[3], [1, rows, cols])?;
             for image in &request.images {
-                latents.push(encoder.encode_tiled_values(&image.fitted(32 * cols, 32 * rows), &tiles)?.0);
+                let (latent, took) = encoder.encode_tiled_values(&image.fitted(32 * cols, 32 * rows), &tiles)?;
+                latents.push(latent);
+                watch.done(took)?;
             }
         }
-        log(format!("the pictures encoded in {:.1} s", start.elapsed().as_secs_f64()));
+        watch.say(format!("the pictures encoded in {:.1} s", start.elapsed().as_secs_f64()));
     }
     let layout = |pass: &Pass| {
         let lora = if pass.detail { detail.lora } else { Default::default() };
-        Layout { lora, ..Layout::of(pass.sigmas.len() as u32 - 1, request.group) }
+        let steps = pass.sigmas.len() as u32 - 1;
+        // (The first stage, at half the size, whole.)
+        let tokens = pass.scene.layout(Layout::of(steps, 0)).sequence();
+        let sparse = Sparse::of(request.sparse.filter(|_| pass.sigmas[0] != 1.0), tokens, steps, false);
+        Layout { lora, sparse, ..Layout::of(steps, request.group) }
     };
-    let mut sizes = Sizes { layout: &layout, seen: Vec::new() };
+    let mut sizes = Sizes { layout: &layout, seen: Vec::new(), steps: 0 };
     Walk { request, pictures: &pictures, smaller: detail.smaller, models: &mut sizes }.run()?;
     sizes.seen.remove(0);
     let start = Instant::now();
@@ -646,11 +670,12 @@ pub fn render(
         passes: 0,
         transformer: None,
         start,
-        log: &mut *log,
+        watch: &mut *watch,
+        steps: sizes.steps,
     };
     let rendered = Walk { request, pictures: &pictures, smaller: detail.smaller, models: &mut card }.run()?;
     drop(card);
-    log(format!("sampled in {:.1} s", start.elapsed().as_secs_f64()));
+    watch.say(format!("sampled in {:.1} s", start.elapsed().as_secs_f64()));
     Ok(rendered)
 }
 
@@ -710,12 +735,13 @@ mod tests {
             rounds,
             larger,
             diffusion: None,
+            sparse: None,
         }
     }
 
     fn sizes(request: &Dfr) -> (Vec<Layout>, Rendered) {
         let layout = |pass: &Pass| Layout::of(pass.sigmas.len() as u32 - 1, 128);
-        let mut sizes = Sizes { layout: &layout, seen: Vec::new() };
+        let mut sizes = Sizes { layout: &layout, seen: Vec::new(), steps: 0 };
         let made = Walk { request, pictures: &Default::default(), smaller: 2, models: &mut sizes }.run().unwrap();
         (sizes.seen, made)
     }

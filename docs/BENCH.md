@@ -57,6 +57,116 @@ code calls an approximation; the first and last 5 columns of tokens differ there
 | its fourth | **0.0077** | 0.0092 |
 | its last | **0.0066** | 0.0078 |
 | the frames | **56.1 dB** | 55.3 dB |
+## 21 December 2026: sparse attention in LTX-2.5's large stages (`--sparse`)
+
+A rented RTX 5090 (Linux, driver 595.71.05), the distilled model in 8 bits with a scale for each 128 numbers, 1920 x 1088, 8 steps
+at half the size, always whole, then 3 at the size. The number is how far above the mean a block's score must be for the block
+to be attended to exactly. Times are of one step at the size, the least and the most of three.
+
+| Clip | Whole | `--sparse 1` | `--sparse 1.3` |
+|---|---:|---:|---:|
+| 121 frames | 9.5 to 9.9 s | 5.7 to 5.8 s | 5.4 to 5.5 s |
+| 241 frames | 28.2 to 29.4 s | 12.8 to 13.1 s | |
+
+The sampling of the 241 frames took 126 s in place of 197. A whole command gains less, as reading the prompt, loading, the first stage
+and decoding are what they were: 130 s in place of 140 for the 121 frames of the fisherman.
+
+With `--dfr 2`, 121 frames made into 241 at 48 a second, every pass after the first is sparse: the second stage's steps take 9.8 to 10.0 s in
+place of 19.5 to 20.2, the round's two parts 10.0 to 10.2 and 7.7 to 7.8 s in place of 20.3 to 20.7 and 14.4 to 14.6, the whole command
+244 s in place of 341 (22.1 dB and 0.707 from the whole attention's clip, of the market).
+
+What it costs, against the whole attention's clip of the same seed (the paper has 25.69 dB and 0.870 for LTX-2.3):
+
+| Clip | `--sparse 1`: PSNR, SSIM | `--sparse 1.3` |
+|---|---:|---:|
+| A fisherman talks to the camera, 121 frames | 29.2 dB, 0.900 | |
+| A fox walks through snow, 121 frames | 25.9 dB, 0.868 | 25.2 dB, 0.859 |
+| A crowded night market, 121 frames | 22.5 dB, 0.720 | 21.9 dB, 0.701 |
+| The market, 241 frames | 23.3 dB, 0.739 | |
+
+- These say that the clip is another one, not that it is worse. In the frames looked at (two or fewer of each clip) the scene, the
+  framing and the people are the same and as sharp; what a hand holds, a sign's letters or a plant may differ. No one has
+  compared the clips side by side in motion.
+- The mean change from a frame to the next is not larger than the whole attention's (fox 7.4 and 7.0 against 9.2, market 8.7 and 8.5
+  against 9.0 of 255), so there is no added flicker; the fox moves a little less.
+- The attention alone, 32,768 tokens of 32 heads of made-up numbers: 98.7 ms whole, 13.8 ms at 1, 12.6 ms at 1.3. With every block
+  kept it is the whole attention's result to the last digit shown, and 0.0017 of rms from the same written out on the processor
+  (`sparse_check`).
+
+## 21 December 2026, last: LTX-2.5's dev model, retakes, sounds and DFR
+
+A rented RTX PRO 6000 Blackwell Server Edition (Linux), `Lightricks/LTX-2.5` at `69ecadd4`, 8-bit weights with a scale for
+each 128 numbers. The references are the makers' code at `c3a7efb` in bf16 (`scripts/reference/ltx_ref.py`), at 768 x 512 and
+49 frames; a distance is of the predictions for the same latents, as a share of their rms, the video's then the sound's.
+Every reference's tokens, places, masks and marks are the engine's exactly.
+
+| | step | video | sound |
+|---|---|---:|---:|
+| Dev model, guided, Euler (four passes a step) | 0 | 0.0444 | 0.0296 |
+| | 2 | 0.0634 | 0.0595 |
+| Dev model, guided, second order | the second evaluation | 0.1186 | 0.0496 |
+| Retake of a part of a clip | 0 | 0.0333 | 0.0189 |
+| | a later one | 0.0260 | 0.0113 |
+| Retake of the pictures, the sound kept | 0 | 0.0278 | |
+| A sound without a video | 0 | | 0.0098 |
+| DFR, first stage | 0 | 0.0781, keyframes 0.0799 | 0.0151 |
+| | 6 | 0.0284, keyframes 0.0350 | 0.0063 |
+| DFR, second stage with the detailing LoRA | 8 | 0.0393, keyframes 0.0640 | 0.0083 |
+| DFR, a round of twice the frames | 11 | 0.0818, keyframes 0.1376 | |
+| | 15 | 0.0299, keyframes 0.0880 | |
+
+The guidance itself, the levels and the loops are the makers' to the last bit of bf16 (unit tests). The temporal upscaler is
+0.0577 from theirs in bf16; the sound's encoder 0.0787.
+
+Whole clips, on the same card, `diffuse video`:
+
+| | took |
+|---|---:|
+| 960 x 640, 73 frames, distilled | 99.8 s |
+| the same, `--dev plain` | 172.4 s |
+| the same, a part made again by the dev model (`--dev plain --retake`) | 181.7 s |
+| the same, `--dev fine` | 407.8 s |
+| the same, `--dfr 1` | 60.5 s to 72.7 s |
+| 960 x 640, `--dfr 2`: 145 frames, 48 a second | 127.9 s |
+| 1920 x 1280, `--dfr 2 --stages 3`: 145 frames | 235.5 s |
+
+- The times are of whole commands, loading included, on a machine that ran other work beside them: they say what a clip
+  costs, not which mode is faster. The distilled clip's has 36 s of decoding, most of it the decoder's kernels compiled
+  for the first time (9 to 10 s in the clips after it); `--dev fine`'s is from before the LoRA merge below, which took
+  64 s in place of 127 s in `--dev plain`.
+- Packing the 8-bit weights on the card takes 15.4 s in place of 133 s on that machine's processor, and gives the same
+  bits. On the Quadro RTX 6000's driver it first did not (0.05 % of the codes one apart, 1 to 3 % of the scales in their
+  last bits): the driver simplified the correction of a division. It is now kept as written, and `pack_check` is in the suite.
+- LoRAs merge at 36.1 GFLOPS a thread in place of 9.2.
+
+## 21 December 2026: Kandinsky ImageSR 2.0 Flash
+
+A rented RTX 4090 (Linux, driver 580.82), bf16, x4 at creativity 4. The reference is the makers' package (1.2.0) from the
+same files, on the same card and day, each a median of settled runs. Its attention has three ways to run: NATTEN's kernels,
+its fastest, which had to be built from source (0.21.7), and PyTorch's own attention, which it falls back to
+without NATTEN.
+
+| Picture | diffuse-rs | Makers' code, with NATTEN | Makers' code, without |
+|---|---:|---:|---:|
+| 160 x 136 to 640 x 544 | 209 ms | **150 ms** | 224 ms |
+| 420 x 300 to 1680 x 1200 | 1153 ms | **1084 ms** | 1249 ms |
+| 512 x 512 to 2048 x 2048 | **2430 ms** | 2482 ms | 2803 ms |
+
+So the engine is behind the makers' fastest form on small pictures and level with it at 2048 x 2048. Its time includes
+bringing the picture back as bytes; the reference's ends with the picture on the card. At 2048 x 2048 the card works 2.08 s
+of the 2.43 (encoder 522 ms, transformer 629 ms at 113 TFLOPS, decoder 928 ms); the reference's parts take 506, 673 and
+1258 ms. 1024 x 1024 to 4096 x 4096 takes 9.4 s from the command (one run) with 11.5 GB of the card's memory in use, against
+9.8 s and 8.1 GB of the reference's own allocations.
+The 4B model (`diffuse upscale`): 17.6 s for the same picture, and 6.5 s against 2.9 s at 2048 x 2048.
+
+Errors against the makers' code in f32 (`flash_check`):
+
+| Picture | Velocity: diffuse-rs | PyTorch, bf16 | Picture: diffuse-rs | PyTorch, bf16 |
+|---|---:|---:|---:|---:|
+| 61 x 47 (padded) | 0.01007 | 0.01002 | 0.03296 | 0.03291 |
+| 160 x 136 | 0.00490 | 0.00552 | 0.02554 | 0.02528 |
+| 420 x 300 | 0.00516 | 0.00533 | 0.02439 | 0.02471 |
+| 512 x 512 | 0.00696 | 0.00718 | 0.01651 | 0.01666 |
 
 ## 21 December 2026, later: Krea 2 (Turbo's 8 steps in 14.4 s against ComfyUI's 15.5; in 8-bit floats 8.6 against 9.4)
 
@@ -103,6 +213,57 @@ text states are ComfyUI's, which it computes in f32 from bf16 weights.
 **LoRAs.** Merged weights against ComfyUI's own merge (`lora_check`; the first 2 blocks of each kind): the style LoRA in diffusers'
 names (264 layers) 0.276 of what it adds, bf16's rounding being 0.303; the makers' Turbo LoRA for Raw (271 layers) 0.152, the rounding
 0.162. (Below the rounding, since the file holds some tensors in f32.) No layer of either was unknown.
+
+## 21 December 2026, later: MOSS-Image
+
+A rented RTX 5090 (vast.ai, driver 610.57.04, Linux), 1024 x 1024. Weights: `OpenMOSS-Team/MOSS-Image-SFT` at `f972bd4b`
+and ComfyUI's files of the same model (`Comfy-Org/MOSS-Image` at `2929efe3`). References: the makers' pipeline in PyTorch
+2.16.0 (`scripts/reference/moss_ref.py`), and ComfyUI 0.49.0 (`12bf1e33`, comfy-kitchen 0.2.44), whose times are of a whole
+request with the models loaded and the prompt read, so sampling and decoding; the engine's add the decoding (0.13 s) to
+the sampling.
+
+| | diffuse-rs | ComfyUI | makers' code |
+|---|---:|---:|---:|
+| 50 guided steps, bf16 | 27.6 s | 30.4 s (30.4 s with `--fast`) | 35.0 s (sampling) |
+| 50 guided steps, 8-bit integers | 12.7 s | **10.6 s** (`int8_convrot`) | |
+| 4 steps with a LoRA, bf16 | 1.3 s | 1.5 s | |
+| 4 steps with a LoRA, 8-bit integers | 0.7 s | 0.7 s | |
+| a guided pass, bf16 | 538 to 542 ms | about 602 ms | 692 ms |
+| a guided pass, 8-bit integers | 241 ms settled, 248 to 251 in a sampling | about 205 ms | |
+| a guided pass, 8-bit floats | 352 ms | | |
+
+**In 8 bits ComfyUI takes 17 % less time.** The difference is the attention: 0.54 ms for one of 4164 tokens in ComfyUI's kernel,
+which holds the values and the weights in integers too, against 0.95 to 1.02 ms here (scores in integers, values in
+bf16). The same was tried here, in `Attention`: a weight as a byte by its row's largest, the product with the values summed
+in integers. It was slower on every tile tried (1.39 ms at best against 0.95, 24 heads of 4224 tokens), and not kept. Most
+likely the row's largest and the conversions, a step each with cooperative matrices, cost more than the integer product
+saves; that was not measured apart. The products are not the difference: seven other cuts of the largest one were tried, none faster (637 TFLOPS).
+
+Distance from the makers' code in f32, as a share of the result's rms:
+
+| | diffuse-rs bf16 | PyTorch bf16 | diffuse-rs i8 | f8 |
+|---|---:|---:|---:|---:|
+| the prompt's states (10 and 68 tokens) | 0.0304, 0.0204 | 0.0359, 0.0240 | | |
+| a guided pass, 1024 x 1024 (with, without the prompt) | 0.0208, 0.0212 | 0.0220, 0.0224 | 0.0422, 0.0399 | 0.0571, 0.0544 |
+| a guided pass, 512 x 512 | 0.0216, 0.0225 | 0.0237, 0.0242 | 0.0414, 0.0415 | |
+| the latents after 50 steps, 1024 x 1024 | 0.1156 | 0.1146 | 0.202 | |
+| the latents after 8 steps, 512 x 512 | 0.0833 | 0.0790 | 0.1674 | |
+
+- The noise levels of 8 and 50 steps are the reference run's bit for bit (PyTorch's own differ by a float's last bit from
+  one build to another), and the prompts' ids the same. Their latents decoded here are 0.42 levels
+  of 255 from their picture.
+- The MLP's second layer is in integers with `--products i8`: with it in 8-bit floats a pass is a little further (0.0437,
+  0.0434), but the latents after 50 steps are nearer (0.180 against 0.202).
+- 37 of the 42 blocks have scores that cannot overflow, by their norms' weights, and skip the pass that finds the largest.
+- Weights on the card: 10.16 GB in bf16, 5.42 GB in 8 bits. The text encoder reads a prompt in 45 ms (PyTorch: 41 to 46).
+  With `DIFFUSE_MEMORY=12` it runs in 2 parts (the same distances, 2.3 s a prompt), and 3 of the transformer's blocks are
+  streamed at the same speed (139.9 ms a step against 139.6 at 512 x 512).
+- On Windows, an RTX PRO 6000 Blackwell Max-Q (driver 621.61): a guided pass at 1024 x 1024 is 387.5 ms in bf16 and
+  252.2 ms in 8-bit integers, settled (distances 0.0205 and 0.0420), 50 steps in integers 13.4 s; at 512 x 512, 90.1 and
+  55.4 ms, and 107.2 ms in bf16 with the SPIR-V products (`DIFFUSE_PTX=0`). A prompt is read in 27 ms, 5.7 s in 2 parts.
+- Few-step LoRAs are merged as ComfyUI merges them, to bf16's rounding (`lora_check`, the first 2 blocks: 0.551082 for the
+  4-step one and 0.946573 for the 8-step one, the rounding's own numbers). Their pictures, and the base model's, were
+  looked at.
 
 ## 21 December 2026: LoRAs merged as the weights load
 

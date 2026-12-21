@@ -47,9 +47,10 @@ const BLOCK_MODS: u32 = 18 * WIDTH;
 /// The transformer laid out for one size of picture and of prompt.
 #[derive(Clone, Copy, Debug)]
 pub struct QwenImage {
-    /// The latent's tokens (rows and columns, a token 16 pixels a side) and the picture's being edited.
+    /// The latent's tokens (rows and columns, a token 16 pixels a side) and those of the pictures being edited: one to
+    /// `PICTURES`, the places after the last (0, 0).
     pub noise: (u32, u32),
-    pub picture: (u32, u32),
+    pub pictures: [(u32, u32); Self::PICTURES],
     /// Rows for the prompt's tokens: the longest prompt a pass may take (at least 128).
     pub text: u32,
     /// The products' weights in 8 bits, a scale for each `group` numbers of a row; 0 for bf16.
@@ -60,13 +61,15 @@ pub struct QwenImage {
 
 impl QwenImage {
     pub const GROUP: u32 = 128;
+    /// The most pictures an edit reads: the makers say one to three.
+    pub const PICTURES: usize = 3;
 
     pub fn noise_tokens(&self) -> u32 {
         self.noise.0 * self.noise.1
     }
 
     pub fn image_tokens(&self) -> u32 {
-        self.noise_tokens() + self.picture.0 * self.picture.1
+        self.noise_tokens() + self.pictures.iter().map(|(h, w)| h * w).sum::<u32>()
     }
 
     /// Rows of the joint sequence: the image's tokens, the prompt's, to a multiple of 128.
@@ -83,11 +86,11 @@ impl QwenImage {
     }
 
     /// Each token's place on the three axes, as `QwenEmbedRope` with `scale_rope` makes them: the image's tokens
-    /// (the noise's at index 0, the picture's at 1; rows and columns from `-(h - h / 2)`), then the text's (each at
+    /// (the noise's at index 0, the pictures' from 1 on; rows and columns from `-(h - h / 2)`), then the text's (each at
     /// the same place on every axis, from the largest half side on).
     pub fn places(&self) -> Vec<[i32; 3]> {
         let mut places = Vec::with_capacity((self.image_tokens() + self.text) as usize);
-        for (index, (h, w)) in [self.noise, self.picture].into_iter().enumerate() {
+        for (index, (h, w)) in std::iter::once(self.noise).chain(self.pictures).enumerate() {
             let (h0, w0) = ((h - h / 2) as i32, (w - w / 2) as i32);
             for r in 0..h as i32 {
                 for c in 0..w as i32 {
@@ -95,7 +98,7 @@ impl QwenImage {
                 }
             }
         }
-        let first = (self.noise.0 / 2).max(self.noise.1 / 2).max(self.picture.0 / 2).max(self.picture.1 / 2) as i32;
+        let first = std::iter::once(self.noise).chain(self.pictures).map(|(h, w)| (h / 2).max(w / 2)).max().unwrap_or(0) as i32;
         places.extend((0..self.text as i32).map(|j| [first + j; 3]));
         places
     }
@@ -240,19 +243,20 @@ impl QwenImage {
             int8: false,
         };
         // (stream, its first row in the joint sequence, its rows, its modules' names, where its vectors are in a
-        // block's, and the pictures' tokens' split.)
-        let split = self.zero_picture.then_some((noise, 6 * w));
+        // block's, and the pictures' tokens' vectors.)
+        let level = self.zero_picture.then(|| (p.buffer("levels", img as u64 * 4, Kind::Input), 6 * w));
         let streams = [
-            (0usize, 0u32, img, ["to_q", "to_k", "to_v", "to_out.0", "norm_q", "norm_k"], "img", 0u32, split),
+            (0usize, 0u32, img, ["to_q", "to_k", "to_v", "to_out.0", "norm_q", "norm_k"], "img", 0u32, level),
             (1, img, txt, ["add_q_proj", "add_k_proj", "add_v_proj", "to_add_out", "norm_added_q", "norm_added_k"], "txt", 12 * w, None),
         ];
         for b in 0..BLOCKS {
             let block = |part: &str| format!("transformer_blocks.{b}.{part}");
             let weight = |p: &mut Plan, part: &str, bytes: u64| p.buffer(&block(part), bytes, Kind::Weight);
             let base = |at: u32| (b * BLOCK_MODS + at) as u64 * 2;
-            for &(s, first, t, names, l, at, split) in &streams {
-                let m = Modulate { tokens: t, width: w, elem: bf, norm: NormBy::Layer, eps: 1e-6, split };
-                let binds = [(stream[s], 0), (mods, base(at + w)), (mods, base(at)), (normed, 0)];
+            for &(s, first, t, names, l, at, level) in &streams {
+                let m = Modulate { tokens: t, width: w, elem: bf, norm: NormBy::Layer, eps: 1e-6, levels: level.map(|(_, apart)| apart) };
+                let mut binds = vec![(stream[s], 0), (mods, base(at + w)), (mods, base(at)), (normed, 0)];
+                binds.extend(level.map(|(levels, _)| (levels, 0)));
                 p.call(format!("{b} {l}: norm"), m.kernel(), m.groups(), &binds, 0.0);
                 let parts: Vec<String> = names[..3].iter().map(|x| block(&format!("attn.{x}.weight"))).collect();
                 let weights = product(&mut p, &format!("{b} {l}"), &block(&format!("attn.{l}_qkv")), &parts, 3 * w, w);
@@ -292,17 +296,19 @@ impl QwenImage {
                 &[(qkv, 0), (qkv, 0), (qkv, 0), (attended, 0), (counts, 0)],
                 4.0 * rows as f64 * rows as f64 * w as f64,
             );
-            for &(s, first, t, names, l, at, split) in &streams {
+            for &(s, first, t, names, l, at, level) in &streams {
                 let out = names[3];
                 let weights =
                     product(&mut p, &format!("{b} {l}"), &block(&format!("attn.{out}.weight")), &[block(&format!("attn.{out}.weight"))], w, w);
                 let bias = weight(&mut p, &format!("attn.{out}.bias"), size(1, w));
-                let g = Gemm { bias: true, plus: Some(Plus::Gated(2 * w)), split, ..Gemm::new(t, w, w, bf, tile) };
-                let binds = [(attended, size(first, w)), (weights, 0), (between[s], 0), (stream[s], 0), (mods, base(at)), (bias, 0)];
+                let g = Gemm { bias: true, plus: Some(Plus::Gated(2 * w)), levels: level.map(|(_, apart)| apart), ..Gemm::new(t, w, w, bf, tile) };
+                let mut binds = vec![(attended, size(first, w)), (weights, 0), (between[s], 0), (stream[s], 0), (mods, base(at)), (bias, 0)];
+                binds.extend(level.map(|(levels, _)| (levels, 0)));
                 p.call(format!("{b} {l}: attention's layer, gated"), g.kernel(), g.groups(), &binds, flops(&g));
 
-                let m = Modulate { tokens: t, width: w, elem: bf, norm: NormBy::Layer, eps: 1e-6, split };
-                let binds = [(between[s], 0), (mods, base(at + 4 * w)), (mods, base(at + 3 * w)), (normed, 0)];
+                let m = Modulate { tokens: t, width: w, elem: bf, norm: NormBy::Layer, eps: 1e-6, levels: level.map(|(_, apart)| apart) };
+                let mut binds = vec![(between[s], 0), (mods, base(at + 4 * w)), (mods, base(at + 3 * w)), (normed, 0)];
+                binds.extend(level.map(|(levels, _)| (levels, 0)));
                 p.call(format!("{b} {l}: feed-forward, norm"), m.kernel(), m.groups(), &binds, 0.0);
                 let mlp = |x: &str| block(&format!("{l}_mlp.net.{x}"));
                 let weights = product(&mut p, &format!("{b} {l} ff"), &mlp("0.proj.weight"), &[mlp("0.proj.weight")], 4 * w, w);
@@ -311,15 +317,17 @@ impl QwenImage {
                 p.call(format!("{b} {l}: feed-forward"), g.kernel(), g.groups(), &[(normed, 0), (weights, 0), (hidden, 0), (bias, 0)], flops(&g));
                 let weights = product(&mut p, &format!("{b} {l} ff"), &mlp("2.weight"), &[mlp("2.weight")], w, 4 * w);
                 let bias = p.buffer(&mlp("2.bias"), size(1, w), Kind::Weight);
-                let g = Gemm { bias: true, plus: Some(Plus::Gated(5 * w)), split, ..Gemm::new(t, w, 4 * w, bf, tile) };
-                let binds = [(hidden, 0), (weights, 0), (stream[s], 0), (between[s], 0), (mods, base(at)), (bias, 0)];
+                let g =
+                    Gemm { bias: true, plus: Some(Plus::Gated(5 * w)), levels: level.map(|(_, apart)| apart), ..Gemm::new(t, w, 4 * w, bf, tile) };
+                let mut binds = vec![(hidden, 0), (weights, 0), (stream[s], 0), (between[s], 0), (mods, base(at)), (bias, 0)];
+                binds.extend(level.map(|(levels, _)| (levels, 0)));
                 p.call(format!("{b} {l}: feed-forward's layer, gated"), g.kernel(), g.groups(), &binds, flops(&g));
             }
         }
 
         // Out: the noise's tokens, a layer norm modulated by the output's scale then shift, the last layer.
         let out = (BLOCKS * BLOCK_MODS) as u64 * 2;
-        let m = Modulate { tokens: noise, width: w, elem: bf, norm: NormBy::Layer, eps: 1e-6, split: None };
+        let m = Modulate { tokens: noise, width: w, elem: bf, norm: NormBy::Layer, eps: 1e-6, levels: None };
         p.call("the last norm", m.kernel(), m.groups(), &[(stream[0], 0), (mods, out), (mods, out + w as u64 * 2), (normed, 0)], 0.0);
         let (wo, bo) = (p.buffer("proj_out.weight", size(LATENT, w), Kind::Weight), p.buffer("proj_out.bias", size(1, LATENT), Kind::Weight));
         // (64 outputs: tiles of 64 columns.)
@@ -414,8 +422,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn several_pictures_follow_each_other_each_at_its_index() {
+        let m = QwenImage { noise: (4, 5), pictures: [(2, 3), (12, 2), (0, 0)], ..model() };
+        let places = m.places();
+        assert_eq!((m.image_tokens(), places.len()), (20 + 6 + 24, (50 + m.text) as usize));
+        // The second picture's first token; the prompt's, from the largest half side on.
+        assert_eq!((places[19], places[20], places[26], places[50]), ([0, 1, 1], [1, -1, -2], [2, -6, -1], [6; 3]));
+        let one = QwenImage { pictures: [(2, 3), (0, 0), (0, 0)], ..m };
+        assert_eq!(places[..26], one.places()[..26]);
+    }
+
+    #[test]
     fn blocks_the_card_cannot_hold_are_streamed_spread_through_the_model() {
-        let plan = QwenImage { noise: (64, 64), picture: (64, 64), text: 300, group: QwenImage::GROUP, zero_picture: true }.plan();
+        let plan = QwenImage { noise: (64, 64), pictures: [(64, 64), (0, 0), (0, 0)], text: 300, group: QwenImage::GROUP, zero_picture: true }.plan();
         let blocks = crate::stream::blocks(&plan, "transformer_blocks.");
         assert_eq!(blocks.len(), 60);
         let total = crate::parts::bytes(&plan);
@@ -439,12 +458,12 @@ mod tests {
     }
 
     fn model() -> QwenImage {
-        QwenImage { noise: (8, 16), picture: (8, 16), text: 130, group: QwenImage::GROUP, zero_picture: true }
+        QwenImage { noise: (8, 16), pictures: [(8, 16), (0, 0), (0, 0)], text: 130, group: QwenImage::GROUP, zero_picture: true }
     }
 
     #[test]
     fn places_count_from_the_middle_and_the_text_follows_the_largest_half_side() {
-        let m = QwenImage { noise: (4, 5), picture: (2, 3), ..model() };
+        let m = QwenImage { noise: (4, 5), pictures: [(2, 3), (0, 0), (0, 0)], ..model() };
         let places = m.places();
         assert_eq!(places[0], [0, -2, -3]);
         assert_eq!(places[19], [0, 1, 1]);

@@ -43,10 +43,11 @@ supported in its place, although older than a year.
 | Model | Released | Licence | Size | Fits the rule |
 |---|---|---|---|---|
 | FLUX.2 Klein 4B (Black Forest Labs), distilled and base | January 2026 | Apache-2.0 | 4B, 7.2 GB bf16 | yes: the first model |
-| MOSS-Image Base / SFT (OpenMOSS) | 16 October 2026 | Apache-2.0 (the model card; the README names none for the weights) | 5B, 10.2 GB | yes |
+| MOSS-Image Base / SFT (OpenMOSS) | 11 October 2026 (ComfyUI's files: 16 October) | Apache-2.0 (the model cards; `f972bd4b`, `85975793`) | 5B, 10.2 GB | yes |
 | Z-Image base (Tongyi-MAI) | 27 January 2026 | Apache-2.0 | 6B | yes (the Turbo is from November 2025: too old) |
 | ACE-Step 1.5 XL (music) | 2 April 2026 | MIT | 4B, 8.3 GB | yes |
 | Ming-Image-0.2-Design (inclusionAI) | 25 November 2026 | MIT | Z-Image's shape | yes |
+| Krea 2 Raw and Turbo (Krea.ai) | 22 June 2026 | Krea 2 Community: commercial use under US$1M revenue a year only, content filters required | 13B, 26.3 GB | accepted by the user; run from Comfy-Org/Krea-2 at revision 588feaf9 |
 | FLUX 3 Image Klein (BFL) | 15 October 2026 | FLUX Kommunity: free under US$5M revenue a year | 5.6B, 11.1 GB | accepted by the user |
 | LTX-2.5 (Lightricks, video with sound) | July to August 2026 | LTX-2.x Community: free under US$10M revenue | 22B, 42 GB | accepted by the user |
 | Stable Audio 3 Medium | May 2026 | Stability Community | 2.3B | accepted by the user |

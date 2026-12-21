@@ -270,7 +270,7 @@ impl Ideogram {
         p.call(format!("{name}: modulation"), g.kernel(), g.groups(), &[(b.vec, 0), (weights, 0), (b.mods, 0), (bias, 0)], 0.0);
         let opening = |p: &mut Plan, label: &str, norm: &str, scale_at: u32, x: usize| {
             let weights = weight(p, &of(norm), rows_of(1, w));
-            let k = RmsScale { tokens: all, width: w, elem: bf, weights: bf, scale_at, eps: Self::EPS };
+            let k = RmsScale { tokens: all, width: w, elem: bf, weights: bf, scale_at, shift_at: None, eps: Self::EPS };
             p.call(format!("{name}: {label}"), k.kernel(), k.groups(), &[(x, 0), (weights, 0), (b.mods, 0), (b.normed, 0)], 0.0);
         };
         let closing = |p: &mut Plan, label: &str, norm: &str, gate_at: u32, start: usize, to: usize| {
@@ -514,6 +514,20 @@ impl Ideogram {
             for (i, v) in numbers.iter().enumerate() {
                 out[token * n + (i % c) * 4 + i / c] = *v;
             }
+        }
+        out
+    }
+
+    /// The model's tokens of a picture's latents as FLUX.2's encoder makes them (32 channels of `2 rows` x `2 cols`,
+    /// channel by channel): what `decoder_tokens` and `decoder_latents` undo.
+    pub fn picture_tokens(latents: &[f32], rows: u32, cols: u32) -> Vec<f32> {
+        let (c, h, w) = (Self::CHANNELS as usize, 2 * rows as usize, 2 * cols as usize);
+        assert_eq!(latents.len(), c * h * w, "the latents are 32 channels of {h} x {w}");
+        let mut out = vec![0f32; latents.len()];
+        for (i, v) in latents.iter().enumerate() {
+            let (ch, y, x) = (i / (h * w), i / w % h, i % w);
+            let slot = (y % 2 * 2 + x % 2) * c + ch;
+            out[((y / 2) * (w / 2) + x / 2) * 4 * c + slot] = (v - LATENT_SHIFT[slot]) / LATENT_SCALE[slot];
         }
         out
     }

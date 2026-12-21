@@ -44,6 +44,9 @@ pub struct Product {
     /// Some: `C = start + gate * sums`, rounded once; the start `m` x `n` in bf16 (a fourth buffer), output `o`'s gate
     /// the bf16 at this number plus `o` of a fifth.
     pub gated: Option<u32>,
+    /// With gates, one more buffer, the last: each row's level (an integer), its gates that many times this number of
+    /// gates further.
+    pub levels: Option<u32>,
     /// `C = start + sums`: the start a fourth buffer, `m` x `n` in bf16.
     pub start: bool,
     /// A bias, a bf16 an output, in the next buffer: added to the sums (and the start). Then GELU or SiLU, if asked,
@@ -58,6 +61,9 @@ pub struct Product {
     pub tanh: bool,
     /// SiLU of the sums and the bias (with a bias only).
     pub silu: bool,
+    /// A pair through MOSS-Image's capped gate in place of SiLU: `25 tanh(first / 25) * 4 tanh(second / 4) *
+    /// sigmoid(second)`.
+    pub situ: bool,
     /// `A` and `W` in 8-bit floats (e4m3), multiplied by `mma` of 16 x 8 x 32 (cards from Ada on): a step is then 64
     /// numbers, the same 64 bytes of a row.
     pub f8: bool,
@@ -95,12 +101,14 @@ impl Product {
             out_at: 0,
             pair: 0,
             gated: None,
+            levels: None,
             start: false,
             bias: false,
             scales: false,
             gelu: false,
             tanh: false,
             silu: false,
+            situ: false,
             f8: false,
             row_scales: false,
             half: false,
@@ -144,7 +152,9 @@ impl Product {
         let gelu = !self.gelu || (self.pair == 0 && !starts && !self.silu);
         let silu = !self.silu || (self.bias && !starts);
         let tanh = !self.tanh || self.gelu || self.pair != 0;
-        one_start && rows_of_n && pair && gated && gelu && silu && tanh
+        let levels = self.levels.is_none() || self.gated.is_some();
+        let situ = !self.situ || (self.pair != 0 && !self.tanh);
+        one_start && rows_of_n && pair && gated && gelu && silu && tanh && situ && levels
     }
 
     pub fn threads(&self) -> u32 {
@@ -175,10 +185,11 @@ impl Product {
 
     /// The buffers the kernel takes: `A`, `W`, `C`, the start (and the gates when gated), the bias, the scales.
     pub fn buffers(&self) -> u32 {
-        3 + u32::from(self.start) + 2 * u32::from(self.gated.is_some()) + u32::from(self.bias) + u32::from(self.scales) + u32::from(self.row_scales)
+        let ends = u32::from(self.bias) + u32::from(self.scales) + u32::from(self.row_scales) + u32::from(self.levels.is_some());
+        3 + u32::from(self.start) + 2 * u32::from(self.gated.is_some()) + ends
     }
 
-    /// The PTX module; its kernel is `product(A, W, C[, start[, gates]][, bias][, scales])`, each the card's address of
+    /// The PTX module; its kernel is `product(A, W, C[, start[, gates]][, bias][, scales][, levels])`, each the card's address of
     /// its first number.
     pub fn ptx(&self) -> String {
         let p = *self;
@@ -216,7 +227,7 @@ impl Product {
         w(&format!(
             ".reg .pred %p<4>;\n.reg .pred %q<{}>;\n.reg .b32 %r<48>;\n.reg .b64 %rd<24>;\n.reg .f32 %acc<{acc}>;\n.reg .b32 %fa<{}>;\n.reg .b32 %fb<{}>;\n\
              .reg .b64 %ga<{ca}>;\n.reg .b64 %gb<{cb}>;\n.reg .b32 %sa<{ca}>;\n.reg .b32 %sb<{cb}>;\n.reg .b32 %oa<2>;\n.reg .b32 %ob<2>;\n\
-             .reg .f32 %t<16>;\n.reg .b32 %h<4>;\n.reg .b32 %gt<{}>;\n.reg .b32 %cb<{}>;\n.reg .f32 %cs<{}>;\n.reg .f32 %cz<{}>;\n.reg .f32 %rs<{}>;",
+             .reg .f32 %t<16>;\n.reg .b32 %h<4>;\n.reg .b32 %gt<{}>;\n.reg .b32 %cb<{}>;\n.reg .f32 %cs<{}>;\n.reg .f32 %cz<{}>;\n.reg .f32 %rs<{}>;\n.reg .b32 %lg<{}>;",
             2 * mi,
             2 * mi * 4,
             2 * nb * 4,
@@ -224,7 +235,8 @@ impl Product {
             nout.max(1),
             2 * nout.max(1),
             2 * nout.max(1),
-            2 * mi
+            2 * mi,
+            2 * mi * nout.max(1)
         ));
         // %rd0 A, %rd1 W, %rd2 C, %rd5 the start, %rd6 the gates, %rd7 the bias, %rd8 the scales.
         let mut regs = vec!["%rd0", "%rd1", "%rd2"];
@@ -242,6 +254,9 @@ impl Product {
         }
         if p.row_scales {
             regs.push("%rd9");
+        }
+        if p.levels.is_some() {
+            regs.push("%rd20");
         }
         for (i, r) in regs.iter().enumerate() {
             w(&format!("ld.param.u64 {r}, [p{i}];\ncvta.to.global.u64 {r}, {r};"));
@@ -489,6 +504,22 @@ impl Product {
                 w(&format!("ld.global.f32 %rs{i}, [%rd18];"));
             }
         }
+        if let Some(apart) = p.levels {
+            // Each of the thread's rows' gates, its level's (the last row's for rows past the end), into the
+            // registers of `%lg`: two neighbours an output's 8.
+            for i in 0..2 * mi {
+                w(&format!(
+                    "add.u32 %r36, %r34, {};\nmin.u32 %r36, %r36, {};\nmul.wide.u32 %rd18, %r36, 4;\nadd.u64 %rd18, %rd18, %rd20;",
+                    i * 8,
+                    p.m - 1
+                ));
+                w("ld.global.b32 %r36, [%rd18];");
+                w(&format!("mul.wide.u32 %rd18, %r36, {};\nadd.u64 %rd18, %rd18, %rd15;", apart * 2));
+                for j in 0..nout {
+                    w(&format!("ld.global.b32 %lg{}, [%rd18+{}];", i * nout + j, j * 8 * 2));
+                }
+            }
+        }
         // bf16 pairs as floats: the low number shifted up, the high one with the low bits cleared.
         let unpack = |w: &mut dyn FnMut(&str), from: &str, lo: &str, hi: &str| {
             w(&format!("shl.b32 %h3, {from}, 16;\nmov.b32 {lo}, %h3;\nand.b32 %h3, {from}, 0xffff0000;\nmov.b32 {hi}, %h3;"));
@@ -503,7 +534,7 @@ impl Product {
         };
         assert!(nout * mi * 2 <= 2 * mi * 4 + 2 * nb * 4, "the starts fit the fragments' registers");
         for j in 0..nout {
-            if p.gated.is_some() {
+            if p.gated.is_some() && p.levels.is_none() {
                 w(&format!("ld.global.b32 %gt{j}, [%rd15+{}];", j * 8 * 2));
             }
             if p.bias {
@@ -542,6 +573,22 @@ impl Product {
             w("add.f32 %t8, %t8, 0f3F800000;\ndiv.full.f32 %t8, 0f40000000, %t8;\nsub.f32 %t8, 0f3F800000, %t8;");
             w(&format!("add.f32 %t8, %t8, 0f3F800000;\nmul.f32 %t9, {x}, 0f3F000000;\nmul.f32 {to}, %t9, %t8;"));
         };
+        // MOSS-Image's capped gate of `out` (the hidden number) and %t15 (its gate), into `out`: tanh(a) as
+        // 1 - 2 / (exp(2a) + 1).
+        let situ = |w: &mut dyn FnMut(&str), out: &str| {
+            let tanh = |w: &mut dyn FnMut(&str), to: &str, x: &str, twice: f32| {
+                w(&format!("mul.f32 %t8, {x}, 0f{:08X};", twice.to_bits()));
+                exp(w, "%t8", "%t8");
+                w("add.f32 %t8, %t8, 0f3F800000;\ndiv.full.f32 %t8, 0f40000000, %t8;");
+                w(&format!("sub.f32 {to}, 0f3F800000, %t8;"));
+            };
+            tanh(w, "%t9", out, 2.0 / 25.0);
+            tanh(w, "%t10", "%t15", 2.0 / 4.0);
+            w("neg.f32 %t8, %t15;");
+            exp(w, "%t8", "%t8");
+            w("add.f32 %t8, %t8, 0f3F800000;\ndiv.full.f32 %t10, %t10, %t8;");
+            w(&format!("mul.f32 %t9, %t9, 0f{:08X};\nmul.f32 {out}, %t9, %t10;", 100f32.to_bits()));
+        };
         // GELU with the error function: x / 2 * (1 + erf(x / sqrt 2)), erf by Abramowitz and Stegun's 7.1.26 as
         // the Vulkan kernels compute it.
         let gelu_erf = |w: &mut dyn FnMut(&str), to: &str, x: &str| {
@@ -560,7 +607,7 @@ impl Product {
         let round =
             |w: &mut dyn FnMut(&str), x: &str| w(&format!("cvt.rn.bf16x2.f32 %h2, {x}, {x};\nand.b32 %h2, %h2, 0xffff0000;\nmov.b32 {x}, %h2;"));
         for j in 0..nout {
-            if p.gated.is_some() {
+            if p.gated.is_some() && p.levels.is_none() {
                 unpack(&mut w, &format!("%gt{j}"), "%t4", "%t5");
             }
             if p.bias {
@@ -575,6 +622,9 @@ impl Product {
                     let second = (i * ni + j + nout) * 4 + half * 2;
                     if starts {
                         unpack(&mut w, &start_reg(j, i, half), "%t2", "%t3");
+                    }
+                    if p.levels.is_some() {
+                        unpack(&mut w, &format!("%lg{}", (2 * i + half) * nout + j), "%t4", "%t5");
                     }
                     // The two neighbours' values, each through the layer's ends, into %t0 and %t1.
                     for (e, out) in [(0u32, "%t0"), (1, "%t1")] {
@@ -593,12 +643,16 @@ impl Product {
                             if p.scales {
                                 w(&format!("mul.f32 %t15, %t15, %cz{};", 2 * j + e));
                             }
-                            if p.tanh {
-                                gelu_tanh(&mut w, out, out);
+                            if p.situ {
+                                situ(&mut w, out);
                             } else {
-                                silu(&mut w, out, out);
+                                if p.tanh {
+                                    gelu_tanh(&mut w, out, out);
+                                } else {
+                                    silu(&mut w, out, out);
+                                }
+                                w(&format!("mul.f32 {out}, {out}, %t15;"));
                             }
-                            w(&format!("mul.f32 {out}, {out}, %t15;"));
                         }
                         let (start, gate, b) = (format!("%t{}", 2 + e), format!("%t{}", 4 + e), format!("%t{}", 6 + e));
                         if p.gated.is_some() {
@@ -658,6 +712,27 @@ mod tests {
         assert_eq!(text.matches("mma.sync").count(), 2 * 4 * 8);
         assert_eq!(text.matches("ldmatrix").count(), 3 * (4 + 4));
         assert_eq!((p.threads(), p.shared(), p.groups()), (256, 4 * 384 * 64, [4, 1, 1]));
+    }
+
+    #[test]
+    fn a_buffer_s_address_is_never_written_over() {
+        let plain = Product::new(256, 512, 1024);
+        let ends = [
+            plain,
+            Product { bias: true, scales: true, row_scales: true, f8: true, ..plain },
+            Product { start: true, bias: true, ..plain },
+            Product { gated: Some(0), levels: Some(4096), ..plain },
+        ];
+        for p in ends {
+            let text = p.ptx();
+            // (Each address is read from its parameter, then made one of the card's memory.)
+            let held: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("cvta.to.global.u64 ")?.split(',').next()).collect();
+            assert_eq!(held.len(), p.buffers() as usize);
+            for register in held {
+                let writes = text.lines().filter(|l| l.split_once(' ').is_some_and(|(_, to)| to.split(',').next() == Some(register))).count();
+                assert_eq!(writes, 2, "{register} is written over");
+            }
+        }
     }
 
     #[test]

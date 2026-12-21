@@ -135,7 +135,7 @@ fn text(args: &[String]) -> Result<()> {
     let mut encoder = TextEncoder::load(&gpu, folder, tower, 8)?;
     println!("the text encoder ready in {:.1} s", encoder.loading.as_secs_f64());
     let want_ids = ints("input_ids")?;
-    let ids = prompt_ids(&encoder.tokenizer, prompt, tower.merged());
+    let ids = prompt_ids(&encoder.tokenizer, prompt, &[tower.merged()]);
     println!("the prompt's {} tokens {} the processor's {}", ids.len(), if ids == want_ids { "are" } else { "are NOT" }, want_ids.len());
 
     // The tower's numbers after its patches' layer and some blocks, against the reference's (in the tower's
@@ -224,6 +224,8 @@ fn edit(args: &[String]) -> Result<()> {
         picture: &rgb,
         height,
         width,
+        more: &[],
+        mask: None,
         prompt: &args[3],
         negative: " ",
         steps,
@@ -235,6 +237,7 @@ fn edit(args: &[String]) -> Result<()> {
         contexts: None,
         loras: &[],
         shift: None,
+        sampler: Default::default(),
     };
     // First the sampling alone, on the pipeline's prompt states; then all of it.
     let theirs_context = |name: &str| -> Result<Vec<u8>> {
@@ -281,6 +284,55 @@ fn edit(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// An edit's two pictures: the prompt read with both, and a pass whose latents hold both, each no further from the
+/// reference in float32 than its bf16 run by much.
+fn pictures(args: &[String]) -> Result<()> {
+    use diffuse_models::qwen_image_pipeline::{TextEncoder, prompt_ids, vision_picture};
+    let (folder, reference, prompt) = (std::path::Path::new(&args[1]), WeightFile::open(&args[2])?, &args[3]);
+    let gpu = Gpu::open()?;
+    println!("{} (driver {})", gpu.caps.name, gpu.caps.driver);
+    let mut right = true;
+    let mut judged = |what: String, ours: &[f32], name: &str, most: f64| -> Result<()> {
+        let (theirs, exact) = (floats(&reference, name)?, floats(&reference, &format!("{name}.exact"))?);
+        ensure!(ours.len() == exact.len(), "{what}: {} numbers for {}", ours.len(), exact.len());
+        let ((us, _), (them, _)) = (apart(ours, &exact), apart(&theirs, &exact));
+        println!("{what}\n  diffuse-rs      error {us:.5}\n  PyTorch, bf16   error {them:.5}");
+        right &= us.is_finite() && us <= most * them;
+        Ok(())
+    };
+    let seen = (0..2)
+        .map(|i| {
+            let name = format!("rgb.{i}");
+            let shape = &reference.get(&name).context("no picture")?.shape;
+            Ok(vision_picture(reference.bytes(&name)?, shape[0] as u32, shape[1] as u32))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    {
+        let mut encoder = TextEncoder::load(&gpu, folder, seen[0].0, 8)?;
+        let merged: Vec<(u32, u32)> = seen.iter().map(|(tower, _)| tower.merged()).collect();
+        let want: Vec<u32> = reference.bytes("input_ids")?.as_chunks::<8>().0.iter().map(|b| i64::from_le_bytes(*b) as u32).collect();
+        ensure!(prompt_ids(&encoder.tokenizer, prompt, &merged) == want, "the prompt's tokens are not the processor's: WRONG");
+        let begun = Instant::now();
+        let rows = encoder.pictures(&seen)?;
+        let states = encoder.context(prompt, &rows)?;
+        let what = format!("the prompt read with two pictures ({merged:?} patches), {} tokens, {:.2} s", want.len(), begun.elapsed().as_secs_f64());
+        judged(what, &bf16s(&states), "states", 1.25)?;
+    }
+    let files = diffuse_models::load::opened(&folder.join("transformer"))?;
+    let table = modulation(&gpu, &files, &[floats(&reference, "sigma")?[0], 0.0], 8)?;
+    for group in [0, QwenImage::GROUP] {
+        let model = QwenImage { noise: (32, 32), pictures: [(20, 28), (36, 16), (0, 0)], text: 200, group, zero_picture: true };
+        let transformer = Transformer::load(&gpu, &files, model, 8)?;
+        let mods = QwenImage::mods(&table, 0, 1);
+        let (velocity, took) = transformer.pass(reference.bytes("latents")?, reference.bytes("context")?, &mods)?;
+        // (In 8 bits the engine's own weights are approximate: its pass is several times bf16's error.)
+        let (kind, most) = if group == 0 { ("bf16".to_string(), 1.25) } else { (format!("8 bits, a scale for {group} numbers"), 12.0) };
+        judged(format!("a pass with two pictures in {kind}, {:.0} ms", took.as_secs_f64() * 1e3), &bf16s(&velocity), "velocity", most)?;
+    }
+    println!("{}", if right { "right" } else { "WRONG" });
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "edit") && args.len() >= 4 {
@@ -288,6 +340,9 @@ fn main() -> Result<()> {
     }
     if args.first().is_some_and(|a| a == "text") && args.len() >= 4 {
         return text(&args);
+    }
+    if args.first().is_some_and(|a| a == "pictures") && args.len() >= 4 {
+        return pictures(&args);
     }
     if args.first().is_some_and(|a| a == "vae") && args.len() >= 3 {
         return vae(&args);
@@ -304,12 +359,14 @@ fn main() -> Result<()> {
     let (rows, cols, text) = (shape[0] as u32, shape[1] as u32, shape[2] as u32);
     // (A step's file: the picture's own grid, and a negative prompt.)
     let picture = if shape.len() >= 5 { (shape[3] as u32, shape[4] as u32) } else { (rows, cols) };
+    // (And a second picture's.)
+    let pictures = [picture, if shape.len() >= 8 { (shape[6] as u32, shape[7] as u32) } else { (0, 0) }, (0, 0)];
     let text = if shape.len() >= 6 { text.max(shape[5] as u32) } else { text };
     let sigma = floats(&reference, "sigma")?[0];
     let gpu = Gpu::open()?;
     println!(
-        "{} (driver {}); {rows} x {cols} tokens and a picture's {} x {}, {text} of text, sigma {sigma}, zero_cond_t {zero}",
-        gpu.caps.name, gpu.caps.driver, picture.0, picture.1
+        "{} (driver {}); {rows} x {cols} tokens and the pictures' {pictures:?}, {text} of text, sigma {sigma}, zero_cond_t {zero}",
+        gpu.caps.name, gpu.caps.driver
     );
 
     let begun = Instant::now();
@@ -335,7 +392,7 @@ fn main() -> Result<()> {
         println!("the output's: {:.5} of rms (worst {w:.4})", d);
     }
 
-    let model = QwenImage { noise: (rows, cols), picture, text: text.max(128), group, zero_picture: zero };
+    let model = QwenImage { noise: (rows, cols), pictures, text: text.max(128), group, zero_picture: zero };
     let table: Vec<u8> = table.iter().flat_map(|v| to_bf16(*v).to_le_bytes()).collect();
     let mods = QwenImage::mods(&table, 0, 1);
     let transformer = Transformer::load(&gpu, &files, model, 8)?;

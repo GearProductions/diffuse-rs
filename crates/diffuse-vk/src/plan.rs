@@ -161,8 +161,8 @@ impl Gpu {
 
     /// Another plan of the same model in place of `old` (a window of another length, say), keeping the buffers
     /// `keep` says to whose name, size and kind are the same in both, with what they hold: the weights are not read
-    /// again. The others are made anew (and those the new plan names as zeros cleared), the old ones not kept
-    /// freed. On a failure, what was made and `old` are freed.
+    /// again. The old ones not kept are freed, then the others made anew (and those the new plan names as zeros
+    /// cleared): the card never holds both plans' at once. On a failure, what was made and `old` are freed.
     pub fn replan(&self, old: Loaded, plan: Plan, keep: impl Fn(&diffuse_spirv::plan::Space) -> bool) -> Result<Loaded> {
         self.dispatchable(&plan)?;
         let Loaded { plan: old_plan, buffers: old_buffers, pipelines: old_pipelines, stream: old_stream, .. } = old;
@@ -179,6 +179,17 @@ impl Gpu {
             None => (Some(Vec::new()), None),
         };
         let mut spare: Vec<Option<Buffer>> = old_buffers.into_iter().map(Some).collect();
+        let mut taken: Vec<Option<Buffer>> = plan
+            .buffers
+            .iter()
+            .map(|space| {
+                let same = old_plan.buffers.iter().position(|b| b.name == space.name && b.bytes == space.bytes && b.kind == space.kind);
+                same.filter(|_| keep(space)).and_then(|j| spare[j].take())
+            })
+            .collect();
+        for buffer in spare.into_iter().flatten() {
+            self.free(buffer);
+        }
         let mut loaded =
             Loaded { plan, buffers: Vec::new(), pipelines: Vec::new(), allocating: Duration::ZERO, compiling: Duration::ZERO, stream: None };
         let mut slots_left = old_slots;
@@ -190,8 +201,7 @@ impl Gpu {
             let start = Instant::now();
             let mut fresh = Vec::new();
             for (i, space) in loaded.plan.buffers.iter().enumerate() {
-                let same = old_plan.buffers.iter().position(|b| b.name == space.name && b.bytes == space.bytes && b.kind == space.kind);
-                match same.filter(|_| keep(space)).and_then(|j| spare[j].take()) {
+                match taken[i].take() {
                     Some(buffer) => loaded.buffers.push(buffer),
                     None => {
                         ensure!(space.bytes <= self.caps.max_binding, "{} is {} MB: more than one binding covers", space.name, space.bytes >> 20);
@@ -218,7 +228,7 @@ impl Gpu {
             let _ = self.keep_kernels();
             Ok(())
         })();
-        for buffer in spare.into_iter().flatten().chain(slots_left.into_iter().flatten().flatten()) {
+        for buffer in taken.into_iter().flatten().chain(slots_left.into_iter().flatten().flatten()) {
             self.free(buffer);
         }
         match made {
@@ -293,10 +303,16 @@ impl Gpu {
     /// The same, with every binding of the buffers named starting so many bytes further: a buffer that holds a
     /// row for each step of a sampling is read at this step's row, and nothing is written between steps.
     pub fn run_plan_shifted(&self, loaded: &Loaded, calls: Range<usize>, times: u32, shifts: &[(&str, u64)]) -> Result<Duration> {
+        self.run_listed_shifted(loaded, &calls.collect::<Vec<_>>(), times, shifts)
+    }
+
+    /// The same for some of the calls only, those of `listed` (in rising order): a plan with calls that some passes
+    /// leave out.
+    pub fn run_listed_shifted(&self, loaded: &Loaded, listed: &[usize], times: u32, shifts: &[(&str, u64)]) -> Result<Duration> {
+        debug_assert!(listed.is_sorted(), "calls in the plan's order");
         let shifts = shifts.iter().map(|(name, by)| loaded.index(name).map(|i| (i, *by))).collect::<Result<Vec<_>>>()?;
         let shift = |buffer: usize| shifts.iter().filter(|(i, _)| *i == buffer).map(|(_, by)| by).sum::<u64>();
-        let range = calls.clone();
-        let calls = &loaded.plan.calls[calls];
+        let calls: Vec<&diffuse_spirv::plan::Call> = listed.iter().map(|&i| &loaded.plan.calls[i]).collect();
         // A streamed block's buffers are bound in its slot (block k's in slot k % 2).
         let mut in_slot: Vec<Option<&Buffer>> = vec![None; loaded.buffers.len()];
         if let Some(stream) = &loaded.stream {
@@ -316,29 +332,30 @@ impl Gpu {
             .collect();
         match &loaded.stream {
             None => self.run(&steps, times),
-            Some(stream) => self.run_stream(loaded, stream, range, &steps, times),
+            Some(stream) => self.run_stream(loaded, stream, listed, &steps, times),
         }
     }
 
     /// A run of some calls of a streamed plan: in stretches, a block's own after its weights' copy into its slot.
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-    fn run_stream(&self, loaded: &Loaded, stream: &Stream, range: Range<usize>, steps: &[Step], times: u32) -> Result<Duration> {
+    fn run_stream(&self, loaded: &Loaded, stream: &Stream, listed: &[usize], steps: &[Step], times: u32) -> Result<Duration> {
         let mut segments = Vec::new();
-        let mut at = range.start;
+        let mut at = 0;
         for (k, calls) in stream.calls.iter().enumerate() {
-            let (start, end) = (calls.start.max(range.start), calls.end.min(range.end));
+            // (Where the block's calls are among those listed.)
+            let [start, end] = [calls.start, calls.end].map(|c| listed.partition_point(|&i| i < c));
             if start >= end {
                 continue;
             }
             if at < start {
-                segments.push(crate::run::Segment { steps: at - range.start..start - range.start, copies: None });
+                segments.push(crate::run::Segment { steps: at..start, copies: None });
             }
             let copies = stream.blocks[k].iter().enumerate().map(|(j, &b)| (&loaded.buffers[b], &stream.slots[k % 2][j])).collect();
-            segments.push(crate::run::Segment { steps: start - range.start..end - range.start, copies: Some((k % 2, copies)) });
+            segments.push(crate::run::Segment { steps: start..end, copies: Some((k % 2, copies)) });
             at = end;
         }
-        if at < range.end {
-            segments.push(crate::run::Segment { steps: at - range.start..range.end - range.start, copies: None });
+        if at < listed.len() {
+            segments.push(crate::run::Segment { steps: at..listed.len(), copies: None });
         }
         let mut took = Duration::ZERO;
         for _ in 0..times {
@@ -348,7 +365,7 @@ impl Gpu {
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    fn run_stream(&self, _: &Loaded, _: &Stream, _: Range<usize>, _: &[Step], _: u32) -> Result<Duration> {
+    fn run_stream(&self, _: &Loaded, _: &Stream, _: &[usize], _: &[Step], _: u32) -> Result<Duration> {
         bail!("streamed blocks are loaded whole on this machine")
     }
 }

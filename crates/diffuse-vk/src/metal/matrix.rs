@@ -38,8 +38,10 @@ pub(super) fn product(g: Gemm, affine: bool) -> Result<Shader> {
         args.push((c, "res"));
         if let Plus::Gated(at) = plus {
             args.push((c, "gate"));
-            let (from, apart) = g.split.unwrap_or((0, 0));
-            writeln!(post, "float mult = float(gate[{at}+col+(row>={from}?{apart}:0)]);")?;
+            match g.levels {
+                Some(apart) => writeln!(post, "float mult = float(gate[{at}+col+levels[row]*{apart}]);")?,
+                None => writeln!(post, "float mult = float(gate[{at}+col]);")?,
+            }
         }
     }
     if g.bias {
@@ -48,6 +50,9 @@ pub(super) fn product(g: Gemm, affine: bool) -> Result<Shader> {
     if g.scales {
         args.push(("float", "scales"));
         post.push_str("z *= scales[col+W0];\n");
+    }
+    if g.levels.is_some() {
+        args.push(("uint", "levels"));
     }
     if g.bias {
         post.push_str("z += float(bias[col]);\n");
@@ -70,6 +75,9 @@ pub(super) fn product(g: Gemm, affine: bool) -> Result<Shader> {
     } else if g.gelu {
         // erf(z/sqrt(2)), Abramowitz and Stegun 7.1.26.
         post.push_str("float t=1.f/(1.f+0.2316419f*abs(z));float e=t*(0.254829592f+t*(-0.284496736f+t*(1.421413741f+t*(-1.453152027f+t*1.061405429f))))*exp(-0.5f*z*z);z*=0.5f*(1.f+copysign(1.f-e,z));\n");
+    } else if g.situ {
+        // MOSS-Image's capped gate: `z` is the hidden number, `up[i]` (the pair's second sum) its gate.
+        post.push_str("float hold=up[i];z=25.f*tanh(z/25.f)*4.f*tanh(clamp(hold/4.f,-10.f,10.f))/(1.f+exp(-hold));\n");
     } else if g.pair != 0 || g.silu {
         post.push_str("z/=1.f+exp(-z);\n");
     }
@@ -114,7 +122,9 @@ pub(super) fn product(g: Gemm, affine: bool) -> Result<Shader> {
     }}"#,
             g.pair
         )?;
-        post.push_str("z *= up[i];\n");
+        if !g.situ {
+            post.push_str("z *= up[i];\n");
+        }
     }
     let (mut taps, mut lead, mut delta, mut weight) = (1, 0, "0".to_string(), "tap".to_string());
     if let Some(conv) = g.conv {

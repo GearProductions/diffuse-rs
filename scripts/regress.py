@@ -172,7 +172,7 @@ def main():
             failures.append(f"driver errors: {errors.group(1)}")
         if re.search(r"\bWRONG\b|OTHER LATENTS|NOT the reference", output):
             failures.append("the check says WRONG")
-        moved, betters, news = judge(check, now, baseline.get(name, {})) if not args.record else ([], [], [])
+        moved, betters, news = judge(check, now, baseline.get(name, {}))
         # Slower and nothing else: run once more, each time its faster run's (a test machine's other work, a
         # card still at its idle clocks, slows one run; a regression slows both).
         if moved and not failures and all(m.startswith("time") for m in moved):
@@ -183,6 +183,9 @@ def main():
                 now = {k: min(v, second.get(k, v)) if k.startswith("time") else v for k, v in now.items()}
                 results[name] = now
                 moved, betters, news = judge(check, now, baseline.get(name, {}))
+        # (Recorded on purpose, what moved is said, and is not a failure.)
+        if args.record:
+            moved, news = [], [f"moved, {m}" for m in moved] + news
         failures += moved
         verdict = "FAILED" if failures else "ok"
         print(f"-- {name}: {verdict} ({took:.0f} s; {len(now)} numbers)")

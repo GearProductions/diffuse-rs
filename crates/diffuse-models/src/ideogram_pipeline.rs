@@ -6,10 +6,11 @@
 use crate::flux2::{Products, SingleBlock, from_bf16, to_bf16};
 use crate::flux2_vae;
 use crate::ideogram::{Ideogram, TimeEmbed};
-use crate::klein::{Decoded, Held, Loading, Sampled};
+use crate::klein::{Decoded, Held, Loading, Passes, Sampled, vectors};
 use crate::load;
 use crate::parts::{self, Parted};
 use crate::qwen3::{Qwen3, Size};
+use crate::sampler::{self, Kept, Move};
 use anyhow::{Context, Result, ensure};
 use diffuse_spirv::plan::Kind;
 use diffuse_text::Tokenizer;
@@ -38,9 +39,11 @@ pub fn check_size(width: u32, height: u32) -> Result<()> {
 }
 
 /// The text encoder on the card, laid out for prompts of up to so many tokens: whole where the card holds it (13.9 GB),
-/// else in parts loaded one after another for each prompt (`parts`).
+/// else in parts loaded one after another for each prompt (`parts`). Krea 2's too, of another size and other states.
 pub struct TextEncoder<'a> {
     gpu: &'a Gpu,
+    size: Size,
+    read: &'static [u32],
     card: OnCard<'a>,
     file: &'a WeightFile,
     tokens: u32,
@@ -57,27 +60,32 @@ enum OnCard<'a> {
 impl<'a> TextEncoder<'a> {
     /// For prompts of up to `tokens` tokens (taken 128 at a time).
     pub fn load(gpu: &'a Gpu, file: &'a WeightFile, tokens: u32, threads: usize) -> Result<Self> {
+        Self::load_as(gpu, file, Size::QWEN3_VL_8B, Qwen3::IDEOGRAM, tokens, threads)
+    }
+
+    /// The same of a language model of another size, the states after the layers `read`.
+    pub fn load_as(gpu: &'a Gpu, file: &'a WeightFile, size: Size, read: &'static [u32], tokens: u32, threads: usize) -> Result<Self> {
         let start = Instant::now();
         let tokens = tokens.max(1).next_multiple_of(128);
-        let layout = Qwen3 { tokens, bounded: false, states: Qwen3::IDEOGRAM, size: Size::QWEN3_VL_8B };
+        let layout = Qwen3 { tokens, bounded: false, states: read, size };
         let mut bound = 0f32;
         for (queries, keys) in layout.attention_scales() {
             bound =
                 bound.max(SingleBlock::klein(128, false).score_bound(&Qwen3::numbers(file.bytes(&queries)?), &Qwen3::numbers(file.bytes(&keys)?)));
         }
         let plan = Qwen3 { bounded: bound < SingleBlock::BOUNDED_UNDER, ..layout }.plan();
-        let turns: Vec<u8> = Size::QWEN3_VL_8B.turns(tokens).iter().flat_map(|v| v.to_le_bytes()).collect();
+        let turns: Vec<u8> = size.turns(tokens).iter().flat_map(|v| v.to_le_bytes()).collect();
         let budget = parts::budget(gpu);
         if parts::bytes(&plan) > budget {
             let parted = Parted::new(plan, budget)?;
             let loading = Loading { ready: start.elapsed(), ..Loading::default() };
-            return Ok(TextEncoder { gpu, card: OnCard::Parts(parted), file, tokens, turns, threads, loading });
+            return Ok(TextEncoder { gpu, size, read, card: OnCard::Parts(parted), file, tokens, turns, threads, loading });
         }
         let held = Held::new(gpu, plan)?;
         let weights = load::weights(gpu, &held, file, threads)?;
         gpu.fill(&held, "turns", &turns)?;
         let loading = Loading { ready: start.elapsed(), compiling: held.compiling, weights: weights.took };
-        Ok(TextEncoder { gpu, card: OnCard::Whole(held), file, tokens, turns, threads, loading })
+        Ok(TextEncoder { gpu, size, read, card: OnCard::Whole(held), file, tokens, turns, threads, loading })
     }
 
     /// The parts the encoder runs in for each prompt: 1 where the card holds it whole.
@@ -88,17 +96,17 @@ impl<'a> TextEncoder<'a> {
         }
     }
 
-    /// The 13 states the transformer reads of a prompt's ids (`ids`), in `Qwen3::IDEOGRAM`'s order: each the
-    /// prompt's tokens' rows of 4096 bf16.
+    /// The states the transformer reads of a prompt's ids (`ids`), in the order of the layers read (Ideogram's 13:
+    /// `Qwen3::IDEOGRAM`): each the prompt's tokens' rows of 4096 bf16 (2560 of the 4B).
     pub fn states(&self, ids: &[u32]) -> Result<Vec<Vec<u8>>> {
         let gpu = self.gpu;
         ensure!(!ids.is_empty() && ids.len() <= self.tokens as usize, "the encoder is laid out for prompts of 1 to {} tokens", self.tokens);
         let mut padded = ids.to_vec();
         padded.resize(self.tokens as usize, 0);
-        let table = self.file.bytes(&Size::QWEN3_VL_8B.table())?;
-        let embeddings = Size::QWEN3_VL_8B.embeddings(&padded, table);
+        let table = self.file.bytes(&self.size.table())?;
+        let embeddings = self.size.embeddings(&padded, table);
         let prompt = (ids.len() as u32).to_le_bytes();
-        let names: Vec<String> = Qwen3::IDEOGRAM.iter().map(|n| format!("states.{n}")).collect();
+        let names: Vec<String> = self.read.iter().map(|n| format!("states.{n}")).collect();
         let mut states = match &self.card {
             OnCard::Whole(held) => {
                 gpu.fill(held, "embeddings", &embeddings)?;
@@ -112,7 +120,7 @@ impl<'a> TextEncoder<'a> {
                 parted.run(gpu, std::slice::from_ref(self.file), self.threads, &inputs, &outputs)?.outputs
             }
         };
-        let row = Size::QWEN3_VL_8B.width as usize * 2;
+        let row = self.size.width as usize * 2;
         for state in &mut states {
             state.truncate(ids.len() * row);
         }
@@ -203,15 +211,8 @@ impl<'a> Transformer<'a> {
     /// laid out as the noise.
     pub fn sample(&self, states: &[Vec<u8>], noise: &[f32]) -> Result<Sampled> {
         let (gpu, loaded, start) = (self.held.gpu, &*self.held, Instant::now());
-        ensure!(noise.len() == (self.model.img * Ideogram::LATENT) as usize, "the noise is not {} tokens of 128", self.model.img);
-        let states: Vec<&[u8]> = states.iter().map(|s| s.as_slice()).collect();
-        gpu.fill(loaded, "context", &self.model.context(&states))?;
         let times = Ideogram::schedule(self.steps, 16 * self.rows, 16 * self.cols);
-        let vecs: Vec<u8> = std::thread::scope(|threads| {
-            let started: Vec<_> = times[..self.steps as usize].iter().map(|t| threads.spawn(|| self.time.vec(*t))).collect();
-            started.into_iter().flat_map(|t| t.join().expect("a timestep's vector")).collect()
-        });
-        gpu.fill(loaded, "vec", &vecs)?;
+        self.given(states, noise, &times[..self.steps as usize].iter().map(|t| *t as f64).collect::<Vec<_>>())?;
         gpu.fill(loaded, "steps", &Ideogram::steps(&times))?;
         gpu.fill(loaded, "state", &noise.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
         gpu.fill(loaded, "latents", &noise.iter().flat_map(|v| to_bf16(*v).to_le_bytes()).collect::<Vec<u8>>())?;
@@ -227,6 +228,42 @@ impl<'a> Transformer<'a> {
         let latents = gpu.read(loaded, "state")?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
         let flops = self.step_flops * self.steps as f64;
         Ok(Sampled { latents, took: start.elapsed(), on_card, flops, held, steps: each[1..].to_vec() })
+    }
+
+    /// What every pass of a sampling reads, put on the card: the prompt's states and each time's vector.
+    fn given(&self, states: &[Vec<u8>], noise: &[f32], times: &[f64]) -> Result<()> {
+        let (gpu, loaded) = (self.held.gpu, &*self.held);
+        ensure!(noise.len() == (self.model.img * Ideogram::LATENT) as usize, "the noise is not {} tokens of 128", self.model.img);
+        let states: Vec<&[u8]> = states.iter().map(|s| s.as_slice()).collect();
+        gpu.fill(loaded, "context", &self.model.context(&states))?;
+        gpu.fill(loaded, "vec", &vectors(times, self.steps, |t| self.time.vec(t)))
+    }
+
+    /// The noise levels of the makers' schedule in so many steps for the picture's size: its times are how much of
+    /// the picture is there, 1 less the noise. (The last is a hair over 0, as theirs.)
+    pub fn schedule(&self, steps: u32) -> Vec<f64> {
+        Ideogram::schedule(steps, 16 * self.rows, 16 * self.cols).iter().map(|t| 1.0 - *t as f64).collect()
+    }
+
+    /// The same by any sampler: `moves` (`Sampler::moves` of a `schedule`), of as many calls as the steps the
+    /// transformer was laid out for or fewer. `fresh` draws a call's noise where the sampler asks for one, laid out
+    /// as the latents; `kept` is what is kept of a picture, if any.
+    pub fn walk(
+        &self,
+        states: &[Vec<u8>],
+        noise: &[f32],
+        moves: &[Move],
+        kept: Option<&Kept>,
+        fresh: impl FnMut(usize) -> Vec<f32>,
+    ) -> Result<Sampled> {
+        let (start, times) = (Instant::now(), moves.iter().map(|m| 1.0 - m.sigma).collect::<Vec<_>>());
+        ensure!(!moves.is_empty() && moves.len() <= self.steps as usize, "the transformer is laid out for {} calls, not {}", self.steps, moves.len());
+        self.given(states, noise, &times)?;
+        self.held.gpu.run_plan(&self.held, 0..self.prompt_calls, 1)?;
+        // (The model's time runs towards the picture: its velocity is the opposite of the noise levels'.)
+        let mut passes = Passes::new(&self.held, self.prompt_calls, Ideogram::VEC_STEP, (-1.0, 1.0))?;
+        let latents = sampler::walk(moves, noise.to_vec(), |call, x| passes.keeping(kept, call, moves[call].sigma, x), fresh)?;
+        Ok(passes.sampled(latents, start, self.step_flops))
     }
 
     /// One pass at time `t` on the picture's tokens `x` (bf16 as the model takes them) with the prompt's states:

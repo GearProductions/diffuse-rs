@@ -19,8 +19,59 @@ import time
 for path in [os.path.join(os.environ["LTX_CODE"], p, "src") for p in ("ltx-pipelines", "ltx-core")] + [os.environ["LTX_PYLIB"]]:
     sys.path.insert(0, path)
 
+import safetensors  # noqa: E402
 import torch  # noqa: E402
 from safetensors.torch import save_file  # noqa: E402
+
+# With LTX_LEAN: for a machine without the memory of its models. A file's tensors are read one by one (Windows
+# counts the whole of a mapped file against the memory it can promise), and the models streamed from the disk at
+# every pass (their `OffloadMode.DISK`: slower, the same numbers).
+LEAN = os.environ.get("LTX_LEAN") is not None
+
+
+class Reader:
+    """`safetensors.safe_open` by ordinary reads."""
+
+    DTYPES = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32, "F64": torch.float64, "I64": torch.int64,
+              "I32": torch.int32, "U8": torch.uint8, "I8": torch.int8, "BOOL": torch.bool}
+
+    def __init__(self, path, framework="pt", device="cpu"):
+        import json
+
+        self.file, self.device = open(path, "rb"), device
+        length = int.from_bytes(self.file.read(8), "little")
+        self.tensors, self.start = json.loads(self.file.read(length)), 8 + length
+        self.about = self.tensors.pop("__metadata__", None)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.file.close()
+
+    def metadata(self):
+        return self.about
+
+    def keys(self):
+        return list(self.tensors)
+
+    def get_slice(self, name):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(get_shape=lambda: self.tensors[name]["shape"])
+
+    def get_tensor(self, name):
+        t = self.tensors[name]
+        first, last = t["data_offsets"]
+        self.file.seek(self.start + first)
+        data = bytearray(self.file.read(last - first))
+        dtype = self.DTYPES[t["dtype"]]
+        made = torch.frombuffer(data, dtype=dtype) if data else torch.empty(0, dtype=dtype)
+        return made.reshape(t["shape"]).to(self.device)
+
+
+if LEAN:
+    safetensors.safe_open = Reader
 
 
 def windows_host_buffers() -> None:
@@ -234,7 +285,7 @@ def video(folder: str, prompt_file: str, out: str, height: str, width: str, fram
         model_paths=paths,
         spatial_upsampler_path=f"{m}/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
         loras=(),
-        offload_mode=OffloadMode.CPU,
+        offload_mode=OffloadMode.DISK if LEAN else OffloadMode.CPU,
     )
     prompt = open(prompt_file, encoding="utf-8").read()
     start = time.time()
@@ -317,7 +368,7 @@ def iclora(
         model_paths=paths,
         spatial_upsampler_path=f"{m}/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
         loras=[LoraPathStrengthAndSDOps(lora, 1.0, LTXV_LORA_COMFY_RENAMING_MAP)],
-        offload_mode=OffloadMode.CPU,
+        offload_mode=OffloadMode.DISK if LEAN else OffloadMode.CPU,
         stages=(ICLoraStageConfig(resolution_divisor=1, apply_ic_lora=True, sigmas=tuple(DISTILLED_SIGMA_VALUES)),) if stages == "1" else None,
     )
     prompt = open(prompt_file, encoding="utf-8").read()
@@ -334,6 +385,91 @@ def iclora(
             video_conditioning=[(guide, 1.0)],
             tiling_config=None,
         )
+        video_frames = torch.cat([chunk.to("cpu") for chunk in result.video])
+    print(f"the pipeline: {time.time() - start:.1f} s; {calls[0]} transformer calls")
+    keep("frames", video_frames)
+    save_file(saved, out)
+
+
+def images(folder: str, prompt_file: str, out: str, height: str, width: str, frames: str, *pictures: str) -> None:
+    """Their distilled pipeline (`DistilledPipeline`, seed 10) with pictures, each `<file>@<frame>:<strength>[:replace]`: in
+    place of that frame with `replace`, else a guide at it (it may be before the video). Saved: each picture as the
+    pipeline scales it (`image.{i}`, re-compressed at its checkpoint's CRF, height x width x 3 bytes) with
+    `image.{i}.at` (its frame, its strength, 1 for one in place); each transformer call's `step.{n}.video` (the video's
+    tokens, then the guides'), `step.{n}.clean`, `step.{n}.mask`, `step.{n}.positions`, `step.{n}.audio`,
+    `step.{n}.sigma`, its `step.{n}.video_x0` and `step.{n}.audio_x0`; the context; the frames."""
+    from ltx_pipelines.distilled import DistilledPipeline
+    from ltx_pipelines.utils import denoisers
+    from ltx_pipelines.utils.blocks import image_conditioner, prompt_encoder
+    from ltx_pipelines.utils.model_paths import ModelPaths
+    from ltx_pipelines.utils.types import ImageConditioningInput, OffloadMode
+
+    windows_host_buffers()
+    saved: dict[str, torch.Tensor] = {}
+
+    def keep(name: str, tensor: torch.Tensor) -> None:
+        saved[name] = tensor.detach().to("cpu").contiguous().clone()
+
+    inputs = []
+    for i, picture in enumerate(pictures):
+        path, at = picture.rsplit("@", 1)
+        frame, strength, *how = at.split(":")
+        make = ImageConditioningInput.replace if how == ["replace"] else ImageConditioningInput.guide
+        inputs.append(make(path, int(frame), float(strength)))
+        saved[f"image.{i}.at"] = torch.tensor([float(frame), float(strength), float(how == ["replace"])])
+    real_load = image_conditioner.ImageConditioner.load_conditionings
+
+    def load(self, *args, **kwargs):
+        loaded = real_load(self, *args, **kwargs)
+        for i, image in enumerate(loaded):
+            keep(f"image.{i}", torch.tensor(image.still.future.result().pixels))
+        return loaded
+
+    image_conditioner.ImageConditioner.load_conditionings = load
+    real_prompt = prompt_encoder.PromptEncoder.__call__
+
+    def prompt_call(self, prompts, **kwargs):
+        result = real_prompt(self, prompts, **kwargs)
+        keep("context.video", result[0].video_encoding[0])
+        keep("context.audio", result[0].audio_encoding[0])
+        return result
+
+    prompt_encoder.PromptEncoder.__call__ = prompt_call
+    calls = [0]
+    real_denoise = denoisers.SimpleDenoiser.__call__
+
+    def denoise(self, transformer, video_state, audio_state, sigmas, step_index, v_context=None, a_context=None):
+        n = calls[0]
+        keep(f"step.{n}.video", video_state.latent[0])
+        keep(f"step.{n}.clean", video_state.clean_latent[0])
+        keep(f"step.{n}.mask", video_state.denoise_mask.tensor[0].reshape(-1).float())
+        keep(f"step.{n}.positions", video_state.positions[0].float())
+        keep(f"step.{n}.audio", audio_state.latent[0])
+        keep(f"step.{n}.sigma", sigmas[step_index].reshape(1).float())
+        result = real_denoise(self, transformer, video_state, audio_state, sigmas, step_index, v_context, a_context)
+        keep(f"step.{n}.video_x0", result.video.denoised[0])
+        keep(f"step.{n}.audio_x0", result.audio.denoised[0])
+        calls[0] += 1
+        print(f"step {n}: sigma {float(sigmas[step_index]):.6f}, video tokens {video_state.latent.shape[1]}", flush=True)
+        return result
+
+    denoisers.SimpleDenoiser.__call__ = denoise
+    m = folder.rstrip("/")
+    pipeline = DistilledPipeline(
+        model_paths=ModelPaths.from_split(
+            transformer_path=f"{m}/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors",
+            text_encoder_path=f"{m}/text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors",
+            video_vae_path=f"{m}/vae/ltx-2.5-video-vae-conv-bf16.safetensors",
+            audio_vae_path=f"{m}/vae/ltx-2.5-audio-vae-bf16.safetensors",
+        ),
+        spatial_upsampler_path=f"{m}/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
+        loras=(),
+        offload_mode=OffloadMode.DISK if LEAN else OffloadMode.CPU,
+    )
+    prompt = open(prompt_file, encoding="utf-8").read()
+    start = time.time()
+    with torch.inference_mode():
+        result = pipeline(prompt=prompt, seed=10, height=int(height), width=int(width), frame_rate=24.0, images=inputs, num_frames=int(frames))
         video_frames = torch.cat([chunk.to("cpu") for chunk in result.video])
     print(f"the pipeline: {time.time() - start:.1f} s; {calls[0]} transformer calls")
     keep("frames", video_frames)
@@ -534,10 +670,287 @@ def audio(folder: str, video_file: str, out: str) -> None:
     save_file(saved, out)
 
 
+def listen(folder: str, sound: str, seconds: str, out: str) -> None:
+    """The audio encoder on the first seconds of a file's sound, as audio-to-video and retake read it
+    (`decode_audio_from_file`, `encode_audio`): `sound` and `rate` (as decoded), `sound16` (resampled to 16 kHz), `mel`
+    (the log-mel spectrogram: sides x rows x bins), `latent` (tokens x 128), and `latent.float`, the encoder made
+    float32 throughout."""
+    from ltx_core.model.audio_vae.ops import AudioProcessor
+    from ltx_pipelines.utils.blocks.audio_conditioner import AudioConditioner
+    from ltx_pipelines.utils.media_io import decode_audio_from_file
+
+    device = torch.device("cuda")
+    block = AudioConditioner(f"{folder.rstrip('/')}/vae/ltx-2.5-audio-vae-bf16.safetensors", torch.bfloat16, device)
+    audio = decode_audio_from_file(sound, device, 0.0, float(seconds))
+    saved = {"sound": audio.waveform[0].float().cpu().contiguous(), "rate": torch.tensor([audio.sampling_rate], dtype=torch.int32)}
+
+    def run(encoder):
+        for name, dtype in (("latent", torch.bfloat16), ("latent.float", torch.float32)):
+            encoder = encoder.to(dtype)
+            processor = AudioProcessor(encoder.sample_rate, encoder.mel_bins, encoder.mel_hop_length, encoder.n_fft).to(device)
+            mel = processor.waveform_to_mel(audio)
+            latent = encoder(mel.to(dtype))
+            saved[name] = latent[0].permute(1, 0, 2).flatten(1).cpu().contiguous()
+        saved["sound16"] = processor.resample_audio(audio).waveform[0].float().cpu().contiguous()
+        saved["mel"] = mel[0].float().cpu().contiguous()
+
+    with torch.inference_mode():
+        block(run)
+    for k, v in saved.items():
+        print(k, tuple(v.shape))
+    save_file(saved, out)
+
+
+def recorded(saved: dict, steps: tuple[int, ...]) -> None:
+    """Has every later run keep its prompt's context (`context.video`, `context.audio`) and, of the transformer's calls
+    `steps`, both modalities' tokens: `step.{n}.{video|audio}` (as given), `.clean`, `.mask`, `.positions`, `.x0`, and
+    `step.{n}.sigma`. A modality the run has not is left out."""
+    from ltx_pipelines.utils import denoisers
+    from ltx_pipelines.utils.blocks import prompt_encoder
+
+    def keep(name: str, tensor: torch.Tensor) -> None:
+        saved[name] = tensor.detach().to("cpu").contiguous().clone()
+
+    real_prompt = prompt_encoder.PromptEncoder.__call__
+
+    def prompt_call(self, prompts, **kwargs):
+        result = real_prompt(self, prompts, **kwargs)
+        for name in ("video", "audio"):
+            if getattr(result[0], f"{name}_encoding") is not None:
+                keep(f"context.{name}", getattr(result[0], f"{name}_encoding")[0])
+        return result
+
+    prompt_encoder.PromptEncoder.__call__ = prompt_call
+    calls = [0]
+    real_denoise = denoisers.SimpleDenoiser.__call__
+
+    def denoise(self, transformer, video_state, audio_state, sigmas, step_index, *args, **kwargs):
+        n = calls[0]
+        result = real_denoise(self, transformer, video_state, audio_state, sigmas, step_index, *args, **kwargs)
+        for name, state, made in (("video", video_state, result.video), ("audio", audio_state, result.audio)):
+            if n in steps and state is not None:
+                keep(f"step.{n}.{name}", state.latent[0])
+                keep(f"step.{n}.{name}.clean", state.clean_latent[0])
+                keep(f"step.{n}.{name}.mask", state.denoise_mask.tensor[0].reshape(-1).float())
+                keep(f"step.{n}.{name}.positions", state.positions[0].float())
+                keep(f"step.{n}.{name}.x0", made.denoised[0])
+        if n in steps:
+            keep(f"step.{n}.sigma", sigmas[step_index].reshape(1).float())
+        calls[0] += 1
+        print(f"step {n}: sigma {float(sigmas[step_index]):.6f}", flush=True)
+        return result
+
+    denoisers.SimpleDenoiser.__call__ = denoise
+
+
+def split(folder: str, which: str = "distilled"):
+    from ltx_pipelines.utils.model_paths import ModelPaths
+
+    m = folder.rstrip("/")
+    return ModelPaths.from_split(
+        transformer_path=f"{m}/diffusion_models/ltx-2.5-22b-{which}-transformer-bf16.safetensors",
+        text_encoder_path=f"{m}/text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors",
+        video_vae_path=f"{m}/vae/ltx-2.5-video-vae-conv-bf16.safetensors",
+        audio_vae_path=f"{m}/vae/ltx-2.5-audio-vae-bf16.safetensors",
+    )
+
+
+def retake(folder: str, prompt_file: str, clip: str, start: str, end: str, what: str, out: str) -> None:
+    """Their retake (`RetakePipeline`, distilled, seed 10) of a clip from `start` to `end` seconds, of its `both`, its
+    `video` (the sound kept: the frozen modality) or its `audio`. Saved: calls 0 and 6 (`recorded`), the frames, the
+    sound."""
+    from ltx_pipelines.retake import RetakePipeline
+    from ltx_pipelines.utils.types import OffloadMode
+
+    windows_host_buffers()
+    saved: dict[str, torch.Tensor] = {}
+    recorded(saved, (0, 6))
+    pipeline = RetakePipeline(model_paths=split(folder), loras=[], distilled=True, offload_mode=OffloadMode.DISK if LEAN else OffloadMode.CPU)
+    begun = time.time()
+    with torch.inference_mode():
+        result = pipeline(
+            clip, open(prompt_file, encoding="utf-8").read(), float(start), float(end), 10, regenerate_video=what != "audio", regenerate_audio=what != "video"
+        )
+        saved["frames"] = torch.cat([chunk.to("cpu") for chunk in result.video]).contiguous()
+    saved["sound"] = result.audio.waveform.float().cpu().contiguous()
+    print(f"the pipeline: {time.time() - begun:.1f} s")
+    save_file(saved, out)
+
+
+def sound(folder: str, prompt_file: str, seconds: str, out: str) -> None:
+    """Their sound without a video (`T2AOneStagePipeline`'s parts, on the distilled levels without guidance, seed 10).
+    Saved: calls 0 and 6 (`recorded`), the `sound`."""
+    from ltx_core.components.noisers import GaussianNoiser
+    from ltx_core.types import AudioLatentShape
+    from ltx_pipelines.t2a_one_stage import T2AOneStagePipeline
+    from ltx_pipelines.utils import SimpleDenoiser
+    from ltx_pipelines.utils.constants import DISTILLED_SIGMAS
+    from ltx_pipelines.utils.types import ModalitySpec, OffloadMode, VideoAudio
+
+    windows_host_buffers()
+    saved: dict[str, torch.Tensor] = {}
+    recorded(saved, (0, 6))
+    pipeline = T2AOneStagePipeline(model_paths=split(folder), loras=(), offload_mode=OffloadMode.DISK if LEAN else OffloadMode.CPU)
+    with torch.inference_mode():
+        context = pipeline.prompt_encoder([open(prompt_file, encoding="utf-8").read()])[0].audio_encoding
+        shape = AudioLatentShape.from_duration(batch=1, duration=float(seconds)).to_torch_shape()
+        _, state = pipeline.stage(
+            denoiser=SimpleDenoiser(),
+            sigmas=DISTILLED_SIGMAS.to(dtype=torch.float32, device=pipeline.device),
+            noiser=GaussianNoiser(generator=torch.Generator(device=pipeline.device).manual_seed(10)),
+            modalities=VideoAudio(
+                audio=ModalitySpec(latent=torch.zeros(*shape, device=pipeline.device, dtype=pipeline.dtype), conditioning_fps=24.0, context=context)
+            ),
+        )
+        saved["sound"] = pipeline.audio_decoder(state.latent).waveform.float().cpu().contiguous()
+    save_file(saved, out)
+
+
+def guided(folder: str, prompt_file: str, out: str, fine: str = "") -> None:
+    """Steps 0 and 2 of the dev model's guided first stage (`TI2VidTwoStagesPipeline`, 4 steps; with `fine`, the first
+    two evaluations of `TI2VidTwoStagesHQPipeline`, the distilled LoRA at 0.25 in its weights), 1536 x 1024, 49 frames
+    at 24 a second, seed 10: `step.{n}.{video|audio}` (as given), each pass's result (`.cond`, `.uncond`, `.ptb`,
+    `.mod`), the guided one (`.x0`), `step.{n}.sigma`, and both contexts (`context.{video|audio}[.negative]`)."""
+    from ltx_core.loader import LTXV_LORA_COMFY_RENAMING_MAP, LoraPathStrengthAndSDOps
+    from ltx_pipelines.ti2vid_two_stages import TI2VidTwoStagesPipeline
+    from ltx_pipelines.ti2vid_two_stages_hq import TI2VidTwoStagesHQPipeline
+    from ltx_pipelines.utils import constants, denoisers
+    from ltx_pipelines.utils.blocks import prompt_encoder
+
+    class Enough(Exception):
+        pass
+
+    saved: dict[str, torch.Tensor] = {}
+    steps, calls = (0, 1) if fine else (0, 2), [0]
+    keep = lambda name, tensor: saved.__setitem__(name, tensor.detach().to("cpu").contiguous().clone())  # noqa: E731
+    real_prompt, real_guided = prompt_encoder.PromptEncoder.__call__, denoisers._guided_denoise
+
+    def prompt_call(self, prompts, **kwargs):
+        result = real_prompt(self, prompts, **kwargs)
+        for context, end in zip(result, ("", ".negative")):
+            keep(f"context.video{end}", context.video_encoding[0])
+            keep(f"context.audio{end}", context.audio_encoding[0])
+        return result
+
+    def denoise(transformer, video_state, audio_state, sigma, *args, **kwargs):
+        n = calls[0]
+        calls[0] += 1
+        result = real_guided(transformer, video_state, audio_state, sigma, *args, **kwargs)
+        if n in steps:
+            keep(f"step.{n}.sigma", sigma.reshape(1).float())
+            for name, state, made in (("video", video_state, result.video), ("audio", audio_state, result.audio)):
+                keep(f"step.{n}.{name}", state.latent[0])
+                keep(f"step.{n}.{name}.x0", made.denoised[0])
+                for which in ("cond", "uncond", "ptb", "mod"):
+                    if isinstance(getattr(made, which), torch.Tensor):
+                        keep(f"step.{n}.{name}.{which}", getattr(made, which)[0])
+        print(f"step {n}: sigma {float(sigma):.6f}", flush=True)
+        if n == steps[-1]:
+            raise Enough
+        return result
+
+    prompt_encoder.PromptEncoder.__call__, denoisers._guided_denoise = prompt_call, denoise
+    m = folder.rstrip("/")
+    lora = [LoraPathStrengthAndSDOps(f"{m}/loras/ltx-2.5-22b-distilled-lora-450-bf16.safetensors", 1.0, LTXV_LORA_COMFY_RENAMING_MAP)]
+    paths = split(folder, "dev")
+    upsampler = f"{m}/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"
+    if fine:
+        params = constants.LTX_2_3_HQ_PARAMS
+        pipeline = TI2VidTwoStagesHQPipeline(model_paths=paths, distilled_lora=lora, distilled_lora_strength_stage_1=0.25,
+                                             distilled_lora_strength_stage_2=0.5, spatial_upsampler_path=upsampler, loras=())
+    else:
+        params = constants.LTX_2_3_PARAMS
+        pipeline = TI2VidTwoStagesPipeline(model_paths=paths, distilled_lora=lora, spatial_upsampler_path=upsampler, loras=[])
+    try:
+        with torch.inference_mode():
+            pipeline(open(prompt_file, encoding="utf-8").read(), constants.DEFAULT_NEGATIVE_PROMPT, 10, 1024, 1536, 24.0, 4,
+                     params.video_guider_params, params.audio_guider_params, [], num_frames=49)
+    except Enough:
+        pass
+    for name, tensor in saved.items():
+        print(name, tuple(tensor.shape))
+    save_file(saved, out)
+
+
+def dfr(folder: str, prompt_file: str, out: str, height: str, width: str, frames: str, rounds: str = "1") -> None:
+    """Their `DFRPipeline` (seed 10, the Pixel-Spatial-Upscaler as its detailing LoRA, the diffusion autoencoder) with
+    `rounds` temporal upscalings. Saved: calls 0 and 6 (the first stage), 8 and 10 (the second), and the first two of
+    each of the first round's tiles (`recorded`, each with `.marked`: the tokens given the keyframes' vector); each
+    stage's latent and generated keyframes (`s1`, `s2`, `t1`..., `.keyframes`, `.positions`) and `s1.sound`; the temporal upscaler's first
+    input and output (`temporal.in`, `temporal.out`); the `frames` and the `sound`."""
+    from ltx_core.loader import LTXV_LORA_COMFY_RENAMING_MAP, LoraPathStrengthAndSDOps
+    from ltx_pipelines import dfr_pipeline
+    from ltx_pipelines.utils import denoisers
+    from ltx_pipelines.utils.types import OffloadMode
+
+    windows_host_buffers()
+    saved: dict[str, torch.Tensor] = {}
+    steps = (0, 6, 8, 10, 11, 12, 15, 16)
+    recorded(saved, steps)
+    calls, real = [0], denoisers.SimpleDenoiser.__call__
+
+    def denoise(self, transformer, video_state, *args, **kwargs):
+        if calls[0] in steps and video_state.keyframes_mask is not None:
+            saved[f"step.{calls[0]}.video.marked"] = video_state.keyframes_mask[0].reshape(-1).float().cpu().contiguous().clone()
+        calls[0] += 1
+        return real(self, transformer, video_state, *args, **kwargs)
+
+    denoisers.SimpleDenoiser.__call__ = denoise
+    m = folder.rstrip("/")
+    paths = split(folder)
+    paths = type(paths).from_split(
+        transformer_path=paths.transformer(), text_encoder_path=f"{m}/text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors",
+        video_vae_path=f"{m}/vae/ltx-2.5-video-vae-bf16.safetensors", audio_vae_path=f"{m}/vae/ltx-2.5-audio-vae-bf16.safetensors",
+    )
+    upscaler = f"{m}/latent_upscale_models/ltx-2.5-latent"
+    pipeline = dfr_pipeline.DFRPipeline(
+        model_paths=paths,
+        spatial_upsampler_path=f"{upscaler}-spatial-upscaler-x2-bf16-1.0.safetensors",
+        temporal_upsampler_path=f"{upscaler}-temporal-upscaler-x2-bf16-1.0.safetensors",
+        loras=[],
+        detailing_lora=[LoraPathStrengthAndSDOps(f"{m}/loras/ltx-2.5-22b-ic-lora-pixel-spatial-upscaler-x2-1.0.safetensors", 1.0, LTXV_LORA_COMFY_RENAMING_MAP)],
+        offload_mode=OffloadMode.DISK if LEAN else OffloadMode.CPU,
+    )
+
+    def sink(name, *, latent, keyframes, positions, **shape):
+        saved[name] = latent[0].detach().cpu().contiguous().clone()
+        saved[f"{name}.keyframes"] = keyframes[0].detach().cpu().contiguous().clone()
+        saved[f"{name}.positions"] = torch.tensor([float(p) for p in positions])
+
+    pipeline._stage_latent_sink = sink
+    first = dfr_pipeline.denoise_stage1
+
+    def stage1(**kwargs):
+        result = first(**kwargs)
+        sink("s1", latent=result.video_state.latent, keyframes=torch.cat(list(result.keyframes.values()), dim=2), positions=list(result.keyframes))
+        saved["s1.sound"] = result.audio_state.latent[0].detach().cpu().contiguous().clone()
+        return result
+
+    dfr_pipeline.denoise_stage1 = stage1
+    upsample = pipeline.temporal_upsampler
+
+    def temporal(latent):
+        result = upsample(latent)
+        if "temporal.in" not in saved:
+            saved["temporal.in"], saved["temporal.out"] = (v[0].detach().cpu().contiguous().clone() for v in (latent, result))
+        return result
+
+    pipeline.temporal_upsampler = temporal
+    begun = time.time()
+    with torch.inference_mode():
+        result = pipeline(open(prompt_file, encoding="utf-8").read(), 10, int(height), int(width), 24.0, [], num_frames=int(frames), temporal_upscalings=int(rounds))
+        saved["frames"] = torch.cat([chunk.to("cpu") for chunk in result.video]).contiguous()
+    saved["sound"] = result.audio.waveform.float().cpu().contiguous()
+    print(f"the pipeline: {time.time() - begun:.1f} s, {calls[0]} calls")
+    for name, tensor in saved.items():
+        print(name, tuple(tensor.shape), tensor.dtype)
+    save_file(saved, out)
+
+
 if __name__ == "__main__":
     mode, *args = sys.argv[1:]
     if "--tile" in args:
         i = args.index("--tile")
         TILE = [int(v) for v in args[i + 1].split(",")]
         del args[i : i + 2]
-    {"states": states, "video": video, "exact": exact, "audio": audio, "encode": encode, "iclora": iclora, "hdr": hdr}[mode](*args)
+    {"states": states, "video": video, "exact": exact, "audio": audio, "encode": encode, "iclora": iclora, "images": images, "hdr": hdr, "listen": listen, "retake": retake, "sound": sound, "guided": guided, "dfr": dfr}[mode](*args)

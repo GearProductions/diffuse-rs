@@ -59,12 +59,12 @@ pub struct Upscaled {
 }
 
 /// Three planes (red, green, blue) as one row after another of pixels of three numbers, and back.
-fn interleaved(planes: &[f32]) -> Vec<f32> {
+pub(crate) fn interleaved(planes: &[f32]) -> Vec<f32> {
     let n = planes.len() / 3;
     (0..3 * n).map(|i| planes[(i % 3) * n + i / 3]).collect()
 }
 
-fn planar(pixels: &[f32]) -> Vec<f32> {
+pub(crate) fn planar(pixels: &[f32]) -> Vec<f32> {
     let n = pixels.len() / 3;
     (0..3 * n).map(|i| pixels[(i % n) * 3 + i / n]).collect()
 }
@@ -88,7 +88,7 @@ impl<'a> Upscaler<'a> {
             bound = bound.max(SingleBlock::klein(128, false).score_bound(&q, &k));
         }
         let model = KandinskySr { step, shift: SingleBlock::shift(bound) };
-        let (encoder, decoder) = (Encoder { height: KandinskySr::TILE, width: KandinskySr::TILE }, Decoder::flux1(64, 64));
+        let (encoder, decoder) = (Encoder::flux1(KandinskySr::TILE, KandinskySr::TILE), Decoder::flux1(64, 64));
         let plans = [encoder.plan(), model.plan(), decoder.plan()];
         let flops = plans[1].flops();
         let weights = plans.iter().map(|p| p.bytes(Kind::Weight)).sum();
@@ -122,7 +122,7 @@ impl<'a> Upscaler<'a> {
 
     /// The encoder's mean of a tile (three planes of 1024 x 1024, 0 to 1): 16 channels of 128 x 128.
     pub fn encode(&self, planes: &[f32]) -> Result<(Vec<f32>, Duration)> {
-        let (gpu, layout) = (self.encoder.gpu, Encoder { height: KandinskySr::TILE, width: KandinskySr::TILE });
+        let (gpu, layout) = (self.encoder.gpu, Encoder::flux1(KandinskySr::TILE, KandinskySr::TILE));
         let pixels: Vec<f32> = interleaved(planes).iter().map(|v| v * 2.0 - 1.0).collect();
         gpu.fill(&self.encoder, "picture", &layout.given(&pixels))?;
         let took = gpu.run_plan(&self.encoder, 0..self.encoder.plan.calls.len(), 1)?;

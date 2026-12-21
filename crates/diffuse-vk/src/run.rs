@@ -140,6 +140,7 @@ impl Gpu {
     /// starts as soon as the stretch that last read that slot is done, so a stretch's weights arrive while the
     /// stretches before it compute (timeline semaphores order them). Without one, each copy runs before its stretch.
     pub fn run_streamed(&self, steps: &[Step], segments: &[Segment]) -> Result<Duration> {
+        self.stop.check()?;
         self.check(steps)?;
         let all: Vec<&Step> = steps.iter().collect();
         let region = |from: &Buffer, to: &Buffer| [vk::BufferCopy::default().size(from.size.min(to.size))];
@@ -363,6 +364,7 @@ impl Gpu {
 
     /// Writes bytes into a buffer, from `offset`.
     pub fn upload(&self, to: &Buffer, offset: u64, bytes: &[u8]) -> Result<()> {
+        self.stop.check()?;
         if offset + bytes.len() as u64 > to.size {
             bail!("{} bytes at {offset} do not fit a buffer of {}", bytes.len(), to.size);
         }
@@ -408,6 +410,7 @@ impl Gpu {
                         used = (used + to[next].size).next_multiple_of(4096);
                         next += 1;
                     }
+                    self.stop.check()?;
                     write(&mut batch)?;
                     drop(batch);
                     self.submit(|cmd| {
@@ -444,6 +447,7 @@ impl Gpu {
                 let bytes = std::slice::from_raw_parts_mut(at, to.size as usize);
                 let region = [vk::BufferCopy::default().size(to.size)];
                 for i in 0..count {
+                    self.stop.check()?;
                     write(i, bytes)?;
                     self.submit(|cmd| self.device.cmd_copy_buffer(cmd, staging.buffer, to.buffer, &region))?;
                     after(i)?;
@@ -608,6 +612,7 @@ impl Gpu {
     /// Runs the steps in order, `times` over, as one submission, and waits. The time is the whole submission's, by
     /// the clock of this machine.
     pub fn run(&self, steps: &[Step], times: u32) -> Result<Duration> {
+        self.stop.check()?;
         self.check(steps)?;
         self.run_checked(steps, times)
     }
@@ -822,6 +827,7 @@ pub struct Repeated<'a> {
 impl Repeated<'_> {
     /// One run: `input` (the input buffer's bytes, whole) in, the output buffer's bytes back.
     pub fn run(&mut self, input: &[u8]) -> Result<&[u8]> {
+        self.gpu.stop.check()?;
         ensure!(input.len() as u64 == self.sizes.0, "the run takes {} bytes, it was given {}", self.sizes.0, input.len());
         let gpu = self.gpu;
         let _one_at_a_time = gpu.busy.lock().unwrap_or_else(|e| e.into_inner());

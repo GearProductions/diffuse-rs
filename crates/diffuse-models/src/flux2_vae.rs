@@ -15,7 +15,7 @@
 //! convolution's with its window brought first.
 
 use crate::flux2::{SingleBlock, to_bf16};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use diffuse_spirv::Elem;
 use diffuse_spirv::attention::Attention;
 use diffuse_spirv::gemm::{Conv, Gemm, Plus, Tiling, Window};
@@ -31,6 +31,8 @@ pub struct Decoder {
     pub rows: u32,
     pub cols: u32,
     pub latents: Latents,
+    /// Channels of the four levels in the order they run; the middle has the first's. `LEVELS`, or `SMALL`.
+    pub levels: [u32; 4],
 }
 
 /// Which autoencoder's latents the decoder starts from.
@@ -105,10 +107,10 @@ impl Build {
         self.p.call(format!("{name}: convolution"), g.kernel(), g.groups(), &binds, flops);
     }
 
-    /// The attention in the middle of an autoencoder, on the image in `x` (512 channels): a group norm, one head
+    /// The attention in the middle of an autoencoder, on the image in `x` (`w` channels): a group norm, one head
     /// over the pixels, a layer, the result added to `x` in place.
-    fn middle(&mut self, name: &str, image: Image, x: usize) {
-        let (w, pixels) = (Decoder::MIDDLE, image.height * image.width);
+    fn middle(&mut self, name: &str, image: Image, w: u32, x: usize) {
+        let pixels = image.height * image.width;
         let rows = |n: u32| pixels as u64 * n as u64 * 2;
         let normed = self.p.buffer("flat.normed", rows(w), Kind::Scratch);
         // (The attention reads whole blocks of keys: past the last pixel, to the end of the last block walked.)
@@ -189,11 +191,21 @@ impl Build {
 impl Decoder {
     /// FLUX.2's decoder.
     pub fn flux2(rows: u32, cols: u32) -> Decoder {
-        Decoder { rows, cols, latents: Latents::Flux2 }
+        Decoder { rows, cols, latents: Latents::Flux2, levels: Self::LEVELS }
+    }
+    /// FLUX.2's decoder as wide as the file's: the published one, or its small one (`SMALL`: the same latents, a
+    /// third of the weights), which MOSS-Image ships.
+    pub fn flux2_of(file: &WeightFile, rows: u32, cols: u32) -> Result<Decoder> {
+        // (Black Forest Labs' own name for it is the same.)
+        let name = "decoder.conv_in.weight";
+        let tensor = file.get(name).with_context(|| format!("{}: no tensor named {name}", file.path().display()))?;
+        let levels = [Self::LEVELS, Self::SMALL].into_iter().find(|l| Some(&(l[0] as u64)) == tensor.shape.first());
+        let levels = levels.with_context(|| format!("{}: a decoder of {:?} is not FLUX.2's", file.path().display(), tensor.shape))?;
+        Ok(Decoder { levels, ..Decoder::flux2(rows, cols) })
     }
     /// FLUX.1's decoder.
     pub fn flux1(rows: u32, cols: u32) -> Decoder {
-        Decoder { rows, cols, latents: Latents::Flux1 }
+        Decoder { rows, cols, latents: Latents::Flux1, levels: Self::LEVELS }
     }
     /// Channels of a latent pixel; a token is a 2 x 2 patch of them.
     pub fn channels(&self) -> u32 {
@@ -217,6 +229,8 @@ impl Decoder {
     /// Channels in the middle, then of the four levels in the order they run; three blocks a level.
     pub const MIDDLE: u32 = 512;
     pub const LEVELS: [u32; 4] = [512, 512, 256, 128];
+    /// FLUX.2's small decoder's.
+    pub const SMALL: [u32; 4] = [384, 384, 192, 96];
     pub const BLOCKS: u32 = 3;
     /// Numbers a pixel of the result: red, green, blue, then zeros up to a tile of the matrix units.
     pub const HELD: u32 = 16;
@@ -258,7 +272,7 @@ impl Decoder {
         let given = p.buffer("tokens", tokens as u64 * 4 * channels as u64 * 4, Kind::Input);
         let slots = ["image.a", "image.b", "image.c"].map(|name| p.buffer(name, 0, Kind::Scratch));
         let partial = p.buffer("norm.sums", 0, Kind::Scratch);
-        let stats = p.buffer("norm.scales+shifts", Self::MIDDLE as u64 * 8, Kind::Scratch);
+        let stats = p.buffer("norm.scales+shifts", self.levels[0] as u64 * 8, Kind::Scratch);
         let mut b = Build { p, slots, partial, stats };
 
         // The tokens, their scale and shift undone, as an image; then FLUX.2's 1 x 1 convolution and the first.
@@ -276,23 +290,23 @@ impl Decoder {
             }
             Latents::Flux1 => z,
         };
-        let mut x = b.slot(&[q], image, Self::MIDDLE);
-        b.conv("decoder.conv_in", image, 9, channels, Self::MIDDLE, q, x, None);
+        let w = self.levels[0];
+        let mut x = b.slot(&[q], image, w);
+        b.conv("decoder.conv_in", image, 9, channels, w, q, x, None);
 
         // The middle: a block, an attention of one head over the pixels, a block.
-        let w = Self::MIDDLE;
         x = b.block("decoder.mid_block.resnets.0", image, w, w, x);
-        b.middle("decoder.mid_block.attentions.0", image, x);
+        b.middle("decoder.mid_block.attentions.0", image, w, x);
         x = b.block("decoder.mid_block.resnets.1", image, w, w, x);
 
         // The levels: three blocks, then the image doubled and a convolution over it, but for the last.
         let mut ins = w;
-        for (level, outs) in Self::LEVELS.into_iter().enumerate() {
+        for (level, outs) in self.levels.into_iter().enumerate() {
             for block in 0..Self::BLOCKS {
                 x = b.block(&format!("decoder.up_blocks.{level}.resnets.{block}"), image, ins, outs, x);
                 ins = outs;
             }
-            if level + 1 < Self::LEVELS.len() {
+            if level + 1 < self.levels.len() {
                 let doubled = Doubled { image, channels: ins, elem: BF };
                 image = image.doubled();
                 let up = b.slot(&[x], image, ins);
@@ -341,12 +355,13 @@ impl Decoder {
     }
 }
 
-/// FLUX.1's encoder for a picture of `height` x `width` pixels (multiples of 8): latents of 16 channels at an
-/// eighth of its sides.
+/// The encoder for a picture of `height` x `width` pixels (multiples of 8): latents of FLUX.1's 16 channels or
+/// FLUX.2's 32, at an eighth of its sides.
 #[derive(Clone, Copy, Debug)]
 pub struct Encoder {
     pub height: u32,
     pub width: u32,
+    pub latents: Latents,
 }
 
 impl Encoder {
@@ -357,19 +372,30 @@ impl Encoder {
     pub const HELD: u32 = 16;
     /// The first convolution's weights, held with `HELD` inputs where the file has 3.
     pub const FIRST: &str = "encoder.conv_in.weight";
-    /// Channels of the latents: the mean's, the first half of what the last convolution makes.
-    pub const MEAN: u32 = 16;
+
+    /// FLUX.1's encoder.
+    pub fn flux1(height: u32, width: u32) -> Encoder {
+        Encoder { height, width, latents: Latents::Flux1 }
+    }
+    /// FLUX.2's.
+    pub fn flux2(height: u32, width: u32) -> Encoder {
+        Encoder { height, width, latents: Latents::Flux2 }
+    }
+    /// Channels of the latents: the mean's, the first half of what the encoder ends with.
+    pub fn channels(&self) -> u32 {
+        Decoder { rows: 0, cols: 0, latents: self.latents, levels: Decoder::LEVELS }.channels()
+    }
 
     pub fn picture(&self) -> Image {
         Image::new(self.height, self.width)
     }
-    pub fn latents(&self) -> Image {
+    pub fn image(&self) -> Image {
         Image::new(self.height / 8, self.width / 8)
     }
 
     /// The plan. Given before a run: `picture`, `picture()` with `HELD` numbers a pixel in bf16, the first three
-    /// red, green and blue from -1 to 1 (`given`). The result is `latents`: `latents()` with the mean's 16
-    /// channels a pixel, bf16 (`mean` reads it).
+    /// red, green and blue from -1 to 1 (`given`). The result is `latents`: `image()` with the mean's
+    /// `channels()` a pixel, bf16 (`mean` reads it).
     pub fn plan(&self) -> Plan {
         assert!(self.height.is_multiple_of(8) && self.width.is_multiple_of(8), "the encoder halves the picture three times");
         let mut p = Plan::new();
@@ -402,12 +428,21 @@ impl Encoder {
         // The middle: a block, an attention of one head over the pixels, a block; the last norm and convolution.
         let w = Decoder::MIDDLE;
         x = b.block("encoder.mid_block.resnets.0", image, w, w, x);
-        b.middle("encoder.mid_block.attentions.0", image, x);
+        b.middle("encoder.mid_block.attentions.0", image, w, x);
         x = b.block("encoder.mid_block.resnets.1", image, w, w, x);
         let normed = b.slot(&[x], image, w);
         b.norm("encoder.conv_norm_out", image, w, x, normed, true, false);
-        let latents = b.p.buffer("latents", image.bytes(Self::MEAN, BF), Kind::Output);
-        b.conv("encoder.conv_out", image, 9, w, Self::MEAN, normed, latents, None);
+        let mean = self.channels();
+        let latents = b.p.buffer("latents", image.bytes(mean, BF), Kind::Output);
+        match self.latents {
+            Latents::Flux1 => b.conv("encoder.conv_out", image, 9, w, mean, normed, latents, None),
+            Latents::Flux2 => {
+                // (Its last 1 x 1 convolution mixes the mean and the spread: both are computed, then the mean of them.)
+                let both = b.slot(&[normed], image, 2 * mean);
+                b.conv("encoder.conv_out", image, 9, w, 2 * mean, normed, both, None);
+                b.conv("quant_conv", image, 1, 2 * mean, mean, both, latents, None);
+            }
+        }
         b.p
     }
 
@@ -428,10 +463,10 @@ impl Encoder {
         bytes
     }
 
-    /// The latents' mean from the plan's `latents`: 16 channels of `latents()`, channel by channel.
+    /// The latents' mean from the plan's `latents`: `channels()` of `image()`, channel by channel.
     pub fn mean(&self, latents: &[u8]) -> Vec<f32> {
-        let image = self.latents();
-        let (h, w, c) = (image.height as usize, image.width as usize, Self::MEAN as usize);
+        let image = self.image();
+        let (h, w, c) = (image.height as usize, image.width as usize, self.channels() as usize);
         let mut all = vec![0f32; c * h * w];
         for y in 0..h {
             for x in 0..w {
@@ -512,32 +547,41 @@ pub fn bfl_name(name: &str) -> Option<String> {
     Some(format!("{renamed}.{end}"))
 }
 
+/// A tensor's numbers and shape, by the engine's name for it.
+fn read(file: &WeightFile, name: &str) -> Result<(Vec<f32>, Vec<u64>)> {
+    // A file in Black Forest Labs' own names (ComfyUI's download of FLUX.2's) is read by them.
+    let name = &match bfl_name(name) {
+        Some(bfl) if file.get(name).is_none() && file.get(&bfl).is_some() => bfl,
+        _ => name.to_string(),
+    };
+    let tensor = file.get(name).with_context(|| format!("{}: the file has no tensor named {name}", file.path().display()))?;
+    let bytes = file.bytes(name)?;
+    let numbers = match tensor.dtype {
+        Dtype::F32 => bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect(),
+        Dtype::BF16 => bytes.as_chunks::<2>().0.iter().map(|b| crate::flux2::from_bf16(u16::from_le_bytes(*b))).collect(),
+        _ => bail!("{name} is {}, an autoencoder's file holds f32 or bf16", tensor.dtype.name()),
+    };
+    Ok((numbers, tensor.shape.clone()))
+}
+
+/// FLUX.2's statistics of its latents as the file keeps them: the scale of each of a token's 128 numbers, then the
+/// shifts.
+pub fn statistics(file: &WeightFile) -> Result<Vec<f32>> {
+    let ((var, _), (mean, _)) = (read(file, "bn.running_var")?, read(file, "bn.running_mean")?);
+    ensure!(var.len() == 128 && mean.len() == 128, "the latents' statistics are of 128 numbers");
+    Ok(var.iter().map(|v| (v + Decoder::LATENT_EPS).sqrt()).chain(mean).collect())
+}
+
 /// Fills a decoder's or an encoder's weights from the autoencoder's file. The file holds f32 (FLUX.2's) or bf16 (Z-Image's copy of
 /// FLUX.1's): a norm's weights and biases go to the card as f32, everything else as bf16 (`window_first`), and
 /// the latents' scales and shifts are made of FLUX.2's running statistics or FLUX.1's constants. A tensor that is
 /// missing or not the size the plan expects is said by name.
 pub fn weights(gpu: &Gpu, loaded: &Loaded, file: &WeightFile) -> Result<Duration> {
     let start = Instant::now();
-    let floats = |name: &str| -> Result<(Vec<f32>, Vec<u64>)> {
-        // A file in Black Forest Labs' own names (ComfyUI's download of FLUX.2's) is read by them.
-        let name = &match bfl_name(name) {
-            Some(bfl) if file.get(name).is_none() && file.get(&bfl).is_some() => bfl,
-            _ => name.to_string(),
-        };
-        let tensor = file.get(name).with_context(|| format!("{}: the file has no tensor named {name}", file.path().display()))?;
-        let bytes = file.bytes(name)?;
-        let numbers = match tensor.dtype {
-            Dtype::F32 => bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect(),
-            Dtype::BF16 => bytes.as_chunks::<2>().0.iter().map(|b| crate::flux2::from_bf16(u16::from_le_bytes(*b))).collect(),
-            _ => bail!("{name} is {}, a decoder's file holds f32 or bf16", tensor.dtype.name()),
-        };
-        Ok((numbers, tensor.shape.clone()))
-    };
+    let floats = |name: &str| read(file, name);
     for space in loaded.plan.buffers.iter().filter(|b| b.kind == Kind::Weight) {
         let bytes: Vec<u8> = if space.name == Decoder::LATENTS {
-            let ((var, _), (mean, _)) = (floats("bn.running_var")?, floats("bn.running_mean")?);
-            let scales = var.iter().map(|v| (v + Decoder::LATENT_EPS).sqrt());
-            scales.chain(mean.iter().copied()).flat_map(|v| v.to_le_bytes()).collect()
+            statistics(file)?.iter().flat_map(|v| v.to_le_bytes()).collect()
         } else if space.name == Decoder::FLUX1_LATENTS {
             let numbers = (space.bytes / 8) as usize;
             let scales = std::iter::repeat_n(1.0 / Decoder::FLUX1_SCALE, numbers);
@@ -592,6 +636,16 @@ mod tests {
     }
 
     #[test]
+    fn the_small_decoder_is_laid_out_whole() {
+        let (small, full) = (Decoder { levels: Decoder::SMALL, ..Decoder::flux2(64, 64) }.plan(), Decoder::flux2(64, 64).plan());
+        assert_eq!(small.calls.len(), full.calls.len());
+        // Numbers of the published small decoder: 27.8 million (its norms' in floats).
+        assert_eq!(small.buffers[small.find("decoder.conv_in.weight").unwrap()].bytes, 9 * 384 * 32 * 2);
+        let ratio = small.bytes(Kind::Weight) as f64 / full.bytes(Kind::Weight) as f64;
+        assert!((0.55..0.58).contains(&ratio), "{ratio}");
+    }
+
+    #[test]
     fn other_sizes_are_laid_out_with_the_same_runs() {
         // (Not square, small, and the sizes the command names.)
         for (rows, cols) in [(48, 64), (64, 48), (48, 48), (32, 32), (16, 8), (80, 64), (45, 80), (63, 63), (9, 15)] {
@@ -619,9 +673,9 @@ mod tests {
 
     #[test]
     fn flux1_s_encoder_is_laid_out_whole() {
-        let encoder = Encoder { height: 1024, width: 1024 };
+        let encoder = Encoder::flux1(1024, 1024);
         let plan = encoder.plan();
-        assert_eq!(encoder.latents(), Image::new(128, 128));
+        assert_eq!(encoder.image(), Image::new(128, 128));
         // Two convolutions; ten blocks of eight runs, one more in the two whose channels change; three halvings
         // of two; the attention's seven; the last norm's three.
         assert_eq!(plan.calls.len(), 2 + 10 * 8 + 2 + 3 * 2 + 7 + 3);
@@ -632,7 +686,7 @@ mod tests {
         // The encoder's weights: 34.2 million numbers in bf16, less the spread's half of the last convolution.
         assert!((60 << 20..75 << 20).contains(&plan.bytes(Kind::Weight)), "{} MB of weights", plan.bytes(Kind::Weight) >> 20);
         // A pixel given: its colours, then zeros.
-        let given = Encoder { height: 8, width: 8 }.given(&[0.5; 8 * 8 * 3]);
+        let given = Encoder::flux1(8, 8).given(&[0.5; 8 * 8 * 3]);
         let at = Image::new(8, 8).at(0, 0) as usize * 32;
         assert_eq!((from_bf16(u16::from_le_bytes([given[at + 4], given[at + 5]])), given[at + 6]), (0.5, 0));
     }
@@ -659,7 +713,7 @@ mod tests {
     fn every_weight_is_found_in_black_forest_labs_names() {
         // The tensors of FLUX.2's autoencoder as ComfyUI downloads it (Comfy-Org/Flux-2-Klein-4B, revision 5b3abca).
         let bfl: std::collections::HashSet<&str> = include_str!("flux2_vae_bfl_names.txt").lines().collect();
-        let plans = [Decoder::flux2(64, 64).plan(), Encoder { height: 1024, width: 1024 }.plan()];
+        let plans = [Decoder::flux2(64, 64).plan(), Encoder::flux1(1024, 1024).plan(), Encoder::flux2(1024, 1024).plan()];
         let mut seen = 0;
         for plan in &plans {
             for space in plan.buffers.iter().filter(|b| b.kind == Kind::Weight && b.name != Decoder::LATENTS) {

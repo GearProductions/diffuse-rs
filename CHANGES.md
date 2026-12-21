@@ -4,6 +4,69 @@
 
 ### Features
 
+- The library takes an IC-LoRA's guide as floats and gives LTX-2.5's frames as floats (`ltx_pipeline::Frames`,
+  `make_floats`), so an HDR plate goes through without a stop at 8 bits. `hdr::Space` takes RGB floats between
+  scene-linear ACEScg, scene-linear Rec.709, ACEScct codes and display values: the model sees the last two.
+- The library's LTX-2.5 pipelines say how far they are and can be stopped. They take a `Watch` (`diffuse_models::progress`)
+  in place of a function of text: `Progress { stage, done, total, window, took }` at every step, every window and guided
+  pass within it, every decoded tile, and around the prompt, the guide and the load; answered with `ControlFlow::Break`,
+  the pipeline ends in the error `Cancelled`. For any model, `Gpu::stop` stops the work from another thread, between two
+  submissions to the card or two batches of weights. Either way what the pipeline held of the card's memory is freed, and
+  the GPU can be used again (`ltx_check progress`).
+- LTX-2.5 by DFR (`diffuse video --dfr 1|2|4`), its makers' slower way for more detail: keyframes made with the clip, the
+  detailing LoRA in the second stage, then up to two rounds that each double the frames a second, and with `--stages 3`
+  a last pass that doubles the size. Underneath, generated keyframes as tokens (`Tokens::slots`), the temporal upscaler,
+  ancestral steps of any strength, and a LoRA that comes and goes between stages; each stage's tokens, places and passes
+  against the makers' by `ltx_check dfr`. The clip is decoded by the convolutional decoder, which does not look at the
+  keyframes.
+- LTX-2.5's dev model, guided (`diffuse video --dev plain|fine`): the makers' two-stage pipelines, by Euler steps or by
+  second-order ones (`res_2s`), with `--steps`, `--guidance`, `--sound-guidance` and `--negative`; the second stage has the
+  distilled LoRA merged into its weights. Classifier-free, perturbed-attention and cross-modality guidance run on one
+  set of weights. The guidance is the makers' bit for bit, each pass checked by `ltx_check guided`.
+- LTX-2.5's 8-bit weights, and the other models' scaled by groups, are packed on the card rather than on the processor.
+- LTX-2.5 goes on from a clip (`diffuse video --extend clip.mp4`), makes a part of one again, its pictures, its sound or
+  both (`--retake clip.mp4 --from S --to S`, `--keep picture|sound`), makes a clip for a sound (`--sound voice.wav`), and
+  clips of any length in chunks that go on from one another (`--chunk 97`), on the memory of one chunk. `diffuse sound`
+  makes a sound without a video. Underneath, the audio autoencoder's encoder (`ltx_listen`), the chunks (`ltx_chunks`),
+  and the transformer's audio half alone; against the makers' code by `ltx_check given` and `listen`.
+- LTX-2.5 makes a clip from pictures (`diffuse video --image picture.png@FRAME[:STRENGTH]`, any number): its first
+  frame, a guide at any frame or time, or a reference before its start (`@-1s`) or past its end, as the makers'
+  `ImageConditioningInput`. PNG and JPEG are read (by `diffuse edit` and `diffuse upscale` too). Underneath, each token
+  has a noise level of its own (`ltx_tokens`), and an IC-LoRA's guide below strength 1 now evolves with the clip as the
+  makers' does, where it was held as given.
+- LTX-2.5 takes any number of LoRAs (`--lora file[:strength]`, in place of `--lora-strength`), merged into its weights as
+  they load, so they cost a step nothing; with `--guide`, the first is the guide's IC-LoRA. A guide smaller or slower than
+  the clip is made as its IC-LoRA asks (`reference_downscale_factor`, `reference_temporal_scale_factor`), as for
+  Lightricks' Pixel-Spatial-Upscaler.
+- Krea 2 (`diffuse image --model krea2-turbo`, 8 steps; `--model krea2`, the Raw model, 52 guided steps), from the files
+  ComfyUI uses, with `--products i8|f8`, `--lora` and streaming. On an RTX PRO 5000 Blackwell a 1024 x 1024 Turbo picture
+  samples in 14.4 s in bf16 and 8.6 s in 8-bit floats, against ComfyUI's 15.5 and 9.4 s, and ends 2.4 times closer to f32
+  than the makers' code in bf16. It runs on a 16 GB card in bf16 and a 12 GB one in 8 bits at the same speed. Its weights
+  are under the Krea 2 Community License: commercial use under US$1M of yearly revenue only, content filters required
+  (`NOTICE`).
+- Attention keeps its precision where a key's channel is far larger than the rest: the keys are counted from one token's
+  (`QkRope::kernel_less_origin`), which a softmax does not see. Krea 2's first block has one, which in bf16 alone moves
+  the velocity by a quarter of its size.
+- 8-bit scores for attentions whose heads share keys (`Attention::int8` with `kv_group`).
+- `diffuse upscale --model flash`: Kandinsky ImageSR 2.0 Flash (MIT), the one-step upscaler with 2B parameters, about twice
+  as fast as the 4B model. Its tokens attend to the 31 x 31 about them by a kernel of its own (`diffuse_spirv::nearby`),
+  so the transformer runs once over the whole picture. Checked against its makers' pipeline (`flash_check`).
+- Pictures as inputs of the image models: up to four references for FLUX.2 Klein and three pictures for Qwen-Image-Edit
+  (`--reference`), image to image on every model (`--image`, `--strength`), inpainting (`--mask`, `diffuse edit --mask` too),
+  and control pictures for Z-Image (`--control`, `alibaba-pai/Z-Image-Fun-Controlnet-Union-2.1`). Checked against ComfyUI and
+  diffusers (`inputs_check`, `qwen_check pictures`); FLUX.2's encoder is new.
+- Samplers for every image model (`diffuse image --sampler`, `diffuse edit --sampler`): `euler` (the default, unchanged),
+  `euler-ancestral`, `lcm`, `er-sde`, `res-2m` and `res-2s`, checked against ComfyUI's functions (`sampler_check`, against
+  `scripts/reference/sampler_ref.py`). Each is a table of weights made before the first step
+  (`diffuse_models::sampler`), which any model trained on straight paths can follow.
+- MOSS-Image (`diffuse image --model moss`, the instruction-tuned one, or `moss-base`; 5B, Apache-2.0), from ComfyUI's
+  files or its makers' folders, in bf16 or 8 bits, any size, with a negative prompt (`--negative`) and its few-step
+  LoRAs (`--sigmas` gives the noise levels one was trained at). On an RTX 5090 a 1024 x 1024 picture of 50 guided steps
+  takes 27.6 s in bf16 against ComfyUI's 30.4 s, and 4 steps with a LoRA 1.3 s against 1.5 s. In 8 bits it takes 12.7 s,
+  behind the 10.6 s of ComfyUI's int8 file; 4 steps take 0.7 s on both. A pass in bf16 is as near the makers' f32 as
+  PyTorch's bf16 pass. The library: `diffuse_models::moss_pipeline`. Not run on Apple Silicon yet.
+- Qwen3.5 9B's text tower as a text encoder, whole or in parts on a card that cannot hold it, and Qwen3.5's tokenizer;
+  FLUX.2's small decoder.
 - LoRAs on every image model (`diffuse image --lora file[:strength]`, `diffuse edit --lora`), any number at once: merged
   into the transformer's weights as they load, so a step costs nothing more and 8-bit products and streaming work
   as before. LoRA, LoKr, LoHa and whole differences, under the makers' names, diffusers' or kohya's; few-step ones

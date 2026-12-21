@@ -1,6 +1,6 @@
 //! Qwen3 as a text encoder, written from the published model (the `transformers` implementation and the weight
 //! files): the language model FLUX.2 Klein and Z-Image read their prompts through, and the text tower of
-//! Qwen3-VL-8B, Ideogram 4.6's. Klein takes the tokens' states after layers 9, 18 and 27 of the 4B model's 36,
+//! Qwen3-VL-8B, Ideogram 4.6's, and of Qwen3-VL-4B, Krea 2's. Klein takes the tokens' states after layers 9, 18 and 27 of the 4B model's 36,
 //! Z-Image the state after layer 35, Ideogram 13 states of the 8B's 36 layers (`Qwen3::IDEOGRAM`); the plan runs as
 //! many layers as the last state read and loads no more: no embedding table (the prompt's rows are gathered on the
 //! CPU), no layers after it, no last norm.
@@ -30,13 +30,16 @@ pub struct Size {
     pub hidden: u32,
     /// The base of RoPE's frequencies.
     pub theta: f64,
-    /// What every weight's name starts with: `model` in Qwen3's files, `language_model` in Qwen3-VL's.
+    /// What every weight's name starts with: `model` in Qwen3's files, `language_model` in Ideogram's,
+    /// `model.language_model` in ComfyUI's Qwen3-VL's.
     pub prefix: &'static str,
 }
 
 impl Size {
     /// Qwen3-4B: Klein's and Z-Image's.
     pub const QWEN3_4B: Size = Size { width: 2560, heads: 32, hidden: 9728, theta: 1_000_000.0, prefix: "model" };
+    /// The text tower of Qwen3-VL-4B-Instruct as ComfyUI's files name it: Krea 2's.
+    pub const QWEN3_VL_4B: Size = Size { width: 2560, heads: 32, hidden: 9728, theta: 5_000_000.0, prefix: "model.language_model" };
     /// The text tower of Qwen3-VL-8B-Instruct: Ideogram 4.6's.
     pub const QWEN3_VL_8B: Size = Size { width: 4096, heads: 32, hidden: 12288, theta: 5_000_000.0, prefix: "language_model" };
 
@@ -97,6 +100,8 @@ impl Qwen3 {
     /// Ideogram 4.6 reads the states after layers 0, 3, 6 ... 33 and 35 of its makers' count (from 0): after
     /// layers 1, 4, 7 ... 34 and 36 here.
     pub const IDEOGRAM: &'static [u32] = &[1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 34, 36];
+    /// Krea 2 reads 12 states of Qwen3-VL-4B: after every third layer from the 2nd to the 35th.
+    pub const KREA: &'static [u32] = &[2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35];
     /// The base of RoPE's frequencies.
     pub const THETA: f64 = 1_000_000.0;
 
@@ -310,6 +315,10 @@ mod tests {
         assert_eq!(plan.bytes(Kind::Weight), 36 * layer);
         assert!(plan.buffers.iter().any(|b| b.name == "language_model.layers.35.mlp.down_proj.weight"));
         assert_eq!(ideogram.attention_scales()[35].1, "language_model.layers.35.self_attn.k_norm.weight");
+        // Krea 2's: the 4B's, 35 layers, 12 states.
+        let krea = Qwen3 { tokens: 128, bounded: false, states: Qwen3::KREA, size: Size::QWEN3_VL_4B }.plan();
+        assert_eq!((krea.calls.len(), krea.buffers.iter().filter(|b| b.kind == Kind::Output).count()), (35 * 9, 12));
+        assert!(krea.buffers.iter().any(|b| b.name == "model.language_model.layers.34.mlp.down_proj.weight"));
         // Its turns are of its own base.
         let turns = Size::QWEN3_VL_8B.turns(2);
         assert_eq!((turns[130], turns[131]), ((1.0 / 5e6f64.powf(1.0 / 64.0)).cos() as f32, (1.0 / 5e6f64.powf(1.0 / 64.0)).sin() as f32));

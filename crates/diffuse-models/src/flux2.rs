@@ -401,6 +401,9 @@ pub struct Klein {
     /// Text tokens and image tokens (a 1024 x 1024 image is 4096): any numbers from 128 up.
     pub txt: u32,
     pub img: u32,
+    /// Tokens of the reference pictures the image is made from: after the image's in the plan's `latents`, clean, read
+    /// by every token and predicted for none.
+    pub refs: u32,
     /// Passes run together on the same latents and timestep, each with its own prompt: 1, or 2 for a guided
     /// step (the prompt and the empty prompt).
     pub batch: u32,
@@ -442,7 +445,9 @@ impl Klein {
     /// run over all the passes' rows at once, the attentions a pass at a time.
     pub fn plan(&self) -> Plan {
         let (w, dim, heads, txt, img) = (Self::WIDTH, Self::DIM, Self::HEADS, self.txt, self.img);
-        let (t, batch) = (txt + img, self.batch);
+        // (The image's stream: its tokens, then the references'.)
+        let shown = img + self.refs;
+        let (t, batch) = (txt + shown, self.batch);
         let all = batch * t;
         assert!(batch >= 1 && txt >= 128 && img >= 128, "a block of 128 tokens must fit the text and the image");
         let bf = Elem::Bf16;
@@ -452,7 +457,7 @@ impl Klein {
         let flops = |g: &Gemm| 2.0 * g.m as f64 * g.n as f64 * g.k as f64 * if g.pair == 0 { 1.0 } else { 2.0 };
 
         let mut p = Plan::new();
-        let latents = p.buffer("latents", rows_of(img, Self::LATENT), Kind::Input);
+        let latents = p.buffer("latents", rows_of(shown, Self::LATENT), Kind::Input);
         let context = p.buffer("context", rows_of(batch * txt, Self::CONTEXT), Kind::Input);
         let steps = self.sampling.unwrap_or(1);
         let vec = p.buffer("vec", rows_of(steps * Self::VEC_ROWS, w), Kind::Input);
@@ -528,7 +533,7 @@ impl Klein {
         let [mods_img, mods_txt, mods_single, mods_final] = mods;
 
         // Text and image into tokens: the text's rows first.
-        let (text_in, image_in) = (Gemm::new(txt, w, Self::CONTEXT, bf, tile), Gemm::new(img, w, Self::LATENT, bf, tile));
+        let (text_in, image_in) = (Gemm::new(txt, w, Self::CONTEXT, bf, tile), Gemm::new(shown, w, Self::LATENT, bf, tile));
         let (text_weights, image_weights) = (weight(&mut p, "txt_in.weight", w, Self::CONTEXT), weight(&mut p, "img_in.weight", w, Self::LATENT));
         for s in 0..batch {
             let binds = [(context, rows_of(s * txt, Self::CONTEXT)), (text_weights, 0), (a, rows_of(s * t, w))];
@@ -539,7 +544,7 @@ impl Klein {
 
         // Two-stream blocks: the tokens are read from `a` and end in `a`, through `b`. A stream's rows of a
         // buffer are bound from where they start.
-        let streams = [("txt", 0u32, txt, mods_txt), ("img", txt, img, mods_img)];
+        let streams = [("txt", 0u32, txt, mods_txt), ("img", txt, shown, mods_img)];
         let attention = Attention {
             heads,
             tokens: t,
@@ -769,6 +774,16 @@ impl Klein {
         text.chain((0..rows).flat_map(|r| (0..cols).map(move |c| [0.0, r as f32, c as f32, 0.0]))).collect()
     }
 
+    /// The places of reference pictures' tokens (each `(rows, columns)`), which follow the image's: each picture at a
+    /// time of its own, 10 apart from the image's 0 (the makers' `encode_image_refs`).
+    pub fn reference_places(pictures: &[(u32, u32)]) -> Vec<[f32; 4]> {
+        let picture = |(i, &(rows, cols)): (usize, &(u32, u32))| {
+            let time = 10.0 * (i + 1) as f32;
+            (0..rows).flat_map(move |r| (0..cols).map(move |c| [time, r as f32, c as f32, 0.0]))
+        };
+        pictures.iter().enumerate().flat_map(picture).collect()
+    }
+
     /// One step of a guided sampling, on the CPU: `latents += (to - from) * (without + guidance * (with - without))`,
     /// the two predictions as the plan's `prediction` holds them for a batch of 2 (the empty prompt's pass, then
     /// the prompt's), in bf16. A plan made for a `sampling` ends with a kernel that does this on the card; this is
@@ -917,6 +932,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn references_are_read_by_every_token_and_predicted_for_none() {
+        let base =
+            Klein { txt: 512, img: 4096, refs: 0, batch: 2, bounded: true, sampling: Some(4), f8: false, eight: Eight::Floats, int8_scores: false };
+        let (alone, with) = (base.plan(), Klein { refs: 1000, ..base }.plan());
+        let bytes = |plan: &Plan, name: &str| plan.buffers[plan.find(name).unwrap()].bytes;
+        assert_eq!(alone.calls.len(), with.calls.len());
+        assert_eq!((bytes(&with, "latents"), bytes(&with, "turns")), (5096 * 256, 5608 * 128 * 4));
+        assert!(["prediction", "state", "vec", "steps"].iter().all(|name| bytes(&alone, name) == bytes(&with, name)));
+        let places = Klein::reference_places(&[(2, 3), (1, 2)]);
+        assert_eq!((places.len(), places[4], places[7]), (8, [10.0, 1.0, 1.0, 0.0], [20.0, 0.0, 1.0, 0.0]));
+    }
+
+    #[test]
     fn klein_s_block_is_six_kernels_over_four_written_buffers() {
         let block = SingleBlock::klein(4608, true);
         let parts = block.parts();
@@ -934,10 +962,12 @@ mod tests {
 
     #[test]
     fn klein_in_8_bits_packs_the_blocks_large_layers_and_their_inputs() {
-        let bf16 = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: None, f8: false, eight: Eight::Floats, int8_scores: false }.plan();
+        let bf16 =
+            Klein { txt: 512, img: 4096, refs: 0, batch: 1, bounded: true, sampling: None, f8: false, eight: Eight::Floats, int8_scores: false }
+                .plan();
         let plan = Klein {
             f8: true,
-            ..Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: None, f8: false, eight: Eight::Floats, int8_scores: false }
+            ..Klein { txt: 512, img: 4096, refs: 0, batch: 1, bounded: true, sampling: None, f8: false, eight: Eight::Floats, int8_scores: false }
         }
         .plan();
         // Each single-stream block's two layers, each two-stream block's four for each stream: packed as they load.
@@ -957,7 +987,8 @@ mod tests {
 
     #[test]
     fn klein_in_8_bit_integers_multiplies_integers_and_packs_its_inputs_to_them() {
-        let base = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: None, f8: true, eight: Eight::Floats, int8_scores: false };
+        let base =
+            Klein { txt: 512, img: 4096, refs: 0, batch: 1, bounded: true, sampling: None, f8: true, eight: Eight::Floats, int8_scores: false };
         let (floats, ints) = (base.plan(), Klein { eight: Eight::Ints, ..base }.plan());
         let ptx = |plan: &Plan, what: &str| plan.kernels.iter().filter(|k| k.ptx.as_ref().is_some_and(|p| p.text.contains(what))).count();
         // Every product of 8-bit floats becomes one of integers; every packing scales to 127 (0x42FE0000) and rounds
@@ -971,7 +1002,7 @@ mod tests {
 
     #[test]
     fn klein_s_scores_in_bytes_read_its_queries_and_keys_as_bytes_with_their_scales() {
-        let base = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: None, f8: true, eight: Eight::Ints, int8_scores: false };
+        let base = Klein { txt: 512, img: 4096, refs: 0, batch: 1, bounded: true, sampling: None, f8: true, eight: Eight::Ints, int8_scores: false };
         let (floats, bytes) = (base.plan(), Klein { int8_scores: true, ..base }.plan());
         assert_eq!(bytes.calls.len(), floats.calls.len());
         // Beside `qkv`, slack included: a byte a number, and a float a token's head for the queries and the keys.
@@ -995,7 +1026,9 @@ mod tests {
 
     #[test]
     fn klein_s_transformer_is_laid_out_whole() {
-        let plan = Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: None, f8: false, eight: Eight::Floats, int8_scores: false }.plan();
+        let plan =
+            Klein { txt: 512, img: 4096, refs: 0, batch: 1, bounded: true, sampling: None, f8: false, eight: Eight::Floats, int8_scores: false }
+                .plan();
         // The 149 tensors of the model's file but the two of the timestep's embedding, which the CPU computes.
         let weights = plan.buffers.iter().filter(|b| b.kind == Kind::Weight).count();
         assert_eq!(weights, 147);
@@ -1021,26 +1054,31 @@ mod tests {
         assert!(vec.len() == 128 * 3072 * 2 && vec.iter().all(|b| *b == 0));
         // A guided step's pair of passes: the same weights, twice the rows written, 5 two-stream blocks of 30
         // runs, 20 single-stream blocks of 8.
-        let pair = Klein { txt: 512, img: 4096, batch: 2, bounded: true, sampling: None, f8: false, eight: Eight::Floats, int8_scores: false }.plan();
+        let pair =
+            Klein { txt: 512, img: 4096, refs: 0, batch: 2, bounded: true, sampling: None, f8: false, eight: Eight::Floats, int8_scores: false }
+                .plan();
         assert_eq!(pair.bytes(Kind::Weight), plan.bytes(Kind::Weight));
         assert_eq!(pair.calls.len(), 4 + 4 + 5 * 30 + 20 * 8 + 4);
         assert_eq!(pair.bytes(Kind::Scratch), 2 * 4608 * 3072 * 2 * 10 + 128 * 3072 * 2 * 17);
         // A sampling's plan: one more run a step, a timestep vector and a row of two floats for every step.
         let sampling =
-            Klein { txt: 512, img: 4096, batch: 2, bounded: true, sampling: Some(50), f8: false, eight: Eight::Floats, int8_scores: false }.plan();
+            Klein { txt: 512, img: 4096, refs: 0, batch: 2, bounded: true, sampling: Some(50), f8: false, eight: Eight::Floats, int8_scores: false }
+                .plan();
         assert_eq!(sampling.calls.len(), pair.calls.len() + 1);
         let bytes = |name: &str| sampling.buffers[sampling.find(name).unwrap()].bytes;
         assert_eq!((bytes("vec"), bytes("steps"), bytes("state")), (50 * Klein::VEC_STEP, 50 * 256, 4096 * 128 * 4));
         // A picture whose tokens are no multiple of a block (1280 x 720 is 80 x 45): the same runs, and the keys'
         // buffer goes on to the end of the last eight blocks of 64 keys (4112 tokens: 496 rows more).
         let odd =
-            Klein { txt: 512, img: 3600, batch: 2, bounded: true, sampling: Some(4), f8: false, eight: Eight::Floats, int8_scores: false }.plan();
+            Klein { txt: 512, img: 3600, refs: 0, batch: 2, bounded: true, sampling: Some(4), f8: false, eight: Eight::Floats, int8_scores: false }
+                .plan();
         assert_eq!(odd.calls.len(), sampling.calls.len());
         assert_eq!(odd.buffers[odd.find("qkv").unwrap()].bytes, (2 * 4112 + 496) * 9216 * 2);
         assert_eq!((SingleBlock::key_slack(4608), SingleBlock::key_slack(4112), SingleBlock::key_slack(129)), (0, 496, 383));
         // A distilled model's: one pass and a plain step, four times.
         let distilled =
-            Klein { txt: 512, img: 4096, batch: 1, bounded: true, sampling: Some(4), f8: false, eight: Eight::Floats, int8_scores: false }.plan();
+            Klein { txt: 512, img: 4096, refs: 0, batch: 1, bounded: true, sampling: Some(4), f8: false, eight: Eight::Floats, int8_scores: false }
+                .plan();
         assert_eq!((distilled.calls.len(), distilled.bytes(Kind::Scratch)), (plan.calls.len() + 1, plan.bytes(Kind::Scratch)));
         assert_eq!(distilled.calls.last().unwrap().label, "step");
         let rows = Klein::steps(&[1.0, 0.75, 0.0], 4.0);

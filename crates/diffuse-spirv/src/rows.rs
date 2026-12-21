@@ -29,9 +29,14 @@ impl Norm {
     }
 
     pub fn kernel(&self) -> Kernel {
+        self.kernel_of(self.elem)
+    }
+
+    /// The kernel for tokens held in another type than the result's (a stream kept in floats).
+    pub fn kernel_of(&self, tokens: Elem) -> Kernel {
         let n = *self;
         let mut kb = Kb::new(THREADS);
-        let x = kb.storage(n.elem, true);
+        let x = kb.storage(tokens, true);
         let mods = kb.storage(n.mods, true);
         let out = kb.storage(n.elem, false);
         let f32t = kb.ty(Elem::F32);
@@ -188,8 +193,8 @@ impl RmsNorm {
 }
 
 /// A norm by the root mean square with a learnt weight, times the timestep's `1 + scale`: what opens each half of
-/// a Z-Image block. Buffers: the tokens, the weights (`width` numbers), the modulation (the scale at `scale_at`),
-/// the result.
+/// a Z-Image block; plus its shift in a MOSS-Image block. Buffers: the tokens, the weights (`width` numbers), the
+/// modulation (the scale at `scale_at`, the shift, if there is one, at `shift_at`), the result.
 #[derive(Clone, Copy, Debug)]
 pub struct RmsScale {
     pub tokens: u32,
@@ -199,6 +204,7 @@ pub struct RmsScale {
     /// The type of the weights and of the modulation.
     pub weights: Elem,
     pub scale_at: u32,
+    pub shift_at: Option<u32>,
     pub eps: f32,
 }
 
@@ -227,7 +233,13 @@ impl RmsScale {
             let s = kb.fadd(one, s);
             let v = kb.fmul(v, by);
             let v = kb.fmul(v, w);
-            let v = kb.fmul(v, s);
+            let mut v = kb.fmul(v, s);
+            if let Some(shift_at) = n.shift_at {
+                let at = kb.cu(shift_at);
+                let at = kb.add(at, i);
+                let shift = kb.load(mods, at);
+                v = kb.fadd(v, shift);
+            }
             kb.store(out, at, v);
         });
         kb.finish()
@@ -470,13 +482,49 @@ pub struct QkRope {
     pub codes: bool,
 }
 
+/// Where a `QkRope` kernel counts its keys from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// From zero, as they come.
+    Zero,
+    /// The kernel makes the origin: this token's keys, written as floats to a buffer of their own.
+    Token(u32),
+    /// From the origin a kernel before made.
+    Taken,
+}
+
 impl QkRope {
     pub fn groups(&self) -> [u32; 3] {
         [self.tokens, self.heads, 1]
     }
 
     pub fn kernel(&self) -> Kernel {
+        self.kernel_from(Origin::Zero)
+    }
+
+    /// The keys of `token`, normed and turned as `kernel` makes them, written to one more buffer (floats, `heads` x
+    /// `dim`) and not to the rows: the origin that `kernel_less_origin` counts every token's keys from. To run before
+    /// it, in `heads` workgroups (`origin_groups`).
+    pub fn origin_kernel(&self, token: u32) -> Kernel {
+        self.kernel_from(Origin::Token(token))
+    }
+
+    pub fn origin_groups(&self) -> [u32; 3] {
+        [1, self.heads, 1]
+    }
+
+    /// `kernel` for keys, each less the origin (one more buffer, last): a query's scores all move by the same number,
+    /// which its softmax does not see. Where a key's number is large and nearly the same for every token, 16-bit
+    /// floats round off what tells the tokens apart (at 600 they are 4 apart); less the origin, they keep it.
+    pub fn kernel_less_origin(&self) -> Kernel {
+        self.kernel_from(Origin::Taken)
+    }
+
+    fn kernel_from(&self, origin: Origin) -> Kernel {
         let n = *self;
+        let whole = n.turned == n.dim && n.norm && !n.position && n.side == Side::Keys;
+        assert!(origin == Origin::Zero || whole, "an origin is of keys alone, normed and turned whole");
+        assert!(!n.codes || !matches!(origin, Origin::Token(_)), "an origin is made of floats");
         assert!(n.dim.is_multiple_of(2 * THREADS), "a head's pairs are shared evenly between the threads");
         assert!(n.turned.is_multiple_of(2) && n.turned <= n.dim, "the turned numbers are pairs of the head's");
         let mut kb = Kb::new(THREADS);
@@ -487,8 +535,10 @@ impl QkRope {
         let step_buf = n.position.then(|| kb.storage(Elem::U32, true));
         assert!(!n.codes || (n.turned == n.dim && n.norm), "bytes are of whole heads, normed and turned");
         let bytes = n.codes.then(|| (kb.storage(Elem::I8, false), kb.storage(Elem::F32, false), kb.storage(Elem::F32, false)));
+        let origin_buf = (origin != Origin::Zero).then(|| kb.storage(Elem::F32, origin == Origin::Taken));
         let f32t = kb.ty(Elem::F32);
         let (token, head, me) = (kb.workgroup_id(0), kb.workgroup_id(1), kb.local_index());
+        let token = if let Origin::Token(token) = origin { kb.cu(token) } else { token };
         let (stride, dim, two) = (kb.cu(n.stride), kb.cu(n.dim), kb.cu(2));
         let row = kb.mul(token, stride);
         let in_row = kb.mul(head, dim);
@@ -551,7 +601,15 @@ impl QkRope {
                 let t1 = kb.add(t, one);
                 let (cos, sin) = (kb.load(turns, t), kb.load(turns, t1));
                 let (ac, bs, as_, bc) = (kb.fmul(a, cos), kb.fmul(b, sin), kb.fmul(a, sin), kb.fmul(b, cos));
-                (at, at1, kb.fsub(ac, bs), kb.fadd(as_, bc))
+                let (ra, rb) = (kb.fsub(ac, bs), kb.fadd(as_, bc));
+                match origin_buf {
+                    Some(from) if origin == Origin::Taken => {
+                        let (at_a, at_b) = (kb.add(in_row, i), kb.add(in_row, i1));
+                        let (oa, ob) = (kb.load(from, at_a), kb.load(from, at_b));
+                        (at, at1, kb.fsub(ra, oa), kb.fsub(rb, ob))
+                    }
+                    _ => (at, at1, ra, rb),
+                }
             };
             // (With bytes, the numbers are not written: their largest size is found, then each is turned again.)
             let largest = kb.var(f32t);
@@ -564,6 +622,12 @@ impl QkRope {
                     let m = kb.fmax(m, sa);
                     let m = kb.fmax(m, sb);
                     kb.set(largest, m);
+                } else if let (Some(to), Origin::Token(_)) = (origin_buf, origin) {
+                    let i = kb.mul(p, spread);
+                    let i = kb.add(in_row, i);
+                    let i1 = kb.add(i, turned_apart);
+                    kb.store(to, i, ra);
+                    kb.store(to, i1, rb);
                 } else {
                     kb.store(x, at, ra);
                     kb.store(x, at1, rb);
@@ -774,10 +838,15 @@ impl GateAdd {
     }
 
     pub fn kernel(&self) -> Kernel {
+        self.kernel_of(self.elem)
+    }
+
+    /// The kernel for an `a` of another type than the stream's.
+    pub fn kernel_of(&self, added: Elem) -> Kernel {
         let n = *self;
         let mut kb = Kb::new(THREADS);
         let x = kb.storage(n.elem, true);
-        let a = kb.storage(n.elem, true);
+        let a = kb.storage(added, true);
         let gates = kb.storage(n.gates, true);
         let bias = kb.storage(Elem::F32, true);
         let out = kb.storage(n.elem, false);
@@ -817,9 +886,14 @@ impl Copy {
     }
 
     pub fn kernel(&self) -> Kernel {
+        self.kernel_of(self.elem)
+    }
+
+    /// The kernel for rows of another type than what they are written in.
+    pub fn kernel_of(&self, rows: Elem) -> Kernel {
         let n = *self;
         let mut kb = Kb::new(THREADS);
-        let from = kb.storage(n.elem, true);
+        let from = kb.storage(rows, true);
         let out = kb.storage(n.elem, false);
         let (chunk, token, me) = (kb.workgroup_id(0), kb.workgroup_id(1), kb.local_index());
         let (per_group, run, width, one) = (kb.cu(THREADS * RUN), kb.cu(RUN), kb.cu(n.width), kb.cu(1));
@@ -859,9 +933,9 @@ pub struct Modulate {
     pub elem: Elem,
     pub norm: NormBy,
     pub eps: f32,
-    /// Tokens from the first number on read their scale and shift the second number of numbers further (LTX's
-    /// reference tokens, whose timestep is not the generated tokens').
-    pub split: Option<(u32, u32)>,
+    /// One more buffer, the last: each token's level (an integer), its scale and shift that many times this number of
+    /// numbers further (tokens at timesteps of their own: a reference's, a kept frame's).
+    pub levels: Option<u32>,
 }
 
 impl Modulate {
@@ -876,9 +950,14 @@ impl Modulate {
         let scale = kb.storage(n.elem, true);
         let shift = kb.storage(n.elem, true);
         let out = kb.storage(n.elem, false);
+        let levels = n.levels.map(|apart| (kb.storage(Elem::U32, true), apart));
         let (token, me) = (kb.workgroup_id(0), kb.local_index());
         let (width, step) = (kb.cu(n.width), kb.cu(THREADS));
         let base = kb.mul(token, width);
+        let vectors = levels.map(|(levels, apart)| {
+            let (level, apart) = (kb.load_u32(levels, token), kb.cu(apart));
+            kb.mul(level, apart)
+        });
         let f32t = kb.ty(Elem::F32);
         let (zero, one, count, eps) = (kb.cf(0.0), kb.cf(1.0), kb.cf(n.width as f32), kb.cf(n.eps));
         // The mean (a layer norm), then the root mean square about it.
@@ -928,15 +1007,7 @@ impl Modulate {
                 let normed = kb.fmul(centred, by);
                 kb.round_bf16(normed)
             };
-            let i = match n.split {
-                Some((from, apart)) => {
-                    let (from, apart, none) = (kb.cu(from), kb.cu(apart), kb.cu(0));
-                    let later = kb.uge(token, from);
-                    let by = kb.uselect(later, apart, none);
-                    kb.add(i, by)
-                }
-                None => i,
-            };
+            let i = vectors.map_or(i, |first| kb.add(first, i));
             let (sc, sh) = (kb.load(scale, i), kb.load(shift, i));
             let times = kb.fadd(one, sc);
             let times = kb.round_bf16(times);
@@ -944,6 +1015,199 @@ impl Modulate {
             let v = kb.round_bf16(v);
             let v = kb.fadd(v, sh);
             kb.store(out, at, v);
+        });
+        kb.finish()
+    }
+}
+
+/// A row normed by its root mean square and modulated: `norm(x) * times + shift`, rounded once. The factor is whole
+/// (a learnt weight times `1 + scale`, multiplied before: Krea 2's norms have both), not a scale one is added to.
+/// Buffers: the rows, the factors (`width` numbers), the shifts, the result.
+#[derive(Clone, Copy, Debug)]
+pub struct RmsModulate {
+    pub tokens: u32,
+    pub width: u32,
+    pub elem: Elem,
+    pub eps: f32,
+}
+
+impl RmsModulate {
+    pub fn groups(&self) -> [u32; 3] {
+        [self.tokens, 1, 1]
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        let mut kb = Kb::new(THREADS);
+        let x = kb.storage(n.elem, true);
+        let times = kb.storage(n.elem, true);
+        let shift = kb.storage(n.elem, true);
+        let out = kb.storage(n.elem, false);
+        let (token, me) = (kb.workgroup_id(0), kb.local_index());
+        let (width, step) = (kb.cu(n.width), kb.cu(THREADS));
+        let base = kb.mul(token, width);
+        let by = rms(&mut kb, x, base, width, step, me, n.width, n.eps);
+        kb.for_range(me, width, step, |kb, i| {
+            let at = kb.add(base, i);
+            let (v, t, s) = (kb.load(x, at), kb.load(times, i), kb.load(shift, i));
+            let v = kb.fmul(v, by);
+            let v = kb.fmul(v, t);
+            let v = kb.fadd(v, s);
+            kb.store(out, at, v);
+        });
+        kb.finish()
+    }
+}
+
+/// An attention inside small sets of rows: row `r` sees the `set` rows of its own set (`r / set`) and no other
+/// (Krea 2's prompt tokens, each its text encoder's 12 states). Queries, keys and values are read of the same rows of
+/// `stride` numbers, `heads` x `dim` each. Buffers: the rows, the result (`rows` x `heads * dim`).
+#[derive(Clone, Copy, Debug)]
+pub struct SetAttention {
+    pub rows: u32,
+    pub set: u32,
+    pub heads: u32,
+    pub dim: u32,
+    pub stride: u32,
+    pub q_at: u32,
+    pub k_at: u32,
+    pub v_at: u32,
+    pub elem: Elem,
+}
+
+impl SetAttention {
+    pub fn groups(&self) -> [u32; 3] {
+        [self.rows, self.heads, 1]
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        assert!(n.dim.is_multiple_of(THREADS), "a head's numbers are shared evenly between the threads");
+        assert!(n.rows.is_multiple_of(n.set), "whole sets");
+        let mut kb = Kb::new(THREADS);
+        let x = kb.storage(n.elem, true);
+        let out = kb.storage(n.elem, false);
+        let (row, head, me) = (kb.workgroup_id(0), kb.workgroup_id(1), kb.local_index());
+        let (dim, stride, set, width) = (kb.cu(n.dim), kb.cu(n.stride), kb.cu(n.set), kb.cu(n.heads * n.dim));
+        let in_head = kb.mul(head, dim);
+        // This thread's numbers of a head.
+        let mine: Vec<u32> = (0..n.dim / THREADS)
+            .map(|i| {
+                let i = kb.cu(i * THREADS);
+                let i = kb.add(i, me);
+                kb.add(in_head, i)
+            })
+            .collect();
+        let load = |kb: &mut Kb, row: u32, at: u32| -> Vec<u32> {
+            let start = kb.mul(row, stride);
+            let at = kb.cu(at);
+            let start = kb.add(start, at);
+            mine.iter()
+                .map(|i| {
+                    let at = kb.add(start, *i);
+                    kb.load(x, at)
+                })
+                .collect()
+        };
+        let query = load(&mut kb, row, n.q_at);
+        let first = kb.udiv(row, set);
+        let first = kb.mul(first, set);
+        let rows: Vec<u32> = (0..n.set)
+            .map(|j| {
+                let j = kb.cu(j);
+                kb.add(first, j)
+            })
+            .collect();
+        let by = kb.cf(1.0 / (n.dim as f32).sqrt());
+        let mut scores = Vec::new();
+        for r in &rows {
+            let key = load(&mut kb, *r, n.k_at);
+            let mut sum = kb.cf(0.0);
+            for (q, k) in query.iter().zip(&key) {
+                let p = kb.fmul(*q, *k);
+                sum = kb.fadd(sum, p);
+            }
+            let all = kb.subgroup_add(sum);
+            scores.push(kb.fmul(all, by));
+        }
+        let largest = scores[1..].iter().fold(scores[0], |m, s| kb.fmax(m, *s));
+        let mut total = kb.cf(0.0);
+        let weights: Vec<u32> = scores
+            .iter()
+            .map(|s| {
+                let d = kb.fsub(*s, largest);
+                let w = kb.exp(d);
+                total = kb.fadd(total, w);
+                w
+            })
+            .collect();
+        let mut sums = vec![kb.cf(0.0); mine.len()];
+        for (r, w) in rows.iter().zip(&weights) {
+            let value = load(&mut kb, *r, n.v_at);
+            for (sum, v) in sums.iter_mut().zip(&value) {
+                let p = kb.fmul(*v, *w);
+                *sum = kb.fadd(*sum, p);
+            }
+        }
+        let out_row = kb.mul(row, width);
+        for (i, sum) in mine.iter().zip(&sums) {
+            let v = kb.fdiv(*sum, total);
+            let at = kb.add(out_row, *i);
+            kb.store(out, at, v);
+        }
+        kb.finish()
+    }
+}
+
+/// Each set of `set` rows added up into one, every row times a weight of its own (Krea 2's `projector`: a prompt
+/// token's 12 states into one). Buffers: the rows (`sets * set` x `width`), the weights (`set` floats), the result
+/// (`sets` x `width`).
+#[derive(Clone, Copy, Debug)]
+pub struct SetSum {
+    pub sets: u32,
+    pub set: u32,
+    pub width: u32,
+    pub elem: Elem,
+}
+
+impl SetSum {
+    pub fn groups(&self) -> [u32; 3] {
+        [self.width.div_ceil(THREADS * RUN), self.sets, 1]
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        let mut kb = Kb::new(THREADS);
+        let x = kb.storage(n.elem, true);
+        let weights = kb.storage(Elem::F32, true);
+        let out = kb.storage(n.elem, false);
+        let (chunk, token, me) = (kb.workgroup_id(0), kb.workgroup_id(1), kb.local_index());
+        let (per_group, run, width, one) = (kb.cu(THREADS * RUN), kb.cu(RUN), kb.cu(n.width), kb.cu(1));
+        let first = kb.mul(chunk, per_group);
+        let mine = kb.mul(me, run);
+        let first = kb.add(first, mine);
+        let end = kb.add(first, run);
+        let end = kb.umin(end, width);
+        let set_numbers = kb.cu(n.set * n.width);
+        let (from, to) = (kb.mul(token, set_numbers), kb.mul(token, width));
+        let by: Vec<u32> = (0..n.set)
+            .map(|j| {
+                let j = kb.cu(j);
+                kb.load(weights, j)
+            })
+            .collect();
+        kb.for_range(first, end, one, |kb, i| {
+            let mut sum = kb.cf(0.0);
+            for (j, w) in by.iter().enumerate() {
+                let row = kb.cu(j as u32 * n.width);
+                let at = kb.add(from, row);
+                let at = kb.add(at, i);
+                let v = kb.load(x, at);
+                let p = kb.fmul(v, *w);
+                sum = kb.fadd(sum, p);
+            }
+            let at = kb.add(to, i);
+            kb.store(out, at, sum);
         });
         kb.finish()
     }
@@ -1225,6 +1489,48 @@ impl CopyTo {
     }
 }
 
+/// Some columns of rows on their own: `tokens` rows of `width` numbers, each from `at` of a row of `stride` (a layer's
+/// values, from the rows that hold its queries, keys and values). Buffers: the rows, where they go.
+#[derive(Clone, Copy, Debug)]
+pub struct CopyFrom {
+    pub tokens: u32,
+    pub width: u32,
+    pub elem: Elem,
+    pub stride: u32,
+    pub at: u32,
+}
+
+impl CopyFrom {
+    pub fn groups(&self) -> [u32; 3] {
+        [self.width.div_ceil(THREADS * RUN), self.tokens, 1]
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        let mut kb = Kb::new(THREADS);
+        let from = kb.storage(n.elem, true);
+        let out = kb.storage(n.elem, false);
+        let (chunk, token, me) = (kb.workgroup_id(0), kb.workgroup_id(1), kb.local_index());
+        let (per_group, run, width, one) = (kb.cu(THREADS * RUN), kb.cu(RUN), kb.cu(n.width), kb.cu(1));
+        let first = kb.mul(chunk, per_group);
+        let mine = kb.mul(me, run);
+        let first = kb.add(first, mine);
+        let end = kb.add(first, run);
+        let end = kb.umin(end, width);
+        let (stride, at) = (kb.cu(n.stride), kb.cu(n.at));
+        let from_row = kb.mul(token, stride);
+        let from_row = kb.add(from_row, at);
+        let row = kb.mul(token, width);
+        kb.for_range(first, end, one, |kb, i| {
+            let i_from = kb.add(from_row, i);
+            let v = kb.load(from, i_from);
+            let to = kb.add(row, i);
+            kb.store(out, to, v);
+        });
+        kb.finish()
+    }
+}
+
 /// What closes a Gated DeltaNet (Qwen3.5's linear attention): each head's `dim` numbers of the recurrence's result
 /// divided by their root mean square, multiplied by the learnt weights and gated by `silu(z)`, `z` from the layer's
 /// first product. Buffers: the result (floats, a token's heads one after another), the product's rows (`z` at
@@ -1271,6 +1577,44 @@ impl GatedNorm {
             let v = kb.fmul(v, w);
             let g = kb.silu(g);
             let v = kb.fmul(v, g);
+            kb.store(out, at, v);
+        });
+        kb.finish()
+    }
+}
+
+/// MOSS-Image's gated activation (`Kb::situ`), number by number, of two layers' results. Buffers: the hidden
+/// numbers (`tokens` x `width`), their gates (the same), the result.
+#[derive(Clone, Copy, Debug)]
+pub struct Situ {
+    pub tokens: u32,
+    pub width: u32,
+    pub elem: Elem,
+}
+
+impl Situ {
+    pub fn groups(&self) -> [u32; 3] {
+        [self.width.div_ceil(THREADS * RUN), self.tokens, 1]
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        let mut kb = Kb::new(THREADS);
+        let hidden = kb.storage(n.elem, true);
+        let gates = kb.storage(n.elem, true);
+        let out = kb.storage(n.elem, false);
+        let (chunk, token, me) = (kb.workgroup_id(0), kb.workgroup_id(1), kb.local_index());
+        let (per_group, run, width, one) = (kb.cu(THREADS * RUN), kb.cu(RUN), kb.cu(n.width), kb.cu(1));
+        let first = kb.mul(chunk, per_group);
+        let mine = kb.mul(me, run);
+        let first = kb.add(first, mine);
+        let end = kb.add(first, run);
+        let end = kb.umin(end, width);
+        let row = kb.mul(token, width);
+        kb.for_range(first, end, one, |kb, i| {
+            let at = kb.add(row, i);
+            let (h, g) = (kb.load(hidden, at), kb.load(gates, at));
+            let v = kb.situ(h, g);
             kb.store(out, at, v);
         });
         kb.finish()
@@ -1472,8 +1816,12 @@ mod tests {
         let plain = Guided { passes: 1, ..guided };
         assert_eq!((plain.kernel().buffers, plain.groups()), (4, [2048, 1, 1]));
         assert!(plain.kernel().words.len() < guided.kernel().words.len());
-        let scale = RmsScale { tokens: 4128, width: 3840, elem: Elem::Bf16, weights: Elem::Bf16, scale_at: 0, eps: 1e-5 };
+        let scale = RmsScale { tokens: 4128, width: 3840, elem: Elem::Bf16, weights: Elem::Bf16, scale_at: 0, shift_at: None, eps: 1e-5 };
         assert_eq!((scale.kernel().buffers, scale.groups()), (4, [4128, 1, 1]));
+        let shifted = RmsScale { shift_at: Some(3840), ..scale };
+        assert!(shifted.kernel().buffers == 4 && shifted.kernel().words.len() > scale.kernel().words.len());
+        let situ = Situ { tokens: 128, width: 8192, elem: Elem::Bf16 };
+        assert_eq!((situ.kernel().buffers, situ.groups()), (3, [32, 128, 1]));
         let gated = NormGateAdd { tokens: 4128, width: 3840, elem: Elem::Bf16, weights: Elem::Bf16, gate_at: Some(3840), eps: 1e-5 };
         let plain = NormGateAdd { gate_at: None, ..gated };
         assert_eq!((gated.kernel().buffers, plain.kernel().buffers), (5, 4));

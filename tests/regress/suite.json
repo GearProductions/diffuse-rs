@@ -13,6 +13,21 @@
  ],
  "checks": [
   {
+   "name": "pack",
+   "machines": [
+    "blackwell",
+    "turing"
+   ],
+   "needs": [
+    "BIN"
+   ],
+   "run": "$BIN/examples/pack_check.exe",
+   "errors": {
+    "codes": ": (\\d+) codes and",
+    "scales": "codes and (\\d+) scales"
+   }
+  },
+  {
    "name": "klein-pass",
    "machines": [
     "blackwell",
@@ -364,6 +379,179 @@
    "slower": 0.15
   },
   {
+   "name": "moss-states",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "MOSS"
+   ],
+   "run": "$BIN/examples/moss_check.exe states $MOSS/diffusion_models/moss_image_sft_bf16.safetensors $MOSS/text_encoders/qwen3.5_9b_bf16.safetensors $MOSS/vae/flux2-vae_small.safetensors $REFS/moss/states.safetensors",
+   "times": {
+    "prompt ms": "first time, ([\\d.]+) ms settled"
+   },
+   "slower": 0.15
+  },
+  {
+   "name": "moss-states-parts",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "MOSS"
+   ],
+   "run": "mkdir -p regress\nDIFFUSE_MEMORY=12 $BIN/examples/moss_check.exe states $MOSS/diffusion_models/moss_image_sft_bf16.safetensors $MOSS/text_encoders/qwen3.5_9b_bf16.safetensors $MOSS/vae/flux2-vae_small.safetensors $REFS/moss/states.safetensors > regress/moss_parts.txt; code=$?\ncat regress/moss_parts.txt\ngrep -q 'in 2 part(s)' regress/moss_parts.txt || echo 'WRONG: the encoder did not run in parts'\nexit $code"
+  },
+  {
+   "name": "moss-pass",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "MOSS"
+   ],
+   "run": "$BIN/examples/moss_check.exe pass $MOSS/diffusion_models/moss_image_sft_bf16.safetensors $MOSS/text_encoders/qwen3.5_9b_bf16.safetensors $MOSS/vae/flux2-vae_small.safetensors $REFS/moss/states.safetensors $REFS/moss/pass512.safetensors",
+   "times": {
+    "pass ms": "a guided pass: ([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "moss-pass-i8",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "MOSS"
+   ],
+   "run": "$BIN/examples/moss_check.exe pass $MOSS/diffusion_models/moss_image_sft_bf16.safetensors $MOSS/text_encoders/qwen3.5_9b_bf16.safetensors $MOSS/vae/flux2-vae_small.safetensors $REFS/moss/states.safetensors $REFS/moss/pass512.safetensors --i8",
+   "times": {
+    "pass ms": "a guided pass: ([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "moss-sample",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "MOSS"
+   ],
+   "run": "$BIN/examples/moss_check.exe picture $MOSS/diffusion_models/moss_image_sft_bf16.safetensors $MOSS/text_encoders/qwen3.5_9b_bf16.safetensors $MOSS/vae/flux2-vae_small.safetensors $REFS/moss/states.safetensors $REFS/moss/pic512.safetensors --exact $REFS/moss/pic512_exact.safetensors",
+   "times": {
+    "step ms": "the sampling: [\\d.]+ s, ([\\d.]+) ms a step"
+   }
+  },
+  {
+   "name": "krea2-states",
+   "machines": [
+    "blackwell",
+    "turing"
+   ],
+   "needs": [
+    "KREA2"
+   ],
+   "run": "$BIN/examples/krea2_check.exe states $KREA2/text_encoders/qwen3vl_4b_bf16.safetensors $REFS/krea2/states.safetensors 'A red fox asleep on a mossy stone wall at dawn, mist in the valley behind, 85 mm photograph' | sed 's/^the tokenizer: OTHER/WRONG tokenizer: OTHER/'",
+   "errors": {
+    "state": "state\\s+\\d+ \\(rms\\s+[\\d.]+\\): diffuse-rs ([\\d.]+)"
+   },
+   "times": {
+    "prompt ms": "read: \\d+ ms the first time, (\\d+) ms after"
+   },
+   "slower": 0.15
+  },
+  {
+   "name": "krea2-raw-pass",
+   "machines": [
+    "blackwell",
+    "turing"
+   ],
+   "needs": [
+    "KREA2"
+   ],
+   "run": "$BIN/examples/krea2_check.exe pass $KREA2/diffusion_models/krea2_raw_bf16.safetensors $REFS/krea2/states.safetensors $REFS/krea2/pass_raw.safetensors",
+   "errors": {
+    "velocity": "velocity \\(rms [\\d.]+\\): diffuse-rs ([\\d.]+)"
+   },
+   "times": {
+    "pass ms": "([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "krea2-raw-pass-i8",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "KREA2"
+   ],
+   "run": "$BIN/examples/krea2_check.exe pass $KREA2/diffusion_models/krea2_raw_bf16.safetensors $REFS/krea2/states.safetensors $REFS/krea2/pass_raw.safetensors --i8",
+   "errors": {
+    "velocity": "velocity \\(rms [\\d.]+\\): diffuse-rs ([\\d.]+)"
+   },
+   "times": {
+    "pass ms": "([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "krea2-raw-pass-f8",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "KREA2"
+   ],
+   "run": "$BIN/examples/krea2_check.exe pass $KREA2/diffusion_models/krea2_raw_bf16.safetensors $REFS/krea2/states.safetensors $REFS/krea2/pass_raw.safetensors --f8",
+   "errors": {
+    "velocity": "velocity \\(rms [\\d.]+\\): diffuse-rs ([\\d.]+)"
+   },
+   "times": {
+    "pass ms": "([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "krea2-turbo-pass",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "KREA2"
+   ],
+   "run": "$BIN/examples/krea2_check.exe pass $KREA2/diffusion_models/krea2_turbo_bf16.safetensors $REFS/krea2/states.safetensors $REFS/krea2/pass_turbo.safetensors",
+   "errors": {
+    "velocity": "velocity \\(rms [\\d.]+\\): diffuse-rs ([\\d.]+)"
+   },
+   "times": {
+    "pass ms": "([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "krea2-turbo-picture",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "KREA2"
+   ],
+   "run": "$BIN/examples/krea2_check.exe picture $KREA2/diffusion_models/krea2_turbo_bf16.safetensors $REFS/krea2/states.safetensors $REFS/krea2/picture_turbo.safetensors $KREA2/vae/qwen_image_vae.safetensors",
+   "errors": {
+    "latents": "final latents \\(rms [\\d.]+\\): diffuse-rs ([\\d.]+)",
+    "decoded": "their latents decoded here ([\\d.]+) levels"
+   },
+   "times": {
+    "sampling s": "steps in ([\\d.]+) s"
+   }
+  },
+  {
+   "name": "krea2-image-streamed",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "KREA2"
+   ],
+   "run": "rm -rf regress/out && mkdir -p regress/out\nfor gb in 200 16; do DIFFUSE_MEMORY=$gb DIFFUSE_MODELS=$KREA2 $BIN/diffuse.exe image \"A red fox asleep on a mossy stone wall at dawn\" --model krea2-turbo --size 768x512 --seed 1 -o regress/out/krea2-$gb.png; done\ncd regress/out && cmp krea2-200.png krea2-16.png || echo 'WRONG: the streamed picture is not the whole one'\nsha256sum *.png | awk '{print \"sha256\", $1, $2}'"
+  },
+  {
    "name": "ltx-pass",
    "machines": [
     "turing"
@@ -373,6 +561,44 @@
    ],
    "run": "$BIN/examples/ltx_check.exe pass $LTX/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors $REFS/fox_video.safetensors 0",
    "timeout": 1500,
+   "errors": {
+    "video": "video prediction \\(rms [\\d.]+\\): ([\\d.]+) apart",
+    "audio": "audio prediction \\(rms [\\d.]+\\): ([\\d.]+) apart"
+   },
+   "times": {
+    "pass ms": "a pass: \\d+ ms the first time, (\\d+) ms after"
+   }
+  },
+  {
+   "name": "ltx-images",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "LTX"
+   ],
+   "timeout": 1500,
+   "run": "$BIN/examples/ltx_check.exe images $LTX/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors $LTX/vae/ltx-2.5-video-vae-bf16.safetensors $REFS/fox_images.safetensors 8",
+   "errors": {
+    "picture in place": "picture 0, .*: ([\\d.]+) of rms apart",
+    "picture before the clip": "picture 1, .*: ([\\d.]+) of rms apart",
+    "video": "  video prediction: ([\\d.]+) of rms apart",
+    "audio": "  audio prediction: ([\\d.]+) of rms apart"
+   },
+   "times": {
+    "pass ms": "a pass: \\d+ ms the first time, (\\d+) ms after"
+   }
+  },
+  {
+   "name": "ltx-iclora-small-guide",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "LTX"
+   ],
+   "timeout": 1500,
+   "run": "$BIN/examples/ltx_check.exe iclora $LTX/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors $LTX/loras/ltx-2.5-22b-ic-lora-pixel-spatial-upscaler-x2-1.0.safetensors $REFS/upscaler_ref.safetensors 0",
    "errors": {
     "video": "video prediction \\(rms [\\d.]+\\): ([\\d.]+) apart",
     "audio": "audio prediction \\(rms [\\d.]+\\): ([\\d.]+) apart"
@@ -397,6 +623,131 @@
     "card ms": "card ([\\d.]+) ms"
    },
    "slower": 0.1
+  },
+  {
+   "name": "ltx-retake",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "LTX"
+   ],
+   "run": "$BIN/examples/ltx_check.exe given $LTX/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors $REFS/retake_ref.safetensors 0 --from 0.7 --to 1.4",
+   "timeout": 1500,
+   "errors": {
+    "video": "video prediction: ([\\d.]+) of rms apart",
+    "audio": "audio prediction: ([\\d.]+) of rms apart"
+   },
+   "times": {
+    "pass ms": "a pass: \\d+ ms the first time, (\\d+) ms after"
+   }
+  },
+  {
+   "name": "ltx-sound-alone",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "LTX"
+   ],
+   "run": "$BIN/examples/ltx_check.exe given $LTX/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors $REFS/sound_ref.safetensors 0",
+   "timeout": 1500,
+   "errors": {
+    "audio": "audio prediction: ([\\d.]+) of rms apart"
+   },
+   "times": {
+    "pass ms": "a pass: \\d+ ms the first time, (\\d+) ms after"
+   }
+  },
+  {
+   "name": "ltx-listen",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "LTX"
+   ],
+   "run": "$BIN/examples/ltx_check.exe listen $LTX/vae/ltx-2.5-audio-vae-bf16.safetensors $REFS/listen_ref.safetensors",
+   "errors": {
+    "16 kHz": "at 16 kHz: ([\\d.]+) of rms apart",
+    "spectrogram": "the spectrogram: ([\\d.]+) of rms apart",
+    "encoder": "^\\s+the encoder: ([\\d.]+) of rms apart",
+    "from the sound": "from the sound: ([\\d.]+) of rms apart"
+   },
+   "times": {
+    "tokens ms": "the sound to tokens in (\\d+) ms"
+   },
+   "slower": 0.5
+  },
+  {
+   "name": "ltx-progress",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "LTX"
+   ],
+   "run": "$BIN/examples/ltx_check.exe progress $LTX/text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors $LTX/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors $LTX/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors $LTX/vae/ltx-2.5-video-vae-conv-bf16.safetensors $LTX/vae/ltx-2.5-audio-vae-bf16.safetensors",
+   "timeout": 1800,
+   "errors": {
+    "bytes held": "(\\d+) bytes still held"
+   },
+   "times": {
+    "stop ms": "ended (\\d+) ms later"
+   },
+   "slower": 2.0
+  },
+  {
+   "name": "ltx-floats",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "LTX"
+   ],
+   "run": "$BIN/examples/ltx_check.exe floats $LTX/text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors $LTX/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors $LTX/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors $LTX/vae/ltx-2.5-video-vae-conv-bf16.safetensors $LTX/vae/ltx-2.5-audio-vae-bf16.safetensors $LTX/loras/ltx-2.5-22b-ic-lora-pixel-spatial-upscaler-x2-1.0.safetensors",
+   "timeout": 1800,
+   "errors": {
+    "floats": "against the bytes: ([\\d.]+) of 255"
+   }
+  },
+  {
+   "name": "ltx-dfr",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "LTX"
+   ],
+   "run": "$BIN/examples/ltx_check.exe dfr $LTX/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors $LTX/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors $LTX/latent_upscale_models/ltx-2.5-latent-temporal-upscaler-x2-bf16-1.0.safetensors $LTX/vae/ltx-2.5-video-vae-conv-bf16.safetensors $LTX/loras/ltx-2.5-22b-ic-lora-pixel-spatial-upscaler-x2-1.0.safetensors $REFS/dfr_ref.safetensors",
+   "timeout": 1800,
+   "errors": {
+    "prediction": "step \\d+ \\w+ prediction: ([\\d.]+) of rms apart",
+    "given": "what is given: ([\\d.]+) of rms apart",
+    "temporal upscaler": "the temporal upscaler .*: ([\\d.]+) of rms apart"
+   },
+   "times": {
+    "pass ms": "step \\d+, sigma [\\d.]+: \\d+ tokens in (\\d+) ms"
+   }
+  },
+  {
+   "name": "ltx-guided",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "LTX_DEV"
+   ],
+   "run": "$BIN/examples/ltx_check.exe guided $LTX_DEV/diffusion_models/ltx-2.5-22b-dev-transformer-bf16.safetensors $REFS/guided_ref.safetensors 2",
+   "timeout": 1500,
+   "errors": {
+    "video": "guided video: ([\\d.]+) of rms apart",
+    "audio": "guided audio: ([\\d.]+) of rms apart",
+    "guidance": "the guidance alone, \\w+: ([\\d.]+) of rms apart"
+   },
+   "times": {
+    "step ms": "a guided step: (\\d+) ms"
+   }
   },
   {
    "name": "ltx-states",
@@ -499,6 +850,20 @@
    }
   },
   {
+   "name": "flash-upscale",
+   "machines": [
+    "blackwell",
+    "turing"
+   ],
+   "needs": [
+    "KSR_FLASH"
+   ],
+   "run": "$BIN/examples/flash_check.exe $KSR_FLASH/transformer/diffusion_pytorch_model.safetensors $KSR_FLASH/vae/diffusion_pytorch_model.safetensors $REFS/flash_small.safetensors && $BIN/examples/flash_check.exe $KSR_FLASH/transformer/diffusion_pytorch_model.safetensors $KSR_FLASH/vae/diffusion_pytorch_model.safetensors $REFS/flash_wide.safetensors",
+   "times": {
+    "small picture ms": "a picture, settled: ([\\d.]+) ms"
+   }
+  },
+  {
    "name": "flux3-pass",
    "machines": [
     "turing"
@@ -509,6 +874,70 @@
    "run": "$BIN/examples/klein3_pass.exe $FLUX3 $REFS/klein3_real_flow_64.safetensors",
    "times": {
     "pass ms": "the pass: ([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "samplers",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "KLEIN"
+   ],
+   "run": "$BIN/examples/sampler_check.exe $KLEIN $REFS/samplers_ref.safetensors",
+   "times": {
+    "euler call ms": "euler: 4 calls, ([\\d.]+) ms a call"
+   }
+  },
+  {
+   "name": "inputs-klein",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "KLEIN"
+   ],
+   "run": "$BIN/examples/inputs_check.exe klein $KLEIN $REFS/inputs_klein.safetensors",
+   "times": {
+    "pass with two references ms": "references: two, ([\\d.]+) ms"
+   }
+  },
+  {
+   "name": "inputs-vae",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "VAE",
+    "ZIMAGE"
+   ],
+   "run": "$BIN/examples/inputs_check.exe vae $VAE $ZIMAGE/vae/diffusion_pytorch_model.safetensors $REFS/inputs_vae.safetensors"
+  },
+  {
+   "name": "inputs-control",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "ZIMAGE",
+    "ZIMAGE_CONTROL"
+   ],
+   "run": "$BIN/examples/inputs_check.exe control $ZIMAGE/transformer $ZIMAGE_CONTROL $ZIMAGE/vae/diffusion_pytorch_model.safetensors $REFS/inputs_control.safetensors",
+   "times": {
+    "controlled step ms": "inpainted, its latents ComfyUI's: ([\\d.]+) ms"
+   }
+  },
+  {
+   "name": "qwen-edit-pictures",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "QWEN_EDIT"
+   ],
+   "run": "$BIN/examples/qwen_check.exe pictures $QWEN_EDIT $REFS/qwen_pictures.safetensors \"Put the teapot of picture 2 on the wall beside the fox of picture 1\"",
+   "times": {
+    "pass ms": "two pictures in 8 bits[^,]*, a scale for 128 numbers, (\\d+) ms"
    }
   },
   {

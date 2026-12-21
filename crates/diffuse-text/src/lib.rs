@@ -24,5 +24,5 @@ mod pieces;
 mod sentencepiece;
 
 pub use bpe::Tokenizer;
-pub use chat::{KLEIN_TEMPLATE, Z_IMAGE_TEMPLATE, klein_prompt, z_image_prompt};
+pub use chat::{KLEIN_TEMPLATE, KREA_DROPPED, KREA_TEMPLATE, MOSS_TEMPLATE, Z_IMAGE_TEMPLATE, klein_prompt, moss_prompt, z_image_prompt};
 pub use sentencepiece::SentencePiece;

@@ -4,6 +4,9 @@ from each model's published description and reference implementation; what it ca
 The Qwen3 tokenizer's files in assets/tokenizers/qwen3 (vocab.json, merges.txt, tokenizer_config.json) are byte
 for byte as the Qwen team publishes them with Qwen3-4B, under the Apache License 2.0.
 
+The Qwen3.5 tokenizer's files in assets/tokenizers/qwen3.5 (the same three) are byte for byte as the Qwen team publishes
+them with Qwen3.5-9B (at revision c2022362), under the Apache License 2.0.
+
 diffuse-rs ships no model weights: each model is read from its makers' published files, which the user downloads
 under the model's own licence. A distribution that carries a model's files with the engine carries that model's
 notices too. They are below, by model.
@@ -17,6 +20,12 @@ revenue). A distribution that carries its files carries that licence.
 
 Z-Image (Tongyi-MAI), which `diffuse image --model z-image` runs: its weights and code are under the Apache License
 2.0. It reads FLUX.1's autoencoder as Z-Image's folder publishes it.
+
+MOSS-Image SFT and Base (OpenMOSS), which `diffuse image --model moss` and `--model moss-base` run: their weights are
+under the Apache License 2.0, as their model pages say (OpenMOSS-Team/MOSS-Image-SFT at revision f972bd4b,
+OpenMOSS-Team/MOSS-Image-Base at revision 85975793), and so are ComfyUI's files of them (Comfy-Org/MOSS-Image at
+revision 2929efe3). They read their prompts with Qwen3.5 9B (the Qwen team) and decode with FLUX.2's small decoder
+(Black Forest Labs), which come with the models' files, both under the Apache License 2.0.
 
 Kandinsky ImageSR 2.0 (kandinskylab), which `diffuse upscale` runs: its weights and code are under the MIT License.
 The timesteps it samples at are read from its weight file.
@@ -41,6 +50,30 @@ Ideogram 4.6 dev, which `diffuse image --model ideogram` runs:
   model's code (ideogram-oss/ideogram4.6 at commit 8d4685de). The latents' statistics in
   crates/diffuse-models/src/ideogram.rs (LATENT_SHIFT, LATENT_SCALE) are copied from that code's
   src/ideogram4/latent_norm.py, under the Apache License 2.0.
+
+Krea 2 Raw and Krea 2 Turbo (Krea.ai, Inc.), which `diffuse image --model krea2` and `--model krea2-turbo` run:
+
+  Krea 2 is licensed under the Krea 2 Community License Agreement. For more information, visit
+  https://krea.ai/krea-2-licensing.
+
+  A copy of the agreement (v.1, 22 June 2026) is in licenses/Krea-2-Community-License.txt, the text of the LICENSE.pdf
+  published with the files (Comfy-Org/Krea-2 at revision 588feaf9). It binds whoever runs the model or uses its
+  pictures. In short, and the agreement is what counts:
+
+  - commercial use is allowed only while the total yearly revenue of the whole company, its affiliates included, is
+    under US$1,000,000; at or above that, a licence from Krea is needed first;
+  - whoever deploys the model must have content filters: measures that detect and prevent prohibited, harmful or
+    unlawful pictures (a classifier, a moderation service, or people reviewing them). This engine has none;
+  - pictures must be said to be made by AI where the law, a regulation or a platform asks for it;
+  - Krea's Acceptable Use Policy (https://www.krea.ai/krea-2-use-policy) applies;
+  - a distribution that carries the model carries the agreement and the notice above, and the name of a model made from
+    it begins with "Krea";
+  - Krea may end the licence on 30 days' notice.
+
+  The engine is not a derivative of the model, and its own licence says nothing about the weights. It was written from
+  the makers' code (krea-ai/krea-2 at commit db3984fb, under the Apache License 2.0). The files are ComfyUI's packing of
+  the makers' weights; the text encoder is Qwen3-VL-4B-Instruct by the Qwen team and the autoencoder Qwen-Image's, both
+  under the Apache License 2.0.
 
 Qwen-Image-Edit-2511 and Qwen-Image-Edit-2509 (Qwen, Alibaba Cloud), which `diffuse edit` runs:
 

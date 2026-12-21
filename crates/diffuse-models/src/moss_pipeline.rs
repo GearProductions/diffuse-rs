@@ -10,7 +10,7 @@ use crate::klein::{Held, Loading, Passes, Sampled};
 use crate::load;
 use crate::moss::Moss;
 use crate::parts::{self, Parted};
-use crate::sampler::{self, Move};
+use crate::sampler::{self, Kept, Move};
 use crate::step_cache::StepCache;
 use anyhow::{Context, Result, ensure};
 use diffuse_spirv::plan::{Kind, Plan};
@@ -286,14 +286,16 @@ impl<'a> Transformer<'a> {
     }
 
     /// The same by any sampler: `moves` (`Sampler::moves` of a schedule), of as many calls as the steps the transformer
-    /// was laid out for or fewer. `fresh` draws a call's noise where the sampler asks for one, laid out as the latents;
-    /// `cache` skips the calls it can.
+    /// was laid out for or fewer. `kept` is what is kept of a picture, if any; `cache` skips the calls it can; `fresh` draws a
+    /// call's noise where the sampler asks for one, laid out as the latents.
+    #[allow(clippy::too_many_arguments)]
     pub fn walk(
         &self,
         states: &[&[u8]],
         noise: &[f32],
         moves: &[Move],
         guidance: f32,
+        kept: Option<&Kept>,
         mut cache: Option<&mut StepCache>,
         fresh: impl FnMut(usize) -> Vec<f32>,
     ) -> Result<Sampled> {
@@ -305,7 +307,7 @@ impl<'a> Transformer<'a> {
         self.prepare(states, noise, guidance)?;
         const PARTS: [(&str, u64); 2] = [("mods", Moss::MODS_ROW), ("mods.last", Moss::LAST_ROW)];
         let mut passes = Passes::new(&self.held, self.prepared, &PARTS, (1.0, guidance))?;
-        let velocity = |call: usize, x: &[f32]| passes.keeping(None, cache.as_deref_mut(), call, moves[call].sigma, x);
+        let velocity = |call: usize, x: &[f32]| passes.keeping(kept, cache.as_deref_mut(), call, moves[call].sigma, x);
         let latents = sampler::walk(moves, noise.to_vec(), velocity, fresh)?;
         // (As they were, for `sample`.)
         self.held.gpu.fill(&self.held, "sines", &self.model.sines(&self.layout.sigmas[..steps]))?;

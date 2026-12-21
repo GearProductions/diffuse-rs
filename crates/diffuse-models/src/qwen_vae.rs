@@ -20,6 +20,7 @@
 
 use crate::flux2::{SingleBlock, from_bf16, to_bf16};
 use crate::flux2_vae::{window_first, window_first_wide};
+use crate::klein::Held;
 use anyhow::{Context, Result, bail};
 use diffuse_spirv::Elem;
 use diffuse_spirv::attention::Attention;
@@ -356,6 +357,18 @@ impl Encoder {
         }
         tokens
     }
+}
+
+/// A picture (`rgb`, row after row, of `width` x `height`) as the transformer's tokens: the encoder put on the card, run and
+/// freed.
+pub fn encoded(gpu: &Gpu, file: &WeightFile, rgb: &[u8], (width, height): (u32, u32)) -> Result<Vec<f32>> {
+    let encoder = Encoder { height, width };
+    let held = Held::new(gpu, encoder.plan())?;
+    weights(gpu, &held, file)?;
+    let given: Vec<f32> = rgb.iter().map(|v| *v as f32 / 127.5 - 1.0).collect();
+    gpu.fill(&held, "picture", &encoder.given(&given))?;
+    gpu.run_plan(&held, 0..held.plan.calls.len(), 1)?;
+    Ok(encoder.tokens(&gpu.read(&held, "latents")?))
 }
 
 /// Fills a decoder's or an encoder's weights from the autoencoder's file (bf16): a norm's weights go to the card

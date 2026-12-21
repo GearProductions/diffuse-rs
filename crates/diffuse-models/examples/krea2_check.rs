@@ -9,17 +9,25 @@
 //! `... -- picture <transformer.safetensors> <states.safetensors> <picture.safetensors> <qwen_image_vae.safetensors> [out.png]`
 //!     the sampling from the reference's noise and states (guided where the file is Raw's), its final latents, the
 //!     decoded picture
+//! `... -- samplers <transformer.safetensors> <states.safetensors> <samplers.safetensors> <qwen_image_vae.safetensors>`
+//!     each sampler, and a sampling from a picture of which a part is kept, against ComfyUI's from the same noises
+//!     (`scripts/reference/walk_ref.py`); the picture's latents against its encoder's
 //!
 //! `--i8` (or `--f8`): the transformer's large products in 8-bit integers (floats). It holds up to 27 GB of the card's
 //! memory and loads it for seconds: not for a machine whose GPU drives a display.
 
 use anyhow::{Context, Result, bail, ensure};
 use diffuse_models::flux2::{Products, from_bf16};
+use diffuse_models::inputs::Picture;
 use diffuse_models::krea2::{Krea2, RAW_GUIDANCE};
-use diffuse_models::krea2_pipeline::{Decoder, Transformer, Variant, ids, states, text_encoder};
+use diffuse_models::krea2_pipeline::{Decoder, Transformer, Variant, encoded, ids, states, text_encoder};
+use diffuse_models::sampler::called;
 use diffuse_vk::Gpu;
 use diffuse_weights::WeightFile;
 use std::time::Instant;
+
+#[path = "shared/samplers.rs"]
+mod samplers;
 
 fn f32s(bytes: &[u8]) -> Vec<f32> {
     bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
@@ -69,7 +77,7 @@ fn main() -> Result<()> {
         (at < args.len()).then(|| args.remove(at))
     };
     let (without, size) = (option("--without"), option("--size"));
-    ensure!(args.len() >= 3, "states|pass|picture <weights.safetensors> <states.safetensors>...");
+    ensure!(args.len() >= 3, "states|pass|picture|samplers <weights.safetensors> <states.safetensors>...");
     let threads = 8;
     let gpu = Gpu::open()?;
     println!("{} (driver {})", gpu.caps.name, gpu.caps.driver);
@@ -213,7 +221,36 @@ fn main() -> Result<()> {
                 encoder.write_header()?.write_image_data(&mine.rgb)?;
             }
         }
-        other => bail!("{other}: states, pass or picture"),
+        "samplers" => {
+            ensure!(args.len() >= 5, "samplers <transformer> <states> <samplers.safetensors> <autoencoder>");
+            let reference = WeightFile::open(&args[3])?;
+            let side = whole(reference.bytes("side")?)[0];
+            let picture = Picture::new(reference.bytes("picture")?.to_vec(), 16 * side, 16 * side)?;
+            let ours = encoded(&gpu, &WeightFile::open(&args[4])?, &picture)?;
+            let (exact, bf) = (f32s(reference.bytes("kept.latents")?), f32s(reference.bytes("kept.latents.bf16")?));
+            let (a, b) = (apart(&ours, &exact).0, apart(&bf, &exact).0);
+            let encoded_right = a <= 1.5 * b;
+            println!(
+                "the picture's latents (rms {:.3}): diffuse-rs {a:.5}, ComfyUI bf16 {b:.5}: {}",
+                rms(&exact),
+                if encoded_right { "right" } else { "WRONG" }
+            );
+            let raw = args[1].contains("raw");
+            let mut prompts = vec![states_of(&given, "states")?];
+            if raw {
+                prompts.insert(0, states_of(&given, "empty.states")?);
+            }
+            let lengths: Vec<u32> = prompts.iter().map(|p| tokens(p)).collect();
+            let right = samplers::right(&reference, Krea2::LATENT as usize, |_, schedule, moves, starts| {
+                let times: Vec<f32> = called(moves, schedule).iter().map(|t| *t as f32).collect();
+                let transformer = Transformer::load(&gpu, &files, side, side, &lengths, &times, products, threads)?;
+                let walk =
+                    |start: &samplers::Start| transformer.walk(&prompts, &start.x, moves, RAW_GUIDANCE, start.kept.as_ref(), None, start.fresh());
+                starts.iter().map(|start| Ok(walk(start)?.latents)).collect()
+            })?;
+            println!("the samplers: {}", if right && encoded_right { "right" } else { "WRONG" });
+        }
+        other => bail!("{other}: states, pass, picture or samplers"),
     }
     Ok(())
 }

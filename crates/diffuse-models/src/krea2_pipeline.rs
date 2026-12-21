@@ -5,11 +5,12 @@
 
 use crate::flux2::{Products, SingleBlock, from_bf16, to_bf16};
 use crate::ideogram_pipeline::TextEncoder;
+use crate::inputs::Picture;
 use crate::klein::{Decoded, Held, Loading, Sampled};
 use crate::krea2::{Krea2, Learnt, TURBO_MU};
 use crate::qwen3::{Qwen3, Size};
-use crate::sampler::{self, Move};
-use crate::step_cache::StepCache;
+use crate::sampler::{self, Kept, Move};
+use crate::step_cache::{self, StepCache};
 use crate::{load, qwen_vae};
 use anyhow::{Result, ensure};
 use diffuse_spirv::plan::Kind;
@@ -193,15 +194,17 @@ impl<'a> Transformer<'a> {
         Ok(Sampled { latents, took: start.elapsed(), on_card, flops, held, steps: each[1..].to_vec() })
     }
 
-    /// The same along `moves` (`Sampler::moves` of the noise levels the transformer was laid out for, a call for each):
-    /// `cache` skips the calls it can. `fresh` draws a call's noise where the sampler asks for one, laid out as the
-    /// latents.
+    /// The same by any sampler, along `moves` (`Sampler::moves`), whose calls are at the levels the transformer was laid out
+    /// for (`sampler::called`). `kept` is what is kept of a picture, if any; `cache` skips the calls it can; `fresh` draws a
+    /// call's noise where the sampler asks for one, laid out as the latents.
+    #[allow(clippy::too_many_arguments)]
     pub fn walk(
         &self,
         states: &[Vec<Vec<u8>>],
         noise: &[f32],
         moves: &[Move],
         guidance: f32,
+        kept: Option<&Kept>,
         mut cache: Option<&mut StepCache>,
         fresh: impl FnMut(usize) -> Vec<f32>,
     ) -> Result<Sampled> {
@@ -227,10 +230,7 @@ impl<'a> Transformer<'a> {
             held.extend(gpu.on_card());
             Ok(gpu.read(loaded, "state")?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
         };
-        let velocity = |call: usize, x: &[f32]| match cache.as_deref_mut() {
-            Some(cache) => cache.velocity(x, |x| pass(call, x)),
-            None => pass(call, x),
-        };
+        let velocity = |call: usize, x: &[f32]| step_cache::velocity(kept, cache.as_deref_mut(), moves[call].sigma, x, |x| pass(call, x));
         let latents = sampler::walk(moves, noise.to_vec(), velocity, fresh)?;
         let flops = self.step_flops * each.len() as f64;
         Ok(Sampled { latents, took: start.elapsed(), on_card: each.iter().sum(), flops, held, steps: each })
@@ -263,6 +263,12 @@ impl<'a> Transformer<'a> {
             (0..3).map(|_| gpu.run_listed(loaded, &listed, 3).map(|d| d / 3)).collect::<Result<Vec<_>>>()?.into_iter().min().unwrap_or_default();
         Ok((listed.len(), least))
     }
+}
+
+/// A picture as the transformer's tokens, laid out as the noise, by Qwen-Image's encoder (its means).
+pub fn encoded(gpu: &Gpu, file: &WeightFile, picture: &Picture) -> Result<Vec<f32>> {
+    ensure!(picture.width.is_multiple_of(16) && picture.height.is_multiple_of(16), "the picture's sides are not multiples of 16");
+    qwen_vae::encoded(gpu, file, &picture.rgb, (picture.width, picture.height))
 }
 
 /// Qwen-Image's decoder on the card, laid out for pictures of one size.

@@ -18,7 +18,7 @@
 
 use anyhow::{Result, ensure};
 
-use crate::sampler::Move;
+use crate::sampler::{Kept, Move};
 
 /// A sampling's cache: made for its calls, and asked for each in order.
 #[derive(Clone, Debug)]
@@ -49,6 +49,25 @@ struct Stream {
     ratio: f64,
     /// The guesses since the last call the model made, summed.
     drift: f64,
+}
+
+/// A call's velocity of the latents `x`, by a `model` that is shown what is `kept` of a picture at the call's noise level, if
+/// anything is, and is not asked where the `cache` skips it.
+pub(crate) fn velocity(
+    kept: Option<&Kept>,
+    cache: Option<&mut StepCache>,
+    level: f64,
+    x: &[f32],
+    model: impl FnOnce(&[f32]) -> Result<Vec<f32>>,
+) -> Result<Vec<f32>> {
+    let model = |x: &[f32]| match cache {
+        Some(cache) => cache.velocity(x, model),
+        None => model(x),
+    };
+    match kept {
+        Some(kept) => kept.velocity(level, x, model),
+        None => model(x),
+    }
 }
 
 fn mean(of: impl Iterator<Item = f32>, count: usize) -> f64 {

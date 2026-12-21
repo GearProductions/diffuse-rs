@@ -9,7 +9,7 @@ use crate::flux2_vae;
 use crate::load;
 use crate::qwen3::{Qwen3, Size};
 use crate::sampler::{self, Kept, Move};
-use crate::step_cache::StepCache;
+use crate::step_cache::{self, StepCache};
 use anyhow::{Result, ensure};
 use diffuse_spirv::plan::{Kind, Plan};
 use diffuse_text::Tokenizer;
@@ -406,15 +406,7 @@ impl<'a, 'b> Passes<'a, 'b> {
 
     /// The same with what is `kept` of a picture, at the call's noise level, and unless the `cache` skips it.
     pub(crate) fn keeping(&mut self, kept: Option<&Kept>, cache: Option<&mut StepCache>, call: usize, level: f64, x: &[f32]) -> Result<Vec<f32>> {
-        let mut model = |x: &[f32]| self.velocity(call, x);
-        let model = |x: &[f32]| match cache {
-            Some(cache) => cache.velocity(x, model),
-            None => model(x),
-        };
-        match kept {
-            Some(kept) => kept.velocity(level, x, model),
-            None => model(x),
-        }
+        step_cache::velocity(kept, cache, level, x, |x| self.velocity(call, x))
     }
 
     pub(crate) fn sampled(self, latents: Vec<f32>, start: Instant, step_flops: f64) -> Sampled {

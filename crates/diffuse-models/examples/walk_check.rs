@@ -56,7 +56,7 @@ fn main() -> Result<()> {
                 let layout =
                     moss_pipeline::Layout { rows, cols: rows, negative, prompt, sigmas, skipped: Some(Moss::SKIPPED), products: Products::Bf16 };
                 let model = moss_pipeline::Transformer::load(&gpu, &transformer, layout, threads)?;
-                let walked = model.walk(&states, &noise, &moves, 3.0, None, |_| Vec::new())?.latents;
+                let walked = model.walk(&states, &noise, &moves, 3.0, None, None, |_| Vec::new())?.latents;
                 Ok([model.sample(&states, &noise, 3.0)?.latents, walked, model.sample(&states, &moved(&noise), 3.0)?.latents])
             };
             counts.iter().map(made).collect::<Result<_>>()?
@@ -74,7 +74,7 @@ fn main() -> Result<()> {
                 let times = &schedule[..=count];
                 let moves = Sampler::Euler.moves(&times.iter().map(|t| *t as f64).collect::<Vec<_>>());
                 let model = krea2_pipeline::Transformer::load(&gpu, &transformer, rows, rows, &tokens, times, Products::Bf16, threads)?;
-                let walked = model.walk(&states, &noise, &moves, RAW_GUIDANCE, None, |_| Vec::new())?.latents;
+                let walked = model.walk(&states, &noise, &moves, RAW_GUIDANCE, None, None, |_| Vec::new())?.latents;
                 Ok([model.sample(&states, &noise, RAW_GUIDANCE)?.latents, walked, model.sample(&states, &moved(&noise), RAW_GUIDANCE)?.latents])
             };
             counts.iter().map(made).collect::<Result<_>>()?

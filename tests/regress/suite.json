@@ -490,6 +490,17 @@
    "run": "$BIN/examples/walk_check.exe moss $MOSS/diffusion_models/moss_image_sft_bf16.safetensors $MOSS/text_encoders/qwen3.5_9b_bf16.safetensors --steps 1,2,5"
   },
   {
+   "name": "moss-samplers",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "MOSS",
+    "WALK_REFS"
+   ],
+   "run": "$BIN/examples/moss_check.exe samplers $MOSS/diffusion_models/moss_image_sft_bf16.safetensors $MOSS/text_encoders/qwen3.5_9b_bf16.safetensors $MOSS/vae/flux2-vae_small.safetensors $REFS/moss/states.safetensors $WALK_REFS/moss.safetensors"
+  },
+  {
    "name": "krea2-states",
    "machines": [
     "blackwell",
@@ -598,6 +609,28 @@
     "KREA2"
    ],
    "run": "rm -rf regress/out && mkdir -p regress/out\nfor gb in 200 16; do DIFFUSE_MEMORY=$gb DIFFUSE_MODELS=$KREA2 $BIN/diffuse.exe image \"A red fox asleep on a mossy stone wall at dawn\" --model krea2-turbo --size 768x512 --seed 1 -o regress/out/krea2-$gb.png; done\ncd regress/out && cmp krea2-200.png krea2-16.png || echo 'WRONG: the streamed picture is not the whole one'\nsha256sum *.png | awk '{print \"sha256\", $1, $2}'"
+  },
+  {
+   "name": "krea2-samplers",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "KREA2",
+    "WALK_REFS"
+   ],
+   "run": "$BIN/examples/krea2_check.exe samplers $KREA2/diffusion_models/krea2_turbo_bf16.safetensors $REFS/krea2/states.safetensors $WALK_REFS/krea2_turbo.safetensors $KREA2/vae/qwen_image_vae.safetensors"
+  },
+  {
+   "name": "krea2-raw-samplers",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "KREA2",
+    "WALK_REFS"
+   ],
+   "run": "$BIN/examples/krea2_check.exe samplers $KREA2/diffusion_models/krea2_raw_bf16.safetensors $REFS/krea2/states.safetensors $WALK_REFS/krea2_raw.safetensors $KREA2/vae/qwen_image_vae.safetensors"
   },
   {
    "name": "ltx-pass",

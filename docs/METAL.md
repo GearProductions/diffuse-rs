@@ -146,5 +146,5 @@ None of this has run on a Mac. Every kernel the models' unit tests plan was put 
 - The steps kept exact on Vulkan by `NoContraction` (the division in the packing of 8-bit weights) have no equivalent in
   the translation: macOS packs on the processor, and should go on doing so.
 - To try first, each against its reference: LoRAs, samplers and `--image` on Klein and Z-Image, then LTX-2.5's `--image`,
-  `--lora`, `--chunk`, `--retake`, `--extend`, `--sound`, `--dev` and `--dfr`, then MOSS-Image, Krea 2 and FLUX 3 Klein, and
-  `Gpu::stop`.
+  `--lora`, `--chunk`, `--retake`, `--extend`, `--sound`, `--dev` and `--dfr`, then MOSS-Image, Krea 2 and FLUX 3 Klein, their
+  samplers, `--image` and `--mask` (Krea 2's through Qwen-Image's encoder, which has not run on Metal), and `Gpu::stop`.

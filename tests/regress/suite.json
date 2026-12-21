@@ -13,6 +13,21 @@
  ],
  "checks": [
   {
+   "name": "pack",
+   "machines": [
+    "blackwell",
+    "turing"
+   ],
+   "needs": [
+    "BIN"
+   ],
+   "run": "$BIN/examples/pack_check.exe",
+   "errors": {
+    "codes": ": (\\d+) codes and",
+    "scales": "codes and (\\d+) scales"
+   }
+  },
+  {
    "name": "klein-pass",
    "machines": [
     "blackwell",

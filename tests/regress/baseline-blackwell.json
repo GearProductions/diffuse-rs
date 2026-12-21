@@ -7,6 +7,57 @@
   "time small picture ms": 227.5,
   "time small picture ms 2": 780.8
  },
+ "flux3-base-pass": {
+  "error velocity": 0.01174,
+  "time pass ms": 166.0
+ },
+ "flux3-edit-pass": {
+  "error references": 0.01321,
+  "error velocity": 0.03094,
+  "time pass ms": 380.0
+ },
+ "flux3-image-streamed": {
+  "sha256 flux3-200.png": "63583ca3e7ab5d95d02452d26f3e54d3df6b6de62205f18de177667e18b07ab7",
+  "sha256 flux3-9.png": "63583ca3e7ab5d95d02452d26f3e54d3df6b6de62205f18de177667e18b07ab7"
+ },
+ "flux3-pass": {
+  "error velocity": 0.03525,
+  "time pass ms": 166.8
+ },
+ "flux3-pass-f8": {
+  "error velocity": 0.07123,
+  "time pass ms": 108.5
+ },
+ "flux3-pass-i8": {
+  "error velocity": 0.09332,
+  "time pass ms": 102.6
+ },
+ "flux3-picture": {
+  "error decoded": 0.72,
+  "error latents": 0.01905,
+  "time sampling s": 2.87
+ },
+ "flux3-samplers": {},
+ "flux3-states": {
+  "error padding": 0.0007,
+  "error padding 2": 0.00197,
+  "error padding 3": 0.00322,
+  "error padding 4": 0.00835,
+  "error padding 5": 0.01312,
+  "error padding 6": 0.02234,
+  "error padding 7": 0.03668,
+  "error padding 8": 0.06267,
+  "error state": 0.00272,
+  "error state 2": 0.04281,
+  "error state 3": 0.04566,
+  "error state 4": 0.04257,
+  "error state 5": 0.04528,
+  "error state 6": 0.06221,
+  "error state 7": 0.07073,
+  "error state 8": 0.07993,
+  "time prompt ms": 37.0,
+  "time prompt ms 2": 37.0
+ },
  "inputs-klein": {
   "error 1": 0.0183,
   "error 2": 0.00954,

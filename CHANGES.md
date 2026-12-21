@@ -4,6 +4,35 @@
 
 ### Features
 
+- LTX-2.5's large stages can attend sparsely (`diffuse video --sparse 1`, `Request::sparse`), off by default: each block of
+  64 tokens attends exactly to the blocks whose score stands out and to the others by their means (Sol-Attn,
+  arXiv 2607.24027, written from the paper), over an order of tokens that keeps neighbours in space and time together. A
+  second-stage step of 121 frames of 1920 x 1088 takes 5.7 s where it took 9.8 s, on an RTX 5090. The clip is another one,
+  of the same scene. The kernels (`diffuse_spirv::sparse`) are checked against the processor by `sparse_check`.
+- FLUX 3 Image Klein (`diffuse image --model flux3`, 16 steps; `--model flux3-base`, 50 guided steps) and editing with it
+  (`diffuse edit a.png b.png "..." --model flux3`, up to ten pictures), from the makers' files for ComfyUI, with
+  `--products i8|f8`, `--lora` and streaming. On an RTX 5090 a 1024 x 1024 picture samples in 3.02 s in bf16 and 1.39 s in 8-bit
+  integers, against ComfyUI's 2.96 and 1.95 s (8-bit floats). Its weights are under the FLUX Kommunity License: commercial use
+  under US$5M of yearly revenue only, with content filters or a review of the pictures (`NOTICE` has all the terms).
+- FLUX 3 Image Klein takes the samplers (`--sampler`), a picture to begin from (`--image`, `--strength`) and a mask (`--mask`, with
+  `diffuse edit` too), checked against ComfyUI's (`flux3_check samplers`).
+- Krea 2 and MOSS-Image take the samplers, `--image`/`--strength` and `--mask`, through their host-side loop (`walk`, which
+  takes what is kept of a picture), and Krea 2's pictures are encoded by Qwen-Image's encoder (`krea2_pipeline::encoded`).
+  Checked against ComfyUI at `12bf1e3` on an RTX 5090 (`krea2_check samplers` for Turbo and Raw, `moss_check samplers`,
+  against `scripts/reference/walk_ref.py`): every sampler and a start kept in part nearer ComfyUI's f32 than its bf16 is, or
+  within 1.5 times it, the kept part the picture's own, and the picture's latents against ComfyUI's encoder. The suite's
+  `krea2-samplers`, `krea2-raw-samplers` and `moss-samplers` run them once a machine names `WALK_REFS`. A masked part's
+  edges show on both models.
+- FLUX 3 Klein takes `--cache` (`diffuse image` and `diffuse edit`): at 0.1 its base model samples 1.45 times as fast,
+  PSNR 30.1 against the whole sampling; the distilled model's 16 steps skip little below 0.2.
+- Calls of a plan that touch nothing of each other's can run at the same time (`Plan::beside`, `Plan::alongside`): 7 % off a pass of
+  FLUX 3 Image Klein on an RTX 5090.
+- Steps skipped (`--cache [threshold]`, on `diffuse image`, `diffuse edit` and `diffuse video --dev plain`; `StepCache` and
+  the requests' `cache` in the library), off by default: a call of the model whose answer is expected to have changed little
+  is not made, by EasyCache's rule on the guided velocity. At the default 0.1, 1.3 to 2.7 times as fast by model, for a
+  picture near the whole sampling's and not the same; LTX-2.5 skips nothing there. Refused under 12 steps and with
+  samplers that draw fresh noise. MOSS-Image and Krea 2 have a host-side loop for it (`walk`, against the card's by
+  `walk_check`); the cost by `cache_check`.
 - Run Kandinsky ImageSR 2.0 Flash on Metal and download either upscaler with `scripts/metal/download.sh flash` or `4b`.
 - Use Klein sizes and references that end in a partial attention tile on Apple Silicon, including 528 × 528.
 - The library takes an IC-LoRA's guide as floats and gives LTX-2.5's frames as floats (`ltx_pipeline::Frames`,
@@ -15,12 +44,17 @@
   the pipeline ends in the error `Cancelled`. For any model, `Gpu::stop` stops the work from another thread, between two
   submissions to the card or two batches of weights. Either way what the pipeline held of the card's memory is freed, and
   the GPU can be used again (`ltx_check progress`).
+- LTX-2.5's diffusion decoder (`diffuse video --decoder diffusion`), for plain clips and for `--dfr`, whose keyframes it sees.
+  The convolutional decoder stays the default. Underneath, attention inside windows of 11 x 11 x 11 tokens (`window`, in PTX
+  and SPIR-V; written for Metal and not run there), a clip held in chunks of frames that a block walks in time, and tiles for
+  a card that cannot hold the clip, on noise that depends on a pixel's place in the clip, so that a tiled decode gives the
+  whole one's pictures. Against the makers' code by `ltx_check diffusion`; 1.6 to 4.3 times faster than it on an RTX 4090.
 - LTX-2.5 by DFR (`diffuse video --dfr 1|2|4`), its makers' slower way for more detail: keyframes made with the clip, the
   detailing LoRA in the second stage, then up to two rounds that each double the frames a second, and with `--stages 3`
   a last pass that doubles the size. Underneath, generated keyframes as tokens (`Tokens::slots`), the temporal upscaler,
   ancestral steps of any strength, and a LoRA that comes and goes between stages; each stage's tokens, places and passes
-  against the makers' by `ltx_check dfr`. The clip is decoded by the convolutional decoder, which does not look at the
-  keyframes.
+  against the makers' by `ltx_check dfr`. By default the clip is decoded by the convolutional decoder, which does not look
+  at the keyframes; `--decoder diffusion` does.
 - LTX-2.5's dev model, guided (`diffuse video --dev plain|fine`): the makers' two-stage pipelines, by Euler steps or by
   second-order ones (`res_2s`), with `--steps`, `--guidance`, `--sound-guidance` and `--negative`; the second stage has the
   distilled LoRA merged into its weights. Classifier-free, perturbed-attention and cross-modality guidance run on one
@@ -41,9 +75,9 @@
   the clip is made as its IC-LoRA asks (`reference_downscale_factor`, `reference_temporal_scale_factor`), as for
   Lightricks' Pixel-Spatial-Upscaler.
 - Krea 2 (`diffuse image --model krea2-turbo`, 8 steps; `--model krea2`, the Raw model, 52 guided steps), from the files
-  ComfyUI uses, with `--products i8|f8`, `--lora` and streaming. On an RTX PRO 5000 Blackwell a 1024 x 1024 Turbo picture
-  samples in 14.4 s in bf16 and 8.6 s in 8-bit floats, against ComfyUI's 15.5 and 9.4 s, and ends 2.4 times closer to f32
-  than the makers' code in bf16. It runs on a 16 GB card in bf16 and a 12 GB one in 8 bits at the same speed. Its weights
+  ComfyUI uses, with `--products i8|f8`, `--lora` and streaming. On an RTX 5090 a 1024 x 1024 Turbo picture samples in 3.90 s in
+  bf16 and 1.73 s in 8-bit integers, against ComfyUI's 4.40 and 2.61 s (8-bit floats), and in bf16 ends 2.4 times closer to
+  f32 than the makers' code. Streaming, it fits a 16 GB card in bf16 and a 12 GB one in 8 bits. Its weights
   are under the Krea 2 Community License: commercial use under US$1M of yearly revenue only, content filters required
   (`NOTICE`).
 - Attention keeps its precision where a key's channel is far larger than the rest: the keys are counted from one token's

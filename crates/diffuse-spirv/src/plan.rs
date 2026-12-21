@@ -46,6 +46,8 @@ pub struct Call {
     pub binds: Vec<(usize, u64)>,
     /// The operations of its products (two a multiply-add), for a rate; 0 for a kernel that multiplies nothing.
     pub flops: f64,
+    /// Whether the next call may run at the same time (`Plan::beside`).
+    pub beside: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -119,7 +121,42 @@ impl Plan {
                 self.kernels.len() - 1
             }
         };
-        self.calls.push(Call { label: label.into(), kernel, groups, binds: binds.to_vec(), flops });
+        self.calls.push(Call { label: label.into(), kernel, groups, binds: binds.to_vec(), flops, beside: false });
+    }
+
+    /// Lets the next call run at the same time as the last one: neither writes what the other reads or writes. A short
+    /// call then fills the card's units that a long one leaves idle at its end. (A device may still run one after the other.)
+    pub fn beside(&mut self) {
+        self.calls.last_mut().expect("a call to run beside").beside = true;
+    }
+
+    /// Runs the calls `first`, and the calls right after them up to `end`, at the same time: a group of either (calls that
+    /// run beside each other) with one of the other's, in order. No call of one may write what one of the other reads or
+    /// writes.
+    pub fn alongside(&mut self, first: std::ops::Range<usize>, end: usize) {
+        let groups = |calls: Vec<Call>| -> Vec<Vec<Call>> {
+            let mut groups = vec![Vec::new()];
+            for call in calls {
+                let ends = !call.beside;
+                groups.last_mut().expect("a group").push(call);
+                if ends {
+                    groups.push(Vec::new());
+                }
+            }
+            groups.retain(|g| !g.is_empty());
+            groups
+        };
+        let after = self.calls.split_off(end);
+        let second = groups(self.calls.split_off(first.end));
+        let first = groups(self.calls.split_off(first.start));
+        let (mut a, mut b) = (first.into_iter(), second.into_iter());
+        loop {
+            let mut group: Vec<Call> = a.next().into_iter().chain(b.next()).flatten().collect();
+            let Some(last) = group.len().checked_sub(1) else { break };
+            group.iter_mut().enumerate().for_each(|(i, call)| call.beside = i < last);
+            self.calls.append(&mut group);
+        }
+        self.calls.extend(after);
     }
 
     /// The operations of all the calls' products.
@@ -154,7 +191,7 @@ impl Plan {
                     (b, at)
                 })
                 .collect();
-            part.calls.push(Call { label: call.label.clone(), kernel, groups: call.groups, binds, flops: call.flops });
+            part.calls.push(Call { label: call.label.clone(), kernel, groups: call.groups, binds, flops: call.flops, beside: false });
         }
         part.zeros = self.zeros.iter().filter_map(|&(b, at)| buffers[b].map(|b| (b, at))).collect();
         part

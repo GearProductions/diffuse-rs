@@ -57,6 +57,22 @@ impl Kb {
         let t = self.f32();
         self.b.ext_inst(t, None, self.glsl, 27, [Operand::IdRef(a)]).unwrap()
     }
+    /// `2^a`.
+    pub fn exp2(&mut self, a: Word) -> Word {
+        // GLSL.std.450 Exp2.
+        let t = self.f32();
+        self.b.ext_inst(t, None, self.glsl, 29, [Operand::IdRef(a)]).unwrap()
+    }
+    pub fn cos(&mut self, a: Word) -> Word {
+        // GLSL.std.450 Cos.
+        let t = self.f32();
+        self.b.ext_inst(t, None, self.glsl, 14, [Operand::IdRef(a)]).unwrap()
+    }
+    pub fn sqrt(&mut self, a: Word) -> Word {
+        // GLSL.std.450 Sqrt.
+        let t = self.f32();
+        self.b.ext_inst(t, None, self.glsl, 31, [Operand::IdRef(a)]).unwrap()
+    }
     pub fn sin(&mut self, a: Word) -> Word {
         // GLSL.std.450 Sin.
         let t = self.f32();
@@ -198,6 +214,12 @@ impl Kb {
         let t = self.ty(Elem::U32);
         let ptr = self.at(buf, index);
         self.b.load(t, None, ptr, None, []).unwrap()
+    }
+    /// One number written to a buffer of unsigned integers.
+    pub fn store_u32(&mut self, buf: crate::Buf, index: Word, value: Word) {
+        assert!(buf.elem == Elem::U32, "the buffer holds unsigned integers");
+        let ptr = self.at(buf, index);
+        self.b.store(ptr, value, None, []).unwrap();
     }
     /// Sixteen bytes of a buffer of quads (`storage_quads`) at `index` (counted in quads), as four unsigned integers.
     pub fn load_quad(&mut self, buf: crate::Buf, index: Word) -> [Word; 4] {
@@ -399,6 +421,14 @@ impl Kb {
     /// `a | b`.
     pub fn bor(&mut self, a: Word, b: Word) -> Word {
         self.b.bitwise_or(self.t_u32, None, a, b).unwrap()
+    }
+    /// `a ^ b`, unsigned.
+    pub fn bxor(&mut self, a: Word, b: Word) -> Word {
+        self.b.bitwise_xor(self.t_u32, None, a, b).unwrap()
+    }
+    /// A float that is not negative as an unsigned integer, its fraction cut.
+    pub fn f2u(&mut self, a: Word) -> Word {
+        self.b.convert_f_to_u(self.t_u32, None, a).unwrap()
     }
     /// A float's bits as an unsigned integer.
     pub fn bits(&mut self, value: Word) -> Word {

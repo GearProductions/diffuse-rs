@@ -69,7 +69,7 @@ its makers count it, which is ComfyUI's cfg 4.5), from the files ComfyUI uses (`
 Raw is the model to train on, Turbo the one for pictures; Raw with the makers' Turbo LoRA (`--lora
 krea2_turbo_lora_rank_64_bf16.safetensors --steps 8 --guidance 0`) samples in 8 steps too. Sides are multiples of 16; a prompt
 is read up to 512 tokens. The transformer is 25 GB in bf16, 13 GB with `--products f8` and 16 GB with `i8`, and streams what the
-card cannot hold: in bf16 it runs on a 16 GB card and in 8 bits on a 12 GB one, at the same speed.
+card cannot hold: in bf16 it fits a 16 GB card and in 8 bits a 12 GB one.
 
 Krea 2's weights are under the Krea 2 Community License Agreement (https://krea.ai/krea-2-licensing), not this engine's
 licence:
@@ -79,6 +79,28 @@ licence:
   adds none.
 - You must say that a picture is made by AI where the law or a platform asks for it, and follow Krea's Acceptable Use Policy.
 - Krea may end the licence on 30 days' notice. `NOTICE` says what a distribution carries.
+
+`--model flux3` runs FLUX 3 Image Klein (16 steps, no guidance) and `--model flux3-base` its base model (50 steps, guidance
+4), from the makers' files for ComfyUI (`black-forest-labs/flux-3-image-klein-comfy`: `flux3-image-klein-bf16.safetensors` or
+`flux3-image-klein-base-bf16.safetensors`, `qwen3vl_4b_bf16.safetensors`, the same text encoder as Krea 2's, and
+`flux2-vae.safetensors`). Sides are multiples of 16; a prompt is read up to 4096 tokens. It is made for prompts that describe
+the whole picture: subject, setting, light, and any words to be written, in quotes. The makers' prompt upsampler, a model that
+turns a short prompt into such a caption, is not run. `diffuse edit --model flux3` changes pictures ([below](#a-picture-edited)).
+On an RTX 5090 it took at most 13.5 GB in bf16 and 8.1 GB with `--products i8` (15.9 and 9.7 GB for an edit at 1024 x 1024). Blocks
+that a smaller card cannot hold are streamed from the machine's memory, with the same picture: 11.0 GB at most in bf16 that way.
+No card under 12 GB has been tried.
+
+FLUX 3 Image Klein's weights are under the FLUX Kommunity License (`licenses/FLUX-Kommunity-License.txt`), not this engine's
+licence:
+
+- It is free for non-commercial use, and for commercial use only while your yearly revenue, affiliates included, is under
+  US$5M. Otherwise you need a licence from Black Forest Labs (https://bfl.ai/licensing).
+- For commercial use you must have content filters, or review the pictures for unlawful or infringing content before
+  anyone sees them. The engine adds no filter.
+- You must say that a picture was made or changed by AI where the law asks for it.
+- No military, surveillance or biometric use.
+- Neither the model nor its pictures may be used to improve another AI model that does what it does. `NOTICE` says what a
+  distribution carries.
 
 `--model moss` runs MOSS-Image SFT (5B, Apache-2.0) and `--model moss-base` the model before its instruction tuning, 50
 steps with guidance 3 by default. The files are ComfyUI's (`moss_image_sft_bf16.safetensors` or
@@ -118,7 +140,7 @@ A LoRA has its own licence, and its model's.
 
 ### Samplers
 
-`--sampler`, on every image model and `diffuse edit`, chooses how the steps go from the noise to the picture:
+`--sampler`, on every image model, and with `diffuse edit`, chooses how the steps go from the noise to the picture:
 
 | Name | What it does | Model calls a step |
 |---|---|---|
@@ -134,6 +156,40 @@ A LoRA has its own licence, and its model's.
 They are ComfyUI's samplers of the same names, number for number from the same noise (`res-2s` is RES4LYF's, without its
 added noise). The noise itself is this engine's, so a seed is not the same picture as in ComfyUI. The names are taken
 with `_` too.
+
+FLUX 3 Klein distilled is told at each call which noise level it lands on, the next call's, as ComfyUI tells it; its makers
+sample it by `euler`. `res-2s` with it was not compared with another program's.
+
+Krea 2 (Turbo and Raw) and MOSS-Image take them too, and `--image` and `--mask`, through the same loop as `--cache`: checked
+against ComfyUI's on an RTX 5090, every sampler, a start kept in part, and the picture's latents against ComfyUI's encoder
+(`krea2_check samplers`, `moss_check samplers`, against `scripts/reference/walk_ref.py`). ComfyUI's MOSS-Image skips no block
+in the empty prompt's pass; the makers skip block 22 there, and so does `diffuse image`.
+With MOSS-Image and `--image`, `--sigmas` gives the levels of the steps run: it begins below 1, or the picture is not used.
+
+### Steps skipped
+
+```
+diffuse image "a lighthouse in a storm" --model klein-base --cache -o lighthouse.png
+diffuse edit photo.png "make it a watercolour painting" --cache -o edited.png
+```
+
+`--cache [threshold]` does not call the model for the steps whose answer is expected to be what the last ones say it will
+be: a faster sampling, and a picture near the whole one's, not the same. It is off unless asked for. The threshold is how
+far the answer may be expected to have changed, 0.1 when none is given; a larger one skips more. The first fifth of the
+steps and the last are always made, and the command says how many were skipped.
+
+- At 0.1 a sampling is 1.3 times as fast on Klein's base model, 1.4 on MOSS-Image and FLUX 3 Klein's base, 1.8 on Krea 2
+  and 2.7 for `diffuse edit`. The pictures looked at kept their composition, faces and lettering. A scene full of small things (gears,
+  tools, the hands among them) is partly drawn anew, and Krea 2's skin is a little smoother.
+- At 0.2 it is 2 to 3 times as fast, and it shows: Krea 2 and `diffuse edit` spoiled lettering that was right without it.
+  Use it for drafts.
+- LTX-2.5's `--dev plain` (its first stage) skips nothing at 0.1. At 0.2 it is 1.3 times as fast and makes another clip:
+  other faces, another sound. Ideogram's 12 steps leave next to nothing to skip; it gains when more are asked for. FLUX 3
+  Klein distilled's 16 skip 0 to 3 calls at 0.1, and 4 to 6 at 0.2 (1.45 times as fast, composition and lettering kept).
+- With fewer than 12 steps, a sampler that draws fresh noise (`euler-ancestral`, `lcm`, `er-sde`) or `--dev fine`, it is
+  refused: no step is like the one before. [The measurements](BENCH.md).
+- When to skip is EasyCache's rule (https://arxiv.org/abs/2507.02860), decided on the velocity after the guidance rather than
+  on the prompt's own pass; a guided step's passes are made or skipped together.
 
 ## A picture from pictures
 
@@ -153,15 +209,17 @@ an instruction or a description. Each is shrunk to 1024 x 1024 pixels' worth at 
 an RTX 4090 a step takes 2 times as long with one at 1024 x 768 and 2.6 times with a second at 640 x 512. `diffuse edit`
 takes them too, two beside the picture edited, which the prompt calls picture 1, picture 2 and picture 3.
 
-**A start** (`--image`, every model): the sampling begins from the picture, noised, in place of noise alone. `--strength` is
+**A start** (`--image`, every image model): the sampling begins from the picture, noised, in place of noise alone. `--strength` is
 how far from it the result may go, over 0 and up to 1 (0.6 by default): the end of a longer schedule is run, always in as many
 steps as asked (ComfyUI's `denoise`). Klein in its 4 steps changes a picture's style little this way; a reference does it better.
 
 **A mask** (`--mask`, with `--image`, or with `diffuse edit`): a picture of the same size, white where the result is made anew,
 black where the picture is kept, greys in between. The pixels under black are the picture's own, not decoded again.
 `--strength` is then 1 unless said. A model shown only its own noise blends poorly at the edges; two ways blend well:
-with Klein, give the same picture as a `--reference` as well; with Z-Image, add
-`--control-model Z-Image-Fun-Controlnet-Union-2.1.safetensors`, which was trained to inpaint.
+with Klein, give the same picture as a `--reference` as well; with FLUX 3 Klein, use `diffuse edit --mask`; with Z-Image, add
+`--control-model Z-Image-Fun-Controlnet-Union-2.1.safetensors`, which was trained to inpaint. Krea 2 and MOSS-Image have no
+such way yet: a rectangle masked on them shows its edges (the mist lighter inside than around it, an animal cut off at the
+line), as FLUX 3 Klein's `diffuse image --mask` does.
 
 **A control** (`--control`, `z-image`): the result follows a control picture, made beforehand by a tool of your own: a pose, a
 depth map, edges (canny, HED), a scribble or a grey picture. It runs `alibaba-pai/Z-Image-Fun-Controlnet-Union-2.1` (February
@@ -202,6 +260,19 @@ away from `--negative` (a space), the result the picture's shape at about 1024 x
 two more pictures and `--mask` limits the edit to a part ([A picture from pictures](#a-picture-from-pictures)). The
 transformer's products are held in 8 bits (`--group 128`, or 32), so the 20B model takes 14.7 GB. The same is a
 library (`diffuse_models::qwen_image_pipeline::edit`). Both models are under the Apache License 2.0.
+
+With `--model flux3` (or `flux3-base`), FLUX 3 Image Klein edits, from one picture or up to ten:
+
+```
+diffuse edit photo.png "Make it a winter night with a green aurora in the sky, keep the house as it is" --model flux3 -o night.png
+diffuse edit person.png jacket.png "The person from the first image wearing the jacket from the second image, in a studio" --model flux3 -o worn.png
+```
+
+One picture alone is read at its size (up to 4 megapixels) and the result has that size; several are each fitted under one
+megapixel, and the result has the first one's shape, unless `--size` says otherwise. `--steps`, `--guidance` (base only),
+`--seed`, `--count`, `--products`, `--lora`, `--sampler` and `--cache` are as for `diffuse image`. `--mask` limits the edit to a part of the first
+picture, of whose size it is (not with `--size`). Its licence is not Apache's: the terms are
+[above](#a-picture).
 
 ## A song
 
@@ -346,6 +417,8 @@ They are the makers' two pipelines (`TI2VidTwoStagesPipeline` and `TI2VidTwoStag
 files of `Lightricks/LTX-2.5` are needed: `diffusion_models/ltx-2.5-22b-dev-transformer-bf16.safetensors` (42 GB) and
 `loras/ltx-2.5-22b-distilled-lora-450-bf16.safetensors` (8.9 GB; not with `--dev plain --stages 1`).
 
+`--cache` can skip first-stage steps of `--dev plain`, at a cost in likeness ([Steps skipped](#steps-skipped)).
+
 `--image`, `--lora`, `--sound`, `--chunk`, `--extend` and, with `--dev plain`, `--retake` go with it; `--guide` and the 4-bit
 pack do not.
 
@@ -368,6 +441,42 @@ Two more files of Lightricks' are needed: `loras/ltx-2.5-22b-ic-lora-pixel-spati
 `latent_upscale_models/ltx-2.5-latent-temporal-upscaler-x2-bf16-1.0.safetensors` (`Lightricks/LTX-2.5`).
 
 `--image` and `--lora` go with it. `--guide`, `--dev`, `--tile`, `--chunk`, `--extend`, `--retake` and `--sound` do not.
+
+### The diffusion decoder
+
+```
+diffuse video "..." -o clip.mp4 --decoder diffusion --models <folder>
+diffuse video "..." -o clip.mp4 --dfr 2 --decoder diffusion --models <folder>
+```
+
+LTX-2.5 has two decoders for its pictures. The convolutional one is the default. `--decoder diffusion` decodes with the other,
+a small diffusion transformer that makes the pictures from noise in one step, the one the makers' own examples run. After
+`--dfr` it also sees the clip's keyframes, which the convolutional one cannot. On the one clip compared side by side (768 x 512, a
+fox in snow) its pictures are a little softer than the convolutional decoder's and as detailed as the makers' run of it.
+
+It needs one more file, `vae/ltx-2.5-video-vae-bf16.safetensors` (`Lightricks/LTX-2.5`), besides the convolutional decoder's.
+97 frames of 768 x 512 take 0.9 s on an RTX 4090 (0.8 s by the convolutional decoder), 121 frames of 1920 x 1088 5.8 s and
+19.3 GB. A card that cannot hold the clip decodes it in tiles, chosen by the memory it has; each tile starts from the noise its
+place in the clip has, so the tiles agree with each other.
+
+`diffuse hdr` always uses the convolutional decoder. On a Mac this decoder has not been run yet.
+### Large and long clips faster: sparse attention
+
+```
+diffuse video "A fox runs through snow at sunset" -o fox.mp4 --size 1920x1088 --sparse 1 --models <folder>
+```
+
+In a large clip each token looks at tens of thousands of others, most of which hardly count for it. With `--sparse`, each
+group of 64 neighbouring tokens looks exactly at the groups that matter to it and at the others by their averages. The
+number says how far above the mean a group's score must be to be looked at exactly, in standard deviations: were the scores
+spread as a bell curve, `0` would keep half of the groups, `1` a sixth and `1.3` a tenth. Higher is faster and further from
+the whole attention's clip; past 1 little time is left to gain.
+
+It is off unless asked for, and it is an approximation: the clip is of the same scene, moves and framing, but details of it
+come out differently, as with another seed, and fine texture shimmers slightly more in fast motion (docs/BENCH.md has the
+measures and a blind review). The first stage, which lays the clip out, is
+always whole, and so are stages of fewer than 4096 tokens, where there is nothing to gain. It goes with every mode of LTX-2.5,
+`--dfr` among them.
 
 ### LoRAs of LTX-2.5
 
@@ -432,8 +541,8 @@ code 1 is about 10 units of light). Out come a BT.2020 HLG master (10-bit HEVC b
 and its EXR frames beside it (`source_hdr_acescg_exr/frame_00000.exr`, half floats with ZIP, ACEScg by default).
 A long clip goes through windows of frames fused at every step (`--tile-frames`); `--tile` splits the picture too.
 768 x 512, 49 frames in 72 s on a Quadro RTX 6000 against their pipeline's 274 s; 241 frames in fused windows hold
-their exposure as the whole clip does (docs/BENCH.md). The seam keyframes of their default recipe, and the diffusion
-decoder that reads them, are not done yet.
+their exposure as the whole clip does (docs/BENCH.md). The seam keyframes of their default recipe, and this
+pipeline's decode by the diffusion decoder that reads them, are not done yet.
 
 ## Linux
 
@@ -450,7 +559,7 @@ libraries:
   same version's user-space libraries, taken from NVIDIA's installer, make up for it:
 
 ```
-V=$(sed -n 's/.*Kernel Module *\([0-9.]*\).*/\1/p' /proc/driver/nvidia/version)
+V=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1)
 curl -fLO https://us.download.nvidia.com/XFree86/Linux-x86_64/$V/NVIDIA-Linux-x86_64-$V.run
 sh NVIDIA-Linux-x86_64-$V.run --extract-only --target nv && cd nv
 for f in libGLX_nvidia libEGL_nvidia libnvidia-glcore libnvidia-eglcore libnvidia-glsi libnvidia-glvkspirv libnvidia-gpucomp libnvidia-tls; do

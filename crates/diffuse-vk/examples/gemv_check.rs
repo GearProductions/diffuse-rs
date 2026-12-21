@@ -127,7 +127,7 @@ fn main() -> Result<()> {
         if g.int4 {
             bound.push(&sb);
         }
-        let steps = [Step { pipeline: &pipeline, buffers: &bound, groups: g.groups(), offsets: &[] }];
+        let steps = [Step { pipeline: &pipeline, buffers: &bound, groups: g.groups(), offsets: &[], beside: false }];
         gpu.run(&steps, 1)?;
         let got = gpu.download(&ob, 0, g.n as u64 * g.out.bytes() as u64)?;
         let value = |i: usize| -> f64 {
@@ -181,7 +181,7 @@ fn main() -> Result<()> {
     gpu.upload(&sb, 0, &scales.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
     let pipeline = gpu.pipeline(&unpack.kernel())?;
     let bound = [&cb, &sb, &ob];
-    let steps = [Step { pipeline: &pipeline, buffers: &bound, groups: unpack.groups(), offsets: &[] }];
+    let steps = [Step { pipeline: &pipeline, buffers: &bound, groups: unpack.groups(), offsets: &[], beside: false }];
     gpu.run(&steps, 1)?;
     let got = gpu.download(&ob, 0, rows as u64 * k as u64 * 2)?;
     let wrong = (0..rows * k)

@@ -7,9 +7,10 @@ use crate::load;
 use crate::ltx::{Connector, PromptPath};
 use crate::ltx_chunks::{Chunk, Joined, chunks, latent_frames, sound_frames};
 use crate::ltx_tokens::{Scene, TOKEN, Tokens};
-use crate::ltx_transformer::{Lora, Pass, Transformer as Layout};
+use crate::ltx_transformer::{Lora, Pass, Sparse, Transformer as Layout};
 use crate::ltx_video::{Upsampler as UpsamplerPlan, VideoDecoder, VideoEncoder};
 use crate::progress::{self, Watch};
+use crate::step_cache::StepCache;
 use crate::tiles::{Grid, Span};
 use anyhow::{Context as _, Result, ensure};
 use diffuse_spirv::plan::Kind;
@@ -156,6 +157,9 @@ impl<'a> Prompt<'a> {
     }
 }
 
+/// A pass, whether its attention is sparse, and the plan's calls it runs.
+type Listed = ((Pass, bool), std::rc::Rc<Vec<usize>>);
+
 /// LTX's transformer on the card, laid out for one size of video and audio and a stage's steps.
 pub struct Transformer<'a> {
     held: Held<'a>,
@@ -171,8 +175,11 @@ pub struct Transformer<'a> {
     /// The stage's tokens and tiles, and the tile whose places are on the card.
     pub scene: Scene,
     tile: std::cell::Cell<Option<usize>>,
-    /// The calls of each pass of a guided step (`Layout::calls`), as they are first run.
-    calls: std::cell::RefCell<Vec<(Pass, std::rc::Rc<Vec<usize>>)>>,
+    /// The calls of each pass of a guided step, sparse or whole (`Layout::calls`), as they are first run.
+    calls: std::cell::RefCell<Vec<Listed>>,
+    /// The card's order of the tile's tokens where the attention is sparse (`diffuse_spirv::sparse::compact`): the token
+    /// at each of its rows.
+    order: std::cell::RefCell<Vec<u32>>,
 }
 
 /// An IC-LoRA of LTX-2.5's transformer at a strength: its file, and its layers and rank as the transformer's plan
@@ -272,6 +279,7 @@ impl<'a> Transformer<'a> {
             scene,
             tile: std::cell::Cell::new(None),
             calls: Default::default(),
+            order: Default::default(),
         };
         made.sound()?;
         made.at(0)?;
@@ -388,16 +396,29 @@ impl<'a> Transformer<'a> {
             return Ok(());
         }
         let (gpu, held, m, window) = (self.held.gpu, &*self.held, self.model, &self.scene.windows[tile]);
+        // (Sparse, the tokens in blocks near each other: the video's own, then those after them. The model reads a
+        // token's place from its turns, not from its row.)
+        let order: Vec<u32> = if m.sparse.is_some() {
+            let own = m.video_tokens() as usize;
+            let extra = diffuse_spirv::sparse::compact(&window.places[own..]).into_iter().map(|t| t + own as u32);
+            diffuse_spirv::sparse::compact(&window.places[..own]).into_iter().chain(extra).collect()
+        } else {
+            (0..window.places.len() as u32).collect()
+        };
+        fn put<T: Copy>(order: &[u32], of: &[T]) -> Vec<T> {
+            order.iter().map(|&t| of[t as usize]).collect()
+        }
         if m.frames != 0 {
-            let [turns, cross] = m.video_turns(&window.places);
+            let [turns, cross] = m.video_turns(&put(&order, &window.places));
             gpu.fill(held, "turns.video", &bytes_of(&turns))?;
             gpu.fill(held, "turns.video_cross", &bytes_of(&cross))?;
-            gpu.fill(held, "start.video", &m.video_start(&window.marked, &self.keyframe))?;
+            gpu.fill(held, "start.video", &m.video_start(&put(&order, &window.marked), &self.keyframe))?;
         }
         gpu.fill(held, "counts", &m.counts(window.extra.len() as u32))?;
         if m.masks[0] > 1 {
-            gpu.fill(held, "levels.video", &Layout::token_levels(m.video_rows(), &window.level))?;
+            gpu.fill(held, "levels.video", &Layout::token_levels(m.video_rows(), &put(&order, &window.level)))?;
         }
+        *self.order.borrow_mut() = if m.sparse.is_some() { order } else { Vec::new() };
         self.tile.set(Some(tile));
         Ok(())
     }
@@ -608,34 +629,42 @@ impl<'a> Transformer<'a> {
             v.resize(rows as usize * row, 0);
             v
         };
+        let order = self.order.borrow();
         if m.frames != 0 {
-            gpu.fill(loaded, "latent.video", &pad(video, m.video_rows()))?;
+            let ordered: Vec<u8> = order.iter().flat_map(|&t| &video[t as usize * row..][..row]).copied().collect();
+            gpu.fill(loaded, "latent.video", &pad(if order.is_empty() { video } else { &ordered }, m.video_rows()))?;
         }
         if m.audio != 0 {
             gpu.fill(loaded, "latent.audio", &pad(audio, m.audio_rows()))?;
         }
         let shifts = m.shifts();
         let mut by: Vec<(&str, u64)> = shifts.names.iter().zip(shifts.bytes).map(|(n, b)| (*n, b * step as u64)).collect();
-        let took = if m.guided {
+        ensure!(m.guided || pass == Pass::Prompt, "a transformer laid out without guidance");
+        let took = if m.guided || m.sparse.is_some() {
             if pass == Pass::Negative {
                 for name in ["context.video", "context.audio"] {
                     let space = loaded.plan.buffers.iter().find(|b| b.name == name).context("the contexts")?;
                     by.push((name, space.bytes / 2));
                 }
             }
-            let calls = self.calls.borrow().iter().find(|(p, _)| *p == pass).map(|(_, calls)| calls.clone());
+            let kind = (pass, m.sparse.is_some_and(|s| step >= s.whole as usize));
+            let calls = self.calls.borrow().iter().find(|(k, _)| *k == kind).map(|(_, calls)| calls.clone());
             let calls = calls.unwrap_or_else(|| {
-                let calls = std::rc::Rc::new(m.calls(pass));
-                self.calls.borrow_mut().push((pass, calls.clone()));
+                let calls = std::rc::Rc::new(m.calls(kind.0, kind.1));
+                self.calls.borrow_mut().push((kind, calls.clone()));
                 calls
             });
             gpu.run_listed_shifted(loaded, &calls, 1, &by)?
         } else {
-            ensure!(pass == Pass::Prompt, "a transformer laid out without guidance");
             gpu.run_plan_shifted(loaded, m.preparing()..loaded.plan.calls.len(), 1, &by)?
         };
         let mut v = if m.frames == 0 { Vec::new() } else { gpu.read(loaded, "velocity.video")? };
         v.truncate(video.len());
+        if !order.is_empty() {
+            let mut back = vec![0; v.len()];
+            order.iter().zip(v.chunks(row)).for_each(|(&t, of)| back[t as usize * row..][..row].copy_from_slice(of));
+            v = back;
+        }
         let a = if m.audio == 0 {
             Vec::new()
         } else {
@@ -1410,10 +1439,12 @@ pub enum Way {
 pub struct Sampling {
     pub way: Way,
     pub guidance: Option<[Guidance; 2]>,
+    /// Steps skipped up to this threshold (`step_cache`), by Euler steps alone.
+    pub cache: Option<f64>,
 }
 
 impl Sampling {
-    pub const DISTILLED: Sampling = Sampling { way: Way::Ancestral(1.0), guidance: None };
+    pub const DISTILLED: Sampling = Sampling { way: Way::Ancestral(1.0), guidance: None, cache: None };
 
     /// The least level a second-order step goes to, for its logarithm; the last pass takes the rest away.
     const LEAST: f32 = 0.0011;
@@ -1509,11 +1540,40 @@ pub fn sampled(
     transformer.prepare(&levels)?;
     let count = scene.windows.len();
     let tiled = if count > 1 { format!(" ({count} tiles)") } else { String::new() };
-    let passes = |level: usize, video: &[u8], audio: &[u8], watch: &mut Watch| match &how.guidance {
+    let made = |level: usize, video: &[u8], audio: &[u8], watch: &mut Watch| match &how.guidance {
         Some(by) => guided_watched(transformer, by, level, levels[level], video, audio, watch),
         None => denoised_watched(transformer, Pass::Prompt, level, levels[level], video, audio, (0, 1), watch),
     };
+    ensure!(how.cache.is_none() || how.way == Way::Euler, "steps are not skipped where fresh noise is drawn");
+    let cache = how.cache.map(|threshold| StepCache::new(threshold, levels.len())).transpose()?.map(std::cell::RefCell::new);
+    let passes = |level: usize, video: &[u8], audio: &[u8], watch: &mut Watch| match &cache {
+        Some(cache) => cached(&mut cache.borrow_mut(), levels[level], [video, audio], |[video, audio]| made(level, video, audio, watch)),
+        None => made(level, video, audio, watch),
+    };
     walked(how.way, &levels, [&scene.video, &scene.sound], [video, audio], &passes, noise, &tiled, watch)
+}
+
+/// The denoised latents of the two streams, by `made` or, where the cache skips the step, from the last ones.
+fn cached(
+    cache: &mut StepCache,
+    sigma: f32,
+    latents: [&[u8]; 2],
+    made: impl FnOnce([&[u8]; 2]) -> Result<(Vec<u8>, Vec<u8>, std::time::Duration)>,
+) -> Result<(Vec<u8>, Vec<u8>, std::time::Duration)> {
+    let x = latents.map(|bytes| floats(bytes).collect::<Vec<f32>>());
+    let mut by_model = None;
+    // (The streams' velocities, `(latents - denoised) / sigma`: what a cache takes and gives.)
+    let velocities = cache.velocities([&x[0], &x[1]], || {
+        let (video, audio, took) = made(latents)?;
+        let velocity = |x: &[f32], denoised: &[u8]| x.iter().zip(floats(denoised)).map(|(x, d)| (x - d) / sigma).collect();
+        let velocities = [velocity(&x[0], &video), velocity(&x[1], &audio)];
+        by_model = Some((video, audio, took));
+        Ok(velocities)
+    })?;
+    Ok(by_model.unwrap_or_else(|| {
+        let [video, audio] = [0, 1].map(|s| rounded(&x[s].iter().zip(&velocities[s]).map(|(x, v)| x - sigma * v).collect::<Vec<f32>>()));
+        (video, audio, std::time::Duration::ZERO)
+    }))
 }
 
 /// What a step's passes make of the latents at the level of a place in the list: the denoised latents, and the time.
@@ -1574,7 +1634,8 @@ fn walked(
     let steps = levels.len();
     for (i, &sigma) in levels.iter().enumerate() {
         let (dv, da, took) = made(i, &video, &audio, watch)?;
-        watch.say(format!("step {}/{steps} at {sigma}: {:.0} ms{tiled}", i + 1, ms(took)));
+        let made = if took.is_zero() { "skipped".to_string() } else { format!("{:.0} ms{tiled}", ms(took)) };
+        watch.say(format!("step {}/{steps} at {sigma}: {made}", i + 1));
         let Some(&next) = levels.get(i + 1) else {
             return Ok((dv, da));
         };
@@ -1663,6 +1724,12 @@ pub struct Request {
     pub heard: Option<Stereo>,
     /// The dev model's way, when the transformer's file is the dev model's: the distilled model's when none.
     pub dev: Option<Dev>,
+    /// The diffusion decoder's file, to decode the pictures with it rather than with the convolutional one.
+    pub diffusion: Option<WeightFile>,
+    /// The video's attention spared at the full size, for long and large clips: only the blocks of tokens whose score is
+    /// this many standard deviations over their row's mean are computed exactly, the others by their means (1: about a
+    /// sixth; 1.3: a tenth). Another clip than without, near it. None: every token attends to every token.
+    pub sparse: Option<f32>,
 }
 
 /// How the dev model makes a clip (`TI2VidTwoStagesPipeline`, and `TI2VidTwoStagesHQPipeline` when `fine`): the first
@@ -1676,6 +1743,9 @@ pub struct Dev {
     pub steps: usize,
     /// Second-order steps, two passes each, in both stages.
     pub fine: bool,
+    /// The first stage's steps whose result is expected to be what the last ones say it will be are skipped, up to this
+    /// threshold (`step_cache`); none skipped when none. Not when `fine`.
+    pub cache: Option<f64>,
     /// The second stage's weights: the dev model's with the distilled LoRA merged into them.
     pub refiner: Option<WeightFile>,
 }
@@ -1708,11 +1778,13 @@ impl Dev {
     /// How each stage is sampled.
     fn sampling(&self, first: bool) -> Sampling {
         let way = if self.fine { Way::Second } else { Way::Euler };
-        Sampling { way, guidance: first.then_some(self.guidance) }
+        Sampling { way, guidance: first.then_some(self.guidance), cache: self.cache.filter(|_| first) }
     }
 
     fn check(&self, request: &Request) -> Result<()> {
         ensure!((1..=100).contains(&self.steps), "1 to 100 steps, not {}", self.steps);
+        ensure!(self.cache.is_none() || !self.fine, "steps are not skipped where fresh noise is drawn: not with the fine way");
+        self.cache.map(|threshold| StepCache::new(threshold, self.steps)).transpose()?;
         ensure!(request.guide.is_none(), "an IC-LoRA's guide is seen by the distilled model, not the dev model");
         ensure!(request.one_stage || self.refiner.is_some(), "the dev model's second stage has the distilled LoRA in its weights");
         Ok(())
@@ -2413,8 +2485,15 @@ fn made(
     let start = Instant::now();
     let layout = |run: &Run| {
         let lora = request.guide.as_ref().filter(|_| run.guided).map(|g| g.lora.lora).unwrap_or_default();
-        Layout { lora, guided: run.how.guidance.is_some(), ..Layout::of(run.how.levels(&run.sigmas).len() as u32, request.group) }
+        let steps = run.how.levels(&run.sigmas).len() as u32;
+        // (Sparse at the full size.)
+        let tokens = run.scenes.iter().map(|s| s.layout(Layout::of(steps, 0)).sequence()).min().unwrap_or(0);
+        let sparse = Sparse::of(request.sparse.filter(|_| !run.half), tokens, steps, run.sigmas[0] == 1.0);
+        Layout { lora, guided: run.how.guidance.is_some(), sparse, ..Layout::of(steps, request.group) }
     };
+    if request.sparse.is_some() && runs.iter().all(|run| layout(run).sparse.is_none()) {
+        watch.say(format!("(attending whole all the same: fewer than {} tokens at the full size)", Sparse::LEAST));
+    }
     for (i, run) in runs.iter().enumerate() {
         let (scene, n) = (&run.scenes[0], run.scenes[0].windows.len());
         if n > 1 {
@@ -2567,16 +2646,32 @@ fn decoded(
         Ok((SoundDecoder::load(gpu, &files[4], crate::ltx_audio::AudioDecoder::new(tokens), threads)?, tokens))
     };
     let cuts = cut.iter().map(|chunk| Grid::new(request.shape(chunk.frames, false), DECODE_TILE, DECODE_OVERLAP)).collect::<Result<Vec<_>>>()?;
-    let tiled = cuts.iter().map(|tiles| tiles.tiles().len()).max().unwrap_or(1);
-    let pictured: usize = cuts.iter().filter(|_| given_video.is_none()).map(|tiles| tiles.tiles().len()).sum();
+    ensure!(emit.is_none() || request.diffusion.is_none(), "the diffusion decoder gives bytes, not floats");
+    // (The diffusion decoder has tiles of its own, chosen for the card, and is told as one piece of work a chunk.)
+    let count = |tiles: &Grid| if request.diffusion.is_some() { 1 } else { tiles.tiles().len() };
+    let mut tiled = cuts.iter().map(count).max().unwrap_or(1);
+    let pictured: usize = cuts.iter().filter(|_| given_video.is_none()).map(count).sum();
     watch.begin(progress::Stage::Decode, pictured + if given_sound.is_none() { cut.len() } else { 0 })?;
     let mut speaker: Option<(SoundDecoder, u32)> = None;
     let mut pictures: Vec<Vec<u8>> = Vec::new();
     if given_video.is_none() {
         let mut decoder: Option<Decoder> = None;
+        let mut diffusion: Option<(crate::ltx_diffusion_vae::Decoder, [u32; 3])> = None;
         for ((chunk, tiles), (video, _)) in cut.iter().zip(&cuts).zip(made) {
+            let shape = tiles.shape;
             let first = speaker.is_none() && given_sound.is_none();
             let decode = || -> Result<Vec<u8>> {
+                if let Some(file) = &request.diffusion {
+                    if diffusion.as_ref().is_none_or(|d| d.1 != shape) {
+                        drop(diffusion.take());
+                        diffusion = Some((crate::ltx_diffusion_vae::Decoder::load(gpu, file, shape, &[])?, shape));
+                    }
+                    let decoder = &diffusion.as_ref().context("the diffusion decoder")?.0;
+                    tiled = tiled.max(decoder.tiles().0);
+                    let (picture, took) = decoder.decode(video, &[], request.seed)?;
+                    watch.done(took)?;
+                    return Ok(picture);
+                }
                 let tile = tiles.tile();
                 if decoder.as_ref().is_none_or(|d| [d.model.frames, d.model.rows, d.model.cols] != tile) {
                     drop(decoder.take());
@@ -2825,7 +2920,7 @@ mod tests {
         sound.clean = wave(2, f64::cos, 0.7);
         let sigmas = [1.0, 0.9, 0.7, 0.4, 0.0];
         let run = |way: Way| {
-            let levels = Sampling { way, guidance: None }.levels(&sigmas);
+            let levels = Sampling { way, guidance: None, cache: None }.levels(&sigmas);
             let half = |x: &[u8], level: usize| rounded(&floats(x).map(|v| v * (1.0 - levels[level]) * 0.5 + 0.25).collect::<Vec<_>>());
             let passes = |level: usize, v: &[u8], a: &[u8], _: &mut Watch| Ok((half(v, level), half(a, level), std::time::Duration::ZERO));
             let from = [wave(3, f64::sin, 0.3), wave(2, f64::sin, 0.7)];
@@ -2862,6 +2957,8 @@ mod tests {
             retake: None,
             heard: None,
             dev: None,
+            diffusion: None,
+            sparse: None,
         }
     }
 

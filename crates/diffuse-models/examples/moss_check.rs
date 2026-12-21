@@ -1,21 +1,29 @@
 //! MOSS-Image on the card against its makers' pipeline (`scripts/reference/moss_ref.py`):
-//! `moss_check states|pass|picture <transformer> <text encoder> <autoencoder> <states.safetensors> [<reference.safetensors>]
+//! `moss_check states|pass|picture|samplers <transformer> <text encoder> <autoencoder> <states.safetensors> [<reference.safetensors>]
 //! [--i8 | --f8] [--kinds attention,MLP] [--exact exact.safetensors] [-o picture.png]`, each model a file or a folder of shards.
 //!
 //! `states`: both prompts' ids and states. `pass`: both passes of a guided step. `picture`: a whole sampling from the
 //! reference's noise and its picture, against bf16's and, with `--exact`, against the sampling in f32. What is measured
-//! is the distance from the makers' code in f32, beside the makers' own in bf16.
+//! is the distance from the makers' code in f32, beside the makers' own in bf16. `samplers`: each sampler, and a sampling from
+//! a picture of which a part is kept, against ComfyUI's from the same noises (`scripts/reference/walk_ref.py`), whose passes
+//! leave no block out; the picture's latents against its encoder's.
 
 use anyhow::{Context, Result, bail, ensure};
-use diffuse_models::flux2::{Products, from_bf16};
+use diffuse_models::flux2::{Products, from_bf16, to_bf16};
+use diffuse_models::flux2_vae::Latents;
+use diffuse_models::inputs::{Encoder, Picture};
 use diffuse_models::klein::Decoder;
 use diffuse_models::load::opened;
 use diffuse_models::moss::Moss;
 use diffuse_models::moss_pipeline::{Layout, TextEncoder, Transformer, ids};
+use diffuse_models::sampler::called;
 use diffuse_vk::Gpu;
 use diffuse_weights::WeightFile;
 use std::path::Path;
 use std::time::Instant;
+
+#[path = "shared/samplers.rs"]
+mod samplers;
 
 fn f32s(bytes: &[u8]) -> Vec<f32> {
     bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
@@ -74,7 +82,10 @@ fn main() -> Result<()> {
             }
         };
     }
-    ensure!(args.len() >= 5, "states|pass|picture <transformer> <text encoder> <autoencoder> <states.safetensors> [<reference.safetensors>]");
+    ensure!(
+        args.len() >= 5,
+        "states|pass|picture|samplers <transformer> <text encoder> <autoencoder> <states.safetensors> [<reference.safetensors>]"
+    );
     let states_file = WeightFile::open(args[4])?;
     let reference = || -> Result<WeightFile> { WeightFile::open(args.get(5).context("give the reference file")?) };
     let (threads, gpu) = (8, Gpu::open()?);
@@ -203,7 +214,32 @@ fn main() -> Result<()> {
                 encoder.write_header()?.write_image_data(&ours.rgb)?;
             }
         }
-        other => bail!("{other}: states, pass or picture"),
+        "samplers" => {
+            let reference = reference()?;
+            let side = reference.bytes("side")?.first_chunk().map(|b| u32::from_le_bytes(*b)).context("the reference does not say its size")?;
+            let picture = Picture::new(reference.bytes("picture")?.to_vec(), 16 * side, 16 * side)?;
+            let ours = Encoder::load(&gpu, &opened(Path::new(args[3]))?[0], Latents::Flux2, 16 * side, 16 * side)?.klein(&picture)?;
+            let (exact, bf) = (f32s(reference.bytes("kept.latents")?), f32s(reference.bytes("kept.latents.bf16")?));
+            judged("the picture's latents", &ours, &bf, &exact, 1.5);
+            // (The states ComfyUI was given, in bf16 as it runs them.)
+            let state = |i: usize| -> Result<Vec<u8>> {
+                Ok(f32s(states_file.bytes(&format!("exact.{i}"))?).iter().flat_map(|v| to_bf16(*v).to_le_bytes()).collect())
+            };
+            let (states, tokens) = ([state(0)?, state(1)?], Moss::CONTEXT as usize * 2);
+            let states = [&states[0][..], &states[1][..]];
+            let files = opened(Path::new(args[1]))?;
+            let right = samplers::right(&reference, Moss::LATENT as usize, |_, schedule, moves, starts| {
+                let [negative, prompt] = states.map(|s| (s.len() / tokens) as u32);
+                let sigmas = called(moves, schedule).iter().map(|s| *s as f32).collect();
+                let layout = Layout { rows: side, cols: side, negative: Some(negative), prompt, sigmas, skipped: None, products };
+                let transformer = Transformer::load(&gpu, &files, layout, threads)?;
+                let walk =
+                    |start: &samplers::Start| transformer.walk(&states, &start.x, moves, Moss::GUIDANCE, start.kept.as_ref(), None, start.fresh());
+                starts.iter().map(|start| Ok(walk(start)?.latents)).collect()
+            })?;
+            println!("the samplers: {}", if right { "right" } else { "WRONG" });
+        }
+        other => bail!("{other}: states, pass, picture or samplers"),
     }
     Ok(())
 }

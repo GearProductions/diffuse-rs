@@ -43,7 +43,7 @@ impl Gpu {
             self.upload(&p, 0, &vec![0u8; 2 * numbers as usize])?;
             self.upload(&s, 0, bytemuck::cast_slice(&state))?;
             self.upload(&step, 0, &[0u8; 256])?;
-            self.run(&[Step { pipeline, buffers: &[&p, &s, &next, &step], groups: g.groups(), offsets: &[] }], 1)?;
+            self.run(&[Step { pipeline, buffers: &[&p, &s, &next, &step], groups: g.groups(), offsets: &[], beside: false }], 1)?;
             self.download(&next, 0, 2 * numbers as u64)
         });
         if let Ok(pipeline) = pipeline {
@@ -73,7 +73,7 @@ impl Gpu {
         let ran = pipeline.as_ref().map_err(|e| anyhow::anyhow!("{e}")).and_then(|pipeline| {
             self.upload(&ab, 0, bytemuck::cast_slice(&a))?;
             self.upload(&wb, 0, bytemuck::cast_slice(&w))?;
-            self.run(&[Step { pipeline, buffers: &[&ab, &wb, &cb], groups: g.groups(), offsets: &[] }], 1)?;
+            self.run(&[Step { pipeline, buffers: &[&ab, &wb, &cb], groups: g.groups(), offsets: &[], beside: false }], 1)?;
             self.download(&cb, 0, 2 * (m * n) as u64)
         });
         if let Ok(pipeline) = pipeline {

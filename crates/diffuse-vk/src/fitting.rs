@@ -33,7 +33,7 @@ impl Gpu {
                 let kernel = g.kernel();
                 gemm::set_rolled(false);
                 let pipeline = self.pipeline(&kernel).map_err(|e| anyhow::anyhow!("{e}"))?;
-                let steps = [Step { pipeline: &pipeline, buffers: &[&a, &w, &out], groups: g.groups(), offsets: &[] }];
+                let steps = [Step { pipeline: &pipeline, buffers: &[&a, &w, &out], groups: g.groups(), offsets: &[], beside: false }];
                 let ran = (|| -> Result<()> {
                     self.run(&steps, 1)?;
                     for _ in 0..3 {

@@ -192,5 +192,17 @@ against the model authors' implementations here.
   end-to-end testing on Mac. A passing attention test covers only that operation.
 - LTX dev weights, transformer LoRAs, DFR and HDR were outside the Q4 tests.
   The Q4 pack fixes the group size at 64 for both video and sound.
+- LTX-2.5's sparse attention (`--sparse`, `diffuse_spirv::sparse`) has no
+  Metal form: the translators refuse the blocks' scores and the attention.
+- LTX-2.5's diffusion decoder (`--decoder diffusion`) has a window kernel
+  written for Metal 4 and never compiled there. Run `ltx_check diffusion`
+  before the command; suspect first the products over 12 keys and those that
+  take a threadgroup's tensor with a device's.
+- Metal runs a plan's calls one after another and ignores `Plan::beside`:
+  FLUX 3 Klein is right without it, and slower.
+- Steps skipped (`--cache`) bring no kernel, but their loops on the host's side
+  (`walk`) are untested there: run `cache_check`, and `walk_check` for
+  MOSS-Image and Krea 2. Krea 2's `--image` and `--mask` go through
+  Qwen-Image's encoder, which has not run on Metal.
 - Use BF16 image products. The NVIDIA 8-bit kernels and their exact packing
   steps have no Metal translation. Packing on Mac stays on the CPU.

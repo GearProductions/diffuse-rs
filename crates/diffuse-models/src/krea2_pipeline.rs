@@ -5,9 +5,12 @@
 
 use crate::flux2::{Products, SingleBlock, from_bf16, to_bf16};
 use crate::ideogram_pipeline::TextEncoder;
+use crate::inputs::Picture;
 use crate::klein::{Decoded, Held, Loading, Sampled};
 use crate::krea2::{Krea2, Learnt, TURBO_MU};
 use crate::qwen3::{Qwen3, Size};
+use crate::sampler::{self, Kept, Move};
+use crate::step_cache::{self, StepCache};
 use crate::{load, qwen_vae};
 use anyhow::{Result, ensure};
 use diffuse_spirv::plan::Kind;
@@ -191,6 +194,48 @@ impl<'a> Transformer<'a> {
         Ok(Sampled { latents, took: start.elapsed(), on_card, flops, held, steps: each[1..].to_vec() })
     }
 
+    /// The same by any sampler, along `moves` (`Sampler::moves`), whose calls are at the levels the transformer was laid out
+    /// for (`sampler::called`). `kept` is what is kept of a picture, if any; `cache` skips the calls it can; `fresh` draws a
+    /// call's noise where the sampler asks for one, laid out as the latents.
+    #[allow(clippy::too_many_arguments)]
+    pub fn walk(
+        &self,
+        states: &[Vec<Vec<u8>>],
+        noise: &[f32],
+        moves: &[Move],
+        guidance: f32,
+        kept: Option<&Kept>,
+        mut cache: Option<&mut StepCache>,
+        fresh: impl FnMut(usize) -> Vec<f32>,
+    ) -> Result<Sampled> {
+        let (gpu, loaded, start) = (self.held.gpu, &*self.held, Instant::now());
+        ensure!(noise.len() == (self.model.img * Krea2::LATENT) as usize, "the noise is not {} tokens of 64", self.model.img);
+        let own = moves.len() == self.model.steps as usize && moves.iter().zip(&self.times).all(|(m, t)| (m.sigma - *t as f64).abs() < 1e-6);
+        ensure!(own, "a call for each of the noise levels the transformer is laid out for");
+        // (The last call is a step along the prediction: from zeros over the whole of the time, it is the velocity.)
+        gpu.fill(loaded, "steps", &Krea2::steps(&[0.0].repeat(self.times.len()), guidance))?;
+        gpu.upload(loaded.buffer("steps")?, 0, &1f32.to_le_bytes())?;
+        self.prompts(states)?;
+        let (last, passes, zeros) = (loaded.plan.calls.len() - 1, self.model.passes as u64, vec![0u8; noise.len() * 4]);
+        let (mut each, mut held) = (Vec::new(), Vec::new());
+        let mut pass = |call: usize, x: &[f32]| -> Result<Vec<f32>> {
+            gpu.fill(loaded, "latents", &x.iter().flat_map(|v| to_bf16(*v).to_le_bytes()).collect::<Vec<u8>>())?;
+            gpu.fill(loaded, "state", &zeros)?;
+            let mut took = std::time::Duration::ZERO;
+            for pass in 0..passes {
+                took += gpu.run_plan_shifted(loaded, self.prompt_calls..last, 1, &self.shifts(pass, call as u64))?;
+            }
+            took += gpu.run_plan(loaded, last..last + 1, 1)?;
+            each.push(took);
+            held.extend(gpu.on_card());
+            Ok(gpu.read(loaded, "state")?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
+        };
+        let velocity = |call: usize, x: &[f32]| step_cache::velocity(kept, cache.as_deref_mut(), moves[call].sigma, x, |x| pass(call, x));
+        let latents = sampler::walk(moves, noise.to_vec(), velocity, fresh)?;
+        let flops = self.step_flops * each.len() as f64;
+        Ok(Sampled { latents, took: start.elapsed(), on_card: each.iter().sum(), flops, held, steps: each })
+    }
+
     /// The first step's passes on the picture's tokens `x` with the prompts' states: each pass's velocity (the picture's
     /// tokens, 64 numbers each) and what the last pass took on the card. For checking against the reference.
     pub fn pass(&self, states: &[Vec<Vec<u8>>], x: &[f32]) -> Result<(Vec<Vec<f32>>, std::time::Duration)> {
@@ -218,6 +263,12 @@ impl<'a> Transformer<'a> {
             (0..3).map(|_| gpu.run_listed(loaded, &listed, 3).map(|d| d / 3)).collect::<Result<Vec<_>>>()?.into_iter().min().unwrap_or_default();
         Ok((listed.len(), least))
     }
+}
+
+/// A picture as the transformer's tokens, laid out as the noise, by Qwen-Image's encoder (its means).
+pub fn encoded(gpu: &Gpu, file: &WeightFile, picture: &Picture) -> Result<Vec<f32>> {
+    ensure!(picture.width.is_multiple_of(16) && picture.height.is_multiple_of(16), "the picture's sides are not multiples of 16");
+    qwen_vae::encoded(gpu, file, &picture.rgb, (picture.width, picture.height))
 }
 
 /// Qwen-Image's decoder on the card, laid out for pictures of one size.

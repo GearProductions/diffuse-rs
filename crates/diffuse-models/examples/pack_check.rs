@@ -32,7 +32,7 @@ fn main() -> Result<()> {
         let pipeline = gpu.pipeline(&pack.kernel())?;
         let (from, to, by) = (gpu.buffer(rows.len() as u64)?, gpu.buffer(codes.len() as u64)?, gpu.buffer(scales.len() as u64)?);
         gpu.upload(&from, 0, &rows)?;
-        gpu.run(&[Step { pipeline: &pipeline, buffers: &[&from, &to, &by], groups: pack.groups(), offsets: &[] }], 1)?;
+        gpu.run(&[Step { pipeline: &pipeline, buffers: &[&from, &to, &by], groups: pack.groups(), offsets: &[], beside: false }], 1)?;
         let (ours, scaled) = (gpu.download(&to, 0, to.size)?, gpu.download(&by, 0, by.size)?);
         let of = |a: &[u8], b: &[u8], size: usize| a.chunks(size).zip(b.chunks(size)).filter(|(a, b)| a != b).count();
         let apart = ours.iter().zip(&codes).map(|(a, b)| (*a as i8 as i32 - *b as i8 as i32).abs()).max().unwrap_or(0);

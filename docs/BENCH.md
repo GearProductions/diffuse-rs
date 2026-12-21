@@ -10,6 +10,206 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 21 December 2026, last of all: FLUX 3 Klein's steps skipped, and Krea 2's and MOSS-Image's samplers against ComfyUI
+
+A rented RTX 5090 (Linux, driver 595.91.07, limited to 450 W).
+
+**Steps skipped** (`--cache`), measured as in [the night's section](#21-december-2026-night-steps-skipped---cache-off-by-default):
+1024 x 1024, the same four prompts, `diffuse image --cache X` against `--cache 0.0001` from the same noise, Euler, bf16. The
+times are of the sampling alone.
+
+| | Threshold | Calls skipped | Sampling | Times as fast | PSNR (dB) |
+|---|---:|---:|---:|---:|---:|
+| FLUX 3 Klein base, 50 steps, guidance 4 | none | | 20.06 s | | |
+| | **0.1** | 15.75 | 13.80 s | 1.45 | 30.1 (25.6 to 34.2) |
+| | 0.2 | 25.75 | 9.83 s | 2.04 | 26.6 (23.9 to 30.0) |
+| FLUX 3 Klein, 16 steps | none | | 3.56 s | | |
+| | **0.1** | 1 | 3.35 s | 1.06 | two the same picture, 35.0 and 32.3 |
+| | 0.2 | 5 | 2.45 s | 1.45 | 25.8 (22.9 to 29.0) |
+
+What the pictures look like: at 0.1 the base model's are the whole sampling's with small things moved (gears on the
+watchmaker's bench, the trees of the poster); the lettering ("OPEN LATE", "ALPINE LINE 1923") held at both thresholds on
+both models, and the faces and compositions too. At 0.2 the base model's poster has its viaduct and trees drawn otherwise.
+An edit of a 1024 x 1024 picture by the base model (`diffuse edit --model flux3-base --cache`) took 20.3 s where it took
+42.7 s, 27 of 50 calls skipped, and looked the same. The command no longer refuses `--cache` with FLUX 3 Klein.
+
+**Samplers, and a picture kept in part** (`krea2_check samplers`, `moss_check samplers`, against ComfyUI at `12bf1e3` with
+PyTorch 2.14.1 from the same noises, by `scripts/reference/walk_ref.py`: 512 x 512, 8 steps, three noises; Krea 2 Raw at
+ComfyUI's cfg 4.5, the makers' guidance 3.5; MOSS-Image at 3). The rms of the final latents from ComfyUI's in f32, beside
+that of ComfyUI's own in bf16, the mean over the three noises:
+
+| | Krea 2 Turbo | ComfyUI, bf16 | Krea 2 Raw | ComfyUI, bf16 | MOSS-Image | ComfyUI, bf16 |
+|---|---:|---:|---:|---:|---:|---:|
+| `euler` | 0.0146 | 0.0469 | 0.0354 | 0.0647 | 0.101 | 0.107 |
+| `euler-ancestral` | 0.0268 | 0.0737 | 0.0361 | 0.0700 | 0.186 | 0.240 |
+| `lcm` | 0.0580 | 0.0847 | 0.0806 | 0.152 | 0.184 | 0.205 |
+| `er-sde` | 0.0294 | 0.0628 | 0.0480 | 0.0745 | 0.142 | 0.169 |
+| `res-2m` | 0.0147 | 0.0638 | 0.0527 | 0.113 | 0.164 | 0.247 |
+| a start at 0.6, part kept | 0.0047 | 0.0122 | 0.0149 | 0.0244 | 0.0279 | 0.0349 |
+
+Another sampler is 0.069 to 0.9 away. Where the picture is kept the latents are the picture's own (0 apart). The
+picture's latents are 0.00256 from ComfyUI's encoder's in f32 on Krea 2 (Qwen-Image's encoder; ComfyUI's bf16 0.00340)
+and 0.00997 on MOSS-Image (FLUX.2's small one; 0.84 of ComfyUI's bf16 error). ComfyUI's MOSS-Image runs every block in
+both passes: the check matches it with no block skipped, where the makers (and `diffuse image`) skip block 22 in the
+empty prompt's pass.
+
+From the fox picture, 1024 x 1024 (looked at, not measured): at `--strength 0.6` Krea 2 Turbo turns it to a watercolour and
+keeps the fox, wall and fields where they were; MOSS-Image keeps it a photograph, the fox redrawn. With `--mask` (a
+rectangle over the fox, a cat asked for) both show the rectangle's edges: the mist lighter inside, the cat cut off at its
+side.
+
+## 21 December 2026, later still: LTX-2.5's diffusion decoder (1.45 s against its makers' 2.35 to 3.66)
+
+One rented RTX 4090 24 GB (driver 615.71.09, Linux). The decoder alone, loaded, on latents of each size, in bf16. The makers' code at
+`c3a7efb` with natten 0.21.7, its second run: `chunked_eager` is their default, `combined_compile` their fastest way. Theirs is the
+wall clock of the decode, its frames left on the card; "to decode" is the same here with the frames in the system's memory, and
+"on the card" the card's own time, the lowest of five runs.
+
+| | on the card | to decode | `chunked_eager` | `combined_compile` |
+|---|---:|---:|---:|---:|
+| 960 x 640, 73 frames | 1.05 s | **1.45 s**, 5.3 GB | 3.66 s, 7.0 GB | 2.35 s, 13.5 GB |
+| the same with keyframes (4; the makers' run: 3) | 1.18 s | not measured, 5.8 GB | 4.79 s, 6.9 GB | refuses: no tile fits |
+| 1920 x 1088, 121 frames | 5.8 s | **7.1 s**, 19.3 GB, whole | 30.3 s, 14.2 GB, in tiles | not measured |
+| the same with keyframes (4; the makers' run: 5) | 6.3 s | not measured, 21.0 GB, whole | refuses: no tile fits | not measured |
+
+- In SPIR-V alone (`DIFFUSE_PTX=0`) the first line is 1.24 s on the card and the third 6.9 s.
+- On a Quadro RTX 6000 24 GB (driver 581.42, Windows), SPIR-V, the first line is 4.0 s on the card; the makers' code was not run
+  there. The whole `diffuse video --decoder diffusion` of 49 frames of 768 x 512 takes 83.8 s there, 8.8 s of it decoding (the
+  kernels' first compiling included), and by `--dfr 1` 94.6 s.
+- The memory is what the plan holds; the makers' is PyTorch's peak.
+- The first run of a size compiles its kernels, up to 26 s; later ones find them in the driver's cache and are ready in 2 to 3 s.
+
+**In tiles.** 1920 x 1088, 121 frames, planned as for a smaller card (`DIFFUSE_MEMORY`), the time on the card and in all, loading and
+copies through the system's memory included:
+
+| planned for | tiles | on the card | in all |
+|---|---:|---:|---:|
+| 24 GB | whole | 6.0 s | 10.0 s |
+| 16 GB | 2 | 6.8 s | 22.2 s |
+| 12 GB | 3 | 7.9 s | 24.9 s |
+| 8 GB | 4 | 7.9 s | 24.4 s |
+
+The tiled frames are 60.7 dB or more from the whole decode's (59 to 60 on 768 x 512 clips). The makers' tiles each draw their own noise: theirs of a
+768 x 512 clip are 33 dB from their whole decode.
+
+**Accuracy** (`ltx_check diffusion`, against the makers' code in f32, in `combined_compile`'s way of attending, not compiled): 33
+frames of 320 x 256 with 4 keyframes. The makers' `chunked` ways pad the clip's left and right borders with copies, which their
+code calls an approximation; the first and last 5 columns of tokens differ there, and are not what this was checked against.
+
+| rms from f32 | diffuse-rs | the makers' code, bf16 |
+|---|---:|---:|
+| after the first stage | **0.0043** | 0.0054 |
+| the second | **0.0073** | 0.0087 |
+| the third | **0.0054** | 0.0060 |
+| the diffusion's first block | **0.0046** | 0.0059 |
+| its fourth | **0.0077** | 0.0092 |
+| its last | **0.0066** | 0.0078 |
+| the frames | **56.1 dB** | 55.3 dB |
+
+## 21 December 2026: sparse attention in LTX-2.5's large stages (`--sparse`)
+
+A rented RTX 5090 (Linux, driver 595.71.05), the distilled model in 8 bits with a scale for each 128 numbers, 1920 x 1088, 8 steps
+at half the size, always whole, then 3 at the size. The number is how far above the mean a block's score must be for the block
+to be attended to exactly. Times are of one step at the size, the least and the most of three.
+
+| Clip | Whole | `--sparse 1` | `--sparse 1.3` |
+|---|---:|---:|---:|
+| 121 frames | 9.5 to 9.9 s | 5.7 to 5.8 s | 5.4 to 5.5 s |
+| 241 frames | 28.2 to 29.4 s | 12.8 to 13.1 s | |
+
+The sampling of the 241 frames took 126 s in place of 197. A whole command gains less, as reading the prompt, loading, the first stage
+and decoding are what they were: 130 s in place of 140 for the 121 frames of the fisherman.
+
+With `--dfr 2`, 121 frames made into 241 at 48 a second, every pass after the first is sparse: the second stage's steps take 9.8 to 10.0 s in
+place of 19.5 to 20.2, the round's two parts 10.0 to 10.2 and 7.7 to 7.8 s in place of 20.3 to 20.7 and 14.4 to 14.6, the whole command
+244 s in place of 341 (22.1 dB and 0.707 from the whole attention's clip, of the market).
+
+What it costs, against the whole attention's clip of the same seed (the paper has 25.69 dB and 0.870 for LTX-2.3):
+
+| Clip | `--sparse 1`: PSNR, SSIM | `--sparse 1.3` |
+|---|---:|---:|
+| A fisherman talks to the camera, 121 frames | 29.2 dB, 0.900 | |
+| A fox walks through snow, 121 frames | 25.9 dB, 0.868 | 25.2 dB, 0.859 |
+| A crowded night market, 121 frames | 22.5 dB, 0.720 | 21.9 dB, 0.701 |
+| The market, 241 frames | 23.3 dB, 0.739 | |
+
+- These say that the clip is another one, not that it is worse. Three pairs of 121 frames at 1920 x 1088, whole and at 1 (a fox, a
+  man talking, the market; made anew for this, the fox from another prompt), were reviewed blind by a model of another maker
+  (OpenAI's `gpt-6.3-astra`, in Codex), which looked at runs of consecutive frames and crops without knowing which was which, then again
+  with the order swapped. It found no real difference in either order for the fox. For the man it preferred the second clip shown both times,
+  whichever that was, and for the market the sparse one narrowly, then neither: no preference that holds.
+- What holds is that the sparse clip keeps a little more fine texture and that this texture is a little less steady. With the motion taken
+  out (optical flow), the part of the fine detail that changes from a frame to the next is 6 to 9 % larger: 0.70 against 0.66 for the fox, 0.46
+  against 0.42 for the man, 0.58 against 0.53 for the market. It shows, if at all, on snow, foliage and wet cloth in a fast pan.
+- The attention alone, 32,768 tokens of 32 heads of made-up numbers: 98.7 ms whole, 13.8 ms at 1, 12.6 ms at 1.3. With every block
+  kept it is the whole attention's result to the last digit shown, and 0.0017 of rms from the same written out on the processor
+  (`sparse_check`).
+
+## 21 December 2026, night: steps skipped (`--cache`, off by default)
+
+A rented RTX 5090 (Linux, driver 595.112.07), 1024 x 1024, guided, bf16, Euler. Each picture is held against the same
+sampling with nothing skipped, from the same noise. Four prompts (a portrait, a shop window with a sign, a watchmaker's
+bench, a poster with lettering), three edits for Qwen-Image-Edit, two clips for LTX-2.5; the means, and the PSNR of the
+worst and the best. The times are of the sampling alone.
+
+| | Threshold | Calls skipped | Sampling | Times as fast | PSNR (dB) |
+|---|---:|---:|---:|---:|---:|
+| FLUX.2 Klein base, 50 steps | none | | 17.1 s | | |
+| | **0.1** | 12.5 | 13.0 s | 1.32 | 33.7 (24.3 to 38.7) |
+| | 0.15 | 21.75 | 9.8 s | 1.74 | 31.6 (23.9 to 39.7) |
+| | 0.2 | 26.75 | 8.1 s | 2.11 | 28.0 (19.6 to 37.4) |
+| MOSS-Image, 50 steps | none | | 23.5 s | | |
+| | **0.1** | 15 | 16.5 s | 1.43 | 33.9 (30.1 to 37.5) |
+| | 0.2 | 27.75 | 10.5 s | 2.24 | 25.0 (22.3 to 28.2) |
+| Krea 2 Raw, 52 steps | none | | 54.2 s | | |
+| | **0.1** | 23.75 | 29.5 s | 1.84 | 26.6 (17.7 to 35.3) |
+| | 0.2 | 33.75 | 19.1 s | 2.85 | 20.6 (15.4 to 23.4) |
+| Qwen-Image-Edit-2511, 40 steps | none | | 73.7 s | | |
+| | **0.1** | 25.3 | 27.0 s | 2.73 | 30.4 (28.0 to 31.7) |
+| | 0.2 | 27.7 | 22.8 s | 3.24 | 23.9 (22.0 to 25.6) |
+| Ideogram 4.6 dev, 48 steps | none | | 20.3 s | | |
+| | **0.1** | 14.75 | 14.1 s | 1.44 | 38.5 (29.4 to 42.3) |
+| | 0.2 | 25 | 9.8 s | 2.07 | 27.6 (23.7 to 32.2) |
+| Ideogram 4.6 dev, its own 12 steps | **0.1** | 0 or 1 | | | |
+| | 0.2 | 0 to 2 | | | |
+| LTX-2.5 dev, 30 steps, 768 x 512, 73 frames | **0.1** | 0 | | 1 | the same clip |
+| | 0.2 | 8 and 9 | | 1.3 | 21.1 and 20.1 |
+
+Klein's latents are 0.131, 0.163 and 0.256 of their rms apart at the three thresholds.
+
+What the pictures look like:
+
+- At 0.1, the default, the same composition, faces and lettering. The watchmaker's bench is where it hurts: the loupe and
+  the thumb on it drawn otherwise by Klein, several watches and a hand by Krea 2, whose skin is a little smoother too.
+- At 0.2, small objects change everywhere, and some of it is damage and not only difference: Krea 2's poster says "102S"
+  for "1923" and its freckles are gone, Qwen-Image-Edit's new sign is smeared. Klein's, MOSS-Image's and Ideogram's
+  lettering held.
+- LTX-2.5 at 0.2 makes another clip: another woman, other signs, a frisbee that smears, a sound with nothing in common with
+  the first.
+
+How to read a distance: a whole sampling is not that near itself. MOSS-Image's loop on the card and the host's loop, which
+rounds the latents elsewhere, are the same after a step and 0.0002 apart after five; after 50 steps their pictures are at
+27.9 dB (23.2 to 31.1), with nothing skipped. A noise moved by one part in a million goes as far. Klein's two loops are at 37.8 dB.
+So a PSNR in the thirties is a picture as good as the other; under that, only looking tells.
+
+Fewer steps in the same time are further off: Klein in 38 steps (12.8 s) is at 24.8 dB from its 50, in 28 (9.4 s) at 22.8, where
+skipping gives 33.7 and 31.6 in 13.0 and 9.8 s.
+
+The reuse is not EasyCache's own. Theirs keeps the last difference between the velocity and the latents; here the velocity
+goes on along the line through the last two calls made. The same rule, the same prompts, PSNR:
+
+| | 0.1 | 0.15 | 0.2 | 0.3 |
+|---|---:|---:|---:|---:|
+| Klein, EasyCache's | 30.7 | 28.0 | 25.0 | 23.0 |
+| Klein, the line | 33.7 | 31.6 | 28.0 | 24.5 |
+| MOSS-Image, EasyCache's | 34.4 | | 23.8 | |
+| MOSS-Image, the line | 33.9 | | 25.0 | |
+
+The paper's threshold of 0.05 skipped nothing in Klein's 50 steps.
+
+`cache_check <flux-2-klein-base-4b> <qwen_3_4b> <flux2-vae> --threshold 0.1,0.15,0.2 --prompts <file>`; the other models by
+`diffuse image` and `diffuse edit` with `--cache`, against `--cache 0.0001`, which skips nothing.
+
 ## 21 December 2026, last: LTX-2.5's dev model, retakes, sounds and DFR
 
 A rented RTX PRO 6000 Blackwell Server Edition (Linux), `Lightricks/LTX-2.5` at `69ecadd4`, 8-bit weights with a scale for
@@ -85,20 +285,112 @@ Errors against the makers' code in f32 (`flash_check`):
 | 420 x 300 | 0.00516 | 0.00533 | 0.02439 | 0.02471 |
 | 512 x 512 | 0.00696 | 0.00718 | 0.01651 | 0.01666 |
 
-## 21 December 2026, later: Krea 2 (Turbo's 8 steps in 14.4 s against ComfyUI's 15.5; in 8-bit floats 8.6 against 9.4)
+## 21 December 2026, later still: FLUX 3 Image Klein, whole (on an RTX 5090, 16 steps in 3.02 s against ComfyUI's 2.96; in 8 bits 1.39 against 1.95)
 
-One rented RTX PRO 5000 Blackwell 48 GB (300 W; driver 580.196.07, Linux). The files of `Comfy-Org/Krea-2` at `588feaf9`,
-in bf16. ComfyUI at `12bf1e3`, PyTorch 2.14.1+cu130, `scripts/reference/comfy/krea2_turbo.json` through `comfy_bench.py`, the
-runs after the first. 1024 x 1024, 8 steps, a prompt of 29 tokens.
+One rented RTX 5090 (570 W, driver 620.70.06, Linux). The makers' files for ComfyUI, `black-forest-labs/flux-3-image-klein-comfy` at
+`09192d1a`, in bf16. ComfyUI at `12bf1e3`, PyTorch 2.14.1+cu130, `scripts/reference/comfy/flux3_klein*.json` through `comfy_bench.py`, the
+runs after the first. 1024 x 1024.
+
+| | diffuse-rs, sampling | ComfyUI, sampling | diffuse-rs, with the decoding | ComfyUI, its whole run |
+|---|---:|---:|---:|---:|
+| 16 steps, bf16 | 3.02 s (187 ms a step) | **2.96 s** | 3.12 s | 3.36 s |
+| 16 steps, 8 bits | **1.39 s** (86 ms, `i8`), 1.96 s (`f8`) | 1.95 s (`fp8_e4m3fn_fast`) | 1.50 s (`i8`) | 2.15 s |
+| an edit of one 1024 x 1024 picture, bf16 | 6.70 s (417 ms) | | 6.80 s | 7.21 s |
+| the same, 8 bits | 3.30 s (205 ms, `i8`), 4.66 s (`f8`) | | 3.40 s (`i8`) | 4.64 s |
+| the base model, 50 guided steps, bf16 | 18.6 s (344 ms) | 19.2 s | 18.7 s | 19.7 s |
+| the same, 8 bits | 7.99 s (157 ms, `i8`), 13.6 s (`f8`) | | 8.1 s (`i8`) | 12.1 s |
+
+- ComfyUI's sampling is its own rate, given where it was read (5.41 and 8.21 steps a second; 2.61 for the base). Its whole run also
+  writes the picture's file, and for an edit may do more that ours has counted apart (reading the picture, 0.3 s), so the last two columns
+  flatter ours a little.
+- In bf16 the distilled model's sampling is 2 % behind ComfyUI's.
+- The base model's steps were not steady here: one to four of the 50 took 0.4 to 1.8 s in every bf16 and `f8` run, on the engine's side,
+  and in one `f8` edit four did. The totals above hold them; the cause was not found (a rented machine's other work, or ours).
+- The card's most used through the command: 13.5 GB in bf16, 9.2 in `f8`, 8.1 in `i8`; an edit 15.9, 11.0 and 9.7.
+- **Streaming.** Planned as for a 9 GB card, bf16 streams 13 of the blocks (3.2 GB): 189 ms a step, and an edit 19 (4.7 GB): 419 ms.
+  `i8` planned as for a 6 GB card streams 8 (1.0 GB): 87 ms. The pictures are the same bit for bit. The whole command's most used was
+  then 11.0, 11.9 and 7.4 GB, above the 9, 9 and 6 planned for. Which step holds it was not looked into, so this does not show that
+  cards that small run it.
+
+**What made it faster.** Calls that touch nothing of each other's now run without waiting for one another (`Plan::beside`): the MLP
+beside the queries, keys and values, a stream's norms, packings and last layers beside the other's; and the prompt's first 5 blocks beside
+the picture's (`Plan::alongside`). A pass went from 200.3 to 188.6 ms with the first and to 186.5 with the second (bf16), 88 to 82 ms in
+`i8` and 128 to 120 in `f8`.
+
+**Accuracy** (`flux3_check`, against `flux3_ref.py`: the makers' own code at `bfc8889a`, computed in f32 and as they run it in bf16), on
+an RTX PRO 5000 Blackwell:
+
+| rms from f32 | diffuse-rs, bf16 | f8 | i8 | the makers' code, bf16 |
+|---|---:|---:|---:|---:|
+| a pass (rms 1.045) | 0.0385 | 0.0765 | 0.0803 | 0.0335 |
+| a pass of the base model (1.032) | 0.0117 | 0.0240 | 0.0292 | 0.0139 |
+| a pass of an edit (0.994) | 0.0280 | 0.0626 | 0.0914 | 0.0309 |
+| the latents after 16 steps (0.864) | 0.0195 | 0.0913 | 0.1001 | 0.0281 |
+| an edit's (0.873) | 0.0255 | 0.256 | 0.107 | 0.0396 |
+| the base model's, after 50 (0.918) | 0.0416 | 0.126 | 0.125 | 0.0414 |
+
+On the RTX 5090 the same pass is 0.0332 off in bf16, 0.0646 in `f8` and 0.102 in `i8`, and the latents after 16 steps 0.0214 and 0.112
+(bf16, `i8`). The prompt's tokens are the makers' own, a reference picture's 0.0132 from their encoder's (rms 0.924), the
+schedule's times within 6e-8.
+
+**LoRAs.** Merged against ComfyUI's own merge (`lora_check`, 48 layers of the first 2 blocks): 0.1885 of what the LoRA adds, which is
+bf16's own rounding.
+
+**Samplers, and a picture kept in part** (`flux3_check samplers`, against ComfyUI at `12bf1e3` from the same noises: 512 x 512, 8 steps, three
+noises; an RTX 5090, driver 610.57.04). The rms of the final latents from ComfyUI's in f32, beside that of ComfyUI's own in bf16:
+
+| | distilled | ComfyUI, bf16 | base, guidance 4 | ComfyUI, bf16 |
+|---|---:|---:|---:|---:|
+| `euler` | 0.116 | 0.133 | 0.178 | 0.183 |
+| `euler-ancestral` | 0.190 | 0.117 | 0.103 | 0.118 |
+| `lcm` | 0.330 | 0.273 | 0.305 | 0.308 |
+| `er-sde` | 0.360 | 0.369 | 0.319 | 0.218 |
+| `res-2m` | 0.077 | 0.168 | 0.183 | 0.191 |
+| from a picture at 0.6, a part kept | 0.087 | 0.089 | 0.077 | 0.076 |
+
+A single noise moves these a lot (`lcm` 0.10 to 0.69): the averages of three do not rank the two programs. The nearest other sampler is
+0.28 to 1.0 away. ComfyUI has no `res-2s`, so that one was only looked at. Outside a mask the pixels are the given picture's, every
+one.
+
+**On Windows**, an RTX PRO 6000 Blackwell Max-Q (300 W, driver 621.61), settled: a pass at 1024 x 1024 is 167 ms in bf16, 103 in `i8` and
+109 in `f8` (0.0353, 0.0933 and 0.0712 from f32), an edit's 380 ms, and 16 steps in bf16 2.87 s, their latents 0.0191 from f32. The samplers
+are right there too. Streaming is not free on that machine: at 768 x 512, planned as for a 9 GB card, 12 blocks (2.9 GB) are streamed and
+a step takes 217 ms against 62, with the same picture bit for bit. That is 13 GB copied a second, so the copies probably set the pace: a
+step this short does not hide them.
+
+## 21 December 2026, later: Krea 2 (on an RTX 5090, Turbo's 8 steps in 3.90 s against ComfyUI's 4.40; in 8 bits 1.73 against 2.61)
+
+The files of `Comfy-Org/Krea-2` at `588feaf9`, in bf16. ComfyUI at `12bf1e3`, PyTorch 2.14.1+cu130,
+`scripts/reference/comfy/krea2_turbo.json` through `comfy_bench.py`, the runs after the first. 1024 x 1024, 8 steps, a prompt
+of 29 tokens, on two rented cards, on Linux.
+
+An RTX 5090 (570 W, driver 620.70.06):
 
 | | diffuse-rs | ComfyUI |
 |---|---:|---:|
-| bf16, a step | **1797 ms** | 1940 ms |
-| bf16, 8 steps | **14.4 s** | 15.5 s |
-| 8-bit floats, a step | **1067 ms** (`--products f8`) | 1180 ms (`fp8_e4m3fn_fast`) |
-| 8-bit floats, 8 steps | **8.6 s** | 9.4 s |
+| bf16, 8 steps | **3.90 s** (485 ms a step) | 4.40 s |
+| bf16, sampling and decoding | 3.96 s | 4.56 s, writing the file too |
+| 8 bits, 8 steps | **1.73 s** (215 ms, `--products i8`), 2.34 s (`f8`) | 2.61 s (`fp8_e4m3fn_fast`) |
+| 8 bits, sampling and decoding | 1.79 s (`i8`), 2.40 s (`f8`) | 2.79 s, writing the file too |
+
+The card's most used through the command: 28.6 GB in bf16, 16.5 GB in `f8`, 13.5 GB in `i8`. ComfyUI's sampling time is
+its own rate, 1.82 and 3.06 steps a second; its whole run also writes the picture's file, which ours leaves out, so the sampling is
+the comparison to read.
+
+An RTX PRO 5000 Blackwell 48 GB (300 W; driver 580.196.07), **held back by its machine**: the driver reported "HW power brake
+slowdown" active, and had for 7.7 days, so it ran at a fraction of its speed. Both programs ran under it, but these times say
+nothing about that card:
+
+| | diffuse-rs | ComfyUI |
+|---|---:|---:|
+| bf16, a step | 1797 ms | 1940 ms |
+| bf16, 8 steps | 14.4 s | 15.5 s |
+| 8-bit floats, a step | 1067 ms (`--products f8`) | 1180 ms (`fp8_e4m3fn_fast`) |
+| 8-bit floats, 8 steps | 8.6 s | 9.4 s |
 | 8-bit integers, a step | 1230 ms (`--products i8`) | |
-| the whole command, everything loaded from disk, bf16 | **18.7 s** | 34.8 s (the first run) |
+| the whole command, everything loaded from disk, bf16 | 18.7 s | 34.8 s (the first run) |
+
+The rest of this section was measured on this second card, its speeds with the same caution.
 
 - This driver has no 8-bit floats in Vulkan, so with `i8` the MLP's second layer ran in bf16 (375 ms of the 1230).
 - Raw's 52 guided steps take 189 s in bf16 (3.6 s a step of two passes).
@@ -123,6 +415,7 @@ text states are ComfyUI's, which it computes in f32 from bf16 weights.
   otherwise, moves Turbo's velocity by 0.323; every other intermediate alone moves it by under 0.05. A softmax does not see a
   vector taken from all the keys, so in the 2 blocks whose scores have no bound (0 and 26) the keys are counted from the
   picture's last token's before they are rounded.
+- On the RTX 5090 the latents end 0.032 from f32 in bf16, 0.190 in `i8` and 0.151 in `f8`: the 8-bit paths differ from card to card.
 - With that in all 28 blocks Turbo's pass is nearer still in bf16 (0.039) and further in f8 (0.247), its finished latents are the
   same distance (0.034, and 0.116 in f8), and the step 2.5 to 5 % slower: it stays in the two. A single Turbo pass on pure noise
   is a jumpy measure; the suite's bounds are on Raw's.
@@ -130,6 +423,12 @@ text states are ComfyUI's, which it computes in f32 from bf16 weights.
 **LoRAs.** Merged weights against ComfyUI's own merge (`lora_check`; the first 2 blocks of each kind): the style LoRA in diffusers'
 names (264 layers) 0.276 of what it adds, bf16's rounding being 0.303; the makers' Turbo LoRA for Raw (271 layers) 0.152, the rounding
 0.162. (Below the rounding, since the file holds some tensors in f32.) No layer of either was unknown.
+
+**On Windows**, an RTX PRO 6000 Blackwell Max-Q (300 W, driver 621.61), settled: a pass of Raw at 512 x 512 is 119 ms in bf16, 66 in
+`i8` and 68 in `f8` (0.0076, 0.0160 and 0.0201 from f32), and Turbo's 8 steps at 1024 x 1024 in bf16 take 3.60 s, their latents 0.036 from
+f32. Streaming costs a lot there: Turbo at 768 x 512, planned as for a 16 GB card, streams 16 blocks (13.9 GB) and a step takes 1011 ms
+against 171, with the same picture bit for bit. That is 14 GB copied a second, so the copies probably set the pace. The braked card
+above hid them behind its slow steps.
 
 ## 21 December 2026, later: MOSS-Image
 

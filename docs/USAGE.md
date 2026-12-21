@@ -226,6 +226,31 @@ The clip is as long as the sound unless `--frames` says otherwise, and its sound
 `diffuse sound` makes a sound without a video, up to 60 seconds, with the audio half of the transformer alone (6 GB of
 its weights): a WAV of 48 kHz, 24 bits.
 
+### The dev model, guided
+
+```
+diffuse video "A fox runs through snow at sunset" -o fox.mp4 --dev plain --models <folder>
+diffuse video "A fox runs through snow at sunset" -o fox.mp4 --dev fine --models <folder>
+```
+
+The distilled model makes a clip in 11 passes, and that is the default. `--dev` uses the model it was distilled from,
+which is slower and follows its prompt through guidance: each step runs the prompt, a negative prompt, and one or two
+passes that show it what to stay away from.
+
+| | First stage (half the size) | Second stage | Passes |
+|---|---|---|---:|
+| the distilled model | 8 steps | 3 steps | 11 |
+| `--dev plain` | 30 Euler steps of 4 passes | 3 steps, the distilled LoRA in the weights | 123 |
+| `--dev fine` | 15 second-order steps of 6 passes, the LoRA at 0.25 | 3 second-order steps, the LoRA at 0.5 | 100 |
+
+They are the makers' two pipelines (`TI2VidTwoStagesPipeline` and `TI2VidTwoStagesHQPipeline`) with their settings.
+`--steps`, `--guidance` (the video's, 3), `--sound-guidance` (7) and `--negative "what to avoid"` change them. Two more
+files of `Lightricks/LTX-2.5` are needed: `diffusion_models/ltx-2.5-22b-dev-transformer-bf16.safetensors` (42 GB) and
+`loras/ltx-2.5-22b-distilled-lora-450-bf16.safetensors` (8.9 GB; not with `--dev plain --stages 1`).
+
+`--image`, `--lora`, `--sound`, `--chunk`, `--extend` and, with `--dev plain`, `--retake` go with it; `--guide` and the 4-bit
+pack do not.
+
 ### LoRAs of LTX-2.5
 
 `--lora file[:strength]`, as many as wanted: each is merged into the transformer's weights as they load, for every

@@ -247,8 +247,7 @@ impl Widen8 {
 
 /// Rows of bf16 packed on the card as `pack_int8` packs them: `n` rows of `k` numbers, a scale for each `group` (a
 /// multiple of 16). Buffers: the rows, the codes, the scales (floats, a row's one after another). A thread packs a
-/// group. A code differs from the CPU's by one only where the quotient is within the card's last bit of halfway
-/// between two codes, and is as near.
+/// group. The codes and the scales are the CPU's, bit for bit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pack8 {
     pub n: u32,
@@ -313,7 +312,7 @@ impl Pack8 {
             });
             let most = kb.cf(127.0);
             let largest = kb.get(largest);
-            let scale = kb.fdiv(largest, most);
+            let scale = kb.fdiv_nearest(largest, most);
             let (some, unit) = (kb.fgt(largest, none), kb.cf(1.0));
             let scale = kb.fselect(some, scale, unit);
             kb.store(scales, mine, scale);
@@ -328,7 +327,7 @@ impl Pack8 {
                         // The magnitude to the nearest whole number (by a float whose last bit is 1, halves to even,
                         // then a half that went down brought up); then its sign.
                         let size = kb.fabs(v);
-                        let q = kb.fdiv(size, scale);
+                        let q = kb.fdiv_nearest(size, scale);
                         let whole = kb.fadd(q, ones);
                         let whole = kb.bits(whole);
                         let code = kb.band(whole, byte);

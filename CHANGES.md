@@ -4,6 +4,11 @@
 
 ### Features
 
+- LTX-2.5's dev model, guided (`diffuse video --dev plain|fine`): the makers' two-stage pipelines, by Euler steps or by
+  second-order ones (`res_2s`), with `--steps`, `--guidance`, `--sound-guidance` and `--negative`; the second stage has the
+  distilled LoRA merged into its weights. Classifier-free, perturbed-attention and cross-modality guidance run on one
+  set of weights. The guidance is the makers' bit for bit, each pass checked by `ltx_check guided`.
+- LTX-2.5's 8-bit weights, and the other models' scaled by groups, are packed on the card rather than on the processor.
 - LTX-2.5 goes on from a clip (`diffuse video --extend clip.mp4`), makes a part of one again, its pictures, its sound or
   both (`--retake clip.mp4 --from S --to S`, `--keep picture|sound`), makes a clip for a sound (`--sound voice.wav`), and
   clips of any length in chunks that go on from one another (`--chunk 97`), on the memory of one chunk. `diffuse sound`

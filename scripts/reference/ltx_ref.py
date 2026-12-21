@@ -842,7 +842,7 @@ def guided(folder: str, prompt_file: str, out: str, fine: str = "") -> None:
                 keep(f"step.{n}.{name}", state.latent[0])
                 keep(f"step.{n}.{name}.x0", made.denoised[0])
                 for which in ("cond", "uncond", "ptb", "mod"):
-                    if getattr(made, which) is not None:
+                    if isinstance(getattr(made, which), torch.Tensor):
                         keep(f"step.{n}.{name}.{which}", getattr(made, which)[0])
         print(f"step {n}: sigma {float(sigma):.6f}", flush=True)
         if n == steps[-1]:

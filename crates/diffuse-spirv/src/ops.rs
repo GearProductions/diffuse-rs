@@ -27,6 +27,21 @@ impl Kb {
         let t = self.f32();
         self.b.f_div(t, None, a, b).unwrap()
     }
+    /// `a * b + c`, rounded once (GLSL.std.450 Fma).
+    pub fn fma(&mut self, a: Word, b: Word, c: Word) -> Word {
+        let t = self.f32();
+        self.b.ext_inst(t, None, self.glsl, 50, [Operand::IdRef(a), Operand::IdRef(b), Operand::IdRef(c)]).unwrap()
+    }
+    /// `a / b` to the nearest float, as a processor divides: a card's own division may be off in its last bits. (What
+    /// is left of `a` after the quotient is exact, and its share of `b` is added to it.)
+    pub fn fdiv_nearest(&mut self, a: Word, b: Word) -> Word {
+        let q = self.fdiv(a, b);
+        let none = self.cf(0.0);
+        let minus = self.fsub(none, q);
+        let left = self.fma(minus, b, a);
+        let more = self.fdiv(left, b);
+        self.fadd(q, more)
+    }
     pub fn fmax(&mut self, a: Word, b: Word) -> Word {
         // GLSL.std.450 FMax.
         let t = self.f32();

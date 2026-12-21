@@ -399,6 +399,80 @@
    "slower": 0.1
   },
   {
+   "name": "ltx-retake",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "LTX"
+   ],
+   "run": "$BIN/examples/ltx_check.exe given $LTX/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors $REFS/retake_ref.safetensors 0 --from 0.7 --to 1.4",
+   "timeout": 1500,
+   "errors": {
+    "video": "video prediction: ([\\d.]+) of rms apart",
+    "audio": "audio prediction: ([\\d.]+) of rms apart"
+   },
+   "times": {
+    "pass ms": "a pass: \\d+ ms the first time, (\\d+) ms after"
+   }
+  },
+  {
+   "name": "ltx-sound-alone",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "LTX"
+   ],
+   "run": "$BIN/examples/ltx_check.exe given $LTX/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors $REFS/sound_ref.safetensors 0",
+   "timeout": 1500,
+   "errors": {
+    "audio": "audio prediction: ([\\d.]+) of rms apart"
+   },
+   "times": {
+    "pass ms": "a pass: \\d+ ms the first time, (\\d+) ms after"
+   }
+  },
+  {
+   "name": "ltx-listen",
+   "machines": [
+    "turing"
+   ],
+   "needs": [
+    "LTX"
+   ],
+   "run": "$BIN/examples/ltx_check.exe listen $LTX/vae/ltx-2.5-audio-vae-bf16.safetensors $REFS/listen_ref.safetensors",
+   "errors": {
+    "16 kHz": "at 16 kHz: ([\\d.]+) of rms apart",
+    "spectrogram": "the spectrogram: ([\\d.]+) of rms apart",
+    "encoder": "^\\s+the encoder: ([\\d.]+) of rms apart",
+    "from the sound": "from the sound: ([\\d.]+) of rms apart"
+   },
+   "times": {
+    "tokens ms": "the sound to tokens in (\\d+) ms"
+   },
+   "slower": 0.5
+  },
+  {
+   "name": "ltx-guided",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "LTX_DEV"
+   ],
+   "run": "$BIN/examples/ltx_check.exe guided $LTX_DEV/diffusion_models/ltx-2.5-22b-dev-transformer-bf16.safetensors $REFS/guided_ref.safetensors 2",
+   "timeout": 1500,
+   "errors": {
+    "video": "guided video: ([\\d.]+) of rms apart",
+    "audio": "guided audio: ([\\d.]+) of rms apart",
+    "guidance": "the guidance alone, \\w+: ([\\d.]+) of rms apart"
+   },
+   "times": {
+    "step ms": "a guided step: (\\d+) ms"
+   }
+  },
+  {
    "name": "ltx-states",
    "machines": [
     "turing"

@@ -1079,6 +1079,64 @@ fn main() -> Result<()> {
                 }
             }
         }
+        // diffusion-time <vae> <frames> <rows> <cols> [keyframe ..]: the diffusion decoder's time on latents of so many
+        // cells, whole and by kinds of call (`DIFFUSE_PROFILE=1`, each call run alone).
+        "diffusion-time" => {
+            use diffuse_models::flux2::to_bf16;
+            use diffuse_models::ltx_diffusion_vae::Whole;
+            let file = WeightFile::open(&args[1])?;
+            let sizes: Vec<u32> = args[2..].iter().map(|v| v.parse()).collect::<Result<_, _>>()?;
+            let (shape, places) = ([sizes[0], sizes[1], sizes[2]], &sizes[3..]);
+            let gpu = Gpu::open()?;
+            let decoder = Whole::load(&gpu, &file, shape, places, false)?;
+            println!(
+                "{}: {:?} pixels, {} keyframes; {:.2} GB, ready in {:.2} s",
+                gpu.caps.name,
+                decoder.model.pixels(),
+                places.len(),
+                decoder.bytes() as f64 / 1e9,
+                decoder.loading.ready.as_secs_f64()
+            );
+            let mut state = 1u32;
+            let mut numbers = |planes: u32| -> Vec<u8> {
+                (0..planes * shape[1] * shape[2] * 128)
+                    .flat_map(|_| {
+                        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        to_bf16((state >> 8) as f32 / (1u32 << 23) as f32 - 1.0).to_le_bytes()
+                    })
+                    .collect()
+            };
+            let (latent, keys) = (numbers(shape[0]), numbers(places.len() as u32));
+            decoder.give(&latent, &keys)?;
+            decoder.seed(1)?;
+            let calls = decoder.plan().calls.len();
+            let times: Vec<f64> = (0..5).map(|_| decoder.run(0..calls).map(|t| t.as_secs_f64())).collect::<Result<_>>()?;
+            println!("{calls} calls: {:.3?} s; {:.1} TFLOP", times, decoder.plan().flops() / 1e12);
+            if std::env::var_os("DIFFUSE_PROFILE").is_some() {
+                let mut kinds: std::collections::BTreeMap<String, (f64, f64, u32)> = Default::default();
+                for i in 0..calls {
+                    let call = &decoder.plan().calls[i];
+                    let what = call.label.rsplit(": ").next().unwrap_or_default();
+                    let place = call.label.split('.').take(3).collect::<Vec<_>>();
+                    let place = if place.len() < 2 {
+                        "".into()
+                    } else if place[1] == "diff_blocks" {
+                        "blocks".to_string()
+                    } else {
+                        place[1..].join(".")
+                    };
+                    let took = decoder.run(i..i + 1)?.min(decoder.run(i..i + 1)?).as_secs_f64();
+                    let kind = kinds.entry(format!("{place} {what}")).or_default();
+                    *kind = (kind.0 + took, kind.1 + call.flops, kind.2 + 1);
+                }
+                let mut kinds: Vec<_> = kinds.into_iter().collect();
+                kinds.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+                println!("each alone: {:.3} s", kinds.iter().map(|k| k.1.0).sum::<f64>());
+                for (name, (took, flops, count)) in kinds.iter().take(30) {
+                    println!("  {:7.1} ms {:5} calls {:6.1} TFLOPS  {name}", took * 1e3, count, flops / took / 1e12);
+                }
+            }
+        }
         // diffusion <vae> <reference> [case ..]: the diffusion decoder layer by layer against `ltx_ref.py decode`'s.
         "diffusion" => {
             use diffuse_models::flux2::to_bf16;

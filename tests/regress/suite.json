@@ -110,6 +110,27 @@
    }
   },
   {
+   "name": "klein-cache",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "KLEIN_BASE",
+    "QWEN3",
+    "VAE"
+   ],
+   "run": "$BIN/examples/cache_check.exe $KLEIN_BASE $QWEN3 $VAE --threshold 0.1,0.2",
+   "scores": {
+    "calls skipped at 0.1": "threshold 0\\.1: ([\\d.]+) of",
+    "PSNR at 0.1": "threshold 0\\.1: .*PSNR ([\\d.]+) dB",
+    "calls skipped at 0.2": "threshold 0\\.2: ([\\d.]+) of",
+    "PSNR at 0.2": "threshold 0\\.2: .*PSNR ([\\d.]+) dB"
+   },
+   "times": {
+    "step ms": "whole: [\\d.]+ s, ([\\d.]+) ms a step"
+   }
+  },
+  {
    "name": "klein-decode",
    "machines": [
     "blackwell",
@@ -440,6 +461,16 @@
    "times": {
     "step ms": "the sampling: [\\d.]+ s, ([\\d.]+) ms a step"
    }
+  },
+  {
+   "name": "moss-walk",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "MOSS"
+   ],
+   "run": "$BIN/examples/walk_check.exe moss $MOSS/diffusion_models/moss_image_sft_bf16.safetensors $MOSS/text_encoders/qwen3.5_9b_bf16.safetensors --steps 1,2,5"
   },
   {
    "name": "krea2-states",

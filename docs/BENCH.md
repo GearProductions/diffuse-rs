@@ -10,6 +10,71 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 21 December 2026, night: steps skipped (`--cache`, off by default)
+
+A rented RTX 5090 (Linux, driver 595.112.07), 1024 x 1024, guided, bf16, Euler. Each picture is held against the same
+sampling with nothing skipped, from the same noise. Four prompts (a portrait, a shop window with a sign, a watchmaker's
+bench, a poster with lettering), three edits for Qwen-Image-Edit, two clips for LTX-2.5; the means, and the PSNR of the
+worst and the best. The times are of the sampling alone.
+
+| | Threshold | Calls skipped | Sampling | Times as fast | PSNR (dB) |
+|---|---:|---:|---:|---:|---:|
+| FLUX.2 Klein base, 50 steps | none | | 17.1 s | | |
+| | **0.1** | 12.5 | 13.0 s | 1.32 | 33.7 (24.3 to 38.7) |
+| | 0.15 | 21.75 | 9.8 s | 1.74 | 31.6 (23.9 to 39.7) |
+| | 0.2 | 26.75 | 8.1 s | 2.11 | 28.0 (19.6 to 37.4) |
+| MOSS-Image, 50 steps | none | | 23.5 s | | |
+| | **0.1** | 15 | 16.5 s | 1.43 | 33.9 (30.1 to 37.5) |
+| | 0.2 | 27.75 | 10.5 s | 2.24 | 25.0 (22.3 to 28.2) |
+| Krea 2 Raw, 52 steps | none | | 54.2 s | | |
+| | **0.1** | 23.75 | 29.5 s | 1.84 | 26.6 (17.7 to 35.3) |
+| | 0.2 | 33.75 | 19.1 s | 2.85 | 20.6 (15.4 to 23.4) |
+| Qwen-Image-Edit-2511, 40 steps | none | | 73.7 s | | |
+| | **0.1** | 25.3 | 27.0 s | 2.73 | 30.4 (28.0 to 31.7) |
+| | 0.2 | 27.7 | 22.8 s | 3.24 | 23.9 (22.0 to 25.6) |
+| Ideogram 4.6 dev, 48 steps | none | | 20.3 s | | |
+| | **0.1** | 14.75 | 14.1 s | 1.44 | 38.5 (29.4 to 42.3) |
+| | 0.2 | 25 | 9.8 s | 2.07 | 27.6 (23.7 to 32.2) |
+| Ideogram 4.6 dev, its own 12 steps | **0.1** | 0 or 1 | | | |
+| | 0.2 | 0 to 2 | | | |
+| LTX-2.5 dev, 30 steps, 768 x 512, 73 frames | **0.1** | 0 | | 1 | the same clip |
+| | 0.2 | 8 and 9 | | 1.3 | 21.1 and 20.1 |
+
+Klein's latents are 0.131, 0.163 and 0.256 of their rms apart at the three thresholds.
+
+What the pictures look like:
+
+- At 0.1, the default, the same composition, faces and lettering. The watchmaker's bench is where it hurts: the loupe and
+  the thumb on it drawn otherwise by Klein, several watches and a hand by Krea 2, whose skin is a little smoother too.
+- At 0.2, small objects change everywhere, and some of it is damage and not only difference: Krea 2's poster says "102S"
+  for "1923" and its freckles are gone, Qwen-Image-Edit's new sign is smeared. Klein's, MOSS-Image's and Ideogram's
+  lettering held.
+- LTX-2.5 at 0.2 makes another clip: another woman, other signs, a frisbee that smears, a sound with nothing in common with
+  the first.
+
+How to read a distance: a whole sampling is not that near itself. MOSS-Image's loop on the card and the host's loop, which
+rounds the latents elsewhere, are the same after a step and 0.0002 apart after five; after 50 steps their pictures are at
+27.9 dB (23.2 to 31.1), with nothing skipped. A noise moved by one part in a million goes as far. Klein's two loops are at 37.8 dB.
+So a PSNR in the thirties is a picture as good as the other; under that, only looking tells.
+
+Fewer steps in the same time are further off: Klein in 38 steps (12.8 s) is at 24.8 dB from its 50, in 28 (9.4 s) at 22.8, where
+skipping gives 33.7 and 31.6 in 13.0 and 9.8 s.
+
+The reuse is not EasyCache's own. Theirs keeps the last difference between the velocity and the latents; here the velocity
+goes on along the line through the last two calls made. The same rule, the same prompts, PSNR:
+
+| | 0.1 | 0.15 | 0.2 | 0.3 |
+|---|---:|---:|---:|---:|
+| Klein, EasyCache's | 30.7 | 28.0 | 25.0 | 23.0 |
+| Klein, the line | 33.7 | 31.6 | 28.0 | 24.5 |
+| MOSS-Image, EasyCache's | 34.4 | | 23.8 | |
+| MOSS-Image, the line | 33.9 | | 25.0 | |
+
+The paper's threshold of 0.05 skipped nothing in Klein's 50 steps.
+
+`cache_check <flux-2-klein-base-4b> <qwen_3_4b> <flux2-vae> --threshold 0.1,0.15,0.2 --prompts <file>`; the other models by
+`diffuse image` and `diffuse edit` with `--cache`, against `--cache 0.0001`, which skips nothing.
+
 ## 21 December 2026, last: LTX-2.5's dev model, retakes, sounds and DFR
 
 A rented RTX PRO 6000 Blackwell Server Edition (Linux), `Lightricks/LTX-2.5` at `69ecadd4`, 8-bit weights with a scale for

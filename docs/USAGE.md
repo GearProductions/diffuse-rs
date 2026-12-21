@@ -135,6 +135,30 @@ They are ComfyUI's samplers of the same names, number for number from the same n
 added noise). The noise itself is this engine's, so a seed is not the same picture as in ComfyUI. The names are taken
 with `_` too.
 
+### Steps skipped
+
+```
+diffuse image "a lighthouse in a storm" --model klein-base --cache -o lighthouse.png
+diffuse edit photo.png "make it a watercolour painting" --cache -o edited.png
+```
+
+`--cache [threshold]` does not call the model for the steps whose answer is expected to be what the last ones say it will
+be: a faster sampling, and a picture near the whole one's, not the same. It is off unless asked for. The threshold is how
+far the answer may be expected to have changed, 0.1 when none is given; a larger one skips more. The first fifth of the
+steps and the last are always made, and the command says how many were skipped.
+
+- At 0.1 a sampling is 1.3 times as fast on Klein's base model, 1.4 on MOSS-Image, 1.8 on Krea 2 and 2.7 for
+  `diffuse edit`. The pictures looked at kept their composition, faces and lettering. A scene full of small things (gears,
+  tools, the hands among them) is partly drawn anew, and Krea 2's skin is a little smoother.
+- At 0.2 it is 2 to 3 times as fast, and it shows: Krea 2 and `diffuse edit` spoiled lettering that was right without it.
+  Use it for drafts.
+- LTX-2.5's `--dev plain` (its first stage) skips nothing at 0.1. At 0.2 it is 1.3 times as fast and makes another clip:
+  other faces, another sound. Ideogram's 12 steps leave next to nothing to skip; it gains when more are asked for.
+- With fewer than 12 steps, a sampler that draws fresh noise (`euler-ancestral`, `lcm`, `er-sde`) or `--dev fine`, it is
+  refused: no step is like the one before. [The measurements](BENCH.md).
+- When to skip is EasyCache's rule (https://arxiv.org/abs/2507.02860), decided on the velocity after the guidance rather than
+  on the prompt's own pass; a guided step's passes are made or skipped together.
+
 ## A picture from pictures
 
 ```
@@ -345,6 +369,8 @@ They are the makers' two pipelines (`TI2VidTwoStagesPipeline` and `TI2VidTwoStag
 `--steps`, `--guidance` (the video's, 3), `--sound-guidance` (7) and `--negative "what to avoid"` change them. Two more
 files of `Lightricks/LTX-2.5` are needed: `diffusion_models/ltx-2.5-22b-dev-transformer-bf16.safetensors` (42 GB) and
 `loras/ltx-2.5-22b-distilled-lora-450-bf16.safetensors` (8.9 GB; not with `--dev plain --stages 1`).
+
+`--cache` can skip first-stage steps of `--dev plain`, at a cost in likeness ([Steps skipped](#steps-skipped)).
 
 `--image`, `--lora`, `--sound`, `--chunk`, `--extend` and, with `--dev plain`, `--retake` go with it; `--guide` and the 4-bit
 pack do not.

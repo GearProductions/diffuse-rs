@@ -26,6 +26,9 @@ fn apart(a: &[f32], b: &[f32]) -> f64 {
     (far / size).sqrt()
 }
 
+/// The least PSNR a picture may have to the whole sampling's (of the prompts here, at the thresholds the suite asks for).
+const NEAR: f64 = 30.0;
+
 fn psnr(a: &[u8], b: &[u8]) -> f64 {
     let square = a.iter().zip(b).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum::<f64>() / a.len() as f64;
     10.0 * (255f64.powi(2) / square.max(1e-12)).log10()
@@ -106,7 +109,7 @@ fn main() -> Result<()> {
             "threshold {threshold}: {skipped} of {steps} calls skipped, {took:.3} s, {:.2} times as fast, latents {far:.4} apart, PSNR {near:.2} dB",
             whole / took
         );
-        right &= *skipped >= 1.0 && *took < whole;
+        right &= *skipped >= 1.0 && *took < whole && *near >= NEAR;
     }
     println!("{}", if right { "right" } else { "WRONG" });
     Ok(())

@@ -2,7 +2,7 @@
 //!
 //!   diffuse image "a prompt" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram|krea2-turbo|krea2|moss|moss-base]
 //!                 [--size 1024x1024] [--steps 4] [--guidance 4] [--distill 2|4] [--seed 1] [--count 1]
-//!                 [--products bf16|i8|f8] [--negative "a prompt"] [--sigmas 1,0.91] [--threads 8]
+//!                 [--products bf16|i8|f8] [--negative "a prompt"] [--sigmas 1,0.91] [--cache [0.1]] [--threads 8]
 //!
 //! `--products i8` (FLUX.2 Klein, Z-Image, Ideogram, Krea 2 and MOSS-Image, on NVIDIA's cards from Ampere on) runs the transformer's large products in 8-bit
 //! integers, a scale for each row of weights and each token, and its attentions' scores too (queries and keys in
@@ -21,6 +21,9 @@
 //! revenue is under US$1M; whoever runs it must have content filters in place, or review what it makes, against
 //! unlawful and prohibited pictures (this command has none of its own), say that a picture is made by AI where the law
 //! asks for it, and follow Krea's Acceptable Use Policy (NOTICE).
+//!
+//! `--cache` skips the steps expected to change little (`step_cache`), in samplings of 12 steps or more: faster, and a
+//! picture near the whole sampling's, not the same. A larger number skips more.
 //!
 //! `--reference` (Klein) shows the model pictures to make the image from; `--image` begins the sampling from one,
 //! `--strength` of the way to noise, and `--mask` (white: made anew) keeps the rest of it; `--control` (Z-Image)
@@ -44,7 +47,7 @@
 //!                 [--tile 768x512] [--tile-overlap 384x256] [--tile-frames 49] [--frame-overlap 24]
 //!                 [--lora file.safetensors[:STRENGTH]]... [--guide clip.mp4] [--guide-strength 1]
 //!                 [--image picture.png@FRAME[:STRENGTH][:replace|:guide]]... [--image-crf 18]
-//!                 [--dev plain|fine] [--steps 30] [--guidance 3] [--sound-guidance 7] [--negative "what to avoid"]
+//!                 [--dev plain|fine] [--steps 30] [--guidance 3] [--sound-guidance 7] [--negative "what to avoid"] [--cache [0.1]]
 //!                 [--chunk 97] [--carry 25] [--extend clip.mp4] [--sound voice.wav]
 //!                 [--retake clip.mp4 --from 1.5 --to 3 [--keep picture|sound]] [--dfr 1|2|4]
 //!                 [--stages 2|1|3] [--stage1-steps 8] [--stage2-steps 3] [--models <folder>] [--threads 8]
@@ -292,19 +295,19 @@ const FLASH: [(&str, &str); 2] = [
 ];
 
 const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram|krea2-turbo|krea2|moss|moss-base] [--size 1024x1024] [--steps 4] [--guidance 4] [--distill 2|4] [--seed 1] [--count 1] [--products bf16|i8|f8]
-              [--lora style.safetensors[:0.8]]... [--sampler euler|euler-ancestral|lcm|er-sde|res-2s|res-2m] [--negative \"a prompt\"] [--sigmas 1,0.91]
+              [--lora style.safetensors[:0.8]]... [--sampler euler|euler-ancestral|lcm|er-sde|res-2s|res-2m] [--negative \"a prompt\"] [--sigmas 1,0.91] [--cache [0.1]]
               [--reference picture.png]... [--image picture.png [--strength 0.6] [--mask mask.png]]
               [--control pose.png [--control-strength 1] [--control-model <file>]]
 diffuse upscale picture.png -o larger.png [--model 4b|flash] [--scale 4] [--creativity 4] [--models <folder>]
 diffuse edit picture.png \"an instruction\" -o edited.png [--model 2511|2509] [--negative \" \"] [--steps 40] [--cfg 4] [--size 1024x1024] [--seed 1]
-             [--lora turbo.safetensors[:1]]... [--shift 3] [--sampler euler|...] [--group 128|32] [--models <folder>]
+             [--lora turbo.safetensors[:1]]... [--shift 3] [--sampler euler|...] [--cache [0.1]] [--group 128|32] [--models <folder>]
              [--reference another.png]... [--mask mask.png]
 diffuse music \"a caption\" -o song.wav [--lyrics lyrics.txt|\"the lyrics\"] [--seconds 60] [--bpm 120] [--key \"C major\"] [--time-signature 4] [--language en] [--seed 1] [--lm-bits 4|16] [--models <folder>]
 diffuse video \"a prompt\" -o clip.avi|clip.mp4 [--size 768x512] [--frames 121] [--fps 24] [--seed 1] [--group 128|32] [--models <folder>]
               [--tile 768x512] [--tile-overlap 384x256] [--tile-frames 49] [--frame-overlap 24]
               [--lora file.safetensors[:STRENGTH]]... [--guide clip.mp4] [--guide-strength 1]
               [--image picture.png@FRAME[:STRENGTH][:replace|:guide]]... [--image-crf 18] [--stages 2|1] [--stage1-steps 8] [--stage2-steps 3]
-              [--dev plain|fine] [--steps 30] [--guidance 3] [--sound-guidance 7] [--negative \"what to avoid\"]
+              [--dev plain|fine] [--steps 30] [--guidance 3] [--sound-guidance 7] [--negative \"what to avoid\"] [--cache [0.1]]
               [--chunk 97] [--carry 25] [--extend clip.mp4] [--sound voice.wav] [--retake clip.mp4 --from 1.5 --to 3 [--keep picture|sound]]
               [--dfr 1|2|4 [--stages 2|3]]
 diffuse sound \"a prompt\" -o sound.wav [--seconds 5] [--seed 1] [--lora file.safetensors[:STRENGTH]]... [--group 128|32] [--models <folder>]
@@ -2373,6 +2376,20 @@ mod tests {
         assert!(words.only(&["-o", "--steps"]).is_ok() && words.only(&["-o"]).is_err());
         assert!(Words::read(&["image".to_string(), "--steps".to_string()]).is_err());
         assert!(words.number::<u32>("-o", 1).is_err());
+    }
+
+    #[test]
+    fn the_cache_s_threshold_may_be_left_out_and_few_steps_or_fresh_noise_are_refused() {
+        let read = |line: &str| Words::read(&line.split(' ').map(String::from).collect::<Vec<_>>()).unwrap();
+        let of = |line: &str, sampler, steps| read(line).cache(sampler, steps);
+        assert_eq!(of("image fox -o fox.png", Sampler::Euler, 4).unwrap(), None);
+        for line in ["image fox --cache -o fox.png", "image --cache fox -o fox.png", "image fox -o fox.png --cache"] {
+            assert_eq!(read(line).plain, ["image", "fox"], "{line}");
+            assert_eq!(of(line, Sampler::Euler, 50).unwrap(), Some(StepCache::THRESHOLD), "{line}");
+        }
+        assert_eq!(of("image fox --cache 0.2", Sampler::Res2m, 50).unwrap(), Some(0.2));
+        assert!(of("image fox --cache", Sampler::Euler, 4).is_err() && of("image fox --cache", Sampler::Lcm, 50).is_err());
+        assert!(of("image fox --cache 0", Sampler::Euler, 50).is_err());
     }
 
     #[test]

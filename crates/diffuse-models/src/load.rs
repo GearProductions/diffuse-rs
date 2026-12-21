@@ -1,9 +1,10 @@
 //! A plan's weights, from a model's file to the card.
 
+use crate::flux2::to_bf16;
 use anyhow::{Context, Result, ensure};
 use diffuse_spirv::plan::Kind;
 use diffuse_vk::{Gpu, Loaded};
-use diffuse_weights::{ReadOptions, ReadReport, WeightFile};
+use diffuse_weights::{Dtype, ReadOptions, ReadReport, WeightFile};
 use std::time::{Duration, Instant};
 
 /// What loading a plan's weights did.
@@ -20,7 +21,7 @@ pub struct WeightsLoaded {
 /// Fills every weight buffer of a plan from the file: each buffer is one tensor of its name, or several one
 /// after another, or several side by side (a row of each in turn). `threads` read the file straight into memory
 /// the card copies from, half a gigabyte at a time. A tensor that is missing or not the size the model expects is
-/// said before anything is read.
+/// said before anything is read. Tensors in f32 whose buffer is of halves are rounded to bf16 on the way.
 pub fn weights(gpu: &Gpu, loaded: &Loaded, file: &WeightFile, threads: usize) -> Result<WeightsLoaded> {
     weights_from(gpu, loaded, std::slice::from_ref(file), threads)
 }
@@ -31,8 +32,10 @@ pub fn weights_from(gpu: &Gpu, loaded: &Loaded, files: &[WeightFile], threads: u
     let spaces: Vec<_> = loaded.plan.buffers.iter().filter(|b| b.kind == Kind::Weight).collect();
     // For each buffer, where each of its tensors is (the file, the place in it) and how long it is.
     let mut places: Vec<Vec<(usize, u64, usize)>> = Vec::with_capacity(spaces.len());
+    // (For each buffer, whether its tensors are floats and it is of halves.)
+    let mut narrowed: Vec<bool> = Vec::with_capacity(spaces.len());
     for space in &spaces {
-        let mut parts = Vec::new();
+        let (mut parts, mut floats) = (Vec::new(), true);
         for name in space.tensors() {
             let found = files.iter().enumerate().find_map(|(f, file)| file.get(name).map(|tensor| (f, tensor)));
             let (f, tensor) = found.with_context(|| match files {
@@ -40,9 +43,12 @@ pub fn weights_from(gpu: &Gpu, loaded: &Loaded, files: &[WeightFile], threads: u
                 _ => format!("none of the model's {} files has a tensor named {name}", files.len()),
             })?;
             parts.push((f, tensor.offset, tensor.len as usize));
+            floats &= tensor.dtype == Dtype::F32;
         }
         let all: usize = parts.iter().map(|(_, _, len)| len).sum();
-        ensure!(all as u64 == space.bytes, "{} holds {all} bytes in the file, the model expects {}", space.name, space.bytes);
+        let narrow = floats && all as u64 == 2 * space.bytes;
+        ensure!(narrow || all as u64 == space.bytes, "{} holds {all} bytes in the file, the model expects {}", space.name, space.bytes);
+        narrowed.push(narrow);
         // Side by side: the pieces in the buffer's order are each part's first row, then each part's second.
         if space.rows != 0 {
             let rows = space.rows as usize;
@@ -56,8 +62,9 @@ pub fn weights_from(gpu: &Gpu, loaded: &Loaded, files: &[WeightFile], threads: u
     gpu.fill_many(loaded, &names, 512 << 20, |batch| {
         let begun = Instant::now();
         let mut jobs: Vec<Vec<(u64, &mut [u8])>> = files.iter().map(|_| Vec::new()).collect();
-        for (i, bytes) in batch.iter_mut() {
-            let mut rest = &mut **bytes;
+        let mut floats: Vec<Vec<u8>> = batch.iter().map(|(i, bytes)| if narrowed[*i] { vec![0u8; 2 * bytes.len()] } else { Vec::new() }).collect();
+        for ((i, bytes), floats) in batch.iter_mut().zip(&mut floats) {
+            let mut rest = if narrowed[*i] { &mut floats[..] } else { &mut **bytes };
             for (f, offset, len) in &places[*i] {
                 let (part, after) = rest.split_at_mut(*len);
                 jobs[*f].push((*offset, part));
@@ -68,6 +75,18 @@ pub fn weights_from(gpu: &Gpu, loaded: &Loaded, files: &[WeightFile], threads: u
             if !jobs.is_empty() {
                 report += file.read_many(jobs, &ReadOptions { threads, ..ReadOptions::default() })?;
             }
+        }
+        for ((_, bytes), floats) in batch.iter_mut().zip(&floats).filter(|(_, floats)| !floats.is_empty()) {
+            let share = (bytes.len() / 2).div_ceil(threads.max(1)).max(1 << 16);
+            std::thread::scope(|scope| {
+                for (to, from) in bytes.chunks_mut(2 * share).zip(floats.chunks(4 * share)) {
+                    scope.spawn(move || {
+                        for (to, from) in to.as_chunks_mut::<2>().0.iter_mut().zip(from.as_chunks::<4>().0) {
+                            *to = to_bf16(f32::from_le_bytes(*from)).to_le_bytes();
+                        }
+                    });
+                }
+            });
         }
         reading += begun.elapsed();
         Ok(())

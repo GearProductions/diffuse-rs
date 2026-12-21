@@ -10,6 +10,52 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 21 December 2026, later: Krea 2 (Turbo's 8 steps in 14.4 s against ComfyUI's 15.5; in 8-bit floats 8.6 against 9.4)
+
+One rented RTX PRO 5000 Blackwell 48 GB (300 W; driver 580.196.07, Linux). The files of `Comfy-Org/Krea-2` at `588feaf9`,
+in bf16. ComfyUI at `12bf1e3`, PyTorch 2.14.1+cu130, `scripts/reference/comfy/krea2_turbo.json` through `comfy_bench.py`, the
+runs after the first. 1024 x 1024, 8 steps, a prompt of 29 tokens.
+
+| | diffuse-rs | ComfyUI |
+|---|---:|---:|
+| bf16, a step | **1797 ms** | 1940 ms |
+| bf16, 8 steps | **14.4 s** | 15.5 s |
+| 8-bit floats, a step | **1067 ms** (`--products f8`) | 1180 ms (`fp8_e4m3fn_fast`) |
+| 8-bit floats, 8 steps | **8.6 s** | 9.4 s |
+| 8-bit integers, a step | 1230 ms (`--products i8`) | |
+| the whole command, everything loaded from disk, bf16 | **18.7 s** | 34.8 s (the first run) |
+
+- This driver has no 8-bit floats in Vulkan, so with `i8` the MLP's second layer ran in bf16 (375 ms of the 1230).
+- Raw's 52 guided steps take 189 s in bf16 (3.6 s a step of two passes).
+
+**Memory, and streaming.** The card's most used through the command: 24.1 GB in bf16, 13.0 GB in `f8`, 15.7 GB in `i8`. Planned as for
+a 16 GB card, bf16 streams 16 of the 28 blocks (13.9 GB) and peaks at 12.8 GB, 1804 ms a step; `f8` planned as for a 12 GB card
+streams 10 (4.3 GB) and peaks at 9.8 GB, 1074 ms a step. The pictures are the same bit for bit as when nothing is streamed.
+
+**Accuracy** (`krea2_check`, against `krea2_ref.py`: the makers' own model code, computed in f32 and as they run it in bf16). The
+text states are ComfyUI's, which it computes in f32 from bf16 weights.
+
+| rms from f32 | diffuse-rs, bf16 | i8 | f8 | the makers' code, bf16 |
+|---|---:|---:|---:|---:|
+| Raw, a pass at t = 0.75, 512 x 512 (rms 1.190) | **0.0077** | 0.0129 | 0.0197 | 0.0683 |
+| Turbo, the same (rms 1.255) | **0.098** | 0.177 | 0.102 | 0.316 |
+| Turbo, the latents after 8 steps, 1024 x 1024 (rms 0.477) | **0.034** | 0.141 | 0.119 | 0.082 |
+
+- Text states: 0.0019 from f32 for the first (rms 0.27), 0.096 for the last (rms 10.7). The reference's latents decoded here are
+  0.78 levels of 255 from ComfyUI's picture.
+- Nearly all of the makers' bf16 error is one rounding. The first block's keys have a channel whose learnt scale is 52.8 (the
+  others' median is 1.4), so for every token it is near 600, where bf16's numbers are 4 apart. Rounding the keys alone, in f32
+  otherwise, moves Turbo's velocity by 0.323; every other intermediate alone moves it by under 0.05. A softmax does not see a
+  vector taken from all the keys, so in the 2 blocks whose scores have no bound (0 and 26) the keys are counted from the
+  picture's last token's before they are rounded.
+- With that in all 28 blocks Turbo's pass is nearer still in bf16 (0.039) and further in f8 (0.247), its finished latents are the
+  same distance (0.034, and 0.116 in f8), and the step 2.5 to 5 % slower: it stays in the two. A single Turbo pass on pure noise
+  is a jumpy measure; the suite's bounds are on Raw's.
+
+**LoRAs.** Merged weights against ComfyUI's own merge (`lora_check`; the first 2 blocks of each kind): the style LoRA in diffusers'
+names (264 layers) 0.276 of what it adds, bf16's rounding being 0.303; the makers' Turbo LoRA for Raw (271 layers) 0.152, the rounding
+0.162. (Below the rounding, since the file holds some tensors in f32.) No layer of either was unknown.
+
 ## 21 December 2026: LoRAs merged as the weights load
 
 `lora_check` compares each merged weight with the one ComfyUI's own loader makes (`scripts/reference/lora_ref.py`,

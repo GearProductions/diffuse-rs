@@ -340,6 +340,10 @@ fn aliases(own: &str, rows: usize) -> Vec<(String, Range<usize>, usize)> {
         all.extend([("norm_out.linear".to_string(), 0..half, half), ("norm_out.linear".to_string(), half..rows, 0)]);
         return all;
     }
+    if let Some(theirs) = krea2_name(own) {
+        whole(theirs);
+        return all;
+    }
     let block = |kind: &str| own.strip_prefix(kind).and_then(|rest| rest.split_once('.'));
     if let Some((n, layer)) = block("single_blocks.") {
         match layer {
@@ -371,6 +375,42 @@ fn aliases(own: &str, rows: usize) -> Vec<(String, Range<usize>, usize)> {
         }
     }
     all
+}
+
+/// A layer of Krea 2 by its name in diffusers' files (and its trainers').
+fn krea2_name(own: &str) -> Option<String> {
+    let alone = [
+        ("first", "img_in"),
+        ("last.linear", "final_layer.linear"),
+        ("tmlp.0", "time_embed.linear_1"),
+        ("tmlp.2", "time_embed.linear_2"),
+        ("tproj.1", "time_mod_proj"),
+        ("txtmlp.1", "txt_in.linear_1"),
+        ("txtmlp.3", "txt_in.linear_2"),
+        ("txtfusion.projector", "text_fusion.projector"),
+    ];
+    if let Some((_, theirs)) = alone.iter().find(|(ours, _)| *ours == own) {
+        return Some(theirs.to_string());
+    }
+    let kinds = [
+        ("blocks.", "transformer_blocks."),
+        ("txtfusion.layerwise_blocks.", "text_fusion.layerwise_blocks."),
+        ("txtfusion.refiner_blocks.", "text_fusion.refiner_blocks."),
+    ];
+    let (kind, rest) = kinds.iter().find_map(|(ours, theirs)| own.strip_prefix(ours).map(|rest| (*theirs, rest)))?;
+    let (n, layer) = rest.split_once('.')?;
+    let theirs = match layer {
+        "attn.wq" => "attn.to_q",
+        "attn.wk" => "attn.to_k",
+        "attn.wv" => "attn.to_v",
+        "attn.gate" => "attn.to_gate",
+        "attn.wo" => "attn.to_out.0",
+        "mlp.gate" => "ff.gate",
+        "mlp.up" => "ff.up",
+        "mlp.down" => "ff.down",
+        _ => return None,
+    };
+    Some(format!("{kind}{n}.{theirs}"))
 }
 
 /// The scale diffusers writes for all the layers beside them (`lora_adapter_metadata`), as an alpha for a rank.

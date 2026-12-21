@@ -8,6 +8,7 @@ qwen_check example to compare with. Not part of the engine: it needs PyTorch, di
   python qwen_edit_ref.py edit <model folder> <out.safetensors> <picture> <prompt> [steps] [size]
   python qwen_edit_ref.py step <model folder> <out.safetensors> <edit.safetensors> [steps] [size] [transformer folder]
   python qwen_edit_ref.py step32 <transformer folder> <out.safetensors> <step.safetensors>
+  python qwen_edit_ref.py pictures <model folder> <out.safetensors> <picture> <second picture> <prompt>
 
 `pass`: one pass of the transformer in bf16 (its blocks streamed from the CPU: the model is larger than the card)
 on seeded inputs: the noise's tokens and a picture's (rows x cols each, 64 numbers a token), a prompt's states
@@ -37,6 +38,10 @@ step's two passes, which it saves as `pass` does (the conditional one's inputs a
 `step32`: the two passes `step` saved, again in float32 (the weights as published, widened; a block at a time on the
 card): `velocity` and `velocity.neg`.
 
+`pictures`: an edit's two pictures, in bf16 and in float32 (`.exact`). The prompt read with both (`rgb.0`, `rgb.1`: the
+processor's `input_ids`, the last states past the template's first 64 tokens, the float32 ones on the CPU), and one
+pass on seeded tokens of a 32 x 32 image, a 20 x 28 and a 36 x 16 picture (`velocity`).
+
 `text32`: the same inputs (a `text` run's file) through the text encoder in float32 on the CPU: `states`, what bf16's
 rounding is measured against.
 """
@@ -49,7 +54,54 @@ from safetensors.torch import save_file
 
 mode, folder, out = sys.argv[1:4]
 dev, bf16 = torch.device("cuda"), torch.bfloat16
-assert mode in ("pass", "vae", "text", "text32", "edit", "step", "step32"), mode
+assert mode in ("pass", "vae", "text", "text32", "edit", "step", "step32", "pictures"), mode
+
+if mode == "pictures":
+    import math
+    import numpy as np
+    from PIL import Image
+    from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration
+
+    images = [Image.open(path).convert("RGB") for path in sys.argv[4:6]]
+    saved = {f"rgb.{i}": torch.from_numpy(np.asarray(image).copy()) for i, image in enumerate(images)}
+    conditions = []
+    for image in images:
+        ratio = image.size[0] / image.size[1]
+        w = math.sqrt(384 * 384 * ratio)
+        conditions.append(image.resize((round(w / 32) * 32, round(w / ratio / 32) * 32), resample=Image.LANCZOS))
+    system = "Describe the key features of the input image (color, shape, size, texture, objects, background), then explain how the user's text instruction should alter or modify the image. Generate a new image that meets the user's requirements while maintaining consistency with the original input where appropriate."
+    seen = "".join(f"Picture {i}: <|vision_start|><|image_pad|><|vision_end|>" for i in (1, 2))
+    text = f"<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{seen}{sys.argv[6]}<|im_end|>\n<|im_start|>assistant\n"
+    inputs = AutoProcessor.from_pretrained(f"{folder}/processor")(text=[text], images=conditions, padding=True, return_tensors="pt")
+    saved["input_ids"] = inputs["input_ids"][0].contiguous()
+    n, sizes, sigma = 32 * 32, [(20, 28), (36, 16)], 0.6
+    generator = torch.Generator().manual_seed(2027)
+    tokens = torch.randn(1, n + sum(h * w for h, w in sizes), 64, generator=generator).to(bf16)
+    context = (4.0 * torch.randn(1, 200, 3584, generator=generator)).to(bf16)
+    saved |= {"latents": tokens[0].contiguous(), "context": context[0].contiguous(), "sigma": torch.tensor([sigma])}
+    for kind, dtype, where in [("", bf16, dev), (".exact", torch.float32, torch.device("cpu"))]:
+        model = Qwen2_5_VLForConditionalGeneration.from_pretrained(f"{folder}/text_encoder", torch_dtype=dtype).to(where).eval()
+        with torch.inference_mode():
+            states = model(**inputs.to(where), output_hidden_states=True).hidden_states[-1][0]
+        saved[f"states{kind}"] = states[64:].float().cpu().contiguous()
+        del model
+        torch.cuda.empty_cache()
+        print("the prompt read", kind, flush=True)
+    for kind, dtype in [("", bf16), (".exact", torch.float32)]:
+        model = QwenImageTransformer2DModel.from_pretrained(f"{folder}/transformer", torch_dtype=dtype).eval()
+        model.enable_group_offload(onload_device=dev, offload_device=torch.device("cpu"), offload_type="block_level", num_blocks_per_group=1)
+        with torch.inference_mode():
+            velocity = model(
+                hidden_states=tokens.to(dev, dtype), encoder_hidden_states=context.to(dev, dtype), encoder_hidden_states_mask=None,
+                timestep=torch.tensor([sigma * 1000.0]).to(bf16).to(dev, dtype) / 1000,
+                img_shapes=[[(1, 32, 32)] + [(1, h, w) for h, w in sizes]], return_dict=False,
+            )[0]
+        saved[f"velocity{kind}"] = velocity[0, :n].float().cpu().contiguous()
+        del model
+        torch.cuda.empty_cache()
+        print("a pass", kind, flush=True)
+    save_file(saved, out)
+    sys.exit(0)
 
 if mode == "step32":
     from safetensors import safe_open

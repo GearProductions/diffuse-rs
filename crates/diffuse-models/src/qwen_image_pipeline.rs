@@ -2,6 +2,7 @@
 //! picture), the transformer's pass and the modulation of a sampling's levels, and how the pipeline
 //! (`QwenImageEditPlusPipeline`) sizes and prepares its pictures.
 
+use crate::inputs::{self, Picture};
 use crate::klein::{Held, Loading};
 use crate::load::{self, Packed};
 use crate::qwen_image::{CONTEXT, Modulation, QwenImage};
@@ -83,12 +84,13 @@ pub fn vision_picture(rgb: &[u8], height: u32, width: u32) -> (Vision, Vec<f32>)
     (Vision { rows: vh / qwen25vl::PATCH, cols: vw / qwen25vl::PATCH }, planes)
 }
 
-/// The prompt's tokens with a picture of `merged` patches (rows, columns) in it, in the template.
-pub fn prompt_ids(tokenizer: &Tokenizer, prompt: &str, merged: (u32, u32)) -> Vec<u32> {
-    let text = format!("{}Picture 1: {PICTURE}{prompt}{}", TEMPLATE[0], TEMPLATE[1]);
-    let mut ids = Vec::new();
+/// The prompt's tokens with pictures of `merged` patches (rows, columns) before it, in the template.
+pub fn prompt_ids(tokenizer: &Tokenizer, prompt: &str, merged: &[(u32, u32)]) -> Vec<u32> {
+    let pictures: String = (1..=merged.len()).map(|n| format!("Picture {n}: {PICTURE}")).collect();
+    let text = format!("{}{pictures}{prompt}{}", TEMPLATE[0], TEMPLATE[1]);
+    let (mut ids, mut merged) = (Vec::new(), merged.iter());
     for id in tokenizer.encode(&text) {
-        if id == qwen25vl::IMAGE_PAD {
+        if let Some(merged) = (id == qwen25vl::IMAGE_PAD).then(|| merged.next()).flatten() {
             ids.extend(std::iter::repeat_n(id, (merged.0 * merged.1) as usize));
         } else {
             ids.push(id);
@@ -105,6 +107,8 @@ pub struct TextEncoder<'a> {
     files: Vec<WeightFile>,
     pub tokenizer: Tokenizer,
     pub tower: Vision,
+    /// The merged patches (rows, columns) of each picture the prompts are read with: `tower`'s, or `pictures`'.
+    seen: Vec<(u32, u32)>,
     pub loading: Duration,
 }
 
@@ -126,7 +130,7 @@ impl<'a> TextEncoder<'a> {
         let later = [Language { tokens: 2048 }.plan()];
         let language = Held::streamed_for(gpu, Language { tokens }.plan(), "model.layers.", &later)?;
         load::weights_from(gpu, &language, &files, threads)?;
-        Ok(TextEncoder { vision, language, tokens, files, tokenizer, tower, loading: start.elapsed() })
+        Ok(TextEncoder { vision, language, tokens, files, tokenizer, tower, seen: vec![tower.merged()], loading: start.elapsed() })
     }
 
     /// How many of the language model's layers are streamed from the machine's memory, and their bytes.
@@ -142,6 +146,21 @@ impl<'a> TextEncoder<'a> {
         gpu.fill(held, "turns", &turns)?;
         gpu.run_plan(held, 0..held.plan.calls.len(), 1)?;
         Ok(self.tower.in_order(&gpu.read(held, "merged")?))
+    }
+
+    /// Several pictures' rows, one picture's after another, the tower laid out again for each size (`vision_picture`): the
+    /// prompts are then read with them.
+    pub fn pictures(&mut self, given: &[(Vision, Vec<f32>)]) -> Result<Vec<u8>> {
+        let mut rows = Vec::new();
+        for (tower, planes) in given {
+            if (tower.rows, tower.cols) != (self.tower.rows, self.tower.cols) {
+                self.vision.replan(tower.plan(), |space| space.kind == diffuse_spirv::plan::Kind::Weight)?;
+                self.tower = *tower;
+            }
+            rows.extend(self.picture(planes)?);
+        }
+        self.seen = given.iter().map(|(tower, _)| tower.merged()).collect();
+        Ok(rows)
     }
 
     /// The vision plan's calls' labels, and a buffer of it after its first `calls` calls: for checks.
@@ -180,8 +199,7 @@ impl<'a> TextEncoder<'a> {
             };
             embeddings[n * row..][..row].copy_from_slice(from);
         }
-        let merged = self.tower.merged();
-        let places = qwen25vl::positions(ids, &[merged])?;
+        let places = qwen25vl::positions(ids, &self.seen)?;
         let turns: Vec<u8> = qwen25vl::turns(&places, tokens).iter().flat_map(|v| v.to_le_bytes()).collect();
         let held = &*self.language;
         gpu.fill(held, "embeddings", &embeddings)?;
@@ -195,7 +213,7 @@ impl<'a> TextEncoder<'a> {
 
     /// What the transformer reads of a prompt (its states past the template's system part).
     pub fn context(&mut self, prompt: &str, picture: &[u8]) -> Result<Vec<u8>> {
-        let ids = prompt_ids(&self.tokenizer, prompt, self.tower.merged());
+        let ids = prompt_ids(&self.tokenizer, prompt, &self.seen);
         let states = self.states(&ids, picture)?;
         Ok(states[DROPPED * qwen25vl::WIDTH as usize * 2..].to_vec())
     }
@@ -294,6 +312,11 @@ pub struct EditRequest<'a> {
     pub picture: &'a [u8],
     pub height: u32,
     pub width: u32,
+    /// Pictures beside it, for the prompt to speak of ("the lamp of picture 2"): up to two, at their own sizes.
+    pub more: &'a [Picture],
+    /// Where the picture is made anew, a number from 0 to 1 for each of its pixels; the rest is kept as it is, but for the
+    /// scaling to the result's size. By default everywhere.
+    pub mask: Option<&'a [f32]>,
     pub prompt: &'a str,
     /// The prompt guided away from (the model's card: a space).
     pub negative: &'a str,
@@ -315,6 +338,7 @@ pub struct EditRequest<'a> {
     /// The noise levels' shift, the same for every size and with no last level but 0 (the Lightning LoRAs': 3); by
     /// default the pipeline's, which grows with the size.
     pub shift: Option<f64>,
+    pub sampler: crate::sampler::Sampler,
 }
 
 /// An edit's result: 8-bit red, green and blue, and what each stage took.
@@ -348,29 +372,42 @@ pub fn edit(gpu: &Gpu, folder: &Path, transformer: &Path, request: &EditRequest,
     // The picture as the autoencoder reads it: Lanczos to its size, -1 to 1; its latents.
     let begun = Instant::now();
     let vae_file = WeightFile::open(folder.join("vae").join("diffusion_pytorch_model.safetensors"))?;
+    ensure!(request.more.len() < QwenImage::PICTURES, "an edit reads at most {} pictures", QwenImage::PICTURES);
+    ensure!(request.mask.is_none() || (ow, oh) == (vw, vh), "a mask keeps the picture's size: {vw} x {vh}");
     let resized = resize(request.picture, h, w, 3, vh, vw, Filter::Lanczos);
-    let encoder = crate::qwen_vae::Encoder { height: vh, width: vw };
-    let picture_tokens = {
+    let encoded = |resized: &[u8], width: u32, height: u32| -> Result<Vec<f32>> {
+        let encoder = crate::qwen_vae::Encoder { height, width };
         let held = Held::new(gpu, encoder.plan())?;
         crate::qwen_vae::weights(gpu, &held, &vae_file)?;
         let given: Vec<f32> = resized.iter().map(|v| *v as f32 / 127.5 - 1.0).collect();
         gpu.fill(&held, "picture", &encoder.given(&given))?;
         gpu.run_plan(&held, 0..held.plan.calls.len(), 1)?;
-        encoder.tokens(&gpu.read(&held, "latents")?)
+        Ok(encoder.tokens(&gpu.read(&held, "latents")?))
     };
-    stages.push(("the picture encoded".to_string(), begun.elapsed()));
+    let mut picture_tokens = encoded(&resized, vw, vh)?;
+    let mut grids = [(vh / 16, vw / 16), (0, 0), (0, 0)];
+    for (n, picture) in request.more.iter().enumerate() {
+        let (vw, vh) = sized(PICTURE_AREA, picture.width, picture.height);
+        let resized = resize(&picture.rgb, picture.height, picture.width, 3, vh, vw, Filter::Lanczos);
+        picture_tokens.extend(encoded(&resized, vw, vh)?);
+        grids[n + 1] = (vh / 16, vw / 16);
+    }
+    let what = if request.more.is_empty() { "the picture" } else { "the pictures" };
+    stages.push((format!("{what} encoded"), begun.elapsed()));
 
     // The prompts, read with the picture.
     let begun = Instant::now();
-    let (tower, planes) = vision_picture(request.picture, h, w);
+    let seen: Vec<(Vision, Vec<f32>)> = std::iter::once(vision_picture(request.picture, h, w))
+        .chain(request.more.iter().map(|p| vision_picture(&p.rgb, p.height, p.width)))
+        .collect();
     let guided = request.cfg > 1.0;
     let mut streamed = 0;
     let (context, negative) = if let Some(given) = &request.contexts {
         given.clone()
     } else {
-        let mut text = TextEncoder::load(gpu, folder, tower, threads)?;
+        let mut text = TextEncoder::load(gpu, folder, seen[0].0, threads)?;
         streamed = text.streamed().0;
-        let picture = text.picture(&planes)?;
+        let picture = text.pictures(&seen)?;
         let context = text.context(request.prompt, &picture)?;
         let negative = if guided { Some(text.context(request.negative, &picture)?) } else { None };
         (context, negative)
@@ -387,7 +424,9 @@ pub fn edit(gpu: &Gpu, folder: &Path, transformer: &Path, request: &EditRequest,
         Some(shift) => shifted(request.steps, shift),
         None => sigmas(request.steps, noise_grid.0 * noise_grid.1),
     };
-    let mut wanted = levels[..request.steps as usize].to_vec();
+    // (Each call's level, and 0 last.)
+    let moves = request.sampler.moves(&levels.iter().map(|l| *l as f64).collect::<Vec<_>>());
+    let mut wanted: Vec<f32> = moves.iter().map(|m| m.sigma as f32).collect();
     wanted.push(0.0);
     let table = modulation(gpu, &files, &wanted, threads)?;
     stages.push(("the modulation".to_string(), begun.elapsed()));
@@ -395,7 +434,7 @@ pub fn edit(gpu: &Gpu, folder: &Path, transformer: &Path, request: &EditRequest,
     let begun = Instant::now();
     let row = CONTEXT as usize * 2;
     let text = (context.len() / row).max(negative.as_ref().map_or(0, |n| n.len() / row)) as u32;
-    let model = QwenImage { noise: noise_grid, picture: (vh / 16, vw / 16), text, group: request.group, zero_picture };
+    let model = QwenImage { noise: noise_grid, pictures: grids, text, group: request.group, zero_picture };
     let transformer = Transformer::load(gpu, &files, model, threads)?;
     let weights = transformer.weights;
     let (streamed, streamed_bytes) = transformer.streamed();
@@ -423,14 +462,14 @@ pub fn edit(gpu: &Gpu, folder: &Path, transformer: &Path, request: &EditRequest,
     let bf = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| crate::flux2::to_bf16(*x).to_le_bytes()).collect() };
     let floats = |b: &[u8]| -> Vec<f32> { b.as_chunks::<2>().0.iter().map(|x| crate::flux2::from_bf16(u16::from_le_bytes(*x))).collect() };
     let picture_bytes = bf(&picture_tokens);
-    let zero = request.steps as usize;
-    for step in 0..request.steps as usize {
-        let mods = QwenImage::mods(&table, step, zero);
-        let mut given = bf(&latents);
+    let zero = moves.len();
+    let velocity = |call: usize, latents: &[f32]| -> Result<Vec<f32>> {
+        let mods = QwenImage::mods(&table, call, zero);
+        let mut given = bf(latents);
         given.extend_from_slice(&picture_bytes);
         let (cond, _) = transformer.pass(&given, &context, &mods)?;
         let cond = floats(&cond);
-        let velocity = match &negative {
+        Ok(match &negative {
             Some(negative) => {
                 let (neg, _) = transformer.pass(&given, negative, &mods)?;
                 let neg = floats(&neg);
@@ -449,25 +488,46 @@ pub fn edit(gpu: &Gpu, folder: &Path, transformer: &Path, request: &EditRequest,
                 out
             }
             None => cond,
+        })
+    };
+    // (The mask at the result's size, by its pixels and by its tokens.)
+    let mask = request.mask.map(|mask| {
+        let bytes: Vec<u8> = mask.iter().flat_map(|m| [(m * 255.0).round() as u8; 3]).collect();
+        Picture { rgb: resize(&bytes, h, w, 3, vh, vw, Filter::Bicubic), width: vw, height: vh }.mask()
+    });
+    if let Some(mask) = &mask {
+        let width = crate::qwen_image::LATENT as usize;
+        let kept = crate::sampler::Kept {
+            latents: picture_tokens[..numbers].to_vec(),
+            noise: latents.clone(),
+            mask: inputs::squares(mask, vw, 16).iter().flat_map(|m| std::iter::repeat_n(*m, width)).collect(),
         };
-        let dt = levels[step + 1] - levels[step];
-        for (x, v) in latents.iter_mut().zip(&velocity) {
-            *x += dt * v;
+        let keeping = |call: usize, x: &[f32]| kept.velocity(moves[call].sigma, x, |x| velocity(call, x));
+        latents = crate::sampler::walk(&moves, latents, keeping, |call| crate::sampler::fresh(request.seed, call, numbers))?;
+    } else if request.sampler == crate::sampler::Sampler::Euler {
+        for step in 0..request.steps as usize {
+            let (dt, velocity) = (levels[step + 1] - levels[step], velocity(step, &latents)?);
+            latents.iter_mut().zip(&velocity).for_each(|(x, v)| *x += dt * v);
         }
+    } else {
+        latents = crate::sampler::walk(&moves, latents, velocity, |call| crate::sampler::fresh(request.seed, call, numbers))?;
     }
-    let passes = request.steps * if guided { 2 } else { 1 };
+    let passes = moves.len() * if guided { 2 } else { 1 };
     stages.push((format!("{} steps ({passes} passes)", request.steps), begun.elapsed()));
     drop(transformer);
 
     let begun = Instant::now();
     let decoder = crate::qwen_vae::Decoder { rows: oh / 16, cols: ow / 16 };
-    let rgb = {
+    let mut rgb = {
         let held = Held::new(gpu, decoder.plan())?;
         crate::qwen_vae::weights(gpu, &held, &vae_file)?;
         gpu.fill(&held, "tokens", &latents.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
         gpu.run_plan(&held, 0..held.plan.calls.len(), 1)?;
         decoder.rgb(&gpu.read(&held, "picture")?)
     };
+    if let Some(mask) = &mask {
+        Picture { rgb: resized, width: vw, height: vh }.under(&mut rgb, mask);
+    }
     stages.push(("the result decoded".to_string(), begun.elapsed()));
     Ok(Edited { rgb, width: ow, height: oh, stages, latents, contexts: (context, negative), merged })
 }

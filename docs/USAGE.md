@@ -63,6 +63,23 @@ without their magic prompt. Its weights are under the Ideogram Non-Commercial Mo
 affiliates', is under US$1M, and no hosted model service without Ideogram's own agreement; `NOTICE` says what a
 distribution carries. Their safety notes expect a filter on what is served to others; the engine adds none.
 
+`--model krea2-turbo` runs Krea 2 Turbo (8 steps, no guidance) and `--model krea2` Krea 2 Raw (52 steps, guidance 3.5 as
+its makers count it, which is ComfyUI's cfg 4.5), from the files ComfyUI uses (`Comfy-Org/Krea-2`:
+`krea2_turbo_bf16.safetensors` or `krea2_raw_bf16.safetensors`, `qwen3vl_4b_bf16.safetensors`, `qwen_image_vae.safetensors`).
+Raw is the model to train on, Turbo the one for pictures; Raw with the makers' Turbo LoRA (`--lora
+krea2_turbo_lora_rank_64_bf16.safetensors --steps 8 --guidance 0`) samples in 8 steps too. Sides are multiples of 16; a prompt
+is read up to 512 tokens. The transformer is 25 GB in bf16, 13 GB with `--products f8` and 16 GB with `i8`, and streams what the
+card cannot hold: in bf16 it runs on a 16 GB card and in 8 bits on a 12 GB one, at the same speed.
+
+Krea 2's weights are under the Krea 2 Community License Agreement (https://krea.ai/krea-2-licensing), not this engine's
+licence:
+
+- Commercial use is allowed only while your company's whole yearly revenue, affiliates included, is under US$1M.
+- You must have content filters: something, or someone, that catches prohibited, harmful or unlawful pictures. The engine
+  adds none.
+- You must say that a picture is made by AI where the law or a platform asks for it, and follow Krea's Acceptable Use Policy.
+- Krea may end the licence on 30 days' notice. `NOTICE` says what a distribution carries.
+
 ### LoRAs
 
 ```
@@ -79,6 +96,59 @@ makers' names, diffusers' or kohya's. The command says how many layers each chan
 does not have; a LoRA of another model is refused, as is a DoRA. A few-step LoRA wants its own settings: the steps
 it was made for, no guidance (`--guidance 1` or `--cfg 1`), and for the Qwen-Image-Edit Lightning ones `--shift 3`.
 A LoRA has its own licence, and its model's.
+
+### Samplers
+
+`--sampler`, on every image model and `diffuse edit`, chooses how the steps go from the noise to the picture:
+
+| Name | What it does | Model calls a step |
+|---|---|---|
+| `euler` | A straight line along each prediction: the default, what the makers use | 1 |
+| `euler-ancestral` | Fresh noise at every step: more variation, no settling as steps are added | 1 |
+| `lcm` | Each prediction noised afresh to the next level: for LCM-type few-step LoRAs | 1 |
+| `er-sde` | The third order with fresh noise | 1 |
+| `res-2m` | The second order from the prediction before (ComfyUI's `res_multistep`) | 1 |
+| `res-2s` | The second order in two calls a step, the last step one | 2 |
+
+`lcm` is for models distilled to few steps: with Z-Image's 50-step model and its guidance it burns the colours.
+
+They are ComfyUI's samplers of the same names, number for number from the same noise (`res-2s` is RES4LYF's, without its
+added noise). The noise itself is this engine's, so a seed is not the same picture as in ComfyUI. The names are taken
+with `_` too.
+
+## A picture from pictures
+
+```
+diffuse image "Make the scene a snowy winter night" --reference photo.png -o night.png --model klein --models <folder>
+diffuse image "The dog of the first picture on the sofa of the second" --reference dog.png --reference sofa.png -o both.png --model klein --models <folder>
+diffuse image "An oil painting of a harbour" --image photo.png --strength 0.6 -o painting.png --models <folder>
+diffuse image "Add a red kite in the sky" --image photo.png --mask sky.png --reference photo.png -o kite.png --model klein --models <folder>
+diffuse image "A dancer on a beach" --control pose.png -o dancer.png --model z-image --models <folder>
+```
+
+Pictures are PNG files. Without `--size` the result has the size of the picture it is made from, shrunk to about 1024 x
+1024 pixels if it is larger; with one, the picture is scaled to cover it and its middle kept.
+
+**References** (`--reference`, up to four; `klein` and `klein-base`): pictures the model looks at and the prompt speaks of, as
+an instruction or a description. Each is shrunk to 1024 x 1024 pixels' worth at most, encoded once, and read by every step: on
+an RTX 4090 a step takes 2 times as long with one at 1024 x 768 and 2.6 times with a second at 640 x 512. `diffuse edit`
+takes them too, two beside the picture edited, which the prompt calls picture 1, picture 2 and picture 3.
+
+**A start** (`--image`, every model): the sampling begins from the picture, noised, in place of noise alone. `--strength` is
+how far from it the result may go, over 0 and up to 1 (0.6 by default): the end of a longer schedule is run, always in as many
+steps as asked (ComfyUI's `denoise`). Klein in its 4 steps changes a picture's style little this way; a reference does it better.
+
+**A mask** (`--mask`, with `--image`, or with `diffuse edit`): a picture of the same size, white where the result is made anew,
+black where the picture is kept, greys in between. The pixels under black are the picture's own, not decoded again.
+`--strength` is then 1 unless said. A model shown only its own noise blends poorly at the edges; two ways blend well:
+with Klein, give the same picture as a `--reference` as well; with Z-Image, add
+`--control-model Z-Image-Fun-Controlnet-Union-2.1.safetensors`, which was trained to inpaint.
+
+**A control** (`--control`, `z-image`): the result follows a control picture, made beforehand by a tool of your own: a pose, a
+depth map, edges (canny, HED), a scribble or a grey picture. It runs `alibaba-pai/Z-Image-Fun-Controlnet-Union-2.1` (February
+2026, Apache-2.0; `Z-Image-Fun-Controlnet-Union-2.1.safetensors`, 6.7 GB, under `--models`; `--control-model` names another
+of that repository, the Tile or the lite ones). `--control-strength` is 1 by default; 0.65 to 1 is its makers' range, and 0 is the
+picture without it, bit for bit. A step takes 1.6 times as long. With `--image` and `--mask` the control inpaints as well.
 
 ## A picture made larger
 
@@ -101,7 +171,8 @@ diffuse edit photo.png "Make it a watercolor painting, keep the composition" -o 
 Qwen-Image-Edit-2511 (its published folder, `Qwen-Image-Edit-2511` with `text_encoder`, `tokenizer`, `transformer`
 and `vae`, under `--models`) edits a picture as an instruction says; `--model 2509` runs Qwen-Image-Edit-2509, of
 which only the `transformer` folder is needed beside 2511's. 40 steps by default (`--steps`), true CFG 4 (`--cfg`)
-away from `--negative` (a space), the result the picture's shape at about 1024 x 1024 or `--size`. The
+away from `--negative` (a space), the result the picture's shape at about 1024 x 1024 or `--size`. `--reference` gives up to
+two more pictures and `--mask` limits the edit to a part ([A picture from pictures](#a-picture-from-pictures)). The
 transformer's products are held in 8 bits (`--group 128`, or 32), so the 20B model takes 14.7 GB. The same is a
 library (`diffuse_models::qwen_image_pipeline::edit`). Both models are under the Apache License 2.0.
 

@@ -518,6 +518,20 @@ impl Ideogram {
         out
     }
 
+    /// The model's tokens of a picture's latents as FLUX.2's encoder makes them (32 channels of `2 rows` x `2 cols`,
+    /// channel by channel): what `decoder_tokens` and `decoder_latents` undo.
+    pub fn picture_tokens(latents: &[f32], rows: u32, cols: u32) -> Vec<f32> {
+        let (c, h, w) = (Self::CHANNELS as usize, 2 * rows as usize, 2 * cols as usize);
+        assert_eq!(latents.len(), c * h * w, "the latents are 32 channels of {h} x {w}");
+        let mut out = vec![0f32; latents.len()];
+        for (i, v) in latents.iter().enumerate() {
+            let (ch, y, x) = (i / (h * w), i / w % h, i % w);
+            let slot = (y % 2 * 2 + x % 2) * c + ch;
+            out[((y / 2) * (w / 2) + x / 2) * 4 * c + slot] = (v - LATENT_SHIFT[slot]) / LATENT_SCALE[slot];
+        }
+        out
+    }
+
     /// The decoder's `bn.scale+shift` buffer for Ideogram's latents: the model's latents are FLUX.2's less
     /// `LATENT_SHIFT`, divided by `LATENT_SCALE` (each number of a token its own), in the decoder's order.
     pub fn decoder_latents() -> Vec<u8> {

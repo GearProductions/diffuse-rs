@@ -22,7 +22,7 @@
 use crate::flux2::{self, Products, SingleBlock, from_bf16, to_bf16};
 use diffuse_spirv::Elem;
 use diffuse_spirv::attention::Attention;
-use diffuse_spirv::gemm::{Gemm, Tiling};
+use diffuse_spirv::gemm::{Gemm, Plus, Tiling};
 use diffuse_spirv::plan::{Kind, Plan};
 use diffuse_spirv::rows::{Copy, Guided, Norm, NormGateAdd, QkRope, RmsNorm, RmsScale, Side};
 
@@ -47,6 +47,20 @@ pub struct ZImage {
     /// The MLP's second layer, whose inputs have outlying channels: as `products` but in floats or bf16 where they
     /// are integers (`Products::outliers`).
     pub second_layer: Products,
+    /// Layers of the control beside it, if any (`alibaba-pai/Z-Image-Fun-Controlnet-Union-2.1`: 15, its lite one 3): a
+    /// stream of its own over the image's tokens, made from the plan's `control` (`inputs::control_tokens`: img x 3840).
+    /// A block of it goes beside each block of the noise refiner, and beside every second of the 30 (every tenth, lite);
+    /// what a block of it makes goes through a layer (`after_proj`) and is added to the image's tokens after the
+    /// model's block. Its strength is merged into that layer's weights as they load.
+    pub control: Option<u32>,
+}
+
+/// The control's stream: its input, two buffers laid out as the model's stream, and which of them holds it.
+struct Control {
+    layers: u32,
+    given: usize,
+    streams: [usize; 2],
+    at: usize,
 }
 
 /// A block's place: the rows its norms and products run over, and each pass's attention.
@@ -143,6 +157,12 @@ impl ZImage {
         noise.chain(context).chain((0..Self::LAYERS).map(|n| (format!("layers.{n}"), true))).collect()
     }
 
+    /// Every block of the control: its name, and whether it begins the control's part of the refiner or of the layers.
+    pub fn control_blocks(layers: u32) -> Vec<(String, bool)> {
+        let refiner = (0..Self::REFINERS).map(|n| (format!("control_noise_refiner.{n}"), n == 0));
+        refiner.chain((0..layers).map(|n| (format!("control_layers.{n}"), n == 0))).collect()
+    }
+
     /// The plan. Given before a run: `latents` (img x 64, the patches of the latents, read by every pass),
     /// `context` (for each pass, `txt()` rows of 2560: the prompt's states, anything past them), `pads` (as
     /// `context`'s rows, but 3840 wide: the model's padding token on every row), `vec` (see `VEC_ROWS`), `turns`
@@ -210,6 +230,12 @@ impl ZImage {
             k_code_scales,
         };
         let prediction = p.buffer("prediction", rows_of(batch * img, Self::LATENT), Kind::Output);
+        let mut control = self.control.map(|layers| {
+            assert!(layers >= 1 && Self::LAYERS.is_multiple_of(layers), "the control's blocks are spread evenly beside the model's");
+            let given = p.buffer("control", rows_of(img, w), Kind::Input);
+            let streams = ["control.a", "control.b"].map(|name| p.buffer(name, rows_of(all, w), Kind::Scratch));
+            Control { layers, given, streams, at: 0 }
+        });
 
         // The prompts' path: their states normed and into the stream's width, the padding token on the padded
         // rows, then the context refiner.
@@ -250,9 +276,15 @@ impl ZImage {
             );
         }
         for n in 0..Self::REFINERS {
+            if let Some(control) = &mut control {
+                self.control(&mut p, &bufs, &format!("control_noise_refiner.{n}"), n == 0, control, a, turns);
+            }
             for s in 0..batch {
                 let rows = Rows { first: s * t, count: img, passes: vec![(s * t, img, None)] };
                 self.block(&mut p, &bufs, &format!("noise_refiner.{n}"), true, &rows, (a, b), turns);
+            }
+            if let Some(control) = &control {
+                self.controlled(&mut p, &format!("control_noise_refiner.{n}"), control, (a, b));
             }
         }
         // The prompt after the image, then the 30 blocks over both.
@@ -268,7 +300,15 @@ impl ZImage {
         }
         let rows = Rows { first: 0, count: all, passes: (0..batch).map(|s| (s * t, t, Some(s as u64 * Self::LIMIT_ROW))).collect() };
         for n in 0..Self::LAYERS {
+            let mut beside = control.as_mut().filter(|c| n.is_multiple_of(Self::LAYERS / c.layers));
+            let name = beside.as_ref().map(|c| format!("control_layers.{}", n / (Self::LAYERS / c.layers))).unwrap_or_default();
+            if let Some(control) = &mut beside {
+                self.control(&mut p, &bufs, &name, n == 0, control, a, turns);
+            }
             self.block(&mut p, &bufs, &format!("layers.{n}"), true, &rows, (a, b), turns);
+            if let Some(control) = beside {
+                self.controlled(&mut p, &name, control, (a, b));
+            }
         }
 
         // The last layer: the image's tokens normed (LayerNorm without weights) times `1 + scale`, the scale from
@@ -308,6 +348,50 @@ impl ZImage {
     /// Calls of the plan that make the prompts' part of the stream: run once a prompt, before the steps.
     pub fn prompt_calls(plan: &Plan) -> usize {
         plan.calls.iter().position(|c| c.label == "image in, pass 0").expect("the plan has its image's input")
+    }
+
+    /// A block of the control, over each pass's image alone. The first of a part begins with a layer of the control's
+    /// stream (what the plan was given, for the refiner's) added to the model's, `x`.
+    #[allow(clippy::too_many_arguments)]
+    fn control(&self, p: &mut Plan, b: &Buffers, name: &str, first: bool, control: &mut Control, x: usize, turns: usize) {
+        let (w, img, t) = (Self::WIDTH, self.img, self.img + self.txt());
+        let rows_of = |rows: u32, numbers: u32| rows as u64 * numbers as u64 * 2;
+        if first {
+            let g = Gemm { bias: true, plus: Some(Plus::Start), ..Gemm::new(img, w, w, Elem::Bf16, Tiling::workgroup(128, 128, 128, 64)) };
+            let weights = weight(p, &format!("{name}.before_proj.weight"), rows_of(w, w));
+            let bias = weight(p, &format!("{name}.before_proj.bias"), rows_of(1, w));
+            let refining = name.starts_with("control_noise_refiner");
+            let to = if refining { control.at } else { 1 - control.at };
+            for s in 0..self.batch {
+                let at = rows_of(s * t, w);
+                let from = if refining { (control.given, 0) } else { (control.streams[control.at], at) };
+                let binds = [from, (weights, 0), (control.streams[to], at), (x, at), (bias, 0)];
+                p.call(format!("{name}: in, pass {s}"), g.kernel(), g.groups(), &binds, flops(&g));
+            }
+            control.at = to;
+        }
+        let stream = (control.streams[control.at], control.streams[1 - control.at]);
+        for s in 0..self.batch {
+            let rows = Rows { first: s * t, count: img, passes: vec![(s * t, img, None)] };
+            self.block(p, b, name, true, &rows, stream, turns);
+        }
+    }
+
+    /// What a block of the control made added to each pass's image in `stream.0`, through its layer, by way of `stream.1`.
+    fn controlled(&self, p: &mut Plan, name: &str, control: &Control, stream: (usize, usize)) {
+        let (w, img, t) = (Self::WIDTH, self.img, self.img + self.txt());
+        let rows_of = |rows: u32, numbers: u32| rows as u64 * numbers as u64 * 2;
+        let g = Gemm { bias: true, plus: Some(Plus::Start), ..Gemm::new(img, w, w, Elem::Bf16, Tiling::workgroup(128, 128, 128, 64)) };
+        let weights = weight(p, &format!("{name}.after_proj.weight"), rows_of(w, w));
+        let bias = weight(p, &format!("{name}.after_proj.bias"), rows_of(1, w));
+        let copy = Copy { tokens: img, width: w, elem: Elem::Bf16 };
+        for s in 0..self.batch {
+            let at = rows_of(s * t, w);
+            let binds = [(control.streams[control.at], at), (weights, 0), (stream.1, at), (stream.0, at), (bias, 0)];
+            p.call(format!("{name}: out, pass {s}"), g.kernel(), g.groups(), &binds, flops(&g));
+            // (Not summed in place: a product's last tiles overlap where the tokens are not a multiple of its tile.)
+            p.call(format!("{name}: added, pass {s}"), copy.kernel(), copy.groups(), &[(stream.1, at), (stream.0, at)], 0.0);
+        }
     }
 
     /// One block over its rows: from `stream.0` through `stream.1` back to `stream.0`.
@@ -640,8 +724,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_control_goes_beside_every_second_block_and_the_refiner() {
+        let z = ZImage {
+            prompts: [2, 60],
+            img: 4096,
+            batch: 2,
+            bounded: true,
+            sampling: Some(20),
+            products: Products::Bf16,
+            int8_scores: false,
+            second_layer: Products::Bf16,
+            control: None,
+        };
+        let (alone, with, lite) = (z.plan(), ZImage { control: Some(15), ..z }.plan(), ZImage { control: Some(3), ..z }.plan());
+        let named = |plan: &Plan, end: &str| plan.calls.iter().filter(|c| c.label.ends_with(end)).count();
+        // (Each of the control's blocks a pass; the model's calls are as they were.)
+        assert_eq!((named(&alone, "added, pass 1"), named(&with, "added, pass 1"), named(&lite, "added, pass 1")), (0, 17, 5));
+        assert_eq!(ZImage::prompt_calls(&alone), ZImage::prompt_calls(&with));
+        let place = |plan: &Plan, label: &str| plan.calls.iter().position(|c| c.label.starts_with(label)).unwrap();
+        assert!(place(&with, "control_layers.1:") > place(&with, "layers.1:") && place(&with, "control_layers.1:") < place(&with, "layers.2:"));
+        assert!(place(&with, "control_layers.1: out") > place(&with, "layers.2: second norm, gate"));
+        assert!(place(&lite, "control_layers.2: out") > place(&lite, "layers.20: second norm, gate"));
+        // The published file's 6.7 GB, less the layer the machine runs.
+        let weights = with.bytes(Kind::Weight) - alone.bytes(Kind::Weight);
+        assert!((6_500_000_000..6_800_000_000).contains(&weights), "{weights} bytes");
+    }
+
+    #[test]
     fn z_image_s_transformer_is_laid_out_whole() {
         let z = ZImage {
+            control: None,
             prompts: [9, 40],
             img: 4096,
             batch: 2,

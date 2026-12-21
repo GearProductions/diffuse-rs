@@ -51,8 +51,8 @@
   detailing LoRA in the second stage, then up to two rounds that each double the frames a second, and with `--stages 3`
   a last pass that doubles the size. Underneath, generated keyframes as tokens (`Tokens::slots`), the temporal upscaler,
   ancestral steps of any strength, and a LoRA that comes and goes between stages; each stage's tokens, places and passes
-  against the makers' by `ltx_check dfr`. The clip is decoded by the convolutional decoder, which does not look at the
-  keyframes.
+  against the makers' by `ltx_check dfr`. By default the clip is decoded by the convolutional decoder, which does not look
+  at the keyframes; `--decoder diffusion` does.
 - LTX-2.5's dev model, guided (`diffuse video --dev plain|fine`): the makers' two-stage pipelines, by Euler steps or by
   second-order ones (`res_2s`), with `--steps`, `--guidance`, `--sound-guidance` and `--negative`; the second stage has the
   distilled LoRA merged into its weights. Classifier-free, perturbed-attention and cross-modality guidance run on one

@@ -74,6 +74,59 @@
   "error 1": 0.27845,
   "time step ms": 149.6
  },
+ "krea2-image-streamed": {
+  "sha256 krea2-16.png": "7fc65d7456b951bf407e3b7eb9955526d99c672a59c5a09eb28710ba42d373f5",
+  "sha256 krea2-200.png": "7fc65d7456b951bf407e3b7eb9955526d99c672a59c5a09eb28710ba42d373f5"
+ },
+ "krea2-raw-pass": {
+  "error velocity": 0.0076,
+  "time pass ms": 118.6
+ },
+ "krea2-raw-pass-f8": {
+  "error velocity": 0.02005,
+  "time pass ms": 67.7
+ },
+ "krea2-raw-pass-i8": {
+  "error velocity": 0.016,
+  "time pass ms": 65.9
+ },
+ "krea2-states": {
+  "error state": 0.00131,
+  "error state 10": 0.02769,
+  "error state 11": 0.04428,
+  "error state 12": 0.09774,
+  "error state 13": 0.00103,
+  "error state 14": 0.00196,
+  "error state 15": 0.00411,
+  "error state 16": 0.00619,
+  "error state 17": 0.00702,
+  "error state 18": 0.00903,
+  "error state 19": 0.01388,
+  "error state 2": 0.00219,
+  "error state 20": 0.01991,
+  "error state 21": 0.03213,
+  "error state 22": 0.05324,
+  "error state 23": 0.08992,
+  "error state 24": 0.16151,
+  "error state 3": 0.00443,
+  "error state 4": 0.00551,
+  "error state 5": 0.00681,
+  "error state 6": 0.0075,
+  "error state 7": 0.00964,
+  "error state 8": 0.0125,
+  "error state 9": 0.01865,
+  "time prompt ms": 41.0,
+  "time prompt ms 2": 39.0
+ },
+ "krea2-turbo-pass": {
+  "error velocity": 0.02659,
+  "time pass ms": 117.5
+ },
+ "krea2-turbo-picture": {
+  "error decoded": 0.79,
+  "error latents": 0.03624,
+  "time sampling s": 3.6
+ },
  "lora-klein": {
   "error 1": 0.188547
  },

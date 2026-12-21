@@ -63,6 +63,25 @@ without their magic prompt. Its weights are under the Ideogram Non-Commercial Mo
 affiliates', is under US$1M, and no hosted model service without Ideogram's own agreement; `NOTICE` says what a
 distribution carries. Their safety notes expect a filter on what is served to others; the engine adds none.
 
+`--model moss` runs MOSS-Image SFT (5B, Apache-2.0) and `--model moss-base` the model before its instruction tuning, 50
+steps with guidance 3 by default. The files are ComfyUI's (`moss_image_sft_bf16.safetensors` or
+`moss_image_base_bf16.safetensors`, `qwen3.5_9b_bf16.safetensors`, `flux2-vae_small.safetensors`) or the makers' folders
+(`MOSS-Image-SFT`, `MOSS-Image-Base`). `--negative` is what the guidance leads away from (nothing by default).
+`--products i8` samples 2.2 times as fast as bf16 on an RTX 5090, in half the memory (5.4 GB of weights), a pass 1.7 to
+1.9 times as far from the reference; `f8` is slower there and further. The text encoder (13.8 GB) runs in parts on a card
+that cannot hold it.
+
+Few-step LoRAs make a picture in 2 to 8 steps, without guidance:
+
+```
+diffuse image "a fox by a stream" --model moss --steps 4 --guidance 1 --lora moss_sft_4step_rank_64_lora.safetensors -o fox.png
+diffuse image "a fox by a stream" --model moss --sigmas 1,0.91 --guidance 1 --lora <the 2-step one> -o fox.png
+```
+
+`--sigmas` gives the noise level of each step, from 1 down (the last step goes to 0), in place of the makers' schedule: a
+LoRA's page says whether it needs its own. Three were tried: `lvladikov/MOSS-SFT-Distill-4step-LoRA`,
+`lvladikov/MOSS-SFT-Distill-2step-LoRA` (the levels above) and `lodestones/MOSS-Image-SFT-8-steps-dmd`.
+
 ### LoRAs
 
 ```

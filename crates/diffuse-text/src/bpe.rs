@@ -72,27 +72,14 @@ impl Tokenizer {
         .context("the built-in Qwen3 vocabulary does not load")
     }
 
-    /// The tokenizer of Qwen3.5, the text encoder of MOSS-Image, from the merges built into the binary. Its
-    /// vocabulary is the 256 bytes, then each merge's token in the merges' order; the 201 tokens no merge makes are
-    /// listed with their ids (`unmerged.json`), which the merges' tokens step over.
+    /// The tokenizer of Qwen3.5, the text encoder of MOSS-Image, from the vocabulary built into the binary.
     pub fn qwen35() -> Result<Tokenizer> {
-        let merges = include_str!("../../../assets/tokenizers/qwen3.5/merges.txt");
-        let unmerged: HashMap<String, u32> = serde_json::from_str(include_str!("../../../assets/tokenizers/qwen3.5/unmerged.json"))?;
-        let taken: std::collections::HashSet<u32> = unmerged.values().copied().collect();
-        let mut bytes: Vec<char> = (0..=255u8).map(byte_char).collect();
-        bytes.sort_unstable();
-        let mut vocab = unmerged;
-        vocab.extend(bytes.into_iter().zip(0..).map(|(c, id)| (c.to_string(), id)));
-        let mut id = 256;
-        for line in merges.lines().filter(|line| !line.is_empty() && !line.starts_with("#version")) {
-            while taken.contains(&id) {
-                id += 1;
-            }
-            vocab.insert(line.replacen(' ', "", 1), id);
-            id += 1;
-        }
-        Tokenizer::with_vocab(vocab, merges, include_str!("../../../assets/tokenizers/qwen3.5/tokenizer_config.json"))
-            .context("the built-in Qwen3.5 vocabulary does not load")
+        Tokenizer::new(
+            include_str!("../../../assets/tokenizers/qwen3.5/vocab.json"),
+            include_str!("../../../assets/tokenizers/qwen3.5/merges.txt"),
+            include_str!("../../../assets/tokenizers/qwen3.5/tokenizer_config.json"),
+        )
+        .context("the built-in Qwen3.5 vocabulary does not load")
     }
 
     /// A tokenizer from a model's `vocab.json`, `merges.txt` and `tokenizer_config.json` on disk.

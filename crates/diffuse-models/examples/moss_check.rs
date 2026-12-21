@@ -43,7 +43,12 @@ fn judged(what: &str, ours: &[f32], bf: &[f32], exact: &[f32], most: f64) {
     println!("{what}, of rms {:.4}, against the same in f32:", rms(exact));
     println!("  diffuse-rs      error {us:.5}");
     println!("  PyTorch, bf16   error {them:.5}");
-    println!("  diffuse-rs against PyTorch: {:.5}; {:.2} times its error: {}", apart(ours, bf), us / them, if us <= most * them { "right" } else { "WRONG" });
+    println!(
+        "  diffuse-rs against PyTorch: {:.5}; {:.2} times its error: {}",
+        apart(ours, bf),
+        us / them,
+        if us <= most * them { "right" } else { "WRONG" }
+    );
 }
 
 fn main() -> Result<()> {
@@ -103,11 +108,11 @@ fn main() -> Result<()> {
             let files = opened(Path::new(args[2]))?;
             let encoder = TextEncoder::load(&gpu, &files, theirs[1].len(), threads)?;
             println!(
-                "the encoder ready in {:.2} s (kernels {:.2} s, weights {:.2} s), {:?} streamed",
+                "the encoder ready in {:.2} s (kernels {:.2} s, weights {:.2} s), in {} part(s)",
                 encoder.loading.ready.as_secs_f64(),
                 encoder.loading.compiling.as_secs_f64(),
                 encoder.loading.weights.as_secs_f64(),
-                encoder.streamed()
+                encoder.parts()
             );
             for (i, ids) in theirs.iter().enumerate() {
                 let start = Instant::now();
@@ -117,14 +122,21 @@ fn main() -> Result<()> {
                 for _ in 0..5 {
                     encoder.states(ids)?;
                 }
-                println!("prompt {i}, {} tokens: {:.1} ms the first time, {:.1} ms settled", ids.len(), first * 1e3, start.elapsed().as_secs_f64() * 200.0);
+                println!(
+                    "prompt {i}, {} tokens: {:.1} ms the first time, {:.1} ms settled",
+                    ids.len(),
+                    first * 1e3,
+                    start.elapsed().as_secs_f64() * 200.0
+                );
                 let (bf, exact) = (bf16s(states[i]), f32s(states_file.bytes(&format!("exact.{i}"))?));
                 judged(&format!("the states of prompt {i}"), &bf16s(&ours), &bf, &exact, most);
             }
         }
         "pass" => {
             let reference = reference()?;
-            let side = |name: &str| -> Result<u32> { Ok(reference.metadata().get(name).context("the reference does not say its size")?.parse::<u32>()? / 16) };
+            let side = |name: &str| -> Result<u32> {
+                Ok(reference.metadata().get(name).context("the reference does not say its size")?.parse::<u32>()? / 16)
+            };
             let transformer = transformer(side("height")?, side("width")?, vec![f32s(reference.bytes("sigma")?)[0], 0.0], true)?;
             let noise = f32s(reference.bytes("noise")?);
             let ours = transformer.predictions(&states, &noise)?;
@@ -132,7 +144,8 @@ fn main() -> Result<()> {
                 let (bf, exact) = (f32s(reference.bytes(&format!("out.{i}"))?), f32s(reference.bytes(&format!("exact.{i}"))?));
                 judged(["the velocity without the prompt", "the velocity with it"][i], ours, &bf, &exact, most);
             }
-            let steps: Vec<f64> = (0..5).map(|_| Ok(transformer.sample(&states, &noise, 3.0)?.steps[0].as_secs_f64() * 1e3)).collect::<Result<_>>()?;
+            let steps: Vec<f64> =
+                (0..5).map(|_| Ok(transformer.sample(&states, &noise, 3.0)?.steps[0].as_secs_f64() * 1e3)).collect::<Result<_>>()?;
             let least = steps.iter().copied().fold(f64::MAX, f64::min);
             println!("a guided pass: {least:.1} ms settled ({:.0} TFLOPS)", transformer.step_flops() / least / 1e9);
             // What each kind of call costs: the calls whose label holds it, alone; then those of no kind.
@@ -158,7 +171,12 @@ fn main() -> Result<()> {
                 let transformer = transformer(side, side, theirs, guided)?;
                 let sampled = transformer.sample(&states[usize::from(!guided)..], &f32s(reference.bytes("noise")?), guidance)?;
                 let steps = sampled.steps.len() as f64;
-                println!("the sampling: {:.2} s, {:.1} ms a step ({})", sampled.took.as_secs_f64(), sampled.on_card.as_secs_f64() * 1e3 / steps, sampled.slow_steps());
+                println!(
+                    "the sampling: {:.2} s, {:.1} ms a step ({})",
+                    sampled.took.as_secs_f64(),
+                    sampled.on_card.as_secs_f64() * 1e3 / steps,
+                    sampled.slow_steps()
+                );
                 sampled.latents
             };
             let bf = f32s(reference.bytes("latents")?);
@@ -172,7 +190,11 @@ fn main() -> Result<()> {
             let levels = |d: &[u8]| d.iter().map(|b| *b as f32).collect::<Vec<_>>();
             let picture = levels(reference.bytes("picture")?);
             let decoded = apart(&levels(&theirs.rgb), &picture);
-            println!("the picture: {:.2} levels from theirs; decoded in {:.1} ms", apart(&levels(&ours.rgb), &picture), theirs.took.as_secs_f64() * 1e3);
+            println!(
+                "the picture: {:.2} levels from theirs; decoded in {:.1} ms",
+                apart(&levels(&ours.rgb), &picture),
+                theirs.took.as_secs_f64() * 1e3
+            );
             println!("their latents decoded here: {decoded:.3} levels from their picture: {}", if decoded < 1.0 { "right" } else { "WRONG" });
             if let Some(out) = option("-o") {
                 let mut encoder = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(out)?), ours.width, ours.height);

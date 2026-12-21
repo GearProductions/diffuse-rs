@@ -293,16 +293,7 @@ pub(crate) fn tower(b: &mut Build, t: Tower, prefix: &str, tokens: u32, rows: u3
             let gate = SigmoidGate { tokens, width: inner, stride: qkv_width, gate_at: inner, elem: BF };
             b.p.call(format!("{n}: gate"), gate.kernel(), gate.groups(), &[(attended, 0), (qkv, 0), (gated, 0)], 0.0);
             let start = if refiner {
-                let r = Refine {
-                    tokens,
-                    first,
-                    heads: t.heads,
-                    dim: Tower::DIM,
-                    q_stride: qkv_width,
-                    q_at: 0,
-                    keys: Tower::REFINER_ROWS,
-                    elem: BF,
-                };
+                let r = Refine { tokens, first, heads: t.heads, dim: Tower::DIM, q_stride: qkv_width, q_at: 0, keys: Tower::REFINER_ROWS, elem: BF };
                 let binds = refiner_binds(b, &layer, w, qkv, from, refined);
                 b.p.call(format!("{n}: refiner"), r.kernel(), r.groups(), &binds, 0.0);
                 refined
@@ -346,7 +337,11 @@ pub(crate) fn tower(b: &mut Build, t: Tower, prefix: &str, tokens: u32, rows: u3
                 input,
                 carry: Carry::None,
             };
-            let taps = b.derived(&format!("{lin}.conv1d.weight"), (2 * Tower::LINEAR_HEADS * dim + inner) as u64 * 4 * 4, Derived::Taps(format!("{lin}.conv1d.weight")));
+            let taps = b.derived(
+                &format!("{lin}.conv1d.weight"),
+                (2 * Tower::LINEAR_HEADS * dim + inner) as u64 * 4 * 4,
+                Derived::Taps(format!("{lin}.conv1d.weight")),
+            );
             let decays = b.derived(&format!("{lin}.decays"), 2 * heads as u64 * 4, Derived::Decays(lin.clone()));
             let raw = b.p.buffer("raw", size(rows, inner), Kind::Scratch);
             let mut binds = vec![(proj, 0), (taps, 0), (decays, 0), (scan_in, 0), (gates, 0)];
@@ -598,6 +593,17 @@ impl AceDit {
 /// Fills a plan's derived weights (`AceText` or `AceDit`, the same file) from the model's files, `threads` folding the
 /// products.
 pub(crate) fn fill_derived(gpu: &Gpu, loaded: &Loaded, derived: &[(usize, Derived)], files: &[WeightFile], threads: usize) -> Result<()> {
+    each_derived(&loaded.plan, derived, files, threads, &mut |name, bytes| gpu.fill(loaded, name, &bytes))
+}
+
+/// Each of a plan's derived weights made from the model's files and handed to `give` with its buffer's name.
+pub(crate) fn each_derived(
+    plan: &Plan,
+    derived: &[(usize, Derived)],
+    files: &[WeightFile],
+    threads: usize,
+    give: &mut dyn FnMut(&str, Vec<u8>) -> Result<()>,
+) -> Result<()> {
     let holder = |name: &str| -> Result<&WeightFile> {
         files.iter().find(|f| f.get(name).is_some()).with_context(|| match files {
             [file] => format!("{}: no tensor named {name}", file.path().display()),
@@ -634,7 +640,7 @@ pub(crate) fn fill_derived(gpu: &Gpu, loaded: &Loaded, derived: &[(usize, Derive
     let halves = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| to_bf16(*x).to_le_bytes()).collect() };
     let w = AceDit::WIDTH as usize;
     for (buffer, how) in derived {
-        let space = &loaded.plan.buffers[*buffer];
+        let space = &plan.buffers[*buffer];
         let bytes = match how {
             Derived::Norm(name) => floats(&numbers(name)?.0.iter().map(|v| 1.0 + v).collect::<Vec<_>>()),
             Derived::Taps(name) => floats(&numbers(name)?.0),
@@ -719,7 +725,7 @@ pub(crate) fn fill_derived(gpu: &Gpu, loaded: &Loaded, derived: &[(usize, Derive
             }
         };
         ensure!(bytes.len() as u64 == space.bytes, "{} made {} bytes, the plan holds {}", space.name, bytes.len(), space.bytes);
-        gpu.fill(loaded, &space.name, &bytes)?;
+        give(&space.name, bytes)?;
     }
     Ok(())
 }
@@ -745,7 +751,8 @@ fn fold(rows: usize, cols: usize, threads: usize, f: impl Fn(usize, usize) -> f6
 /// A plan on the card with its weights: the file's (read straight to the card) and the derived ones.
 pub(crate) fn load(gpu: &Gpu, plan: Plan, derived: &[(usize, Derived)], file: &WeightFile, threads: usize) -> Result<Loaded> {
     let loaded = gpu.load(plan)?;
-    let filled = crate::load::weights(gpu, &loaded, file, threads).and_then(|_| fill_derived(gpu, &loaded, derived, std::slice::from_ref(file), threads));
+    let filled =
+        crate::load::weights(gpu, &loaded, file, threads).and_then(|_| fill_derived(gpu, &loaded, derived, std::slice::from_ref(file), threads));
     if let Err(e) = filled {
         gpu.unload(loaded);
         return Err(e);

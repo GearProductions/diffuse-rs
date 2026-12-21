@@ -10,6 +10,54 @@ after 1.5 s of the same work, *fresh* when it is the first run after a rest. A c
 both sides, and a whole model's speed is settled. The first two sections below were taken before this was known:
 their runs are short (40 to 130 ms), on both sides, so they compare fresh with fresh.
 
+## 21 December 2026, later: MOSS-Image
+
+A rented RTX 5090 (vast.ai, driver 610.57.04, Linux), 1024 x 1024. Weights: `OpenMOSS-Team/MOSS-Image-SFT` at `f972bd4b`
+and ComfyUI's files of the same model (`Comfy-Org/MOSS-Image` at `2929efe3`). References: the makers' pipeline in PyTorch
+2.16.0 (`scripts/reference/moss_ref.py`), and ComfyUI 0.49.0 (`12bf1e33`, comfy-kitchen 0.2.44), whose times are of a whole
+request with the models loaded and the prompt read, so sampling and decoding; the engine's add the decoding (0.13 s) to
+the sampling.
+
+| | diffuse-rs | ComfyUI | makers' code |
+|---|---:|---:|---:|
+| 50 guided steps, bf16 | 27.6 s | 30.4 s (30.4 s with `--fast`) | 35.0 s (sampling) |
+| 50 guided steps, 8-bit integers | 12.7 s | **10.6 s** (`int8_convrot`) | |
+| 4 steps with a LoRA, bf16 | 1.3 s | 1.5 s | |
+| 4 steps with a LoRA, 8-bit integers | 0.7 s | 0.7 s | |
+| a guided pass, bf16 | 538 to 542 ms | about 602 ms | 692 ms |
+| a guided pass, 8-bit integers | 241 ms settled, 248 to 251 in a sampling | about 205 ms | |
+| a guided pass, 8-bit floats | 352 ms | | |
+
+**In 8 bits ComfyUI takes 17 % less time.** The difference is the attention: 0.54 ms for one of 4164 tokens in ComfyUI's kernel,
+which holds the values and the weights in integers too, against 0.95 to 1.02 ms here (scores in integers, values in
+bf16). The same was tried here, in `Attention`: a weight as a byte by its row's largest, the product with the values summed
+in integers. It was slower on every tile tried (1.39 ms at best against 0.95, 24 heads of 4224 tokens), and not kept. Most
+likely the row's largest and the conversions, a step each with cooperative matrices, cost more than the integer product
+saves; that was not measured apart. The products are not the difference: seven other cuts of the largest one were tried, none faster (637 TFLOPS).
+
+Distance from the makers' code in f32, as a share of the result's rms:
+
+| | diffuse-rs bf16 | PyTorch bf16 | diffuse-rs i8 | f8 |
+|---|---:|---:|---:|---:|
+| the prompt's states (10 and 68 tokens) | 0.0304, 0.0204 | 0.0359, 0.0240 | | |
+| a guided pass, 1024 x 1024 (with, without the prompt) | 0.0208, 0.0212 | 0.0220, 0.0224 | 0.0422, 0.0399 | 0.0571, 0.0544 |
+| a guided pass, 512 x 512 | 0.0216, 0.0225 | 0.0237, 0.0242 | 0.0414, 0.0415 | |
+| the latents after 50 steps, 1024 x 1024 | 0.1156 | 0.1146 | 0.202 | |
+| the latents after 8 steps, 512 x 512 | 0.0833 | 0.0790 | 0.1674 | |
+
+- The noise levels of 8 and 50 steps are the reference run's bit for bit (PyTorch's own differ by a float's last bit from
+  one build to another), and the prompts' ids the same. Their latents decoded here are 0.42 levels
+  of 255 from their picture.
+- The MLP's second layer is in integers with `--products i8`: with it in 8-bit floats a pass is a little further (0.0437,
+  0.0434), but the latents after 50 steps are nearer (0.180 against 0.202).
+- 37 of the 42 blocks have scores that cannot overflow, by their norms' weights, and skip the pass that finds the largest.
+- Weights on the card: 10.16 GB in bf16, 5.42 GB in 8 bits. The text encoder reads a prompt in 45 ms (PyTorch: 41 to 46).
+  With `DIFFUSE_MEMORY=12` it runs in 2 parts (the same distances, 2.3 s a prompt), and 3 of the transformer's blocks are
+  streamed at the same speed (139.9 ms a step against 139.6 at 512 x 512).
+- Few-step LoRAs are merged as ComfyUI merges them, to bf16's rounding (`lora_check`, the first 2 blocks: 0.551082 for the
+  4-step one and 0.946573 for the 8-step one, the rounding's own numbers). Their pictures, and the base model's, were
+  looked at.
+
 ## 21 December 2026: LoRAs merged as the weights load
 
 `lora_check` compares each merged weight with the one ComfyUI's own loader makes (`scripts/reference/lora_ref.py`,

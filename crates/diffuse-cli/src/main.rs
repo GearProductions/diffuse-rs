@@ -231,8 +231,13 @@ impl Model {
     /// Its files under `folders`, in the order of `files`, or what is missing of them.
     fn found(&self, folders: &[PathBuf]) -> std::result::Result<Vec<PathBuf>, String> {
         let paths: Vec<Option<PathBuf>> = self.files.iter().map(|(_, name)| find_in(folders, name)).collect();
-        let missing: Vec<String> =
-            self.files.iter().zip(&paths).filter(|(_, path)| path.is_none()).map(|((what, name), _)| format!("the {what}'s file, {}", either(name))).collect();
+        let missing: Vec<String> = self
+            .files
+            .iter()
+            .zip(&paths)
+            .filter(|(_, path)| path.is_none())
+            .map(|((what, name), _)| format!("the {what}'s file, {}", either(name)))
+            .collect();
         if missing.is_empty() { Ok(paths.into_iter().flatten().collect()) } else { Err(missing.join("; ")) }
     }
 
@@ -354,8 +359,10 @@ fn size(text: &str) -> Result<(u32, u32)> {
 
 /// `1,0.91` as a sampling's noise levels: from 1 down, the last step's end (0) added where it is not said.
 fn sigmas(text: &str) -> Result<Vec<f32>> {
-    let mut sigmas: Vec<f32> =
-        text.split(',').map(|s| s.trim().parse().ok().with_context(|| format!("noise levels are written 1,0.91, not {text}"))).collect::<Result<_>>()?;
+    let mut sigmas: Vec<f32> = text
+        .split(',')
+        .map(|s| s.trim().parse().ok().with_context(|| format!("noise levels are written 1,0.91, not {text}")))
+        .collect::<Result<_>>()?;
     if sigmas.last() != Some(&0.0) {
         sigmas.push(0.0);
     }
@@ -430,7 +437,11 @@ fn image(words: &Words) -> Result<()> {
     let guidance = match model.guidance {
         Some(theirs) => Some(words.number("--guidance", theirs)?),
         None => {
-            ensure!(words.option(&["--guidance"]).is_none(), "{} samples without guidance: --guidance is for klein-base, z-image and moss", model.title);
+            ensure!(
+                words.option(&["--guidance"]).is_none(),
+                "{} samples without guidance: --guidance is for klein-base, z-image and moss",
+                model.title
+            );
             None
         }
     };
@@ -651,7 +662,9 @@ fn moss(
     let states = {
         let longest = ids.iter().map(Vec::len).max().unwrap_or(0);
         let encoder = moss_pipeline::TextEncoder::load(gpu, &files[0], longest, threads)?;
-        kept_out("the text encoder", encoder.streamed());
+        if encoder.parts() > 1 {
+            eprintln!("Qwen3.5 loaded in {} parts per prompt", encoder.parts());
+        }
         ids.iter().map(|ids| encoder.states(ids)).collect::<Result<Vec<_>>>()?
     };
     let states: Vec<&[u8]> = states.iter().map(Vec::as_slice).collect();
@@ -664,7 +677,9 @@ fn moss(
         let negative = guidance.map(|_| tokens(0));
         let layout = moss_pipeline::Layout { rows, cols, negative, prompt, sigmas, skipped: Some(Moss::SKIPPED), products };
         let transformer = moss_pipeline::Transformer::load(gpu, &files[1], layout, threads)?;
-        kept_out("the transformer", transformer.streamed());
+        if let (blocks @ 1.., bytes) = transformer.streamed() {
+            eprintln!("{blocks} of the transformer's blocks ({:.1} GB) stay in the machine's memory", bytes as f64 / 1e9);
+        }
         eprintln!("the transformer ready: {:.1} s", transformer.loading.ready.as_secs_f64());
         for picture in 0..outs.len() as u64 {
             let noise = klein::noise(seed + picture, (rows * cols * Moss::LATENT) as usize);
@@ -680,13 +695,6 @@ fn moss(
     }
     eprintln!("{:.1} s in all", start.elapsed().as_secs_f64());
     Ok(())
-}
-
-/// Says what of a model the card did not hold.
-fn kept_out(what: &str, (blocks, bytes): (usize, u64)) {
-    if blocks > 0 {
-        eprintln!("{what}: {blocks} blocks ({:.1} GB) stay in the machine's memory", bytes as f64 / 1e9);
-    }
 }
 
 /// Ideogram's pictures: the prompt's states, the samplings, the decodings. Each model is on the card once for all

@@ -364,6 +364,69 @@
    "slower": 0.15
   },
   {
+   "name": "moss-states",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "MOSS"
+   ],
+   "run": "$BIN/examples/moss_check.exe states $MOSS/diffusion_models/moss_image_sft_bf16.safetensors $MOSS/text_encoders/qwen3.5_9b_bf16.safetensors $MOSS/vae/flux2-vae_small.safetensors $REFS/moss/states.safetensors",
+   "times": {
+    "prompt ms": "first time, ([\\d.]+) ms settled"
+   },
+   "slower": 0.15
+  },
+  {
+   "name": "moss-states-parts",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "MOSS"
+   ],
+   "run": "mkdir -p regress\nDIFFUSE_MEMORY=12 $BIN/examples/moss_check.exe states $MOSS/diffusion_models/moss_image_sft_bf16.safetensors $MOSS/text_encoders/qwen3.5_9b_bf16.safetensors $MOSS/vae/flux2-vae_small.safetensors $REFS/moss/states.safetensors > regress/moss_parts.txt; code=$?\ncat regress/moss_parts.txt\ngrep -q 'in 2 part(s)' regress/moss_parts.txt || echo 'WRONG: the encoder did not run in parts'\nexit $code"
+  },
+  {
+   "name": "moss-pass",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "MOSS"
+   ],
+   "run": "$BIN/examples/moss_check.exe pass $MOSS/diffusion_models/moss_image_sft_bf16.safetensors $MOSS/text_encoders/qwen3.5_9b_bf16.safetensors $MOSS/vae/flux2-vae_small.safetensors $REFS/moss/states.safetensors $REFS/moss/pass512.safetensors",
+   "times": {
+    "pass ms": "a guided pass: ([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "moss-pass-i8",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "MOSS"
+   ],
+   "run": "$BIN/examples/moss_check.exe pass $MOSS/diffusion_models/moss_image_sft_bf16.safetensors $MOSS/text_encoders/qwen3.5_9b_bf16.safetensors $MOSS/vae/flux2-vae_small.safetensors $REFS/moss/states.safetensors $REFS/moss/pass512.safetensors --i8",
+   "times": {
+    "pass ms": "a guided pass: ([\\d.]+) ms settled"
+   }
+  },
+  {
+   "name": "moss-sample",
+   "machines": [
+    "blackwell"
+   ],
+   "needs": [
+    "MOSS"
+   ],
+   "run": "$BIN/examples/moss_check.exe picture $MOSS/diffusion_models/moss_image_sft_bf16.safetensors $MOSS/text_encoders/qwen3.5_9b_bf16.safetensors $MOSS/vae/flux2-vae_small.safetensors $REFS/moss/states.safetensors $REFS/moss/pic512.safetensors --exact $REFS/moss/pic512_exact.safetensors",
+   "times": {
+    "step ms": "the sampling: [\\d.]+ s, ([\\d.]+) ms a step"
+   }
+  },
+  {
    "name": "ltx-pass",
    "machines": [
     "turing"

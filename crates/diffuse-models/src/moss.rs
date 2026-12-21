@@ -369,7 +369,8 @@ impl Moss {
 
         // Attention.
         opening(p, "norm, scale and shift", "norm1.weight", 0, from);
-        let parts: Vec<String> = if self.fused { vec![of("proj.qkv.weight")] } else { ["q", "k", "v"].map(|q| of(&format!("proj.{q}.weight"))).to_vec() };
+        let parts: Vec<String> =
+            if self.fused { vec![of("proj.qkv.weight")] } else { ["q", "k", "v"].map(|q| of(&format!("proj.{q}.weight"))).to_vec() };
         let g = Gemm::new(count, 3 * w, w, BF, tile);
         let label = format!("{name}: queries, keys, values");
         flux2::product(p, self.products, packed, label, g, &of("proj.qkv.weight"), &parts, (b.normed, at(w)), &[(b.qkv, at(3 * w))], flops(&g));
@@ -597,8 +598,9 @@ mod tests {
 
     #[test]
     fn the_schedule_is_the_makers() {
-        // Their scheduler's levels at 4 steps, which the distilled LoRAs were trained at.
-        assert_eq!(Moss::schedule(4, 5.0), [1.0, 0.91, 0.717, 0.024, 0.0]);
+        // Their scheduler's levels at 4 steps, which the distilled LoRAs were trained at. (0.91 is a float lower, as
+        // PyTorch's linspace gives it.)
+        assert_eq!(Moss::schedule(4, 5.0), [1.0, 0.90999997, 0.717, 0.024, 0.0]);
         assert_eq!(Moss::schedule(1, 5.0), [1.0, 0.0]);
         let s = Moss::schedule(50, 5.0);
         assert_eq!((s.len(), s[0], s[50]), (51, 1.0, 0.0));

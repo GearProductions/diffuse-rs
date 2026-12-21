@@ -1,13 +1,15 @@
 //! MOSS-Image from a prompt to a picture: the text encoder (Qwen3.5 9B's text tower, its last states), the guided
 //! sampling, FLUX.2's decoder (`klein::Decoder`; the makers ship its small one). Each is a model put on the card once
 //! and freed when dropped: the encoder (14 GB) and the transformer (10 GB) are never there together, and a card that
-//! holds neither whole keeps the blocks it cannot in the machine's memory (`stream`).
+//! holds neither whole runs the encoder in parts (`parts`) and keeps the transformer's blocks it cannot hold in the
+//! machine's memory (`stream`).
 
 use crate::ace_dit::{self, Derived, Tower};
 use crate::flux2::{Products, SingleBlock, from_bf16, to_bf16};
 use crate::klein::{Held, Loading, Sampled};
 use crate::load;
 use crate::moss::Moss;
+use crate::parts::{self, Parted};
 use anyhow::{Context, Result, ensure};
 use diffuse_spirv::plan::{Kind, Plan};
 use diffuse_text::{Tokenizer, moss_prompt};
@@ -19,16 +21,8 @@ use std::time::Instant;
 pub const MAX_PROMPT: usize = 4096;
 
 /// Qwen3.5 9B's text tower.
-pub const TOWER: Tower = Tower {
-    width: 4096,
-    inter: 12288,
-    layers: 32,
-    bidirectional: false,
-    refiner_from: None,
-    heads: 16,
-    kv_heads: 4,
-    values: 32,
-};
+pub const TOWER: Tower =
+    Tower { width: 4096, inter: 12288, layers: 32, bidirectional: false, refiner_from: None, heads: 16, kv_heads: 4, values: 32 };
 
 /// The prompts' ids as the model reads them: each a user's turn, the answer's thinking opened.
 pub fn ids(prompts: &[&str]) -> Result<Vec<Vec<u32>>> {
@@ -54,11 +48,21 @@ pub(crate) fn encoder_plan(prefix: &str, rows: u32) -> (Plan, Vec<(usize, Derive
 /// The text encoder on the card, laid out for prompts of up to so many tokens. The tower reads forward only, so a
 /// shorter prompt's states are the same in it.
 pub struct TextEncoder<'a> {
-    held: Held<'a>,
+    gpu: &'a Gpu,
+    card: OnCard<'a>,
     files: &'a [WeightFile],
+    threads: usize,
+    turns: Vec<u8>,
     table: String,
     rows: u32,
     pub loading: Loading,
+}
+
+/// Whole, or in parts loaded, run and freed in turn for each prompt (its layers are of two kinds, which the streaming of
+/// blocks into one slot does not take), with the weights made at load kept in the machine's memory.
+enum OnCard<'a> {
+    Whole(Held<'a>),
+    Parts(Parted, Vec<(String, Vec<u8>)>),
 }
 
 impl<'a> TextEncoder<'a> {
@@ -67,30 +71,53 @@ impl<'a> TextEncoder<'a> {
         let prefix = prefix(files)?;
         let rows = ace_dit::text_rows(tokens as u32);
         let (plan, derived) = encoder_plan(prefix, rows);
-        let held = Held::streamed(gpu, plan, "layers.")?;
-        let weights = load::weights_from(gpu, &held, files, threads)?;
-        ace_dit::fill_derived(gpu, &held, &derived, files, threads)?;
-        gpu.fill(&held, "turns", &Tower::turns(rows).iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
-        let loading = Loading { ready: start.elapsed(), compiling: held.compiling, weights: weights.took };
-        Ok(TextEncoder { held, files, table: format!("{prefix}.embed_tokens.weight"), rows, loading })
+        let turns: Vec<u8> = Tower::turns(rows).iter().flat_map(|v| v.to_le_bytes()).collect();
+        let (card, mut loading) = if parts::bytes(&plan) > parts::budget(gpu) {
+            let mut made = Vec::new();
+            ace_dit::each_derived(&plan, &derived, files, threads, &mut |name, bytes| {
+                made.push((name.to_string(), bytes));
+                Ok(())
+            })?;
+            (OnCard::Parts(Parted::new(plan, parts::budget(gpu))?, made), Loading::default())
+        } else {
+            let held = Held::new(gpu, plan)?;
+            let weights = load::weights_from(gpu, &held, files, threads)?;
+            ace_dit::fill_derived(gpu, &held, &derived, files, threads)?;
+            gpu.fill(&held, "turns", &turns)?;
+            let loading = Loading { compiling: held.compiling, weights: weights.took, ..Loading::default() };
+            (OnCard::Whole(held), loading)
+        };
+        loading.ready = start.elapsed();
+        Ok(TextEncoder { gpu, card, files, threads, turns, table: format!("{prefix}.embed_tokens.weight"), rows, loading })
     }
 
-    /// Layers kept in the machine's memory, and their bytes.
-    pub fn streamed(&self) -> (usize, u64) {
-        self.held.streamed()
+    /// The parts the encoder runs in for each prompt: 1 where the card holds it whole.
+    pub fn parts(&self) -> usize {
+        match &self.card {
+            OnCard::Whole(_) => 1,
+            OnCard::Parts(parted, _) => parted.parts.len(),
+        }
     }
 
     /// The states of a prompt's ids: a row of 4096 bf16 a token.
     pub fn states(&self, ids: &[u32]) -> Result<Vec<u8>> {
         ensure!(!ids.is_empty() && ids.len() <= self.rows as usize, "the encoder is laid out for prompts of 1 to {} tokens", self.rows);
-        let gpu = self.held.gpu;
         let file = self.files.iter().find(|f| f.get(&self.table).is_some()).with_context(|| format!("no file holds {}", self.table))?;
         let row = TOWER.width as usize * 2;
         let mut embeddings = ace_dit::rows_of(file, &self.table, ids)?;
         embeddings.resize(self.rows as usize * row, 0);
-        gpu.fill(&self.held, "embeddings", &embeddings)?;
-        gpu.run_plan(&self.held, 0..self.held.plan.calls.len(), 1)?;
-        let mut states = gpu.read(&self.held, "states")?;
+        let mut states = match &self.card {
+            OnCard::Whole(held) => {
+                self.gpu.fill(held, "embeddings", &embeddings)?;
+                self.gpu.run_plan(held, 0..held.plan.calls.len(), 1)?;
+                self.gpu.read(held, "states")?
+            }
+            OnCard::Parts(parted, made) => {
+                let mut inputs = vec![("embeddings", &embeddings[..]), ("turns", &self.turns[..])];
+                inputs.extend(made.iter().map(|(name, bytes)| (name.as_str(), &bytes[..])));
+                parted.run(self.gpu, self.files, self.threads, &inputs, &["states"])?.outputs.remove(0)
+            }
+        };
         states.truncate(ids.len() * row);
         Ok(states)
     }
@@ -134,7 +161,10 @@ impl<'a> Transformer<'a> {
         ensure!(layout.sigmas.len() >= 2 && layout.sigmas.windows(2).all(|p| p[0] > p[1]), "the noise levels fall from the noise to the picture");
         let numbers = |name: &str| -> Result<Vec<f32>> {
             let file = files.iter().find(|f| f.get(name).is_some()).with_context(|| format!("no file of the transformer has {name}"))?;
-            ensure!(file.get(name).is_some_and(|t| t.dtype == Dtype::BF16), "{name} is not bf16: 8-bit files are not read (--products packs the bf16 one)");
+            ensure!(
+                file.get(name).is_some_and(|t| t.dtype == Dtype::BF16),
+                "{name} is not bf16: 8-bit files are not read (--products packs the bf16 one)"
+            );
             Ok(file.bytes(name)?.as_chunks::<2>().0.iter().map(|b| from_bf16(u16::from_le_bytes(*b))).collect())
         };
         let mut bounded = [None; Moss::LAYERS as usize];
@@ -269,9 +299,21 @@ mod tests {
         assert_eq!(plan.calls.len(), 24 * 9 + 8 * 10 + 1);
         // The tower's tensors, each once: a DeltaNet layer's 14, an attention layer's 11, the last norm.
         let tensors: usize = plan.buffers.iter().filter(|b| b.kind == Kind::Weight).map(|b| b.tensors().len()).sum();
-        let made: usize = derived.iter().map(|(_, how)| if let Derived::Attention(_) = how { 3 } else if let Derived::Decays(_) = how { 2 } else { 1 }).sum();
+        let made: usize = derived
+            .iter()
+            .map(|(_, how)| {
+                if let Derived::Attention(_) = how {
+                    3
+                } else if let Derived::Decays(_) = how {
+                    2
+                } else {
+                    1
+                }
+            })
+            .sum();
         assert_eq!(tensors + made, 24 * 14 + 8 * 11 + 1);
-        assert_eq!(crate::stream::blocks(&plan, "layers.").len(), 32);
+        // On a card of 12 GB, in two parts.
+        assert_eq!(Parted::new(encoder_plan("language_model", 128).0, 10_300_000_000).unwrap().parts.len(), 2);
         let weights: u64 = plan.buffers.iter().filter(|b| b.kind == Kind::Weight || b.name.starts_with("derived:")).map(|b| b.bytes).sum();
         assert!((13_839_139_328..13_850_000_000).contains(&weights), "{weights}");
     }

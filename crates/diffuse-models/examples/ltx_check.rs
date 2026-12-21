@@ -43,10 +43,11 @@ use anyhow::{Context as _, Result, bail, ensure};
 use diffuse_models::flux2::from_bf16;
 use diffuse_models::gemma4::Gemma4;
 use diffuse_models::ltx_pipeline::{
-    Context, Decoder, Encoder, LoraWeights, Prompt, SoundDecoder, Still, TextEncoder, Transformer, Upsampler, denoised, tokenizer,
+    Context, Decoder, Encoder, Guidance, LoraWeights, Prompt, SoundDecoder, Still, TextEncoder, Transformer, Upsampler, denoised, denoised_by,
+    guided, tokenizer,
 };
 use diffuse_models::ltx_tokens::{Scene, Tokens};
-use diffuse_models::ltx_transformer::{Lora, Transformer as Layout};
+use diffuse_models::ltx_transformer::{Lora, Pass, Transformer as Layout};
 use diffuse_models::ltx_video::{VideoDecoder, VideoEncoder};
 use diffuse_models::tiles::Grid;
 use diffuse_vk::Gpu;
@@ -823,6 +824,51 @@ fn main() -> Result<()> {
                     compare(&format!("{label} prediction"), &ours, &made(tokens, bytes(key)?));
                 }
             }
+        }
+        // A guided step of the dev model against `ltx_ref.py guided`'s: each pass, then the guidance.
+        "guided" => {
+            let (file, reference) = (WeightFile::open(&args[1])?, WeightFile::open(&args[2])?);
+            let step: usize = args[3].parse()?;
+            let mut files = [file];
+            if let Some(lora) = args.iter().position(|a| a == "--lora").and_then(|i| args.get(i + 1)) {
+                let merged = diffuse_models::lora::merge(&mut files, &[diffuse_models::lora::Lora::parse(lora)])?;
+                println!("{lora}: {} layers merged, {} unknown", merged[0].layers, merged[0].unknown.len());
+            }
+            let bytes = |name: &str| reference.bytes(&format!("step.{step}.{name}"));
+            let sigma = f32::from_le_bytes(bytes("sigma")?.try_into()?);
+            let (video, audio) = (bytes("video")?, bytes("audio")?);
+            let scene = Scene::whole([7, 16, 24], (audio.len() / 256) as u32, 24.0);
+            let both = |name: &str| anyhow::Ok([reference.bytes(name)?, reference.bytes(&format!("{name}.negative"))?].concat());
+            let context = Context { video: both("context.video")?, audio: both("context.audio")? };
+            let gpu = Gpu::open()?;
+            println!("{} (driver {}); sigma {sigma}", gpu.caps.name, gpu.caps.driver);
+            let transformer = Transformer::load(&gpu, &files[0], scene, Layout { guided: true, ..Layout::of(1, Layout::GROUP) }, &context, threads)?;
+            println!("{:.1} GB of weights in {:.1} s", transformer.weights as f64 / 1e9, transformer.loading.ready.as_secs_f64());
+            transformer.prepare(&[sigma])?;
+            let fine = bytes("video.ptb").is_err();
+            let by = if fine { [Guidance::VIDEO_FINE, Guidance::SOUND_FINE] } else { [Guidance::VIDEO, Guidance::SOUND] };
+            let passes = Guidance::passes(&by);
+            let mut theirs = [Vec::new(), Vec::new()];
+            for &pass in &passes {
+                let name = match pass {
+                    Pass::Prompt => "cond",
+                    Pass::Negative => "uncond",
+                    Pass::Values => "ptb",
+                    Pass::Apart => "mod",
+                };
+                let (v, a, _) = denoised_by(&transformer, pass, 0, sigma, video, audio)?;
+                compare(&format!("video, {name}"), &v, bytes(&format!("video.{name}"))?);
+                compare(&format!("audio, {name}"), &a, bytes(&format!("audio.{name}"))?);
+                theirs[0].push(bytes(&format!("video.{name}"))?.to_vec());
+                theirs[1].push(bytes(&format!("audio.{name}"))?.to_vec());
+            }
+            let scene = &transformer.scene;
+            compare("the guidance alone, video", &by[0].apply(&passes, &theirs[0], &scene.video.mask), bytes("video.x0")?);
+            compare("the guidance alone, audio", &by[1].apply(&passes, &theirs[1], &scene.sound.mask), bytes("audio.x0")?);
+            let (v, a, took) = (0..2).map(|_| guided(&transformer, &by, 0, sigma, video, audio)).last().context("two")??;
+            println!("a guided step: {:.0} ms", took.as_secs_f64() * 1e3);
+            compare("guided video", &v, bytes("video.x0")?);
+            compare("guided audio", &a, bytes("audio.x0")?);
         }
         "pass" => {
             let (file, reference) = (WeightFile::open(&args[1])?, WeightFile::open(&args[2])?);

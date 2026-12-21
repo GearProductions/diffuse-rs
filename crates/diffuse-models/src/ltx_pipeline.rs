@@ -7,7 +7,7 @@ use crate::load;
 use crate::ltx::{Connector, PromptPath};
 use crate::ltx_chunks::{Chunk, Joined, chunks, latent_frames, sound_frames};
 use crate::ltx_tokens::{Scene, TOKEN, Tokens};
-use crate::ltx_transformer::{Lora, Transformer as Layout};
+use crate::ltx_transformer::{Lora, Pass, Transformer as Layout};
 use crate::ltx_video::{Upsampler as UpsamplerPlan, VideoDecoder, VideoEncoder};
 use crate::tiles::{Grid, Span};
 use anyhow::{Context as _, Result, ensure};
@@ -170,6 +170,8 @@ pub struct Transformer<'a> {
     /// The stage's tokens and tiles, and the tile whose places are on the card.
     pub scene: Scene,
     tile: std::cell::Cell<Option<usize>>,
+    /// The calls of each pass of a guided step (`Layout::calls`), as they are first run.
+    calls: std::cell::RefCell<Vec<(Pass, std::rc::Rc<Vec<usize>>)>>,
 }
 
 /// An IC-LoRA of LTX-2.5's transformer at a strength: its file, and its layers and rank as the transformer's plan
@@ -239,6 +241,7 @@ impl<'a> Transformer<'a> {
         let model = scene.layout(like);
         let affine = crate::affine::Affine::from_file(file)?;
         ensure!(!affine.used() || model.lora.rank == 0, "Q4 does not support LoRA merging");
+        ensure!(!affine.used() || !model.guided, "Q4 does not support guidance");
         let laid = |model: Layout| if affine.used() { Layout { group: 0, ..model } } else { model };
         // Metal keeps a single copy of each block. No staging slots to size.
         let later = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { &[][..] } else { later };
@@ -257,7 +260,18 @@ impl<'a> Transformer<'a> {
             gpu.fill(&held, "context.audio", &context.audio)?;
         }
         let loading = Loading { ready: start.elapsed(), compiling: held.compiling, weights: filled.took };
-        let made = Transformer { held, model, loading, weights, keyframe, packed, affine, scene, tile: std::cell::Cell::new(None) };
+        let made = Transformer {
+            held,
+            model,
+            loading,
+            weights,
+            keyframe,
+            packed,
+            affine,
+            scene,
+            tile: std::cell::Cell::new(None),
+            calls: Default::default(),
+        };
         made.sound()?;
         made.at(0)?;
         Ok(made)
@@ -326,6 +340,7 @@ impl<'a> Transformer<'a> {
     pub fn restage(&mut self, scene: Scene, like: Layout) -> Result<()> {
         let model = scene.layout(like);
         ensure!(model.group == self.model.group && model.exact == self.model.exact, "a stage of the same weights");
+        ensure!(model.guided == self.model.guided, "a stage with the same contexts");
         // (The same sizes, as one chunk's after another's: only what the scene puts on the card.)
         if model == self.model {
             self.scene = scene;
@@ -343,6 +358,7 @@ impl<'a> Transformer<'a> {
         self.held.replan(self.affine.plan(layout.plan())?, keep)?;
         (self.model, self.scene) = (model, scene);
         self.tile.set(None);
+        self.calls.borrow_mut().clear();
         self.sound()?;
         self.at(0)
     }
@@ -572,6 +588,11 @@ impl<'a> Transformer<'a> {
     /// `video` (the tile's own tokens, then those appended that it keeps) and `audio` (tokens x 128 bf16 each), and
     /// the time on the card.
     pub fn pass(&self, step: usize, video: &[u8], audio: &[u8]) -> Result<(Vec<u8>, Vec<u8>, std::time::Duration)> {
+        self.pass_of(Pass::Prompt, step, video, audio)
+    }
+
+    /// The same of any pass of a guided step.
+    pub fn pass_of(&self, pass: Pass, step: usize, video: &[u8], audio: &[u8]) -> Result<(Vec<u8>, Vec<u8>, std::time::Duration)> {
         let (gpu, loaded) = (self.held.gpu, &*self.held);
         let m = self.model;
         let row = 128 * 2;
@@ -591,8 +612,25 @@ impl<'a> Transformer<'a> {
             gpu.fill(loaded, "latent.audio", &pad(audio, m.audio_rows()))?;
         }
         let shifts = m.shifts();
-        let by: Vec<(&str, u64)> = shifts.names.iter().zip(shifts.bytes).map(|(n, b)| (*n, b * step as u64)).collect();
-        let took = gpu.run_plan_shifted(loaded, m.preparing()..loaded.plan.calls.len(), 1, &by)?;
+        let mut by: Vec<(&str, u64)> = shifts.names.iter().zip(shifts.bytes).map(|(n, b)| (*n, b * step as u64)).collect();
+        let took = if m.guided {
+            if pass == Pass::Negative {
+                for name in ["context.video", "context.audio"] {
+                    let space = loaded.plan.buffers.iter().find(|b| b.name == name).context("the contexts")?;
+                    by.push((name, space.bytes / 2));
+                }
+            }
+            let calls = self.calls.borrow().iter().find(|(p, _)| *p == pass).map(|(_, calls)| calls.clone());
+            let calls = calls.unwrap_or_else(|| {
+                let calls = std::rc::Rc::new(m.calls(pass));
+                self.calls.borrow_mut().push((pass, calls.clone()));
+                calls
+            });
+            gpu.run_listed_shifted(loaded, &calls, 1, &by)?
+        } else {
+            ensure!(pass == Pass::Prompt, "a transformer laid out without guidance");
+            gpu.run_plan_shifted(loaded, m.preparing()..loaded.plan.calls.len(), 1, &by)?
+        };
         let mut v = if m.frames == 0 { Vec::new() } else { gpu.read(loaded, "velocity.video")? };
         v.truncate(video.len());
         let a = if m.audio == 0 {
@@ -1074,6 +1112,11 @@ pub const STAGE2: [f32; 4] = [0.909375, 0.725, 0.421875, 0.0];
 /// video and audio; its steps').
 pub trait Noise {
     fn draw(&mut self, numbers: usize) -> Vec<u8>;
+
+    /// The same in doubles, as the second-order sampler draws it.
+    fn fine(&mut self, numbers: usize) -> Vec<f64> {
+        floats(&self.draw(numbers)).map(f64::from).collect()
+    }
 }
 
 /// Normal numbers of a seed (xoshiro256++ seeded by splitmix64, Box-Muller), rounded to bf16 as the makers' noise is
@@ -1116,15 +1159,16 @@ impl Gaussian {
 
 impl Noise for Gaussian {
     fn draw(&mut self, numbers: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(numbers * 2);
-        while out.len() < numbers * 2 {
+        self.fine(numbers).into_iter().flat_map(|v| crate::flux2::to_bf16(v as f32).to_le_bytes()).collect()
+    }
+
+    fn fine(&mut self, numbers: usize) -> Vec<f64> {
+        let mut out = Vec::with_capacity(numbers + 1);
+        while out.len() < numbers {
             let (r, angle) = ((-2.0 * self.unit().ln()).sqrt(), std::f64::consts::TAU * self.unit());
-            for v in [r * angle.cos(), r * angle.sin()] {
-                if out.len() < numbers * 2 {
-                    out.extend(crate::flux2::to_bf16(v as f32).to_le_bytes());
-                }
-            }
+            out.extend([r * angle.cos(), r * angle.sin()]);
         }
+        out.truncate(numbers);
         out
     }
 }
@@ -1181,6 +1225,97 @@ pub fn ancestral(latent: &[u8], denoised: &[u8], sigma: f32, next: f32, noise: &
 /// an appended token's over the tiles that keep it (`TiledDiffusionModel`); in floats, then rounded to bf16. With one
 /// tile, the pass's own denoised latents. `video` is the video's tokens then the appended ones.
 pub fn denoised(transformer: &Transformer, step: usize, sigma: f32, video: &[u8], audio: &[u8]) -> Result<(Vec<u8>, Vec<u8>, std::time::Duration)> {
+    denoised_by(transformer, Pass::Prompt, step, sigma, video, audio)
+}
+
+/// How one stream of a guided step leaves its unguided passes (`MultiModalGuiderParams`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Guidance {
+    /// Away from the negative prompt's result: 1 for none.
+    pub prompt: f32,
+    /// Away from the result with the perturbed block's attentions passed over: 0 for none.
+    pub perturbed: f32,
+    /// Away from the stream's result without the other stream: 1 for none.
+    pub crossed: f32,
+    /// How far the guided result is brought back to the prompt's result's spread: 0 to 1.
+    pub rescale: f32,
+}
+
+impl Guidance {
+    /// The makers' for the video and the sound of LTX-2.3 and later.
+    pub const VIDEO: Guidance = Guidance { prompt: 3.0, perturbed: 1.0, crossed: 3.0, rescale: 0.7 };
+    pub const SOUND: Guidance = Guidance { prompt: 7.0, perturbed: 1.0, crossed: 3.0, rescale: 0.7 };
+    /// Theirs with the second-order sampler (`LTX_2_3_HQ_PARAMS`).
+    pub const VIDEO_FINE: Guidance = Guidance { prompt: 3.0, perturbed: 0.0, crossed: 3.0, rescale: 0.45 };
+    pub const SOUND_FINE: Guidance = Guidance { prompt: 7.0, perturbed: 0.0, crossed: 3.0, rescale: 1.0 };
+
+    /// The passes a step of two such streams takes, the prompt's first.
+    pub fn passes(both: &[Guidance; 2]) -> Vec<Pass> {
+        let mut passes = vec![Pass::Prompt];
+        passes.extend(both.iter().any(|g| g.prompt != 1.0).then_some(Pass::Negative));
+        passes.extend(both.iter().any(|g| g.perturbed != 0.0).then_some(Pass::Values));
+        passes.extend(both.iter().any(|g| g.crossed != 1.0).then_some(Pass::Apart));
+        passes
+    }
+
+    /// The guided result of a stream's results by each pass (bf16), `mask` its tokens' masks: the spreads are the
+    /// tokens' that are made. As `MultiModalGuider.calculate`, in floats, rounded to bf16.
+    pub fn apply(&self, passes: &[Pass], made: &[Vec<u8>], mask: &[f32]) -> Vec<u8> {
+        let of = |pass: Pass| passes.iter().position(|p| *p == pass).map(|i| floats(&made[i]).collect::<Vec<f32>>());
+        let prompt = of(Pass::Prompt).unwrap_or_default();
+        let mut guided = prompt.clone();
+        let ways = [(Pass::Negative, self.prompt - 1.0), (Pass::Values, self.perturbed), (Pass::Apart, self.crossed - 1.0)];
+        for (pass, by) in ways.into_iter().filter(|(_, by)| *by != 0.0) {
+            for ((g, p), x) in guided.iter_mut().zip(&prompt).zip(of(pass).unwrap_or_default()) {
+                *g += by * (p - x);
+            }
+        }
+        if self.rescale != 0.0 {
+            let spread = |values: &[f32]| -> f64 {
+                let made = || values.chunks(128).zip(mask).filter(|(_, m)| **m != 0.0).flat_map(|(t, _)| t.iter().map(|v| *v as f64));
+                let count = made().count() as f64;
+                let mean = made().sum::<f64>() / count;
+                (made().map(|v| (v - mean).powi(2)).sum::<f64>() / (count - 1.0)).sqrt()
+            };
+            if mask.iter().any(|m| *m != 0.0) {
+                let factor = (self.rescale as f64 * (spread(&prompt) / spread(&guided)) + (1.0 - self.rescale as f64)) as f32;
+                guided.iter_mut().for_each(|v| *v *= factor);
+            }
+        }
+        rounded(&guided)
+    }
+}
+
+/// The denoised latents of a guided step (`_guided_denoise`): each of its passes, then each stream's guidance.
+pub fn guided(
+    transformer: &Transformer,
+    by: &[Guidance; 2],
+    step: usize,
+    sigma: f32,
+    video: &[u8],
+    audio: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>, std::time::Duration)> {
+    let passes = Guidance::passes(by);
+    let (mut videos, mut sounds, mut took) = (Vec::new(), Vec::new(), std::time::Duration::ZERO);
+    for &pass in &passes {
+        let (v, a, t) = denoised_by(transformer, pass, step, sigma, video, audio)?;
+        videos.push(v);
+        sounds.push(a);
+        took += t;
+    }
+    let scene = &transformer.scene;
+    Ok((by[0].apply(&passes, &videos, &scene.video.mask), by[1].apply(&passes, &sounds, &scene.sound.mask), took))
+}
+
+/// The denoised latents of one pass of a step.
+pub fn denoised_by(
+    transformer: &Transformer,
+    pass: Pass,
+    step: usize,
+    sigma: f32,
+    video: &[u8],
+    audio: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>, std::time::Duration)> {
     let scene = &transformer.scene;
     let (row, own) = (TOKEN, scene.video.own());
     let (levels, given) = (scene.video.levels(), &scene.sound.mask);
@@ -1195,7 +1330,7 @@ pub fn denoised(transformer: &Transformer, step: usize, sigma: f32, video: &[u8]
         for &t in &window.extra {
             latent.extend_from_slice(&video[(own + t as usize) * row..][..row]);
         }
-        let (v, a, t) = transformer.pass(step, &latent, audio)?;
+        let (v, a, t) = transformer.pass_of(pass, step, &latent, audio)?;
         took += t;
         let made: Vec<f32> = floats(&Layout::denoised(&latent, &v, |t| sigma * levels[window.level[t] as usize])).collect();
         if own > 0 {
@@ -1219,6 +1354,90 @@ pub fn denoised(transformer: &Transformer, step: usize, sigma: f32, video: &[u8]
     Ok((rounded(&sum_v), rounded(&sum_a), took))
 }
 
+/// How a stage goes from one level to the next.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Way {
+    /// Ancestral Euler steps, noise added again at each: the distilled model's.
+    Ancestral,
+    /// Euler steps without noise: the dev model's.
+    Euler,
+    /// Second-order steps of two passes each (`res_2s`), with noise: the makers' for the dev model at its best.
+    Second,
+}
+
+/// A stage's steps, and its guidance (the video's, the sound's) if it has one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sampling {
+    pub way: Way,
+    pub guidance: Option<[Guidance; 2]>,
+}
+
+impl Sampling {
+    pub const DISTILLED: Sampling = Sampling { way: Way::Ancestral, guidance: None };
+
+    /// The least level a second-order step goes to, for its logarithm; the last pass takes the rest away.
+    const LEAST: f32 = 0.0011;
+
+    /// The levels the transformer is run at over `sigmas` (which end with 0), in order.
+    pub fn levels(&self, sigmas: &[f32]) -> Vec<f32> {
+        let steps = &sigmas[..sigmas.len() - 1];
+        if self.way != Way::Second {
+            return steps.to_vec();
+        }
+        let next = steps.iter().skip(1).copied().chain([Self::LEAST]);
+        let mut levels: Vec<f32> = steps.iter().zip(next).flat_map(|(&s, n)| [s, (s as f64 * n as f64).sqrt() as f32]).collect();
+        levels.push(Self::LEAST);
+        levels
+    }
+}
+
+/// The dev model's levels (`LTX2Scheduler`): `steps` of them evenly from 1, shifted by a video of `tokens` tokens
+/// (4096 where the makers give none), stretched for the last to be 0.1, then 0.
+pub fn dev_schedule(steps: usize, tokens: usize) -> Vec<f32> {
+    let slope = (2.05 - 0.95) / (4096.0 - 1024.0);
+    let shift = (tokens as f64 * slope + (0.95 - slope * 1024.0)).exp();
+    let (count, by) = (steps + 1, -1.0 / steps as f32);
+    // (`torch.linspace`, from both ends.)
+    let even = |i: usize| if i < count / 2 { 1.0 + by * i as f32 } else { -by * (count - i - 1) as f32 };
+    let shifted: Vec<f32> = (0..steps).map(|i| shift as f32 / (shift as f32 + (1.0 / even(i) - 1.0))).collect();
+    let scale = (1.0 - shifted[steps - 1]) / (1.0 - 0.1);
+    shifted.iter().map(|s| 1.0 - (1.0 - s) / scale).chain([0.0]).collect()
+}
+
+/// One Euler step from level `sigma` to `next` (`EulerDiffusionStep`), in floats, rounded to bf16.
+fn euler(latent: &[u8], denoised: &[u8], sigma: f32, next: f32) -> Vec<u8> {
+    let by = next - sigma;
+    floats(latent).zip(floats(denoised)).flat_map(|(x, d)| crate::flux2::to_bf16(x + (x - d) / sigma * by).to_le_bytes()).collect()
+}
+
+/// A second-order step's weights over `h`, the logarithm of its levels' ratio (`get_res2s_coefficients`): the first
+/// result's in the middle, then each result's at the end.
+fn second_order(h: f64) -> [f64; 3] {
+    let one = |z: f64| if z.abs() < 1e-10 { 1.0 } else { (z.exp() - 1.0) / z };
+    let two = |z: f64| if z.abs() < 1e-10 { 0.5 } else { (z.exp() - 1.0 - z) / (z * z) };
+    let b2 = two(-h) / 0.5;
+    [0.5 * one(-h * 0.5), one(-h) - b2, b2]
+}
+
+/// A latent moved from level `sigma` to `next` towards `denoised`, half of the noise it keeps drawn again
+/// (`Res2sDiffusionStep` at eta 0.5): `noise` is first brought to mean 0 and deviation 1.
+fn stirred(from: &[f64], denoised: &[f64], sigma: f64, next: f64, mut noise: Vec<f64>) -> Vec<f64> {
+    let count = noise.len() as f64;
+    let mean = noise.iter().sum::<f64>() / count;
+    let deviation = (noise.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (count - 1.0)).sqrt();
+    noise.iter_mut().for_each(|v| *v = (*v - mean) / deviation);
+    let up = next * 0.5;
+    let kept = (next * next - up * up).sqrt();
+    let alpha = 1.0 - next + kept;
+    let down = kept / alpha;
+    let each = from.iter().zip(denoised).zip(&noise);
+    each.map(|((x, d), n)| {
+        let eps = (x - d) / (sigma - next);
+        alpha * (x - sigma * eps + down * eps) + up * n
+    })
+    .collect()
+}
+
 /// A stage of the sampler over the transformer's scene, from `video` and `audio` (their tokens x 128 bf16, already
 /// noised to the first level: `Tokens::noised`): each level the denoised latents (a pass a tile), an ancestral step
 /// to the next level; the last level's denoised latents. After each of the two, a token is as clean as its mask
@@ -1226,16 +1445,50 @@ pub fn denoised(transformer: &Transformer, step: usize, sigma: f32, video: &[u8]
 pub fn stage(
     transformer: &Transformer,
     sigmas: &[f32],
-    mut video: Vec<u8>,
-    mut audio: Vec<u8>,
+    video: Vec<u8>,
+    audio: Vec<u8>,
     noise: &mut dyn Noise,
     log: &mut dyn FnMut(String),
 ) -> Result<(Vec<u8>, Vec<u8>)> {
-    let steps = sigmas.len() - 1;
+    sampled(transformer, &Sampling::DISTILLED, sigmas, video, audio, noise, log)
+}
+
+/// The same in any way, with or without guidance (`euler_denoising_loop`, `res2s_audio_video_denoising_loop`).
+pub fn sampled(
+    transformer: &Transformer,
+    how: &Sampling,
+    sigmas: &[f32],
+    video: Vec<u8>,
+    audio: Vec<u8>,
+    noise: &mut dyn Noise,
+    log: &mut dyn FnMut(String),
+) -> Result<(Vec<u8>, Vec<u8>)> {
     let scene = &transformer.scene;
     ensure!(video.len() == scene.video.len() * TOKEN && audio.len() == scene.sound.len() * TOKEN, "latents of the scene's tokens");
-    transformer.prepare(&sigmas[..steps])?;
+    let levels = how.levels(sigmas);
+    transformer.prepare(&levels)?;
     let count = scene.windows.len();
+    let tiled = if count > 1 { format!(" ({count} tiles)") } else { String::new() };
+    let passes = |level: usize, video: &[u8], audio: &[u8]| match &how.guidance {
+        Some(by) => guided(transformer, by, level, levels[level], video, audio),
+        None => denoised(transformer, level, levels[level], video, audio),
+    };
+    walked(how.way, &levels, [&scene.video, &scene.sound], [video, audio], &passes, noise, &mut |line| log(format!("{line}{tiled}")))
+}
+
+/// What a step's passes make of the latents at the level of a place in the list: the denoised latents, and the time.
+type Passes<'a> = dyn Fn(usize, &[u8], &[u8]) -> Result<(Vec<u8>, Vec<u8>, std::time::Duration)> + 'a;
+
+/// The steps over `levels` (`Sampling::levels`) from the two latents, the denoised ones made by `passes`.
+fn walked(
+    way: Way,
+    levels: &[f32],
+    [of_video, of_sound]: [&Tokens; 2],
+    [mut video, mut audio]: [Vec<u8>; 2],
+    passes: &Passes,
+    noise: &mut dyn Noise,
+    log: &mut dyn FnMut(String),
+) -> Result<(Vec<u8>, Vec<u8>)> {
     let held = |tokens: &Tokens, values: Vec<u8>| {
         if tokens.mask.iter().all(|&m| m == 1.0) {
             return values;
@@ -1244,20 +1497,92 @@ pub fn stage(
         tokens.held(&mut values);
         rounded(&values)
     };
-    for (i, pair) in sigmas.windows(2).enumerate() {
-        let (sigma, next) = (pair[0], pair[1]);
-        let (dv, da, took) = denoised(transformer, i, sigma, &video, &audio)?;
-        let (dv, da) = (held(&scene.video, dv), held(&scene.sound, da));
-        let tiled = if count > 1 { format!(" ({count} tiles)") } else { String::new() };
-        log(format!("step {}/{steps} at {sigma}: {:.0} ms{tiled}", i + 1, took.as_secs_f64() * 1e3));
-        if next == 0.0 {
+    // (What a step's passes make of the latents at the `level`th level, what is given put back.)
+    let made = |level: usize, video: &[u8], audio: &[u8]| -> Result<(Vec<u8>, Vec<u8>, std::time::Duration)> {
+        let (v, a, took) = passes(level, video, audio)?;
+        Ok((held(of_video, v), held(of_sound, a), took))
+    };
+    let ms = |took: std::time::Duration| took.as_secs_f64() * 1e3;
+    if way == Way::Second {
+        let steps = levels.len() / 2;
+        for i in 0..steps {
+            let (sigma, next) = (levels[2 * i], levels[2 * i + 2]);
+            let (first_v, first_a, first) = made(2 * i, &video, &audio)?;
+            let h = -(next as f64 / sigma as f64).ln();
+            let middle = (sigma as f64 * next as f64).sqrt();
+            let mut half = |tokens: &Tokens, latent: &[u8], result: &[u8]| {
+                let mut step = Second::new(latent, result, h);
+                let drawn = noise.fine(latent.len() / 2);
+                let between = step.middle(tokens, sigma as f64, middle, drawn);
+                (step, between)
+            };
+            let (mut sv, mid_v) = half(of_video, &video, &first_v);
+            let (mut sa, mid_a) = half(of_sound, &audio, &first_a);
+            let (second_v, second_a, second) = made(2 * i + 1, &mid_v, &mid_a)?;
+            video = sv.end(of_video, &second_v, sigma as f64, next as f64, noise.fine(video.len() / 2));
+            audio = sa.end(of_sound, &second_a, sigma as f64, next as f64, noise.fine(audio.len() / 2));
+            log(format!("step {}/{steps} at {sigma}: {:.0} ms", i + 1, ms(first + second)));
+        }
+        let (v, a, took) = made(2 * steps, &video, &audio)?;
+        log(format!("the last noise taken away: {:.0} ms", ms(took)));
+        return Ok((v, a));
+    }
+    let steps = levels.len();
+    for (i, &sigma) in levels.iter().enumerate() {
+        let (dv, da, took) = made(i, &video, &audio)?;
+        log(format!("step {}/{steps} at {sigma}: {:.0} ms", i + 1, ms(took)));
+        let Some(&next) = levels.get(i + 1) else {
             return Ok((dv, da));
+        };
+        if way == Way::Euler {
+            video = euler(&video, &dv, sigma, next);
+            audio = euler(&audio, &da, sigma, next);
+            continue;
         }
         let (nv, na) = (noise.draw(video.len() / 2), noise.draw(audio.len() / 2));
-        video = held(&scene.video, ancestral(&video, &dv, sigma, next, &nv));
-        audio = held(&scene.sound, ancestral(&audio, &da, sigma, next, &na));
+        video = held(of_video, ancestral(&video, &dv, sigma, next, &nv));
+        audio = held(of_sound, ancestral(&audio, &da, sigma, next, &na));
     }
     Ok((video, audio))
+}
+
+/// One stream's second-order step, in doubles: where it starts from, the first result, and the weights.
+struct Second {
+    anchor: Vec<f64>,
+    result: Vec<f64>,
+    h: f64,
+    by: [f64; 3],
+}
+
+impl Second {
+    fn new(latent: &[u8], result: &[u8], h: f64) -> Second {
+        let doubles = |values: &[u8]| floats(values).map(f64::from).collect();
+        Second { anchor: doubles(latent), result: doubles(result), h, by: second_order(h) }
+    }
+
+    /// The latent (bf16) at the step's middle level, half of its noise drawn again. The start is then moved for the
+    /// step to pass by it: the makers go `start = middle - c (result - start)` 100 times over, whose end is
+    /// `(middle - c result) / (1 - c)` (c is under 0.23 where they do).
+    fn middle(&mut self, tokens: &Tokens, sigma: f64, middle: f64, noise: Vec<f64>) -> Vec<u8> {
+        let c = self.h * self.by[0];
+        let towards: Vec<f64> = self.anchor.iter().zip(&self.result).map(|(x, d)| x + c * (d - x)).collect();
+        let mut at = stirred(&self.anchor, &towards, sigma, middle, noise);
+        tokens.held_fine(&mut at);
+        if self.h < 0.5 && sigma > 0.03 {
+            self.anchor = at.iter().zip(&self.result).map(|(m, d)| (m - c * d) / (1.0 - c)).collect();
+        }
+        at.iter().flat_map(|&v| crate::flux2::to_bf16(v as f32).to_le_bytes()).collect()
+    }
+
+    /// The latent at the step's end, from the result at its middle.
+    fn end(&mut self, tokens: &Tokens, second: &[u8], sigma: f64, next: f64, noise: Vec<f64>) -> Vec<u8> {
+        let [_, b1, b2] = self.by;
+        let results = self.result.iter().zip(floats(second));
+        let towards: Vec<f64> = self.anchor.iter().zip(results).map(|(x, (d, e))| x + self.h * (b1 * (d - x) + b2 * (e as f64 - x))).collect();
+        let mut at = stirred(&self.anchor, &towards, sigma, next, noise);
+        tokens.held_fine(&mut at);
+        at.iter().flat_map(|&v| crate::flux2::to_bf16(v as f32).to_le_bytes()).collect()
+    }
 }
 
 /// What to make: a prompt, the video's size (sides multiples of 64, frames one more than a multiple of 8), its
@@ -1292,6 +1617,68 @@ pub struct Request {
     pub retake: Option<Retake>,
     /// A sound (48 kHz) the video is made to go with. The clip's sound is then this one itself.
     pub heard: Option<Stereo>,
+    /// The dev model's way, when the transformer's file is the dev model's: the distilled model's when none.
+    pub dev: Option<Dev>,
+}
+
+/// How the dev model makes a clip (`TI2VidTwoStagesPipeline`, and `TI2VidTwoStagesHQPipeline` when `fine`): the first
+/// stage (or the only one) guided over `steps` levels; the second with the distilled LoRA in its weights, over the
+/// distilled model's 3 levels.
+pub struct Dev {
+    /// What the clip is guided away from.
+    pub negative: String,
+    /// The video's guidance and the sound's.
+    pub guidance: [Guidance; 2],
+    pub steps: usize,
+    /// Second-order steps, two passes each, in both stages.
+    pub fine: bool,
+    /// The second stage's weights: the dev model's with the distilled LoRA merged into them.
+    pub refiner: Option<WeightFile>,
+}
+
+impl Dev {
+    /// The makers' negative prompt (`DEFAULT_NEGATIVE_PROMPT`).
+    pub const NEGATIVE: &str = "has_subtitles, has_blurbox, transition from black, transition to black, speech_ending_short, \
+        blurry, out of focus, overexposed, underexposed, low contrast, washed out colors, excessive noise, \
+        grainy texture, poor lighting, flickering, motion blur, distorted proportions, unnatural skin tones, \
+        deformed facial features, asymmetrical face, missing facial features, extra limbs, disfigured hands, \
+        wrong hand count, artifacts around text, inconsistent perspective, camera shake, incorrect depth of \
+        field, background too sharp, background clutter, distracting reflections, harsh shadows, inconsistent \
+        lighting direction, color banding, cartoonish rendering, 3D CGI look, unrealistic materials, uncanny \
+        valley effect, incorrect ethnicity, wrong gender, exaggerated expressions, wrong gaze direction, \
+        mismatched lip sync, silent or muted audio, distorted voice, robotic voice, echo, background noise, \
+        off-sync audio, incorrect dialogue, added dialogue, repetitive speech, jittery movement, awkward \
+        pauses, incorrect timing, unnatural transitions, inconsistent framing, tilted camera, flat lighting, \
+        inconsistent tone, cinematic oversaturation, stylized filters, or AI artifacts.";
+
+    /// The steps the makers take: 30, or 15 of two passes.
+    pub fn steps(fine: bool) -> usize {
+        if fine { 15 } else { 30 }
+    }
+
+    /// The makers' guidance of the video and of the sound.
+    pub fn guidance(fine: bool) -> [Guidance; 2] {
+        if fine { [Guidance::VIDEO_FINE, Guidance::SOUND_FINE] } else { [Guidance::VIDEO, Guidance::SOUND] }
+    }
+
+    /// How each stage is sampled.
+    fn sampling(&self, first: bool) -> Sampling {
+        let way = if self.fine { Way::Second } else { Way::Euler };
+        Sampling { way, guidance: first.then_some(self.guidance) }
+    }
+
+    fn check(&self, request: &Request) -> Result<()> {
+        ensure!((1..=100).contains(&self.steps), "1 to 100 steps, not {}", self.steps);
+        ensure!(request.guide.is_none(), "an IC-LoRA's guide is seen by the distilled model, not the dev model");
+        ensure!(request.one_stage || self.refiner.is_some(), "the dev model's second stage has the distilled LoRA in its weights");
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for Dev {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Dev {{ {} steps, fine {}, {:?}, away from {:?} }}", self.steps, self.fine, self.guidance, self.negative)
+    }
 }
 
 /// Frames of an existing video (RGB bytes at the size) and the sound that goes with them (48 kHz), if it has one.
@@ -1558,17 +1945,31 @@ impl Request {
     /// the second without (`DEFAULT_IC_LORA_STAGES`), or with it too when the windows split the picture
     /// (`spatial_tiled_ic_lora_stages`: a window of the second stage would otherwise make its own picture); or one
     /// stage at the size.
-    fn stages(&self) -> Vec<(bool, &'static [f32], bool)> {
+    fn stages(&self) -> Vec<Stage> {
         let guided = self.guide.is_some();
-        if self.one_stage {
-            return vec![(false, &STAGE1, guided)];
+        let Some(dev) = &self.dev else {
+            let stage = |half: bool, sigmas: &[f32], guided: bool| Stage { half, sigmas: sigmas.to_vec(), guided, how: Sampling::DISTILLED };
+            return match self.one_stage {
+                true => vec![stage(false, &STAGE1, guided)],
+                false => vec![stage(true, &STAGE1, guided), stage(false, &STAGE2, guided && self.spatial())],
+            };
+        };
+        // (The makers' scheduler is told the video's size by the second-order pipeline only.)
+        let tokens = if dev.fine { self.shape(self.frames, !self.one_stage).iter().product::<u32>() as usize } else { 4096 };
+        let sigmas = dev_schedule(dev.steps, tokens);
+        let mut stages = vec![Stage { half: !self.one_stage, sigmas, guided, how: dev.sampling(true) }];
+        if !self.one_stage {
+            stages.push(Stage { half: false, sigmas: STAGE2.to_vec(), guided: false, how: dev.sampling(false) });
         }
-        vec![(true, &STAGE1, guided), (false, &STAGE2, guided && self.spatial())]
+        stages
     }
 
     /// Checks what is given of the video or its sound, and the chunks.
     fn given(&self) -> Result<()> {
         let cut = self.chunks()?;
+        if let Some(dev) = &self.dev {
+            dev.check(self)?;
+        }
         ensure!(cut.len() == 1 || self.tiling.frames == 0, "a video is made in chunks, or sampled in windows of its frames: not both");
         if let Some(guide) = &self.guide {
             let slower = guide.lora.slower;
@@ -1613,7 +2014,7 @@ impl Request {
         ensure!(self.fps > 0.0 && self.audio_tokens() >= 1, "at least a twenty-fifth of a second");
         if let Some(guide) = &self.guide {
             let (smaller, slower) = (guide.lora.smaller, guide.lora.slower);
-            let half = self.stages().iter().any(|(half, _, guided)| *half && *guided);
+            let half = self.stages().iter().any(|s| s.half && s.guided);
             let least = 32 * smaller * if half { 2 } else { 1 };
             ensure!(
                 self.width.is_multiple_of(least) && self.height.is_multiple_of(least) && ((self.frames - 1) / 8).is_multiple_of(slower),
@@ -1734,25 +2135,27 @@ fn lasting(mut sound: Stereo, frames: u32, fps: f32) -> Stereo {
 }
 
 /// A stage of the run: whether it is at half the size, its levels, whether it sees the guide, and each chunk's scene.
-struct Run<'a> {
+struct Run {
     half: bool,
-    sigmas: &'a [f32],
+    sigmas: Vec<f32>,
+    how: Sampling,
     guided: bool,
     scenes: Vec<Scene>,
+}
+
+/// A stage as the request has it (`Request::stages`).
+struct Stage {
+    half: bool,
+    sigmas: Vec<f32>,
+    guided: bool,
+    how: Sampling,
 }
 
 /// What each chunk of each stage sees, before the transformer is on the card: the pictures' and the guide's latents at
 /// the size it runs at, what is given of the video and of the sound, and its tiles. (At half the size, the frames'
 /// windows only unless the guide is seen: then the windows' size in latent cells, as the makers tile both stages in
 /// pixels of the stage's own size.) A chunk that goes on from another has the place of what it will be given.
-fn runs<'a>(
-    gpu: &Gpu,
-    files: &[WeightFile; 5],
-    request: &Request,
-    cut: &[Chunk],
-    stages: Vec<(bool, &'a [f32], bool)>,
-    threads: usize,
-) -> Result<Vec<Run<'a>>> {
+fn runs(gpu: &Gpu, files: &[WeightFile; 5], request: &Request, cut: &[Chunk], stages: Vec<Stage>, threads: usize) -> Result<Vec<Run>> {
     let fps = request.fps;
     let listen = |sound: &Stereo| crate::ltx_listen::encode(gpu, &files[4], sound, 48_000, threads);
     let heard = request.heard.as_ref().map(listen).transpose()?;
@@ -1765,7 +2168,7 @@ fn runs<'a>(
         _ => None,
     };
     let mut runs = Vec::new();
-    for (half, sigmas, guided) in stages {
+    for (i, Stage { half, sigmas, guided, how }) in stages.into_iter().enumerate() {
         let [_, rows, cols] = request.shape(1, half);
         // (Frames that are given, at the stage's size.)
         let encoded = |rgb: &[u8]| -> Result<Vec<u8>> {
@@ -1819,10 +2222,14 @@ fn runs<'a>(
             if let Some(latent) = &heard {
                 sound.freeze(&part(latent, sound_frames(chunk.start, fps), tokens))?;
             }
+            // (The dev model's second stage hears the first's sound, kept as it is: its place.)
+            if i > 0 && how.way == Way::Euler && heard.is_none() {
+                sound.freeze(&vec![0; tokens as usize * TOKEN])?;
+            }
             let tiles = if half && !(guided && request.spatial()) { request.tiling.first(shape)? } else { request.tiling.second(shape)? };
             scenes.push(Scene::new(video, sound, tiles)?);
         }
-        runs.push(Run { half, sigmas, guided, scenes });
+        runs.push(Run { half, sigmas, how, guided, scenes });
     }
     Ok(runs)
 }
@@ -1842,16 +2249,27 @@ pub fn make_with_steps(
     let cut = request.chunks()?;
     let [first, second] = steps;
     let (coarse, refine) = schedule(steps)?;
+    ensure!(request.dev.is_none() || steps == [8, 3], "the distilled model's steps are not the dev model's");
     ensure!(!request.one_stage || second == 3, "stage two steps require two stages");
     if steps != [8, 3] {
         log(format!("Approximate LTX-2.5 with {} coarse and {} refinement steps", first, if request.one_stage { 0 } else { second }));
     }
     let context = read_prompt(gpu, &files[..2], &request.prompt, threads, log)?;
+    // (A guided stage has the negative prompt's context after the prompt's.)
+    let both = match &request.dev {
+        Some(dev) => {
+            let negative = read_prompt(gpu, &files[..2], &dev.negative, threads, log)?;
+            Some(Context { video: [&context.video[..], &negative.video].concat(), audio: [&context.audio[..], &negative.audio].concat() })
+        }
+        None => None,
+    };
 
-    let mut stages: Vec<(bool, &[f32], bool)> = request.stages();
-    stages[0].1 = &coarse;
-    if stages.len() == 2 {
-        stages[1].1 = refine;
+    let mut stages = request.stages();
+    if request.dev.is_none() {
+        stages[0].sigmas = coarse;
+        if stages.len() == 2 {
+            stages[1].sigmas = refine.to_vec();
+        }
     }
     let start = Instant::now();
     let runs = runs(gpu, files, request, &cut, stages, threads)?;
@@ -1875,7 +2293,7 @@ pub fn make_with_steps(
     let start = Instant::now();
     let layout = |run: &Run| {
         let lora = request.guide.as_ref().filter(|_| run.guided).map(|g| g.lora.lora).unwrap_or_default();
-        Layout { lora, ..Layout::of(run.sigmas.len() as u32 - 1, request.group) }
+        Layout { lora, guided: run.how.guidance.is_some(), ..Layout::of(run.how.levels(&run.sigmas).len() as u32, request.group) }
     };
     for (i, run) in runs.iter().enumerate() {
         let (scene, n) = (&run.scenes[0], run.scenes[0].windows.len());
@@ -1886,23 +2304,33 @@ pub fn make_with_steps(
             log(format!("stage {}: {n} tiles of {} frames, {} x {} pixels", i + 1, 8 * (f - 1) + 1, px * c, px * r));
         }
     }
-    // (Every other size the transformer will be laid out for.)
-    let mut later: Vec<Layout> = Vec::new();
-    for run in &runs {
-        for scene in &run.scenes {
-            let laid = scene.layout(layout(run));
-            if !later.contains(&laid) {
-                later.push(laid);
+    // (Every other size the transformer will be laid out for, with the same weights: the dev model's second stage has
+    // its own.)
+    let refiner = request.dev.as_ref().and_then(|d| d.refiner.as_ref());
+    let laid_out = |runs: &[Run]| {
+        let mut later: Vec<Layout> = Vec::new();
+        for run in runs {
+            for scene in &run.scenes {
+                let laid = scene.layout(layout(run));
+                if !later.contains(&laid) {
+                    later.push(laid);
+                }
             }
         }
-    }
-    later.remove(0);
+        later.remove(0);
+        later
+    };
+    let mut later = laid_out(if refiner.is_some() { &runs[..1] } else { &runs });
     let mut transformer: Option<Transformer> = None;
     let mut made: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut upsampler: Option<(Upsampler, [u32; 3])> = None;
     let last_stage = runs.len() - 1;
     for (s, run) in runs.into_iter().enumerate() {
         let like = layout(&run);
+        if s > 0 && refiner.is_some() {
+            transformer = None;
+            later = laid_out(std::slice::from_ref(&run));
+        }
         // The makers' two generators: the first stage's, then the second's.
         let mut noise = Gaussian::new(request.seed.wrapping_add(10_000 * (s as u64 + 1)));
         // (All of them before the transformer is laid out for this stage.)
@@ -1921,14 +2349,20 @@ pub fn make_with_steps(
         for (i, (mut scene, chunk)) in run.scenes.into_iter().zip(&cut).enumerate() {
             if let Some((video, sound)) = &carried {
                 scene.video.replace(0, video, 1.0)?;
-                if request.heard.is_none() {
+                if !scene.sound.frozen {
                     scene.sound.replace(0, sound, 1.0)?;
                 }
+            }
+            // (The first stage's sound, for a second that keeps it.)
+            if let Some((_, sound)) = made.get(i).filter(|_| scene.sound.frozen && request.heard.is_none()) {
+                scene.sound.freeze(sound)?;
             }
             match &mut transformer {
                 Some(transformer) => transformer.restage(scene, like)?,
                 None => {
-                    let loaded = Transformer::load_staged(gpu, &files[1], scene, like, &later, &context, threads)?;
+                    let file = refiner.filter(|_| s > 0).unwrap_or(&files[1]);
+                    let context = both.as_ref().filter(|_| like.guided).unwrap_or(&context);
+                    let loaded = Transformer::load_staged(gpu, file, scene, like, &later, context, threads)?;
                     if let Some(guide) = request.guide.as_ref().filter(|_| run.guided) {
                         loaded.lora(&guide.lora)?;
                     }
@@ -1947,7 +2381,7 @@ pub fn make_with_steps(
             let shape = request.shape(cut[0].frames, true);
             let next = s < last_stage && i + 1 == count;
             let ((mut video, audio), up) = prepare_during(
-                || stage(transformer, run.sigmas, video, audio, &mut noise, log),
+                || sampled(transformer, &run.how, &run.sigmas, video, audio, &mut noise, log),
                 || {
                     let [frames, rows, cols] = shape;
                     next.then(|| Upsampler::load(gpu, &files[2], &files[3], UpsamplerPlan { frames, rows, cols })).transpose()
@@ -1962,6 +2396,8 @@ pub fn make_with_steps(
                 carried = Some((tail(&video, latent_frames(chunk.after) * rows * cols), tail(&audio, sound)));
             }
             match made.get_mut(i) {
+                // (The makers keep the dev model's first sound, though its second stage may hear one of its own.)
+                Some(was) if request.dev.is_some() => was.0 = video,
                 Some(was) => *was = (video, audio),
                 None => made.push((video, audio)),
             }
@@ -2201,6 +2637,61 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn the_dev_model_s_levels_and_guidance_are_the_makers() {
+        // (`LTX2Scheduler` of 30 steps, and of 15 for a video of 7 x 16 x 24 tokens.)
+        let (long, fine) = (dev_schedule(30, 4096), dev_schedule(15, 2688));
+        let near = |have: &[f32], want: &[f32]| have.len() == want.len() && have.iter().zip(want).all(|(a, b)| (a - b).abs() < 3e-6);
+        assert!(long.len() == 31 && near(&long[..4], &[1.0, 0.994957, 0.989603, 0.9839084]) && near(&long[27..], &[0.3875408, 0.2661204, 0.1, 0.0]));
+        let want = [1.0, 0.9819809, 0.9618499, 0.9392124, 0.913569, 0.8842788, 0.8505042, 0.8111297, 0.7646371, 0.7089041, 0.640872, 0.5559647];
+        assert!(near(&fine[..12], &want) && near(&fine[12..], &[0.4470146, 0.3021248, 0.1, 0.0]));
+        // (`MultiModalGuider.calculate` over three tokens, the last given.)
+        let wave = |a: f64, b: f64| rounded(&(0..3 * 128).map(|i| (a * i as f64 + b).sin() as f32).collect::<Vec<_>>());
+        let passes = Guidance::passes(&[Guidance::VIDEO; 2]);
+        let guided = Guidance::VIDEO.apply(&passes, &[wave(1.0, 0.0), wave(1.0, 0.2), wave(1.1, 0.0), wave(0.9, 0.0)], &[1.0, 0.5, 0.0]);
+        let guided: Vec<f32> = floats(&guided).collect();
+        assert!(near(&guided[..4], &[-0.1796875, 0.3222656, 0.4921875, 0.121582]) && near(&guided[128..130], &[0.4179688, -0.0742188]));
+        assert_eq!(Guidance::passes(&[Guidance::VIDEO_FINE, Guidance::SOUND_FINE]), [Pass::Prompt, Pass::Negative, Pass::Apart]);
+    }
+
+    /// The makers' loops over a denoiser of one line, on two small streams: their latents, each token's first three
+    /// numbers.
+    #[test]
+    fn the_dev_model_s_loops_are_the_makers() -> Result<()> {
+        struct Waves(f64);
+        impl Noise for Waves {
+            fn draw(&mut self, _: usize) -> Vec<u8> {
+                unreachable!("these loops draw in doubles, or nothing")
+            }
+            fn fine(&mut self, numbers: usize) -> Vec<f64> {
+                self.0 += 1.0;
+                (0..numbers).map(|i| (1.7 * i as f64 + self.0).cos()).collect()
+            }
+        }
+        let wave = |tokens: usize, by: fn(f64) -> f64, a: f64| rounded(&(0..tokens * 128).map(|i| by(a * i as f64) as f32).collect::<Vec<_>>());
+        let (mut video, mut sound) = (Tokens::sound(3), Tokens::sound(2));
+        (video.clean, video.mask) = (wave(3, f64::cos, 0.3), vec![1.0, 0.5, 0.0]);
+        sound.clean = wave(2, f64::cos, 0.7);
+        let sigmas = [1.0, 0.9, 0.7, 0.4, 0.0];
+        let run = |way: Way| {
+            let levels = Sampling { way, guidance: None }.levels(&sigmas);
+            let half = |x: &[u8], level: usize| rounded(&floats(x).map(|v| v * (1.0 - levels[level]) * 0.5 + 0.25).collect::<Vec<_>>());
+            let passes = |level: usize, v: &[u8], a: &[u8]| Ok((half(v, level), half(a, level), std::time::Duration::ZERO));
+            let from = [wave(3, f64::sin, 0.3), wave(2, f64::sin, 0.7)];
+            let (v, a) = walked(way, &levels, [&video, &sound], from, &passes, &mut Waves(0.0), &mut |_| ())?;
+            let firsts = |x: &[u8]| floats(x).collect::<Vec<_>>().chunks(128).flat_map(|t| t[..3].to_vec()).collect::<Vec<f32>>();
+            anyhow::Ok([firsts(&v), firsts(&a)])
+        };
+        let near = |have: &[f32], want: &[f32]| have.len() == want.len() && have.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.004);
+        let [v, a] = run(Way::Second)?;
+        assert!(near(&v, &[0.4863281, 0.4804688, 0.4707031, 0.6953125, 0.53125, 0.3339844, 0.1679688, -0.1308594, -0.4179688]), "{v:?}");
+        assert!(near(&a, &[0.484375, 0.4726562, 0.4804688, 0.4863281, 0.4941406, 0.4746094]), "{a:?}");
+        let [v, a] = run(Way::Euler)?;
+        assert!(near(&v, &[0.296875, 0.3359375, 0.3730469, 0.59375, 0.484375, 0.34375, 0.1679688, -0.1308594, -0.4179688]), "{v:?}");
+        assert!(near(&a, &[0.296875, 0.3847656, 0.4296875, 0.4316406, 0.3945312, 0.3105469]), "{a:?}");
+        Ok(())
+    }
+
     fn request(width: u32, height: u32, frames: u32) -> Request {
         Request {
             prompt: String::new(),
@@ -2219,6 +2710,7 @@ mod tests {
             before: None,
             retake: None,
             heard: None,
+            dev: None,
         }
     }
 

@@ -743,12 +743,12 @@ def recorded(saved: dict, steps: tuple[int, ...]) -> None:
     denoisers.SimpleDenoiser.__call__ = denoise
 
 
-def split(folder: str):
+def split(folder: str, which: str = "distilled"):
     from ltx_pipelines.utils.model_paths import ModelPaths
 
     m = folder.rstrip("/")
     return ModelPaths.from_split(
-        transformer_path=f"{m}/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors",
+        transformer_path=f"{m}/diffusion_models/ltx-2.5-22b-{which}-transformer-bf16.safetensors",
         text_encoder_path=f"{m}/text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors",
         video_vae_path=f"{m}/vae/ltx-2.5-video-vae-conv-bf16.safetensors",
         audio_vae_path=f"{m}/vae/ltx-2.5-audio-vae-bf16.safetensors",
@@ -806,10 +806,76 @@ def sound(folder: str, prompt_file: str, seconds: str, out: str) -> None:
     save_file(saved, out)
 
 
+def guided(folder: str, prompt_file: str, out: str, fine: str = "") -> None:
+    """Steps 0 and 2 of the dev model's guided first stage (`TI2VidTwoStagesPipeline`, 4 steps; with `fine`, the first
+    two evaluations of `TI2VidTwoStagesHQPipeline`, the distilled LoRA at 0.25 in its weights), 1536 x 1024, 49 frames
+    at 24 a second, seed 10: `step.{n}.{video|audio}` (as given), each pass's result (`.cond`, `.uncond`, `.ptb`,
+    `.mod`), the guided one (`.x0`), `step.{n}.sigma`, and both contexts (`context.{video|audio}[.negative]`)."""
+    from ltx_core.loader import LTXV_LORA_COMFY_RENAMING_MAP, LoraPathStrengthAndSDOps
+    from ltx_pipelines.ti2vid_two_stages import TI2VidTwoStagesPipeline
+    from ltx_pipelines.ti2vid_two_stages_hq import TI2VidTwoStagesHQPipeline
+    from ltx_pipelines.utils import constants, denoisers
+    from ltx_pipelines.utils.blocks import prompt_encoder
+
+    class Enough(Exception):
+        pass
+
+    saved: dict[str, torch.Tensor] = {}
+    steps, calls = (0, 1) if fine else (0, 2), [0]
+    keep = lambda name, tensor: saved.__setitem__(name, tensor.detach().to("cpu").contiguous().clone())  # noqa: E731
+    real_prompt, real_guided = prompt_encoder.PromptEncoder.__call__, denoisers._guided_denoise
+
+    def prompt_call(self, prompts, **kwargs):
+        result = real_prompt(self, prompts, **kwargs)
+        for context, end in zip(result, ("", ".negative")):
+            keep(f"context.video{end}", context.video_encoding[0])
+            keep(f"context.audio{end}", context.audio_encoding[0])
+        return result
+
+    def denoise(transformer, video_state, audio_state, sigma, *args, **kwargs):
+        n = calls[0]
+        calls[0] += 1
+        result = real_guided(transformer, video_state, audio_state, sigma, *args, **kwargs)
+        if n in steps:
+            keep(f"step.{n}.sigma", sigma.reshape(1).float())
+            for name, state, made in (("video", video_state, result.video), ("audio", audio_state, result.audio)):
+                keep(f"step.{n}.{name}", state.latent[0])
+                keep(f"step.{n}.{name}.x0", made.denoised[0])
+                for which in ("cond", "uncond", "ptb", "mod"):
+                    if getattr(made, which) is not None:
+                        keep(f"step.{n}.{name}.{which}", getattr(made, which)[0])
+        print(f"step {n}: sigma {float(sigma):.6f}", flush=True)
+        if n == steps[-1]:
+            raise Enough
+        return result
+
+    prompt_encoder.PromptEncoder.__call__, denoisers._guided_denoise = prompt_call, denoise
+    m = folder.rstrip("/")
+    lora = [LoraPathStrengthAndSDOps(f"{m}/loras/ltx-2.5-22b-distilled-lora-450-bf16.safetensors", 1.0, LTXV_LORA_COMFY_RENAMING_MAP)]
+    paths = split(folder, "dev")
+    upsampler = f"{m}/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"
+    if fine:
+        params = constants.LTX_2_3_HQ_PARAMS
+        pipeline = TI2VidTwoStagesHQPipeline(model_paths=paths, distilled_lora=lora, distilled_lora_strength_stage_1=0.25,
+                                             distilled_lora_strength_stage_2=0.5, spatial_upsampler_path=upsampler, loras=())
+    else:
+        params = constants.LTX_2_3_PARAMS
+        pipeline = TI2VidTwoStagesPipeline(model_paths=paths, distilled_lora=lora, spatial_upsampler_path=upsampler, loras=[])
+    try:
+        with torch.inference_mode():
+            pipeline(open(prompt_file, encoding="utf-8").read(), constants.DEFAULT_NEGATIVE_PROMPT, 10, 1024, 1536, 24.0, 4,
+                     params.video_guider_params, params.audio_guider_params, [], num_frames=49)
+    except Enough:
+        pass
+    for name, tensor in saved.items():
+        print(name, tuple(tensor.shape))
+    save_file(saved, out)
+
+
 if __name__ == "__main__":
     mode, *args = sys.argv[1:]
     if "--tile" in args:
         i = args.index("--tile")
         TILE = [int(v) for v in args[i + 1].split(",")]
         del args[i : i + 2]
-    {"states": states, "video": video, "exact": exact, "audio": audio, "encode": encode, "iclora": iclora, "images": images, "hdr": hdr, "listen": listen, "retake": retake, "sound": sound}[mode](*args)
+    {"states": states, "video": video, "exact": exact, "audio": audio, "encode": encode, "iclora": iclora, "images": images, "hdr": hdr, "listen": listen, "retake": retake, "sound": sound, "guided": guided}[mode](*args)

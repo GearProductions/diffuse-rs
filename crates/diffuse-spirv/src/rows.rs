@@ -1222,6 +1222,48 @@ impl CopyTo {
     }
 }
 
+/// Some columns of rows on their own: `tokens` rows of `width` numbers, each from `at` of a row of `stride` (a layer's
+/// values, from the rows that hold its queries, keys and values). Buffers: the rows, where they go.
+#[derive(Clone, Copy, Debug)]
+pub struct CopyFrom {
+    pub tokens: u32,
+    pub width: u32,
+    pub elem: Elem,
+    pub stride: u32,
+    pub at: u32,
+}
+
+impl CopyFrom {
+    pub fn groups(&self) -> [u32; 3] {
+        [self.width.div_ceil(THREADS * RUN), self.tokens, 1]
+    }
+
+    pub fn kernel(&self) -> Kernel {
+        let n = *self;
+        let mut kb = Kb::new(THREADS);
+        let from = kb.storage(n.elem, true);
+        let out = kb.storage(n.elem, false);
+        let (chunk, token, me) = (kb.workgroup_id(0), kb.workgroup_id(1), kb.local_index());
+        let (per_group, run, width, one) = (kb.cu(THREADS * RUN), kb.cu(RUN), kb.cu(n.width), kb.cu(1));
+        let first = kb.mul(chunk, per_group);
+        let mine = kb.mul(me, run);
+        let first = kb.add(first, mine);
+        let end = kb.add(first, run);
+        let end = kb.umin(end, width);
+        let (stride, at) = (kb.cu(n.stride), kb.cu(n.at));
+        let from_row = kb.mul(token, stride);
+        let from_row = kb.add(from_row, at);
+        let row = kb.mul(token, width);
+        kb.for_range(first, end, one, |kb, i| {
+            let i_from = kb.add(from_row, i);
+            let v = kb.load(from, i_from);
+            let to = kb.add(row, i);
+            kb.store(out, to, v);
+        });
+        kb.finish()
+    }
+}
+
 /// What closes a Gated DeltaNet (Qwen3.5's linear attention): each head's `dim` numbers of the recurrence's result
 /// divided by their root mean square, multiplied by the learnt weights and gated by `silu(z)`, `z` from the layer's
 /// first product. Buffers: the result (floats, a token's heads one after another), the product's rows (`z` at

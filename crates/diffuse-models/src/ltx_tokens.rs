@@ -236,13 +236,22 @@ impl Tokens {
 
     /// Values mixed with the clean latent by what is kept of each token (`post_process_latent`).
     pub fn held(&self, values: &mut [f32]) {
+        self.mixed(values, |v, clean, mask| v * mask + clean * (1.0 - mask))
+    }
+
+    /// The same in doubles.
+    pub fn held_fine(&self, values: &mut [f64]) {
+        self.mixed(values, |v, clean, mask| v * mask as f64 + clean as f64 * (1.0 - mask as f64))
+    }
+
+    fn mixed<T: Copy>(&self, values: &mut [T], by: impl Fn(T, f32, f32) -> T) {
         for (t, row) in values.chunks_mut(CHANNELS).enumerate() {
             let mask = self.mask[t];
             if mask == 1.0 {
                 continue;
             }
             for (v, clean) in row.iter_mut().zip(self.clean[t * TOKEN..].as_chunks::<2>().0) {
-                *v = *v * mask + number(*clean) * (1.0 - mask);
+                *v = by(*v, number(*clean), mask);
             }
         }
     }

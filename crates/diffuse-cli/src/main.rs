@@ -28,6 +28,7 @@
 //!                 [--tile 768x512] [--tile-overlap 384x256] [--tile-frames 49] [--frame-overlap 24]
 //!                 [--lora file.safetensors[:STRENGTH]]... [--guide clip.mp4] [--guide-strength 1]
 //!                 [--image picture.png@FRAME[:STRENGTH][:replace|:guide]]... [--image-crf 18]
+//!                 [--dev plain|fine] [--steps 30] [--guidance 3] [--sound-guidance 7] [--negative "what to avoid"]
 //!                 [--chunk 97] [--carry 25] [--extend clip.mp4] [--sound voice.wav]
 //!                 [--retake clip.mp4 --from 1.5 --to 3 [--keep picture|sound]]
 //!                 [--stages 2|1] [--stage1-steps 8] [--stage2-steps 3] [--models <folder>] [--threads 8]
@@ -173,6 +174,10 @@ const LTX: [(&str, &str); 5] = [
     ("audio vae", "ltx-2.5-audio-vae-bf16.safetensors"),
 ];
 
+/// What the dev model has of its own (`--dev`): its transformer, and the LoRA that makes the second stage distilled.
+const LTX_DEV: [(&str, &str); 2] =
+    [("dev transformer", "ltx-2.5-22b-dev-transformer-bf16.safetensors"), ("distilled LoRA", "ltx-2.5-22b-distilled-lora-450-bf16.safetensors")];
+
 /// The HDR pipeline's files: LTX-2.5's transformer and video autoencoder, the SDR-to-HDR IC-LoRA and its context
 /// (Lightricks/LTX-2.5-22b-IC-LoRA-SDR-To-HDR as published).
 const HDR: [(&str, &str); 4] = [
@@ -198,6 +203,7 @@ diffuse video \"a prompt\" -o clip.avi|clip.mp4 [--size 768x512] [--frames 121] 
               [--tile 768x512] [--tile-overlap 384x256] [--tile-frames 49] [--frame-overlap 24]
               [--lora file.safetensors[:STRENGTH]]... [--guide clip.mp4] [--guide-strength 1]
               [--image picture.png@FRAME[:STRENGTH][:replace|:guide]]... [--image-crf 18] [--stages 2|1] [--stage1-steps 8] [--stage2-steps 3]
+              [--dev plain|fine] [--steps 30] [--guidance 3] [--sound-guidance 7] [--negative \"what to avoid\"]
               [--chunk 97] [--carry 25] [--extend clip.mp4] [--sound voice.wav] [--retake clip.mp4 --from 1.5 --to 3 [--keep picture|sound]]
 diffuse sound \"a prompt\" -o sound.wav [--seconds 5] [--seed 1] [--lora file.safetensors[:STRENGTH]]... [--group 128|32] [--models <folder>]
 diffuse hdr clip.mp4 -o clip_hdr.mp4 [--input-colorspace srgb_gamma|srgb] [--exr-colorspace acescg|acescct|srgb_linear] [--exr-depth 16|32] [--frames 385] [--seed 10]
@@ -469,6 +475,23 @@ fn said(loras: &[Lora], merged: &[lora::Merged]) {
             eprintln!("  {} of its layers are not in this model and do nothing ({first}...)", merged.unknown.len());
         }
     }
+}
+
+/// The dev model's way as the options have it: `how` is plain or fine.
+fn dev_of(words: &Words, how: &str, retaken: bool) -> Result<diffuse_models::ltx_pipeline::Dev> {
+    use diffuse_models::ltx_pipeline::Dev;
+    let fine = match how {
+        "plain" => false,
+        "fine" => true,
+        other => bail!("--dev is plain or fine, not {other}"),
+    };
+    ensure!(!fine || !retaken, "--retake with the dev model is --dev plain");
+    let mut guidance = Dev::guidance(fine);
+    guidance[0].prompt = words.number("--guidance", guidance[0].prompt)?;
+    guidance[1].prompt = words.number("--sound-guidance", guidance[1].prompt)?;
+    ensure!(guidance.iter().all(|g| (1.0..=30.0).contains(&g.prompt)), "a guidance is from 1 (none) to 30");
+    let negative = words.option(&["--negative"]).unwrap_or(Dev::NEGATIVE).to_string();
+    Ok(Dev { negative, guidance, steps: words.number("--steps", Dev::steps(fine))?, fine, refiner: None })
 }
 
 /// A model's file, or each of its shards in a folder (in the order of their names).
@@ -978,6 +1001,11 @@ fn video(words: &Words) -> Result<()> {
         "--stage2-steps",
         "--chunk",
         "--carry",
+        "--dev",
+        "--negative",
+        "--steps",
+        "--guidance",
+        "--sound-guidance",
         "--extend",
         "--sound",
         "--retake",
@@ -1124,7 +1152,16 @@ fn video(words: &Words) -> Result<()> {
         }
         images.push(diffuse_models::ltx_pipeline::Still { rgb, width, height, frame, place, strength });
     }
-    let request = diffuse_models::ltx_pipeline::Request {
+    // The dev model, guided (`--dev`): its own first stage, and the distilled LoRA in the second's.
+    let dev = words.option(&["--dev"]).map(|how| dev_of(words, how, retaken.is_some())).transpose()?;
+    for name in ["--negative", "--steps", "--guidance", "--sound-guidance"] {
+        ensure!(dev.is_some() || words.option(&[name]).is_none(), "{name} goes with --dev: the distilled model is not guided");
+    }
+    ensure!(
+        dev.is_none() || ["--stage1-steps", "--stage2-steps"].iter().all(|name| words.option(&[name]).is_none()),
+        "--stage1-steps and --stage2-steps are the distilled model's: --steps is the dev model's"
+    );
+    let mut request = diffuse_models::ltx_pipeline::Request {
         prompt: words.plain[1].clone(),
         width,
         height,
@@ -1141,12 +1178,17 @@ fn video(words: &Words) -> Result<()> {
         before,
         retake,
         heard,
+        dev,
     };
     ensure!([32, 64, 128].contains(&request.group), "--group is 32, 64 or 128, not {}", request.group);
     let threads: usize = words.number("--threads", 8)?;
     let folders = words.models()?;
     let mut files = Vec::new();
-    for (what, name) in video_files(&folders) {
+    let mut names = video_files(&folders);
+    if request.dev.is_some() {
+        (names[0], names[1]) = (LTX[0], LTX_DEV[0]);
+    }
+    for (what, name) in names {
         let path = find_in(&folders, name).with_context(|| format!("LTX-2.5's {what} ({name}) is not under {}", shown(&folders)))?;
         files.push(WeightFile::open(&path).with_context(|| format!("{} cannot be read", path.display()))?);
     }
@@ -1154,13 +1196,36 @@ fn video(words: &Words) -> Result<()> {
         ensure!(words.option(&["--group"]).is_none(), "--group is for packing BF16 weights only");
         eprintln!("Approximate LTX-2.5 with prepacked 4-bit affine weights, groups of 64");
     }
+    // (The dev model's second stage: the same file again, with the distilled LoRA too. The makers' best way has a
+    // quarter of it in the first stage and a half in the second.)
+    if let Some(dev) = request.dev.as_mut().filter(|d| !request.one_stage || d.fine) {
+        let (what, name) = LTX_DEV[1];
+        let path = find_in(&folders, name).with_context(|| format!("LTX-2.5's {what} ({name}) is not under {}", shown(&folders)))?;
+        let with = |strength: f32| [loras.clone(), vec![Lora { path: path.clone(), strength }]].concat();
+        if !request.one_stage {
+            let mut refiner = [WeightFile::open(files[1].path())?];
+            lora::merge(&mut refiner, &with(if dev.fine { 0.5 } else { 1.0 }))?;
+            let [refiner] = refiner;
+            dev.refiner = Some(refiner);
+        }
+        if dev.fine {
+            loras = with(0.25);
+        }
+    }
     said(&loras, &lora::merge(&mut files[1..2], &loras)?);
     let files: [WeightFile; 5] = files.try_into().map_err(|_| anyhow::anyhow!("five files"))?;
     writable(out)?;
     let gpu = Gpu::open()?;
     eprintln!(
-        "LTX-2.5 distilled (the LTX-2 Community License), {}x{}, {} frames at {} a second, seed {}, on {} (driver {})",
-        request.width, request.height, request.frames, request.fps, request.seed, gpu.caps.name, gpu.caps.driver
+        "LTX-2.5 {} (the LTX-2 Community License), {}x{}, {} frames at {} a second, seed {}, on {} (driver {})",
+        request.dev.as_ref().map_or("distilled".to_string(), |d| format!("dev, {} {}steps", d.steps, if d.fine { "second-order " } else { "" })),
+        request.width,
+        request.height,
+        request.frames,
+        request.fps,
+        request.seed,
+        gpu.caps.name,
+        gpu.caps.driver
     );
     if let Some(guide) = &request.guide {
         let (path, smaller) = (guide.lora.file.path().display(), guide.lora.smaller);

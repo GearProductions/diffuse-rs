@@ -31,12 +31,17 @@
 //! `DenoiseMask.values`), and every token says which it is at (`levels.video`): the makers take per token the
 //! block's own 9 rows, the crossing's scales and shifts and the output's. The prompt's rows are the stream's own
 //! level's, and the crossing's gate the other stream's.
+//!
+//! The model that is not distilled is guided (`guided`): a step is up to four passes (`Pass`), the prompt's, the
+//! negative prompt's, one whose block 28 has its self-attentions pass their values through (spatio-temporal guidance)
+//! and one without the crossings of video and audio. The plan holds each other way a pass can go beside the ordinary
+//! one, on the same buffers and weights, and `calls` says which of its calls a pass runs.
 
 use diffuse_spirv::Elem;
 use diffuse_spirv::attention::Attention;
 use diffuse_spirv::gemm::{Gemm, Plus, Tiling, Widen8};
 use diffuse_spirv::plan::{Kind, Plan};
-use diffuse_spirv::rows::{AdaRows, HeadGates, Modulate, NormBy, NormRope};
+use diffuse_spirv::rows::{AdaRows, CopyFrom, HeadGates, Modulate, NormBy, NormRope};
 
 use crate::flux2::{from_bf16, to_bf16};
 use crate::ltx::split_turns;
@@ -77,6 +82,32 @@ pub struct Transformer {
     /// A LoRA's layers (`transformer_blocks.0.attn1.to_q`), merged into their weights before each product, and its
     /// rank.
     pub lora: Lora,
+    /// Whether the plan holds what the guiding passes need: two contexts, and the calls of `Pass::Values` and
+    /// `Pass::Apart`.
+    pub guided: bool,
+}
+
+/// The passes of a guided step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pass {
+    /// The prompt's, the only one without guidance.
+    Prompt,
+    /// The negative prompt's.
+    Negative,
+    /// The prompt's, the self-attentions of block `Transformer::PERTURBED` handing on each token's own value.
+    Values,
+    /// The prompt's, the video and the audio each alone.
+    Apart,
+}
+
+/// Which passes run a call: all of them, or those with (or without) the perturbed block's attentions, the crossings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Of {
+    All,
+    Attending,
+    Handing,
+    Crossing,
+    Alone,
 }
 
 /// A LoRA's layers and rank, as the plan holds it: each layer's `B` (its outputs x rank, the strength folded in)
@@ -104,11 +135,13 @@ impl Transformer {
     pub const BLOCKS: u32 = 48;
     /// Numbers of a row that share one scale, in the 8-bit weights as they are made by default.
     pub const GROUP: u32 = 128;
+    /// The block whose self-attentions spatio-temporal guidance perturbs (`stg_blocks` of LTX-2.3 and later).
+    pub const PERTURBED: u32 = 28;
     pub const THETA: f64 = 10_000.0;
 
     /// For a stage of `steps` in weights of `group` (0: bf16), with no size yet: `ltx_tokens::Scene::layout` gives it.
     pub fn of(steps: u32, group: u32) -> Transformer {
-        Transformer { frames: 0, rows: 0, cols: 0, extra: 0, masks: [1; 2], audio: 0, steps, group, exact: &[], lora: Lora::default() }
+        Transformer { frames: 0, rows: 0, cols: 0, extra: 0, masks: [1; 2], audio: 0, steps, group, exact: &[], lora: Lora::default(), guided: false }
     }
 
     pub fn video_tokens(&self) -> u32 {
@@ -255,6 +288,26 @@ impl Transformer {
     /// `latent.audio`. Each pass leaves `velocity.video` and `velocity.audio` (rows x 128 bf16). The
     /// first `preparing()` calls make the timestep's vectors; a pass runs the rest with `shifts()` times its step.
     pub fn plan(&self) -> Plan {
+        self.laid().0
+    }
+
+    /// The calls of a pass, in order: all after the preparing ones unless the plan is guided.
+    pub fn calls(&self, pass: Pass) -> Vec<usize> {
+        let runs = |of: &Of| match of {
+            Of::All => true,
+            Of::Attending => pass != Pass::Values,
+            Of::Handing => pass == Pass::Values,
+            Of::Crossing => pass != Pass::Apart,
+            Of::Alone => pass == Pass::Apart,
+        };
+        let (plan, only) = self.laid();
+        let of = |i: usize| only.iter().find(|(calls, _)| calls.contains(&i)).map_or(Of::All, |(_, of)| *of);
+        (self.preparing()..plan.calls.len()).filter(|&i| runs(&of(i))).collect()
+    }
+
+    /// The plan, and which passes run its calls where that is not all of them.
+    fn laid(&self) -> (Plan, Vec<(std::ops::Range<usize>, Of)>) {
+        let mut only = Vec::new();
         // (Without one of the two its buffers are a block of rows that no call reads.)
         let (tv, ta) = (self.video_rows().max(128), self.audio_rows().max(128));
         let streams = self.streams();
@@ -269,7 +322,9 @@ impl Transformer {
 
         let mut p = Plan::new();
         let latent = [p.buffer("latent.video", size(tv, CHANNELS), Kind::Input), p.buffer("latent.audio", size(ta, CHANNELS), Kind::Input)];
-        let context = [p.buffer("context.video", size(CONTEXT, VIDEO), Kind::Input), p.buffer("context.audio", size(CONTEXT, AUDIO), Kind::Input)];
+        // (Guided, the negative prompt's after the prompt's.)
+        let contexts = if self.guided { 2 * CONTEXT } else { CONTEXT };
+        let context = [p.buffer("context.video", size(contexts, VIDEO), Kind::Input), p.buffer("context.audio", size(contexts, AUDIO), Kind::Input)];
         let turns_video = p.buffer("turns.video", tv as u64 * VIDEO as u64 * 4, Kind::Input);
         let turns_cross = p.buffer("turns.video_cross", tv as u64 * AUDIO as u64 * 4, Kind::Input);
         let turns_audio = p.buffer("turns.audio", ta as u64 * AUDIO as u64 * 4, Kind::Input);
@@ -521,6 +576,7 @@ impl Transformer {
                     &[(normed[s], 0), (weights, 0), (qkv[s], 0), (bias, 0)],
                     flops(&g),
                 );
+                let attending = p.calls.len();
                 for (side, at) in [("q", 0), ("k", w)] {
                     let rope = NormRope { tokens: t, width: w, dim: d, stride: 3 * w, at, elem: bf, weights: bf, eps: 1e-6, turns: true };
                     let scale = weight(&mut p, &format!("{attn}.{side}_norm.weight"), size(1, w));
@@ -541,6 +597,13 @@ impl Transformer {
                     weight(&mut p, &format!("{attn}.to_gate_logits.bias"), size(1, HEADS)),
                 );
                 p.call(format!("{b} {l}: heads' gates"), gates.kernel(), gates.groups(), &[(normed[s], 0), (gw, 0), (gb, 0), (attended[s], 0)], 0.0);
+                if self.guided && b == Self::PERTURBED {
+                    // (The values as they are, without the heads' gates.)
+                    only.push((attending..p.calls.len(), Of::Attending));
+                    let own = CopyFrom { tokens: t, width: w, elem: bf, stride: 3 * w, at: 2 * w };
+                    only.push((p.calls.len()..p.calls.len() + 1, Of::Handing));
+                    p.call(format!("{b} {l}: each token's own value"), own.kernel(), own.groups(), &[(qkv[s], 0), (attended[s], 0)], 0.0);
+                }
                 let weights = product(
                     &mut p,
                     &format!("{b} {l}"),
@@ -615,6 +678,7 @@ impl Transformer {
 
             // Audio to video and video to audio, both from the streams as they are now. Each stream's inputs:
             // rows 11, 12 (scale, shift) as the audio-to-video side, rows 13, 14 as the video-to-audio side.
+            let crossing = p.calls.len();
             for s in streams.clone().filter(|_| both) {
                 let m = Modulate { levels: block_apart(s), ..modulate(NormBy::Rms, rows_of[s], width[s]) };
                 let binds = with_levels(s, vec![(stream[s], 0), (ada[s], ada_at(s, b, 11)), (ada[s], ada_at(s, b, 12)), (normed[s], 0)]);
@@ -704,6 +768,10 @@ impl Transformer {
 
             // Each stream's feed-forward (rows 3, 4 in, row 5 its gate), from the stream the crossing made (the
             // stream itself where there is one alone).
+            let guided = self.guided && both;
+            if guided {
+                only.push((crossing..p.calls.len(), Of::Crossing));
+            }
             for s in streams.clone() {
                 let (w, t, l) = (width[s], rows_of[s], label[s]);
                 let crossed = if both { attended[s] } else { stream[s] };
@@ -711,6 +779,12 @@ impl Transformer {
                 let m = Modulate { levels: block_apart(s), ..modulate(NormBy::Rms, t, w) };
                 let binds = with_levels(s, vec![(crossed, 0), (ada[s], ada_at(s, b, 4)), (ada[s], ada_at(s, b, 3)), (normed[s], 0)]);
                 p.call(format!("{b} {l}: feed-forward, norm"), m.kernel(), m.groups(), &binds, 0.0);
+                if guided {
+                    let mut binds = binds;
+                    binds[0].0 = stream[s];
+                    p.call(format!("{b} {l}: feed-forward, norm, uncrossed"), m.kernel(), m.groups(), &binds, 0.0);
+                    only.extend([(p.calls.len() - 2..p.calls.len() - 1, Of::Crossing), (p.calls.len() - 1..p.calls.len(), Of::Alone)]);
+                }
                 let weights = product(
                     &mut p,
                     &format!("{b} {l} ff"),
@@ -736,6 +810,12 @@ impl Transformer {
                 }
                 let binds = with_levels(s, binds);
                 p.call(format!("{b} {l}: feed-forward's layer, gated"), g.kernel(), g.groups(), &binds, flops(&g));
+                if guided {
+                    let mut binds = binds;
+                    binds[3].0 = stream[s];
+                    p.call(format!("{b} {l}: feed-forward's layer, gated, uncrossed"), g.kernel(), g.groups(), &binds, flops(&g));
+                    only.extend([(p.calls.len() - 2..p.calls.len() - 1, Of::Crossing), (p.calls.len() - 1..p.calls.len(), Of::Alone)]);
+                }
             }
         }
 
@@ -752,7 +832,7 @@ impl Transformer {
             let g = Gemm { bias: true, ..Gemm::new(rows_of[s], CHANNELS, width[s], bf, tile) };
             p.call(format!("{}: velocity", label[s]), g.kernel(), g.groups(), &[(normed[s], 0), (w, 0), (velocity[s], 0), (b, 0)], flops(&g));
         }
-        p
+        (p, only)
     }
 
     /// The denoised latents of a pass, as the reference makes them: `x - v * sigma` in floats, `sigma` each token's
@@ -783,8 +863,19 @@ mod tests {
 
     #[test]
     fn a_sound_alone_reads_only_the_audio_s_weights() {
-        let t =
-            Transformer { frames: 0, rows: 0, cols: 0, extra: 0, masks: [1; 2], audio: 250, steps: 8, group: 128, exact: &[], lora: Lora::default() };
+        let t = Transformer {
+            frames: 0,
+            rows: 0,
+            cols: 0,
+            extra: 0,
+            masks: [1; 2],
+            audio: 250,
+            steps: 8,
+            group: 128,
+            exact: &[],
+            lora: Lora::default(),
+            guided: false,
+        };
         assert_eq!((t.streams(), t.shifts().names), (1..2, vec!["ada.audio", "ada.audio_out"]));
         let plan = t.plan();
         let read: Vec<&str> = plan.buffers.iter().filter(|b| b.kind == Kind::Weight || !b.parts.is_empty()).map(|b| b.name.as_str()).collect();
@@ -793,7 +884,7 @@ mod tests {
     }
 
     fn laid(extra: u32, masks: [u32; 2], lora: Lora) -> Transformer {
-        Transformer { frames: 2, rows: 3, cols: 5, extra, masks, audio: 7, steps: 8, group: Transformer::GROUP, exact: &[], lora }
+        Transformer { frames: 2, rows: 3, cols: 5, extra, masks, audio: 7, steps: 8, group: Transformer::GROUP, exact: &[], lora, guided: false }
     }
 
     #[test]

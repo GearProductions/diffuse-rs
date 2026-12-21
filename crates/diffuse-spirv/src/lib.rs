@@ -79,4 +79,5 @@ pub enum Matrix {
     /// The second operand is affine Q4 with a scale and bias per 64 values.
     Affine4(gemm::Gemm),
     Attention(attention::Attention),
+    Nearby(nearby::Nearby),
 }

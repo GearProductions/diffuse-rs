@@ -223,7 +223,10 @@ impl Nearby {
         let at = kb.mul(q0, out_stride);
         let at = kb.add(at, head_off);
         kb.coop_store(s, o, at, out_stride, Layout::RowMajor);
-        kb.finish()
+        let kernel = kb.finish();
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let kernel = Kernel { matrix: Some(Box::new(crate::Matrix::Nearby(*self))), ..kernel };
+        kernel
     }
 }
 

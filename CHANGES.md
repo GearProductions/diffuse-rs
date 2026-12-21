@@ -4,6 +4,8 @@
 
 ### Features
 
+- Run Kandinsky ImageSR 2.0 Flash on Metal and download either upscaler with `scripts/metal/download.sh flash` or `4b`.
+- Use Klein sizes and references that end in a partial attention tile on Apple Silicon, including 528 × 528.
 - The library takes an IC-LoRA's guide as floats and gives LTX-2.5's frames as floats (`ltx_pipeline::Frames`,
   `make_floats`), so an HDR plate goes through without a stop at 8 bits. `hdr::Space` takes RGB floats between
   scene-linear ACEScg, scene-linear Rec.709, ACEScct codes and display values: the model sees the last two.
@@ -343,6 +345,10 @@
   second's: a block writes 243 MB instead of 432 at 4608 tokens (PyTorch: 594), in 6.5 to 6.6 ms.
 
 ### Fixes
+
+- Z-Image edits read the encoder in earlier Mac imports. New imports use the standard tensor names.
+- Metal counts live engine buffers separately from driver allocations so cancelled jobs report released memory correctly.
+- LTX sound reports prepacked Q4 weights and rejects a conflicting `--group` just as video does.
 - Kernels: a product of more than 65 535 blocks of rows (an LTX-2.5 decoder of 768 x 768 pixels and 121 frames)
   folds the extra blocks into the dispatch's third axis. The driver used to run such a call partly, without an
   error, and every frame from the tenth on came out as noise. A plan with a call larger than the device dispatches

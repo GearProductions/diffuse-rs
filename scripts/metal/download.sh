@@ -1,10 +1,10 @@
 #!/bin/sh
-# Fetch only the public files read by the two Rust importers and the adapters.
+# Fetch the public packs for the Rust importers, adapters or upscalers.
 set -eu
 cd "$(dirname "$0")/../.."
 case "${1-}" in
-    images|adapters|ltx) selection=$1 ;;
-    *) echo "Usage: $0 images|adapters|ltx" >&2; exit 2 ;;
+    images|adapters|ltx|flash|4b) selection=$1 ;;
+    *) echo "Usage: $0 images|adapters|ltx|flash|4b" >&2; exit 2 ;;
 esac
 
 verify() {
@@ -21,6 +21,8 @@ while read -r pack sha size name; do
         images/z-image) source=mflux-community/z-image-base-mflux-bf16/resolve/9176635a16e4ef773b7722a609a9540679ae1934 ;;
         adapters/adapters) source=alibaba-pai/Z-Image-Fun-Lora-Distill/resolve/f9a4db417ab7d8c1c5ffa9c0f03bdd72ae4a070c ;;
         ltx/ltx) source=reverie-studio/ltx-2.5-mlx-q4-distilled/resolve/b5f30d7f061f3ba1ff6e6d1695a31ff778127aa9 ;;
+        flash/native/Kandinsky-ImageSR-2.0-Flash) source=kandinskylab/Kandinsky-ImageSR-2.0-Flash/resolve/18fa6a871d88c80bc02c92cfe36e8d8eaf98bff6 ;;
+        4b/native/Kandinsky-ImageSR-2.0) source=kandinskylab/Kandinsky-ImageSR-2.0/resolve/8282a763d733ca85c05ec239f0b8056b8248c0bd ;;
         *) continue ;;
     esac
     file="models/$pack/$name"

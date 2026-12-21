@@ -549,11 +549,16 @@ pub fn bfl_name(name: &str) -> Option<String> {
 
 /// A tensor's numbers and shape, by the engine's name for it.
 fn read(file: &WeightFile, name: &str) -> Result<(Vec<f32>, Vec<u64>)> {
-    // A file in Black Forest Labs' own names (ComfyUI's download of FLUX.2's) is read by them.
-    let name = &match bfl_name(name) {
-        Some(bfl) if file.get(name).is_none() && file.get(&bfl).is_some() => bfl,
-        _ => name.to_string(),
+    // Older Z-Image imports kept the extra conv2d in the encoder's first and last layers.
+    let alternative = || {
+        let (stem, end) = name.rsplit_once('.')?;
+        match stem {
+            "encoder.conv_in" | "encoder.conv_out" => Some(format!("{stem}.conv2d.{end}")),
+            _ => bfl_name(name),
+        }
     };
+    let alias = if file.get(name).is_none() { alternative().filter(|key| file.get(key).is_some()) } else { None };
+    let name = alias.as_deref().unwrap_or(name);
     let tensor = file.get(name).with_context(|| format!("{}: the file has no tensor named {name}", file.path().display()))?;
     let bytes = file.bytes(name)?;
     let numbers = match tensor.dtype {

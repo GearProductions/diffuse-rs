@@ -1,8 +1,9 @@
 # Apple Silicon with Metal 4
 
 On arm64 macOS, the Rust CLI and library run their plans directly through Metal.
-The tested paths are FLUX.2 Klein 4B distilled, Z-Image base and LTX-2.5
-distilled with stereo sound. The test machine was a 32 GB M5 on macOS 26.3.
+The tested paths are FLUX.2 Klein 4B distilled, Z-Image base, Kandinsky
+ImageSR 2.0 (Flash and 4B) and LTX-2.5 distilled with stereo sound.
+The test machine was a 32 GB M5 on macOS 26.3.
 This backend needs Metal 4 tensor operations. Other Apple chips, smaller
 memory sizes, larger jobs and other models have not been verified.
 
@@ -88,6 +89,48 @@ and Gemma matrices stay compressed between calls. For eligible 128-row
 projections the Metal kernel unpacks each tile in shared memory and
 uses it immediately. Other projections share a reusable BF16 buffer.
 
+## Editing, upscaling and sound
+
+These examples use the prompt variables above. An input image for `--image`
+sets the starting point. Higher `--strength` gives the model more freedom.
+Klein's `--reference` gives it a separate picture to follow. A partial
+attention tile is fine, so sizes such as 528 × 528 now work on Metal.
+Existing Z-Image imports work without repeating the conversion.
+
+```sh
+scripts/metal/diffuse image "$prompt" --size 528x528 --steps 2 -o out/fox.png
+scripts/metal/diffuse image "$prompt" --size 528x528 --reference out/fox.png -o out/reference.png
+scripts/metal/diffuse image "$prompt" --size 528x528 --image out/fox.png --strength 0.6 --sampler res-2m -o out/edit.png
+scripts/metal/diffuse image "$prompt" --model z-image --size 512x512 --image out/fox.png --strength 0.6 -o out/z-edit.png
+```
+
+For upscaling choose [Flash](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-Flash)
+(4.24 GB) or [4B](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0)
+(8.10 GB). Run the matching download once. Neither needs an importer.
+Use PNG input and `--scale 1`, `2` or `4`. See [USAGE.md](USAGE.md) for
+creativity and size limits.
+
+```sh
+scripts/metal/download.sh flash
+scripts/metal/diffuse upscale out/fox.png --model flash --scale 2 -o out/flash.png
+
+scripts/metal/download.sh 4b
+scripts/metal/diffuse upscale out/fox.png --model 4b --scale 2 -o out/4b.png
+```
+
+With the Q4 pack and FFmpeg, start a clip from frame zero and add eight
+frames. On extension, `--frames` counts only the new frames. A retake uses
+one stage and takes the length from the input clip. For a longer clip,
+`--chunk 41 --carry 17` samples up to 41 frames at a time with 17 shared.
+
+```sh
+scripts/metal/diffuse video "$motion" --image out/fox.png@0 --size 512x512 --frames 17 --seed 10 -o out/start.mp4
+scripts/metal/diffuse video "$motion" --extend out/start.mp4 --carry 17 --frames 8 --seed 10 -o out/longer.mp4
+scripts/metal/diffuse video "$motion" --retake out/start.mp4 --from 0.1 --to 0.5 --seed 10 -o out/retake.mp4
+scripts/metal/diffuse sound "A piano playing a melody" --seconds 2 --seed 10 -o out/piano.wav
+scripts/metal/diffuse video "$motion" --sound out/piano.wav --size 384x384 --frames 17 --seed 10 -o out/music.mp4
+```
+
 ## Prompt memory
 
 The CLI keeps the text encoder resident during prompt encoding when it
@@ -115,7 +158,8 @@ cover the prompt and the empty guidance prompt. Klein uses all 512 rows.
 ## Verify the device
 
 The hardware tests require a free local Metal GPU. They cover causal and
-limited attention, BF16 projections, large Gemma activations, the 188160-wide
+limited attention, shared keys, split heads, partial tiles, window attention,
+BF16 projections, large Gemma activations, the 188160-wide
 connector, scalar lowering and Q4 unpacking. See [BENCH.md](BENCH.md)
 for full model measurements and their limitations.
 
@@ -123,19 +167,30 @@ for full model measurements and their limitations.
 CARGO_TARGET_DIR=target/metal cargo test --release -p diffuse-vk -p diffuse-models --lib -- --include-ignored --test-threads=1
 ```
 
-## What the newer models and modes still need
+The LTX progress check makes a short clip, cancels after a step, during
+loading and during a pass, then generates the same clip again on the same
+GPU. `Gpu::held()` tracks the live and peak bytes of engine buffers on that
+device. `Gpu::on_card()` includes allocations held by Metal itself.
 
-None of this has run on a Mac. Every kernel the models' unit tests plan was put through the two translators
-(`crates/diffuse-vk/src/metal`) on another machine, which says what they refuse, not whether what they take is right.
+```sh
+m=models/native/ltx
+CARGO_TARGET_DIR=target/metal cargo run --release -p diffuse-models --example ltx_check -- progress \
+  "$m/gemma4-12b-ltx-q4.safetensors" "$m/ltx-2.5-distilled-q4.safetensors" \
+  "$m/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors" \
+  "$m/ltx-2.5-video-vae-conv-bf16.safetensors" "$m/ltx-2.5-audio-vae-bf16.safetensors"
+```
 
-- Attention over a number of tokens that is not a multiple of 32 is refused. Klein with some picture sizes and
-  references, Ideogram, Krea 2, Qwen-Image-Edit's vision encoder, ACE's diffusion transformer and FLUX.2's autoencoder
-  plan some. Either their layouts pad on macOS or `matrix::attention` takes a last tile cut short.
-- Kandinsky ImageSR 2.0 Flash's attention over windows (`diffuse_spirv::nearby`) has no Metal form.
-- The products and attention in 8 bits (`--products i8|f8`) are for NVIDIA's cards.
-- Attention whose heads share keys (`kv_group`), its limits and its parts, which only Krea 2, Ideogram and FLUX.2's autoencoder ask for are translated
-  and untested.
-- The steps kept exact on Vulkan by `NoContraction` (the division in the packing of 8-bit weights) have no equivalent in
-  the translation: macOS packs on the processor, and should go on doing so.
-- To try first, each against its reference: LoRAs, samplers and `--image` on Klein and Z-Image, then LTX-2.5's `--image`,
-  `--lora`, `--chunk`, `--retake`, `--extend`, `--sound`, `--dev` and `--dfr`, then MOSS-Image and Krea 2, and `Gpu::stop`.
+## Coverage and limits
+
+The M5 checks include a Klein reference, a Klein edit with the RES-2M sampler,
+a Z-Image edit with a LoRA and Euler ancestral, and Q4 LTX still input,
+sound generation, sound input, extension, retakes and chunking. These are
+short functional checks. The extra modes have no full quality comparison
+against the model authors' implementations here.
+
+- Krea 2, Ideogram, MOSS-Image, Qwen-Image-Edit, ACE and FLUX 3 still need
+  end-to-end testing on Mac. A passing attention test covers only that operation.
+- LTX dev weights, transformer LoRAs, DFR and HDR were outside the Q4 tests.
+  The Q4 pack fixes the group size at 64 for both video and sound.
+- Use BF16 image products. The NVIDIA 8-bit kernels and their exact packing
+  steps have no Metal translation. Packing on Mac stays on the CPU.

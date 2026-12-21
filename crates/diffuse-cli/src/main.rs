@@ -1,10 +1,10 @@
 //! `diffuse`, the command.
 //!
-//!   diffuse image "a prompt" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram|krea2-turbo|krea2]
+//!   diffuse image "a prompt" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram|krea2-turbo|krea2|moss|moss-base]
 //!                 [--size 1024x1024] [--steps 4] [--guidance 4] [--distill 2|4] [--seed 1] [--count 1]
-//!                 [--products bf16|i8|f8] [--threads 8]
+//!                 [--products bf16|i8|f8] [--negative "a prompt"] [--sigmas 1,0.91] [--threads 8]
 //!
-//! `--products i8` (FLUX.2 Klein, Z-Image, Ideogram and Krea 2, on NVIDIA's cards from Ampere on) runs the transformer's large products in 8-bit
+//! `--products i8` (FLUX.2 Klein, Z-Image, Ideogram, Krea 2 and MOSS-Image, on NVIDIA's cards from Ampere on) runs the transformer's large products in 8-bit
 //! integers, a scale for each row of weights and each token, and its attentions' scores too (queries and keys in
 //! bytes, a scale for each token's head): faster (GeForce cards multiply them four times as fast as bf16) and half the
 //! weights' memory, and approximate (a pass is some times further from the reference than in bf16; docs/BENCH.md says
@@ -25,6 +25,11 @@
 //! `--reference` (Klein) shows the model pictures to make the image from; `--image` begins the sampling from one,
 //! `--strength` of the way to noise, and `--mask` (white: made anew) keeps the rest of it; `--control` (Z-Image)
 //! makes the image follow a pose, a depth map or edges.
+//!
+//! MOSS-Image (`--model moss`, the instruction-tuned one, or `moss-base`) is ComfyUI's files or its makers' folders. Its
+//! few-step LoRAs are given with `--lora`, `--guidance 1` (no second pass) and their steps; `--sigmas` gives the noise
+//! levels instead of the makers' schedule, for a LoRA trained at its own (the 2-step one: `--sigmas 1,0.91`).
+//! `--negative` is the prompt the guidance leads away from.
 //!
 //! With `--count 4` the pictures are of seeds 1 to 4, written as picture-1.png to picture-4.png: each model is
 //! loaded once for all of them.
@@ -104,6 +109,8 @@ use diffuse_models::krea2_pipeline;
 use diffuse_models::lora::{self, Lora};
 use diffuse_models::ltx_dfr::{self, Dfr};
 use diffuse_models::ltx_pipeline::{LoraWeights, Retake, Stereo, Taken};
+use diffuse_models::moss::Moss;
+use diffuse_models::moss_pipeline;
 use diffuse_models::qwen3::Qwen3;
 use diffuse_models::sampler::{self, Kept, Sampler};
 use diffuse_models::zimage_pipeline;
@@ -115,7 +122,7 @@ mod avi;
 use std::time::Instant;
 
 /// A model the command runs: its name here and its makers', its files (what each is, and its name as its
-/// makers ship it: a file, or a folder of a file's shards), and its makers' sampling: the steps, and the guidance,
+/// makers ship it: a file, or a folder of a file's shards; other names it goes by after a `|`), and its makers' sampling: the steps, and the guidance,
 /// which a model distilled to sample without one does not take.
 struct Model {
     name: &'static str,
@@ -133,10 +140,11 @@ enum Family {
     ZImage,
     Ideogram,
     Krea2(krea2_pipeline::Variant),
+    Moss,
 }
 
 /// The fastest first: it is the one run when no `--model` is given and its files are there.
-const MODELS: [Model; 6] = [
+const MODELS: [Model; 8] = [
     Model {
         name: "klein",
         title: "FLUX.2 Klein 4B",
@@ -209,7 +217,36 @@ const MODELS: [Model; 6] = [
         steps: krea2::RAW_STEPS,
         guidance: Some(krea2::RAW_GUIDANCE),
     },
+    // (OpenMOSS-Team/MOSS-Image-SFT and -Base, as ComfyUI's files or their makers' folders: their text encoder is
+    // Qwen3.5 9B's text tower, their autoencoder FLUX.2's with its small decoder.)
+    Model {
+        name: "moss",
+        title: "MOSS-Image (SFT)",
+        family: Family::Moss,
+        files: [
+            ("text encoder", "qwen3.5_9b_bf16.safetensors|MOSS-Image-SFT/text_encoder|MOSS-Image-Base/text_encoder"),
+            ("transformer", "moss_image_sft_bf16.safetensors|MOSS-Image-SFT/transformer"),
+            ("autoencoder", MOSS_VAE),
+        ],
+        steps: Moss::STEPS,
+        guidance: Some(Moss::GUIDANCE),
+    },
+    Model {
+        name: "moss-base",
+        title: "MOSS-Image (base)",
+        family: Family::Moss,
+        files: [
+            ("text encoder", "qwen3.5_9b_bf16.safetensors|MOSS-Image-Base/text_encoder|MOSS-Image-SFT/text_encoder"),
+            ("transformer", "moss_image_base_bf16.safetensors|MOSS-Image-Base/transformer"),
+            ("autoencoder", MOSS_VAE),
+        ],
+        steps: Moss::STEPS,
+        guidance: Some(Moss::GUIDANCE),
+    },
 ];
+
+const MOSS_VAE: &str =
+    "flux2-vae_small.safetensors|MOSS-Image-SFT/vae/diffusion_pytorch_model.safetensors|MOSS-Image-Base/vae/diffusion_pytorch_model.safetensors";
 
 /// LTX-2.5's files (Lightricks/LTX-2.5 as published), in the order `ltx_pipeline::make` takes them.
 const LTX: [(&str, &str); 5] = [
@@ -245,8 +282,8 @@ const UPSCALER: [(&str, &str); 2] = [
     ("autoencoder", "Kandinsky-ImageSR-2.0/vae/diffusion_pytorch_model.safetensors"),
 ];
 
-const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram|krea2-turbo|krea2] [--size 1024x1024] [--steps 4] [--guidance 4] [--distill 2|4] [--seed 1] [--count 1] [--products bf16|i8|f8]
-              [--lora style.safetensors[:0.8]]... [--sampler euler|euler-ancestral|lcm|er-sde|res-2s|res-2m]
+const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram|krea2-turbo|krea2|moss|moss-base] [--size 1024x1024] [--steps 4] [--guidance 4] [--distill 2|4] [--seed 1] [--count 1] [--products bf16|i8|f8]
+              [--lora style.safetensors[:0.8]]... [--sampler euler|euler-ancestral|lcm|er-sde|res-2s|res-2m] [--negative \"a prompt\"] [--sigmas 1,0.91]
               [--reference picture.png]... [--image picture.png [--strength 0.6] [--mask mask.png]]
               [--control pose.png [--control-strength 1] [--control-model <file>]]
 diffuse upscale picture.png -o larger.png [--scale 4] [--creativity 4] [--models <folder>]
@@ -279,8 +316,13 @@ impl Model {
     /// Its files under `folders`, in the order of `files`, or what is missing of them.
     fn found(&self, folders: &[PathBuf]) -> std::result::Result<Vec<PathBuf>, String> {
         let paths: Vec<Option<PathBuf>> = self.files.iter().map(|(_, name)| find_in(folders, name)).collect();
-        let missing: Vec<String> =
-            self.files.iter().zip(&paths).filter(|(_, path)| path.is_none()).map(|((what, name), _)| format!("the {what}'s file, {name}")).collect();
+        let missing: Vec<String> = self
+            .files
+            .iter()
+            .zip(&paths)
+            .filter(|(_, path)| path.is_none())
+            .map(|((what, name), _)| format!("the {what}'s file, {}", either(name)))
+            .collect();
         if missing.is_empty() { Ok(paths.into_iter().flatten().collect()) } else { Err(missing.join("; ")) }
     }
 
@@ -303,9 +345,15 @@ impl Model {
     }
 }
 
-/// The file of that name under the first of `folders` that holds it.
+/// The file of that name under the first of `folders` that holds it: of the first of its names, where it has several
+/// (`a|b`), that is there.
 fn find_in(folders: &[PathBuf], name: &str) -> Option<PathBuf> {
-    folders.iter().find_map(|folder| find(folder, name, 4))
+    name.split('|').find_map(|name| folders.iter().find_map(|folder| find(folder, name, 4)))
+}
+
+/// A file's names as they are said.
+fn either(name: &str) -> String {
+    name.replace('|', " or ")
 }
 
 fn shown(folders: &[PathBuf]) -> String {
@@ -401,6 +449,19 @@ fn size(text: &str) -> Result<(u32, u32)> {
     Ok((width, height))
 }
 
+/// `1,0.91` as a sampling's noise levels: from 1 down, the last step's end (0) added where it is not said.
+fn sigmas(text: &str) -> Result<Vec<f32>> {
+    let mut sigmas: Vec<f32> = text
+        .split(',')
+        .map(|s| s.trim().parse().ok().with_context(|| format!("noise levels are written 1,0.91, not {text}")))
+        .collect::<Result<_>>()?;
+    if sigmas.last() != Some(&0.0) {
+        sigmas.push(0.0);
+    }
+    ensure!(sigmas.len() >= 2 && sigmas[0] <= 1.0 && sigmas.windows(2).all(|p| p[0] > p[1]), "noise levels fall from 1 at most to 0: {text} do not");
+    Ok(sigmas)
+}
+
 /// Where each of `count` pictures is written: `out` itself for one, `out` with the picture's number before its
 /// extension for several (picture-1.png, picture-2.png).
 fn numbered(out: &str, count: u32) -> Vec<PathBuf> {
@@ -436,6 +497,8 @@ fn image(words: &Words) -> Result<()> {
         "--control",
         "--control-strength",
         "--control-model",
+        "--negative",
+        "--sigmas",
     ])?;
     ensure!(words.plain.len() == 2, "one prompt, in quotes\n{USAGE}");
     let (prompt, out) = (&words.plain[1], words.option(&["-o", "--out"]).context("say where to write the picture: -o picture.png")?);
@@ -473,20 +536,26 @@ fn image(words: &Words) -> Result<()> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ensure!(!f8, "8-bit image products require NVIDIA kernels. Use --products bf16 on Apple Silicon.");
     ensure!(
-        !f8 || model.name.starts_with("klein") || matches!(model.family, Family::ZImage | Family::Ideogram | Family::Krea2(_)),
-        "8-bit products are for FLUX.2 Klein, Z-Image, Ideogram and Krea 2"
+        !f8 || model.name.starts_with("klein") || matches!(model.family, Family::ZImage | Family::Ideogram | Family::Krea2(_) | Family::Moss),
+        "8-bit products are for FLUX.2 Klein, Z-Image, Ideogram, Krea 2 and MOSS-Image"
     );
     let guidance = match model.guidance {
         Some(theirs) => Some(words.number("--guidance", theirs)?),
         None => {
             ensure!(
                 words.option(&["--guidance"]).is_none(),
-                "{} samples without guidance: --guidance is for klein-base, z-image and krea2",
+                "{} samples without guidance: --guidance is for klein-base, z-image, krea2 and moss",
                 model.title
             );
             None
         }
     };
+    ensure!(
+        model.family == Family::Moss || words.option(&["--negative", "--sigmas"]).is_none(),
+        "--negative and --sigmas are for moss and moss-base"
+    );
+    let sigmas = words.option(&["--sigmas"]).map(sigmas).transpose()?;
+    ensure!(sigmas.is_none() || words.option(&["--steps"]).is_none(), "--sigmas gives a noise level a step: --steps is not given with it");
     let mut files = paths.iter().map(|path| opened(path)).collect::<Result<Vec<_>>>()?;
     let loras = words.loras()?;
     ensure!(loras.is_empty() || adapter.is_none(), "--distill is a LoRA of its own: give it as one of the --lora instead");
@@ -512,6 +581,13 @@ fn image(words: &Words) -> Result<()> {
     if let Family::Krea2(kind) = model.family {
         ensure!(sampler == Sampler::Euler, "Krea 2 is sampled by euler only, for now");
         return krea2(&gpu, &files, kind, prompt, (rows, cols), (steps, guidance), (seed, threads, products), outs, start);
+    }
+    if model.family == Family::Moss {
+        ensure!(sampler == Sampler::Euler, "MOSS-Image is sampled by euler only, for now");
+        let sigmas = sigmas.unwrap_or_else(|| Moss::schedule(steps, Moss::SHIFT));
+        let prompts = [words.option(&["--negative"]).unwrap_or(""), prompt];
+        let guidance = guidance.filter(|g| *g != 1.0);
+        return moss(&gpu, &files, prompts, (rows, cols), sigmas, guidance, (seed, threads, products), outs, start);
     }
     if model.family == Family::ZImage {
         return z_image(&gpu, &files, adapter.as_ref(), prompt, (rows, cols), guidance.unwrap_or(zimage_pipeline::GUIDANCE), how, &from, outs, start);
@@ -578,7 +654,7 @@ impl Given {
             ensure!((sizes.0, sizes.1) == (sizes.2, sizes.3), "the mask is {} x {}, the picture {} x {}", sizes.2, sizes.3, sizes.0, sizes.1);
         }
         let references = words.pictures("--reference")?;
-        ensure!(image.is_none() || !matches!(family, Family::Krea2(_)), "--image is not for Krea 2 yet");
+        ensure!(image.is_none() || !matches!(family, Family::Krea2(_) | Family::Moss), "--image is not for Krea 2 and MOSS-Image yet");
         ensure!(references.is_empty() || family == Family::Klein, "--reference is for klein and klein-base (and `diffuse edit`)");
         ensure!(references.len() <= 4, "Klein is made from at most 4 references");
         let (control, model) = (words.option(&["--control"]).map(read_picture).transpose()?, words.option(&["--control-model"]));
@@ -623,7 +699,7 @@ impl Given {
                 Family::Klein => encoder.klein(&fitted)?,
                 Family::ZImage => encoder.z_image(&fitted)?,
                 Family::Ideogram => encoder.ideogram(&fitted)?,
-                Family::Krea2(_) => bail!("--image is not for Krea 2 yet"),
+                Family::Krea2(_) | Family::Moss => bail!("--image is not for Krea 2 and MOSS-Image yet"),
             };
             let pixels = mask.map(|mask| mask.covering(width, height).mask());
             let mask = pixels.as_ref().map(|m| if family == Family::ZImage { inputs::channel_mask(m, width) } else { inputs::token_mask(m, width) });
@@ -846,6 +922,58 @@ fn z_image(
     let decoder = zimage_pipeline::Decoder::load(gpu, &files[2][0], rows, cols)?;
     for (latents, out) in latents.iter().zip(outs) {
         written(from.finished(decoder.decode(latents)?), out)?;
+    }
+    eprintln!("{:.1} s in all", start.elapsed().as_secs_f64());
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn moss(
+    gpu: &Gpu,
+    files: &[Vec<WeightFile>],
+    prompts: [&str; 2],
+    (rows, cols): (u32, u32),
+    sigmas: Vec<f32>,
+    guidance: Option<f32>,
+    (seed, threads, products): (u64, usize, Products),
+    outs: Vec<Output>,
+    start: Instant,
+) -> Result<()> {
+    // (Without guidance the negative prompt is not read.)
+    let ids = moss_pipeline::ids(if guidance.is_some() { &prompts } else { &prompts[1..] })?;
+    let states = {
+        let longest = ids.iter().map(Vec::len).max().unwrap_or(0);
+        let encoder = moss_pipeline::TextEncoder::load(gpu, &files[0], longest, threads)?;
+        if encoder.parts() > 1 {
+            eprintln!("Qwen3.5 loaded in {} parts per prompt", encoder.parts());
+        }
+        ids.iter().map(|ids| encoder.states(ids)).collect::<Result<Vec<_>>>()?
+    };
+    let states: Vec<&[u8]> = states.iter().map(Vec::as_slice).collect();
+    let tokens = |i: usize| ids[i].len() as u32;
+    let prompt = tokens(ids.len() - 1);
+    eprintln!("the prompt read ({prompt} tokens): {:.1} s", start.elapsed().as_secs_f64());
+    let steps = sigmas.len() - 1;
+    let mut latents = Vec::new();
+    {
+        let negative = guidance.map(|_| tokens(0));
+        let layout = moss_pipeline::Layout { rows, cols, negative, prompt, sigmas, skipped: Some(Moss::SKIPPED), products };
+        let transformer = moss_pipeline::Transformer::load(gpu, &files[1], layout, threads)?;
+        if let (blocks @ 1.., bytes) = transformer.streamed() {
+            eprintln!("{blocks} of the transformer's blocks ({:.1} GB) stay in the machine's memory", bytes as f64 / 1e9);
+        }
+        eprintln!("the transformer ready: {:.1} s", transformer.loading.ready.as_secs_f64());
+        for picture in 0..outs.len() as u64 {
+            let noise = klein::noise(seed + picture, (rows * cols * Moss::LATENT) as usize);
+            let sampled = transformer.sample(&states, &noise, guidance.unwrap_or(1.0))?;
+            let kind = if guidance.is_some() { "guided " } else { "" };
+            eprintln!("seed {}: {steps} {kind}steps in {:.2} s ({})", seed + picture, sampled.took.as_secs_f64(), sampled.slow_steps());
+            latents.push(sampled.latents);
+        }
+    }
+    let decoder = klein::Decoder::load(gpu, &files[2][0], rows, cols)?;
+    for (latents, out) in latents.iter().zip(outs) {
+        written(decoder.decode(latents)?, out)?;
     }
     eprintln!("{:.1} s in all", start.elapsed().as_secs_f64());
     Ok(())
@@ -2041,7 +2169,7 @@ fn models(words: &Words) -> Result<()> {
         for (what, name) in model.files {
             match find_in(&folders, name) {
                 Some(path) => println!("  {what:<13} {}", path.display()),
-                None => println!("  {what:<13} missing: {name}"),
+                None => println!("  {what:<13} missing: {}", either(name)),
             }
         }
     }
@@ -2169,12 +2297,22 @@ mod tests {
     }
 
     #[test]
+    fn noise_levels_are_read_and_refused() {
+        assert_eq!(sigmas("1, 0.91").unwrap(), [1.0, 0.91, 0.0]);
+        assert_eq!(sigmas("1,0.5,0").unwrap(), [1.0, 0.5, 0.0]);
+        for wrong in ["", "0", "a", "0.5,0.9", "2,1", "1,1", "1,nan"] {
+            assert!(sigmas(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
     fn a_model_s_file_is_found_in_a_folder_inside() {
         let root = std::env::temp_dir().join(format!("diffuse-cli-test-{}", std::process::id()));
         let inside = root.join("vae").join("deeper");
         std::fs::create_dir_all(&inside).unwrap();
         std::fs::write(inside.join("flux2-vae.safetensors"), b"x").unwrap();
         assert_eq!(find(&root, "flux2-vae.safetensors", 4), Some(inside.join("flux2-vae.safetensors")));
+        assert_eq!(find_in(std::slice::from_ref(&root), "other.safetensors|flux2-vae.safetensors"), Some(inside.join("flux2-vae.safetensors")));
         assert_eq!((find(&root, "flux2-vae.safetensors", 1), find(&root, "missing.safetensors", 4)), (None, None));
         // No model is whole yet, and each says what it misses.
         let (other, folders) = (root.join("vae"), [root.clone()]);

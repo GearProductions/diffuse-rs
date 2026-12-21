@@ -72,6 +72,11 @@ impl Plan {
         self.buffers.len() - 1
     }
 
+    /// The weight buffer of that name, made the first time it is asked for.
+    pub fn weight(&mut self, name: &str, bytes: u64) -> usize {
+        self.buffer(name, bytes, Kind::Weight)
+    }
+
     /// A weight buffer made of several tensors of the file, one after another.
     pub fn weights(&mut self, name: &str, parts: &[String], bytes: u64) -> usize {
         let i = self.buffer(name, bytes, Kind::Weight);

@@ -45,11 +45,27 @@ pub struct Tower {
     pub bidirectional: bool,
     /// Layers from this one on read the refiner.
     pub refiner_from: Option<u32>,
+    /// Attention's heads of queries, and of keys and values.
+    pub heads: u32,
+    pub kv_heads: u32,
+    /// A DeltaNet's heads of values; its queries and keys have `LINEAR_HEADS`.
+    pub values: u32,
 }
 
 impl Tower {
-    pub const DIT: Tower = Tower { width: 2048, inter: 6144, layers: 24, bidirectional: true, refiner_from: Some(18) };
-    pub const TEXT: Tower = Tower { width: 1024, inter: 3584, layers: 24, bidirectional: false, refiner_from: None };
+    /// The heads of Qwen3.5's 0.8B and 2B, which ACE Music's towers are.
+    const SMALL: Tower = Tower {
+        width: 0,
+        inter: 0,
+        layers: 0,
+        bidirectional: false,
+        refiner_from: None,
+        heads: Tower::HEADS,
+        kv_heads: Tower::KV_HEADS,
+        values: Tower::LINEAR_HEADS,
+    };
+    pub const DIT: Tower = Tower { width: 2048, inter: 6144, layers: 24, bidirectional: true, refiner_from: Some(18), ..Tower::SMALL };
+    pub const TEXT: Tower = Tower { width: 1024, inter: 3584, layers: 24, ..Tower::SMALL };
     /// A DeltaNet's heads and their numbers (queries, keys and values alike).
     pub const LINEAR_HEADS: u32 = 16;
     pub const LINEAR_DIM: u32 = 128;
@@ -70,6 +86,29 @@ impl Tower {
     pub const QKV: u32 = 2 * 2048 + 2 * 512;
     /// Learnt rows the refiner reads.
     pub const REFINER_ROWS: u32 = 16;
+
+    /// Numbers a token of what either kind of mixer makes, before its last layer.
+    pub fn inner(&self) -> u32 {
+        assert_eq!(self.values * Self::LINEAR_DIM, self.heads * Self::DIM, "both mixers are as wide");
+        self.values * Self::LINEAR_DIM
+    }
+
+    /// The width of attention's first product (`QKV`), and of a DeltaNet's (`PROJ`): where its `z`, `b` and `a` are.
+    pub fn qkv(&self) -> u32 {
+        2 * self.inner() + 2 * self.kv_heads * Self::DIM
+    }
+    pub fn proj(&self) -> u32 {
+        self.a_at() + self.values
+    }
+    pub fn z_at(&self) -> u32 {
+        2 * Self::LINEAR_HEADS * Self::LINEAR_DIM + self.inner()
+    }
+    pub fn b_at(&self) -> u32 {
+        self.z_at() + self.inner()
+    }
+    pub fn a_at(&self) -> u32 {
+        self.b_at() + self.values
+    }
 
     /// Whether a layer is attention (every fourth) rather than a DeltaNet.
     pub fn attention(layer: u32) -> bool {
@@ -101,7 +140,7 @@ impl Tower {
 pub(crate) enum Derived {
     /// A Qwen3.5 norm's weights `w` as the floats `1 + w`.
     Norm(String),
-    /// A DeltaNet's convolution (`[channels][1][4]`) as floats.
+    /// A DeltaNet's convolution (`[channels][1][4]`), or a norm's weights, as floats.
     Taps(String),
     /// A DeltaNet's decays (the layer's name): `-exp(A_log)` of each head, then `dt_bias`, floats.
     Decays(String),
@@ -164,9 +203,9 @@ pub(crate) const HALF_TILE: Tiling = Tiling { scope: diffuse_spirv::Scope::Workg
 /// The calls of a tower's layers over `tokens` tokens (buffers of `rows` rows), from `from` to the stream buffer
 /// returned. `prefix` names the weights (`...transformer.layers.N`); `first` is the first audio row (the
 /// refiner's).
-fn tower(b: &mut Build, t: Tower, prefix: &str, tokens: u32, rows: u32, from: usize, turns: usize, first: u32) -> usize {
-    let (w, heads, dim) = (t.width, Tower::LINEAR_HEADS, Tower::LINEAR_DIM);
-    let inner = heads * dim;
+pub(crate) fn tower(b: &mut Build, t: Tower, prefix: &str, tokens: u32, rows: u32, from: usize, turns: usize, first: u32) -> usize {
+    let (w, heads, dim) = (t.width, t.values, Tower::LINEAR_DIM);
+    let (inner, qkv_width, proj_width) = (t.inner(), t.qkv(), t.proj());
     let stream = [b.p.buffer("stream.a", size(rows, w), Kind::Scratch), b.p.buffer("stream.b", size(rows, w), Kind::Scratch)];
     let middle = b.p.buffer("middle", size(rows, w), Kind::Scratch);
     let normed = b.p.buffer("normed", size(rows, w), Kind::Scratch);
@@ -182,20 +221,20 @@ fn tower(b: &mut Build, t: Tower, prefix: &str, tokens: u32, rows: u32, from: us
         let weights = b.norm(&format!("{layer}.input_layernorm.weight"), w);
         b.p.call(format!("{n}: norm"), norm.kernel(), norm.groups(), &[(from, 0), (weights, 0), (normed, 0)], 0.0);
         let start = if Tower::attention(n) {
-            let qkv = b.p.buffer("qkv", size(rows, Tower::QKV), Kind::Scratch);
+            let qkv = b.p.buffer("qkv", size(rows, qkv_width), Kind::Scratch);
             // (The keys and values past the last token, which the attention reads and does not use, stay zeros.)
             b.p.zeros_from(qkv, 0);
             let attended = b.p.buffer("attended", size(rows, inner), Kind::Scratch);
-            let weights = b.derived(&format!("{layer}.self_attn.qkv"), size(Tower::QKV, w), Derived::Attention(layer.clone()));
-            let g = Gemm::new(tokens, Tower::QKV, w, BF, TILE);
+            let weights = b.derived(&format!("{layer}.self_attn.qkv"), size(qkv_width, w), Derived::Attention(layer.clone()));
+            let g = Gemm::new(tokens, qkv_width, w, BF, TILE);
             b.p.call(format!("{n}: queries, gates, keys, values"), g.kernel(), g.groups(), &[(normed, 0), (weights, 0), (qkv, 0)], flops(&g));
             let scales =
                 [b.norm(&format!("{layer}.self_attn.q_norm.weight"), Tower::DIM), b.norm(&format!("{layer}.self_attn.k_norm.weight"), Tower::DIM)];
             let rope = QkRope {
                 tokens,
-                heads: Tower::HEADS,
+                heads: t.heads,
                 dim: Tower::DIM,
-                stride: Tower::QKV,
+                stride: qkv_width,
                 q_at: 0,
                 k_at: 2 * inner,
                 elem: BF,
@@ -210,20 +249,20 @@ fn tower(b: &mut Build, t: Tower, prefix: &str, tokens: u32, rows: u32, from: us
             };
             let binds = [(qkv, 0), (scales[0], 0), (scales[1], 0), (turns, 0)];
             b.p.call(format!("{n}: queries, norm and RoPE"), rope.kernel(), rope.groups(), &binds, 0.0);
-            let keys = QkRope { heads: Tower::KV_HEADS, side: Side::Keys, ..rope };
+            let keys = QkRope { heads: t.kv_heads, side: Side::Keys, ..rope };
             b.p.call(format!("{n}: keys, norm and RoPE"), keys.kernel(), keys.groups(), &binds, 0.0);
             // (A head of 256 in two parts of 128; blocks of 64 queries, for workgroups enough at 900 tokens.)
             let parts = 2;
             let attention = Attention {
-                heads: Tower::HEADS,
+                heads: t.heads,
                 tokens,
                 dim: Tower::DIM / parts,
                 elem: BF,
                 scale: 1.0 / (Tower::DIM as f32).sqrt(),
-                stride: Tower::QKV,
+                stride: qkv_width,
                 q_at: 0,
                 k_at: 2 * inner,
-                v_at: 2 * inner + Tower::KV_HEADS * Tower::DIM,
+                v_at: 2 * inner + t.kv_heads * Tower::DIM,
                 out_stride: inner,
                 out_offset: 0,
                 threads: 256,
@@ -233,7 +272,7 @@ fn tower(b: &mut Build, t: Tower, prefix: &str, tokens: u32, rows: u32, from: us
                 bounded: false,
                 shift: 0.0,
                 reload: true,
-                kv_group: Tower::HEADS / Tower::KV_HEADS,
+                kv_group: t.heads / t.kv_heads,
                 causal: !t.bidirectional,
                 limit: false,
                 parts,
@@ -251,19 +290,10 @@ fn tower(b: &mut Build, t: Tower, prefix: &str, tokens: u32, rows: u32, from: us
                 &[(qkv, 0), (qkv, 0), (qkv, 0), (attended, 0)],
                 attention_flops,
             );
-            let gate = SigmoidGate { tokens, width: inner, stride: Tower::QKV, gate_at: inner, elem: BF };
+            let gate = SigmoidGate { tokens, width: inner, stride: qkv_width, gate_at: inner, elem: BF };
             b.p.call(format!("{n}: gate"), gate.kernel(), gate.groups(), &[(attended, 0), (qkv, 0), (gated, 0)], 0.0);
             let start = if refiner {
-                let r = Refine {
-                    tokens,
-                    first,
-                    heads: Tower::HEADS,
-                    dim: Tower::DIM,
-                    q_stride: Tower::QKV,
-                    q_at: 0,
-                    keys: Tower::REFINER_ROWS,
-                    elem: BF,
-                };
+                let r = Refine { tokens, first, heads: t.heads, dim: Tower::DIM, q_stride: qkv_width, q_at: 0, keys: Tower::REFINER_ROWS, elem: BF };
                 let binds = refiner_binds(b, &layer, w, qkv, from, refined);
                 b.p.call(format!("{n}: refiner"), r.kernel(), r.groups(), &binds, 0.0);
                 refined
@@ -282,13 +312,13 @@ fn tower(b: &mut Build, t: Tower, prefix: &str, tokens: u32, rows: u32, from: us
             start
         } else {
             let lin = format!("{layer}.linear_attn");
-            let proj = b.p.buffer("proj", size(rows, Tower::PROJ), Kind::Scratch);
+            let proj = b.p.buffer("proj", size(rows, proj_width), Kind::Scratch);
             let scan_in = b.p.buffer("scan.in", rows as u64 * heads as u64 * 3 * dim as u64 * 4, Kind::Scratch);
             let gates = b.p.buffer("scan.gates", rows as u64 * heads as u64 * 2 * 4, Kind::Scratch);
             let scan_out = b.p.buffer("scan.out", rows as u64 * inner as u64 * 4, Kind::Scratch);
             let parts = ["in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"].map(|part| format!("{lin}.{part}.weight"));
-            let weights = b.p.weights(&format!("{lin}.proj"), &parts, size(Tower::PROJ, w));
-            let g = Gemm::new(tokens, Tower::PROJ, w, BF, TILE);
+            let weights = b.p.weights(&format!("{lin}.proj"), &parts, size(proj_width, w));
+            let g = Gemm::new(tokens, proj_width, w, BF, TILE);
             b.p.call(format!("{n}: queries, keys, values, gates"), g.kernel(), g.groups(), &[(normed, 0), (weights, 0), (proj, 0)], flops(&g));
             let reverse = t.reversed(n);
             // (f16 for the scan's input: it is read by every subgroup of a head, and the reference holds it in bf16.)
@@ -296,17 +326,22 @@ fn tower(b: &mut Build, t: Tower, prefix: &str, tokens: u32, rows: u32, from: us
             let prep = DeltaPrep {
                 tokens,
                 heads,
+                share: heads / Tower::LINEAR_HEADS,
                 dim,
-                stride: Tower::PROJ,
-                b_at: Tower::B_AT,
-                a_at: Tower::A_AT,
+                stride: proj_width,
+                b_at: t.b_at(),
+                a_at: t.a_at(),
                 elem: BF,
                 reverse,
                 raw: refiner,
                 input,
                 carry: Carry::None,
             };
-            let taps = b.derived(&format!("{lin}.conv1d.weight"), 3 * inner as u64 * 4 * 4, Derived::Taps(format!("{lin}.conv1d.weight")));
+            let taps = b.derived(
+                &format!("{lin}.conv1d.weight"),
+                (2 * Tower::LINEAR_HEADS * dim + inner) as u64 * 4 * 4,
+                Derived::Taps(format!("{lin}.conv1d.weight")),
+            );
             let decays = b.derived(&format!("{lin}.decays"), 2 * heads as u64 * 4, Derived::Decays(lin.clone()));
             let raw = b.p.buffer("raw", size(rows, inner), Kind::Scratch);
             let mut binds = vec![(proj, 0), (taps, 0), (decays, 0), (scan_in, 0), (gates, 0)];
@@ -318,8 +353,9 @@ fn tower(b: &mut Build, t: Tower, prefix: &str, tokens: u32, rows: u32, from: us
             // (Each token: two passes over the state, of two operations a number.)
             let scan_flops = 4.0 * tokens as f64 * heads as f64 * dim as f64 * dim as f64;
             b.p.call(format!("{n}: the recurrence"), scan.kernel(), scan.groups(), &[(scan_in, 0), (gates, 0), (scan_out, 0)], scan_flops);
-            let norm_weights = b.weight(&format!("{lin}.norm.weight"), size(1, dim));
-            let gn = GatedNorm { tokens, heads, dim, z_stride: Tower::PROJ, z_at: Tower::Z_AT, elem: BF, weights: BF, eps: 1e-6 };
+            // (Some files hold these weights in floats, some in bf16.)
+            let norm_weights = b.derived(&format!("{lin}.norm.weight"), dim as u64 * 4, Derived::Taps(format!("{lin}.norm.weight")));
+            let gn = GatedNorm { tokens, heads, dim, z_stride: proj_width, z_at: t.z_at(), elem: BF, weights: Elem::F32, eps: 1e-6 };
             b.p.call(format!("{n}: gated norm"), gn.kernel(), gn.groups(), &[(scan_out, 0), (proj, 0), (norm_weights, 0), (gated, 0)], 0.0);
             let start = if refiner {
                 let r = Refine { tokens, first, heads, dim, q_stride: inner, q_at: 0, keys: Tower::REFINER_ROWS, elem: BF };
@@ -394,6 +430,21 @@ pub fn text_rows(tokens: u32) -> u32 {
     tokens.next_multiple_of(128).max(128)
 }
 
+/// A tower that encodes a text of `rows` tokens (a multiple of 128): given `embeddings` (bf16) and `turns`
+/// (`Tower::turns`), it writes `states`, its last norm (bf16). `layers` is what its layers' names begin with, `norm`
+/// its last norm's weights.
+pub(crate) fn text_encoder(t: Tower, layers: &str, norm: &str, rows: u32) -> Build {
+    let mut b = Build::new();
+    let embeddings = b.p.buffer("embeddings", size(rows, t.width), Kind::Input);
+    let turns = b.p.buffer("turns", rows as u64 * Tower::TURNED as u64 * 4, Kind::Input);
+    let last = tower(&mut b, t, layers, rows, rows, embeddings, turns, rows);
+    let states = b.p.buffer("states", size(rows, t.width), Kind::Output);
+    let weights = b.norm(norm, t.width);
+    let norm = RmsNorm { tokens: rows, width: t.width, elem: BF, weights: Elem::F32, eps: 1e-6 };
+    b.p.call("last norm", norm.kernel(), norm.groups(), &[(last, 0), (weights, 0), (states, 0)], 0.0);
+    b
+}
+
 /// A text encoder over a text's tokens (held in `text_rows`; the rows past the text are zeros, and no token
 /// before them sees them).
 #[derive(Clone, Copy, Debug)]
@@ -410,18 +461,8 @@ impl AceText {
     }
 
     fn build(&self) -> Build {
-        let t = Tower::TEXT;
-        let rows = text_rows(self.tokens);
-        let mut b = Build::new();
-        let embeddings = b.p.buffer("embeddings", size(rows, t.width), Kind::Input);
-        let turns = b.p.buffer("turns", rows as u64 * Tower::TURNED as u64 * 4, Kind::Input);
         let prefix = self.encoder.prefix();
-        let last = tower(&mut b, t, &format!("{prefix}.transformer"), rows, rows, embeddings, turns, rows);
-        let states = b.p.buffer("states", size(rows, t.width), Kind::Output);
-        let weights = b.norm(&format!("{prefix}.norm.weight"), t.width);
-        let norm = RmsNorm { tokens: rows, width: t.width, elem: BF, weights: Elem::F32, eps: 1e-6 };
-        b.p.call("last norm", norm.kernel(), norm.groups(), &[(last, 0), (weights, 0), (states, 0)], 0.0);
-        b
+        text_encoder(Tower::TEXT, &format!("{prefix}.transformer"), &format!("{prefix}.norm.weight"), text_rows(self.tokens))
     }
 
     /// The `embeddings` buffer for a text's ids, from the file's table.
@@ -549,11 +590,29 @@ impl AceDit {
     }
 }
 
-/// Fills a plan's derived weights (`AceText` or `AceDit`, the same file) from the file, `threads` folding the
+/// Fills a plan's derived weights (`AceText` or `AceDit`, the same file) from the model's files, `threads` folding the
 /// products.
-fn fill_derived(gpu: &Gpu, loaded: &Loaded, derived: &[(usize, Derived)], file: &WeightFile, threads: usize) -> Result<()> {
+pub(crate) fn fill_derived(gpu: &Gpu, loaded: &Loaded, derived: &[(usize, Derived)], files: &[WeightFile], threads: usize) -> Result<()> {
+    each_derived(&loaded.plan, derived, files, threads, &mut |name, bytes| gpu.fill(loaded, name, &bytes))
+}
+
+/// Each of a plan's derived weights made from the model's files and handed to `give` with its buffer's name.
+pub(crate) fn each_derived(
+    plan: &Plan,
+    derived: &[(usize, Derived)],
+    files: &[WeightFile],
+    threads: usize,
+    give: &mut dyn FnMut(&str, Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    let holder = |name: &str| -> Result<&WeightFile> {
+        files.iter().find(|f| f.get(name).is_some()).with_context(|| match files {
+            [file] => format!("{}: no tensor named {name}", file.path().display()),
+            _ => format!("none of the model's {} files has a tensor named {name}", files.len()),
+        })
+    };
     let numbers = |name: &str| -> Result<(Vec<f32>, Vec<u64>)> {
-        let tensor = file.get(name).with_context(|| format!("{}: no tensor named {name}", file.path().display()))?;
+        let file = holder(name)?;
+        let tensor = file.get(name).expect("this file holds it");
         let bytes = file.bytes(name)?;
         let v = match &tensor.dtype {
             Dtype::BF16 => bytes.as_chunks::<2>().0.iter().map(|b| from_bf16(u16::from_le_bytes(*b))).collect(),
@@ -570,7 +629,7 @@ fn fill_derived(gpu: &Gpu, loaded: &Loaded, derived: &[(usize, Derived)], file: 
         let ins = shape[1] as usize;
         let d = Tower::DIM as usize;
         for half in 0..2 {
-            for h in 0..Tower::HEADS as usize {
+            for h in 0..shape[0] as usize / (2 * d) {
                 out.extend_from_slice(&q[(h * 2 * d + half * d) * ins..][..d * ins]);
             }
         }
@@ -581,7 +640,7 @@ fn fill_derived(gpu: &Gpu, loaded: &Loaded, derived: &[(usize, Derived)], file: 
     let halves = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| to_bf16(*x).to_le_bytes()).collect() };
     let w = AceDit::WIDTH as usize;
     for (buffer, how) in derived {
-        let space = &loaded.plan.buffers[*buffer];
+        let space = &plan.buffers[*buffer];
         let bytes = match how {
             Derived::Norm(name) => floats(&numbers(name)?.0.iter().map(|v| 1.0 + v).collect::<Vec<_>>()),
             Derived::Taps(name) => floats(&numbers(name)?.0),
@@ -595,7 +654,8 @@ fn fill_derived(gpu: &Gpu, loaded: &Loaded, derived: &[(usize, Derived)], file: 
                 // The rows straight from the file's bf16 numbers, in the product's order.
                 let k = *k as usize;
                 let rows_of = |name: &str| -> Result<Vec<&[u8]>> {
-                    let tensor = file.get(name).with_context(|| format!("{}: no tensor named {name}", file.path().display()))?;
+                    let file = holder(name)?;
+                    let tensor = file.get(name).expect("this file holds it");
                     ensure!(matches!(tensor.dtype, Dtype::BF16), "{name} is {}, not bf16", tensor.dtype.name());
                     ensure!(tensor.shape.last() == Some(&(k as u64)), "{name} is not of rows of {k} numbers");
                     Ok(file.bytes(name)?.chunks(2 * k).collect())
@@ -607,7 +667,7 @@ fn fill_derived(gpu: &Gpu, loaded: &Loaded, derived: &[(usize, Derived)], file: 
                         let d = Tower::DIM as usize;
                         let mut rows = Vec::new();
                         for half in 0..2 {
-                            for h in 0..Tower::HEADS as usize {
+                            for h in 0..q.len() / (2 * d) {
                                 rows.extend_from_slice(&q[h * 2 * d + half * d..][..d]);
                             }
                         }
@@ -665,7 +725,7 @@ fn fill_derived(gpu: &Gpu, loaded: &Loaded, derived: &[(usize, Derived)], file: 
             }
         };
         ensure!(bytes.len() as u64 == space.bytes, "{} made {} bytes, the plan holds {}", space.name, bytes.len(), space.bytes);
-        gpu.fill(loaded, &space.name, &bytes)?;
+        give(&space.name, bytes)?;
     }
     Ok(())
 }
@@ -691,7 +751,8 @@ fn fold(rows: usize, cols: usize, threads: usize, f: impl Fn(usize, usize) -> f6
 /// A plan on the card with its weights: the file's (read straight to the card) and the derived ones.
 pub(crate) fn load(gpu: &Gpu, plan: Plan, derived: &[(usize, Derived)], file: &WeightFile, threads: usize) -> Result<Loaded> {
     let loaded = gpu.load(plan)?;
-    let filled = crate::load::weights(gpu, &loaded, file, threads).and_then(|_| fill_derived(gpu, &loaded, derived, file, threads));
+    let filled =
+        crate::load::weights(gpu, &loaded, file, threads).and_then(|_| fill_derived(gpu, &loaded, derived, std::slice::from_ref(file), threads));
     if let Err(e) = filled {
         gpu.unload(loaded);
         return Err(e);

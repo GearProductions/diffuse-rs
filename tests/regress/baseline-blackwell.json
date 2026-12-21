@@ -66,6 +66,30 @@
  "lora-klein-image": {
   "sha256 lora-klein.png": "bf2346fc9f0ac4dc0f75ef901fee07ec92cf1a66bfd906369a45d22a608a3368"
  },
+ "moss-pass": {
+  "error 1": 0.0211,
+  "error 2": 0.02326,
+  "time pass ms": 90.1
+ },
+ "moss-pass-i8": {
+  "error 1": 0.04131,
+  "error 2": 0.04033,
+  "time pass ms": 55.4
+ },
+ "moss-sample": {
+  "error 1": 0.08208,
+  "time step ms": 95.1
+ },
+ "moss-states": {
+  "error 1": 0.03048,
+  "error 2": 0.02062,
+  "time prompt ms": 27.7,
+  "time prompt ms 2": 26.5
+ },
+ "moss-states-parts": {
+  "error 1": 0.03048,
+  "error 2": 0.02062
+ },
  "products": {
   "error product": 0.0282,
   "error product 2": 0.0352,

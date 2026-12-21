@@ -120,6 +120,9 @@ pub struct Gemm {
     /// SiLU of the sum and the bias, rounded to bf16 first as the layer's result is (a timestep's MLP). With a
     /// bias only.
     pub silu: bool,
+    /// A pair's activation in place of `silu(first) * second`: MOSS-Image's soft-capped gate, the first the hidden
+    /// numbers and the second their gate, `25 tanh(first / 25) * 4 tanh(second / 4) sigmoid(second)` (`Kb::situ`).
+    pub situ: bool,
     /// One more buffer, the last: a float a row of `A` its sums are multiplied by (8-bit float rows packed on the
     /// card, `PackF8`). In PTX only: such a product runs on NVIDIA's cards from Ada on.
     pub row_scales: bool,
@@ -553,6 +556,7 @@ impl Gemm {
             scales: false,
             tanh: false,
             silu: false,
+            situ: false,
             row_scales: false,
             int8: false,
         };
@@ -653,6 +657,7 @@ impl Gemm {
             scales: g.scales,
             gelu: g.gelu,
             tanh: g.tanh,
+            situ: g.situ,
             silu: g.silu,
             f8: eight,
             row_scales: g.row_scales,
@@ -695,6 +700,7 @@ impl Gemm {
         assert!(!bytes || (g.a.is_float() && g.a.bytes() == 2 && g.scales), "8-bit weights widen to halves and have scales");
         assert!(!g.scales || g.acc == Elem::F32, "scaled sums are floats");
         assert!(!g.tanh || g.gelu || g.pair != 0, "the tanh approximation is of a GELU or of a pair");
+        assert!(!g.situ || (g.pair != 0 && !g.tanh), "the capped gate is a pair's");
         if let Some(conv) = g.conv.filter(|c| c.step == 0) {
             let whole = g.m == conv.image.pixels() * conv.frames && g.w_at == 0 && g.panel == 0;
             let w = conv.window;
@@ -761,6 +767,10 @@ impl Gemm {
         let (f32t, u32t) = (kb.ty(Elem::F32), kb.ty(Elem::U32));
         let pair = (g.pair != 0).then(|| {
             kb.func(f32t, &[u32t, u32t, f32t, f32t], move |kb, p| {
+                if g.situ {
+                    let v = kb.situ(p[2], p[3]);
+                    return if round_at_pair { kb.nearest(to, v) } else { v };
+                }
                 if g.tanh {
                     let a = kb.gelu_tanh(p[2]);
                     let v = kb.fmul(a, p[3]);

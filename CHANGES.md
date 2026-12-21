@@ -47,6 +47,14 @@
   `euler-ancestral`, `lcm`, `er-sde`, `res-2m` and `res-2s`, checked against ComfyUI's functions (`sampler_check`, against
   `scripts/reference/sampler_ref.py`). Each is a table of weights made before the first step
   (`diffuse_models::sampler`), which any model trained on straight paths can follow.
+- MOSS-Image (`diffuse image --model moss`, the instruction-tuned one, or `moss-base`; 5B, Apache-2.0), from ComfyUI's
+  files or its makers' folders, in bf16 or 8 bits, any size, with a negative prompt (`--negative`) and its few-step
+  LoRAs (`--sigmas` gives the noise levels one was trained at). On an RTX 5090 a 1024 x 1024 picture of 50 guided steps
+  takes 27.6 s in bf16 against ComfyUI's 30.4 s, and 4 steps with a LoRA 1.3 s against 1.5 s. In 8 bits it takes 12.7 s,
+  behind the 10.6 s of ComfyUI's int8 file; 4 steps take 0.7 s on both. A pass in bf16 is as near the makers' f32 as
+  PyTorch's bf16 pass. The library: `diffuse_models::moss_pipeline`. Not run on Apple Silicon yet.
+- Qwen3.5 9B's text tower as a text encoder, whole or in parts on a card that cannot hold it, and Qwen3.5's tokenizer;
+  FLUX.2's small decoder.
 - LoRAs on every image model (`diffuse image --lora file[:strength]`, `diffuse edit --lora`), any number at once: merged
   into the transformer's weights as they load, so a step costs nothing more and 8-bit products and streaming work
   as before. LoRA, LoKr, LoHa and whole differences, under the makers' names, diffusers' or kohya's; few-step ones

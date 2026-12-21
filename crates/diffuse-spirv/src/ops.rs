@@ -199,6 +199,12 @@ impl Kb {
         let ptr = self.at(buf, index);
         self.b.load(t, None, ptr, None, []).unwrap()
     }
+    /// One number written to a buffer of unsigned integers.
+    pub fn store_u32(&mut self, buf: crate::Buf, index: Word, value: Word) {
+        assert!(buf.elem == Elem::U32, "the buffer holds unsigned integers");
+        let ptr = self.at(buf, index);
+        self.b.store(ptr, value, None, []).unwrap();
+    }
     /// Sixteen bytes of a buffer of quads (`storage_quads`) at `index` (counted in quads), as four unsigned integers.
     pub fn load_quad(&mut self, buf: crate::Buf, index: Word) -> [Word; 4] {
         let t = self.b.type_vector(self.t_u32, 4);

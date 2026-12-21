@@ -450,7 +450,7 @@ libraries:
   same version's user-space libraries, taken from NVIDIA's installer, make up for it:
 
 ```
-V=$(sed -n 's/.*Kernel Module *\([0-9.]*\).*/\1/p' /proc/driver/nvidia/version)
+V=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1)
 curl -fLO https://us.download.nvidia.com/XFree86/Linux-x86_64/$V/NVIDIA-Linux-x86_64-$V.run
 sh NVIDIA-Linux-x86_64-$V.run --extract-only --target nv && cd nv
 for f in libGLX_nvidia libEGL_nvidia libnvidia-glcore libnvidia-eglcore libnvidia-glsi libnvidia-glvkspirv libnvidia-gpucomp libnvidia-tls; do

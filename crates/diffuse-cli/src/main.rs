@@ -305,7 +305,7 @@ diffuse video \"a prompt\" -o clip.avi|clip.mp4 [--size 768x512] [--frames 121] 
               [--image picture.png@FRAME[:STRENGTH][:replace|:guide]]... [--image-crf 18] [--stages 2|1] [--stage1-steps 8] [--stage2-steps 3]
               [--dev plain|fine] [--steps 30] [--guidance 3] [--sound-guidance 7] [--negative \"what to avoid\"]
               [--chunk 97] [--carry 25] [--extend clip.mp4] [--sound voice.wav] [--retake clip.mp4 --from 1.5 --to 3 [--keep picture|sound]]
-              [--dfr 1|2|4 [--stages 2|3]]
+              [--dfr 1|2|4 [--stages 2|3]] [--sparse 1.3]
 diffuse sound \"a prompt\" -o sound.wav [--seconds 5] [--seed 1] [--lora file.safetensors[:STRENGTH]]... [--group 128|32] [--models <folder>]
 diffuse hdr clip.mp4 -o clip_hdr.mp4 [--input-colorspace srgb_gamma|srgb] [--exr-colorspace acescg|acescct|srgb_linear] [--exr-depth 16|32] [--frames 385] [--seed 10]
             [--group 128|32] [--tile 1024x576] [--tile-overlap 512x288] [--tile-frames 49] [--frame-overlap 24] [--models <folder>]
@@ -1481,6 +1481,7 @@ fn video(words: &Words) -> Result<()> {
         "--chunk",
         "--carry",
         "--dev",
+        "--sparse",
         "--negative",
         "--steps",
         "--guidance",
@@ -1528,7 +1529,19 @@ fn video(words: &Words) -> Result<()> {
     if let Some(times) = dfr {
         ensure!([1, 2, 4].contains(&times), "--dfr is how many times the frames a second: 1, 2 or 4, not {times}");
         ensure!(stages == 2 || stages == 3, "--dfr is made in 2 stages, or in 3 with a last one at twice the size");
-        let not = ["--tile", "--tile-frames", "--guide", "--chunk", "--extend", "--retake", "--sound", "--dev", "--stage1-steps", "--stage2-steps"];
+        let not = [
+            "--tile",
+            "--tile-frames",
+            "--guide",
+            "--chunk",
+            "--extend",
+            "--retake",
+            "--sound",
+            "--dev",
+            "--sparse",
+            "--stage1-steps",
+            "--stage2-steps",
+        ];
         for name in not {
             ensure!(words.option(&[name]).is_none(), "--dfr goes without {name}");
         }
@@ -1656,6 +1669,8 @@ fn video(words: &Words) -> Result<()> {
         dev.is_none() || ["--stage1-steps", "--stage2-steps"].iter().all(|name| words.option(&[name]).is_none()),
         "--stage1-steps and --stage2-steps are the distilled model's: --steps is the dev model's"
     );
+    let sparse: Option<f32> = words.option(&["--sparse"]).map(str::parse).transpose().context("--sparse is a number: 1, 1.3")?;
+    ensure!(sparse.is_none_or(|tau| (0.0..=3.0).contains(&tau)), "--sparse is from 0 (half of the blocks attended to) to 3 (few): 1.3 is a tenth");
     let mut request = diffuse_models::ltx_pipeline::Request {
         prompt: words.plain[1].clone(),
         width,
@@ -1674,6 +1689,7 @@ fn video(words: &Words) -> Result<()> {
         retake,
         heard,
         dev,
+        sparse,
     };
     ensure!([32, 64, 128].contains(&request.group), "--group is 32, 64 or 128, not {}", request.group);
     let threads: usize = words.number("--threads", 8)?;

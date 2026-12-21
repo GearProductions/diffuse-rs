@@ -156,6 +156,9 @@ impl<'a> Prompt<'a> {
     }
 }
 
+/// A pass, whether its attention is sparse, and the plan's calls it runs.
+type Listed = ((Pass, bool), std::rc::Rc<Vec<usize>>);
+
 /// LTX's transformer on the card, laid out for one size of video and audio and a stage's steps.
 pub struct Transformer<'a> {
     held: Held<'a>,
@@ -171,8 +174,11 @@ pub struct Transformer<'a> {
     /// The stage's tokens and tiles, and the tile whose places are on the card.
     pub scene: Scene,
     tile: std::cell::Cell<Option<usize>>,
-    /// The calls of each pass of a guided step (`Layout::calls`), as they are first run.
-    calls: std::cell::RefCell<Vec<(Pass, std::rc::Rc<Vec<usize>>)>>,
+    /// The calls of each pass of a guided step, sparse or whole (`Layout::calls`), as they are first run.
+    calls: std::cell::RefCell<Vec<Listed>>,
+    /// The card's order of the tile's tokens where the attention is sparse (`diffuse_spirv::sparse::compact`): the token
+    /// at each of its rows.
+    order: std::cell::RefCell<Vec<u32>>,
 }
 
 /// An IC-LoRA of LTX-2.5's transformer at a strength: its file, and its layers and rank as the transformer's plan
@@ -272,6 +278,7 @@ impl<'a> Transformer<'a> {
             scene,
             tile: std::cell::Cell::new(None),
             calls: Default::default(),
+            order: Default::default(),
         };
         made.sound()?;
         made.at(0)?;
@@ -388,16 +395,29 @@ impl<'a> Transformer<'a> {
             return Ok(());
         }
         let (gpu, held, m, window) = (self.held.gpu, &*self.held, self.model, &self.scene.windows[tile]);
+        // (Sparse, the tokens in blocks near each other: the video's own, then those after them. The model reads a
+        // token's place from its turns, not from its row.)
+        let order: Vec<u32> = if m.sparse.is_some() {
+            let own = m.video_tokens() as usize;
+            let extra = diffuse_spirv::sparse::compact(&window.places[own..]).into_iter().map(|t| t + own as u32);
+            diffuse_spirv::sparse::compact(&window.places[..own]).into_iter().chain(extra).collect()
+        } else {
+            (0..window.places.len() as u32).collect()
+        };
+        fn put<T: Copy>(order: &[u32], of: &[T]) -> Vec<T> {
+            order.iter().map(|&t| of[t as usize]).collect()
+        }
         if m.frames != 0 {
-            let [turns, cross] = m.video_turns(&window.places);
+            let [turns, cross] = m.video_turns(&put(&order, &window.places));
             gpu.fill(held, "turns.video", &bytes_of(&turns))?;
             gpu.fill(held, "turns.video_cross", &bytes_of(&cross))?;
-            gpu.fill(held, "start.video", &m.video_start(&window.marked, &self.keyframe))?;
+            gpu.fill(held, "start.video", &m.video_start(&put(&order, &window.marked), &self.keyframe))?;
         }
         gpu.fill(held, "counts", &m.counts(window.extra.len() as u32))?;
         if m.masks[0] > 1 {
-            gpu.fill(held, "levels.video", &Layout::token_levels(m.video_rows(), &window.level))?;
+            gpu.fill(held, "levels.video", &Layout::token_levels(m.video_rows(), &put(&order, &window.level)))?;
         }
+        *self.order.borrow_mut() = if m.sparse.is_some() { order } else { Vec::new() };
         self.tile.set(Some(tile));
         Ok(())
     }
@@ -608,34 +628,42 @@ impl<'a> Transformer<'a> {
             v.resize(rows as usize * row, 0);
             v
         };
+        let order = self.order.borrow();
         if m.frames != 0 {
-            gpu.fill(loaded, "latent.video", &pad(video, m.video_rows()))?;
+            let ordered: Vec<u8> = order.iter().flat_map(|&t| &video[t as usize * row..][..row]).copied().collect();
+            gpu.fill(loaded, "latent.video", &pad(if order.is_empty() { video } else { &ordered }, m.video_rows()))?;
         }
         if m.audio != 0 {
             gpu.fill(loaded, "latent.audio", &pad(audio, m.audio_rows()))?;
         }
         let shifts = m.shifts();
         let mut by: Vec<(&str, u64)> = shifts.names.iter().zip(shifts.bytes).map(|(n, b)| (*n, b * step as u64)).collect();
-        let took = if m.guided {
+        ensure!(m.guided || pass == Pass::Prompt, "a transformer laid out without guidance");
+        let took = if m.guided || m.sparse.is_some() {
             if pass == Pass::Negative {
                 for name in ["context.video", "context.audio"] {
                     let space = loaded.plan.buffers.iter().find(|b| b.name == name).context("the contexts")?;
                     by.push((name, space.bytes / 2));
                 }
             }
-            let calls = self.calls.borrow().iter().find(|(p, _)| *p == pass).map(|(_, calls)| calls.clone());
+            let kind = (pass, m.sparse.is_some_and(|s| step >= s.whole as usize));
+            let calls = self.calls.borrow().iter().find(|(k, _)| *k == kind).map(|(_, calls)| calls.clone());
             let calls = calls.unwrap_or_else(|| {
-                let calls = std::rc::Rc::new(m.calls(pass));
-                self.calls.borrow_mut().push((pass, calls.clone()));
+                let calls = std::rc::Rc::new(m.calls(kind.0, kind.1));
+                self.calls.borrow_mut().push((kind, calls.clone()));
                 calls
             });
             gpu.run_listed_shifted(loaded, &calls, 1, &by)?
         } else {
-            ensure!(pass == Pass::Prompt, "a transformer laid out without guidance");
             gpu.run_plan_shifted(loaded, m.preparing()..loaded.plan.calls.len(), 1, &by)?
         };
         let mut v = if m.frames == 0 { Vec::new() } else { gpu.read(loaded, "velocity.video")? };
         v.truncate(video.len());
+        if !order.is_empty() {
+            let mut back = vec![0; v.len()];
+            order.iter().zip(v.chunks(row)).for_each(|(&t, of)| back[t as usize * row..][..row].copy_from_slice(of));
+            v = back;
+        }
         let a = if m.audio == 0 {
             Vec::new()
         } else {
@@ -1663,6 +1691,10 @@ pub struct Request {
     pub heard: Option<Stereo>,
     /// The dev model's way, when the transformer's file is the dev model's: the distilled model's when none.
     pub dev: Option<Dev>,
+    /// The video's attention spared at the full size, for long and large clips: only the blocks of tokens whose score is
+    /// this many standard deviations over their row's mean are computed exactly, the others by their means (1: about a
+    /// sixth; 1.3: a tenth). Another clip than without, near it. None: every token attends to every token.
+    pub sparse: Option<f32>,
 }
 
 /// How the dev model makes a clip (`TI2VidTwoStagesPipeline`, and `TI2VidTwoStagesHQPipeline` when `fine`): the first
@@ -2413,8 +2445,17 @@ fn made(
     let start = Instant::now();
     let layout = |run: &Run| {
         let lora = request.guide.as_ref().filter(|_| run.guided).map(|g| g.lora.lora).unwrap_or_default();
-        Layout { lora, guided: run.how.guidance.is_some(), ..Layout::of(run.how.levels(&run.sigmas).len() as u32, request.group) }
+        let steps = run.how.levels(&run.sigmas).len() as u32;
+        // (Sparse at the full size, where there are tokens enough: and from noise, whole over the first fifth of the
+        // levels, where the picture is laid out.)
+        let long = run.scenes.iter().all(|s| s.layout(Layout::of(steps, 0)).sequence() >= crate::ltx_transformer::Sparse::LEAST);
+        let whole = if run.sigmas[0] == 1.0 { steps.div_ceil(5) } else { 0 };
+        let sparse = request.sparse.filter(|_| !run.half && long).map(|tau| crate::ltx_transformer::Sparse { tau, whole });
+        Layout { lora, guided: run.how.guidance.is_some(), sparse, ..Layout::of(steps, request.group) }
     };
+    if request.sparse.is_some() && runs.iter().all(|run| layout(run).sparse.is_none()) {
+        watch.say(format!("(attending whole all the same: fewer than {} tokens at the full size)", crate::ltx_transformer::Sparse::LEAST));
+    }
     for (i, run) in runs.iter().enumerate() {
         let (scene, n) = (&run.scenes[0], run.scenes[0].windows.len());
         if n > 1 {
@@ -2862,6 +2903,7 @@ mod tests {
             retake: None,
             heard: None,
             dev: None,
+            sparse: None,
         }
     }
 

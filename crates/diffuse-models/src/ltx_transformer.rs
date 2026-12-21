@@ -85,6 +85,24 @@ pub struct Transformer {
     /// Whether the plan holds what the guiding passes need: two contexts, and the calls of `Pass::Values` and
     /// `Pass::Apart`.
     pub guided: bool,
+    /// The video's self-attention computed on the blocks of tokens that matter, the others by their means
+    /// (`diffuse_spirv::sparse`): how it chooses them, and the passes that are whole all the same. The tokens are then to
+    /// come in the order of `sparse::compact`.
+    pub sparse: Option<Sparse>,
+}
+
+/// Which of a stage's passes attend sparsely, and how few blocks they keep.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sparse {
+    /// Standard deviations over its row's mean that a block's score must reach to be computed exactly.
+    pub tau: f32,
+    /// The stage's first noise levels whose passes attend to everything: where the picture is laid out.
+    pub whole: u32,
+}
+
+impl Sparse {
+    /// Tokens under which a video's attention is not worth sparing.
+    pub const LEAST: u32 = 4096;
 }
 
 /// The passes of a guided step.
@@ -100,14 +118,16 @@ pub enum Pass {
     Apart,
 }
 
-/// Which passes run a call: all of them, or those with (or without) the perturbed block's attentions, the crossings.
+/// Which passes run a call, of those not every pass runs: those with (or without) the perturbed block's attentions, the crossings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Of {
-    All,
     Attending,
     Handing,
     Crossing,
     Alone,
+    /// The whole self-attention of a plan that has the sparse one too, and the sparse one.
+    Whole,
+    Spare,
 }
 
 /// A LoRA's layers and rank, as the plan holds it: each layer's `B` (its outputs x rank, the strength folded in)
@@ -141,7 +161,20 @@ impl Transformer {
 
     /// For a stage of `steps` in weights of `group` (0: bf16), with no size yet: `ltx_tokens::Scene::layout` gives it.
     pub fn of(steps: u32, group: u32) -> Transformer {
-        Transformer { frames: 0, rows: 0, cols: 0, extra: 0, masks: [1; 2], audio: 0, steps, group, exact: &[], lora: Lora::default(), guided: false }
+        Transformer {
+            frames: 0,
+            rows: 0,
+            cols: 0,
+            extra: 0,
+            masks: [1; 2],
+            audio: 0,
+            steps,
+            group,
+            exact: &[],
+            lora: Lora::default(),
+            guided: false,
+            sparse: None,
+        }
     }
 
     pub fn video_tokens(&self) -> u32 {
@@ -291,18 +324,21 @@ impl Transformer {
         self.laid().0
     }
 
-    /// The calls of a pass, in order: all after the preparing ones unless the plan is guided.
-    pub fn calls(&self, pass: Pass) -> Vec<usize> {
+    /// The calls of a pass, in order, its video's self-attention `sparse` or whole: all after the preparing ones unless
+    /// the plan is guided or has both.
+    pub fn calls(&self, pass: Pass, sparse: bool) -> Vec<usize> {
         let runs = |of: &Of| match of {
-            Of::All => true,
+            Of::Whole => !sparse,
+            Of::Spare => sparse,
             Of::Attending => pass != Pass::Values,
             Of::Handing => pass == Pass::Values,
             Of::Crossing => pass != Pass::Apart,
             Of::Alone => pass == Pass::Apart,
         };
         let (plan, only) = self.laid();
-        let of = |i: usize| only.iter().find(|(calls, _)| calls.contains(&i)).map_or(Of::All, |(_, of)| *of);
-        (self.preparing()..plan.calls.len()).filter(|&i| runs(&of(i))).collect()
+        // (A call may be of two kinds: the whole attention of the perturbed block.)
+        let runs = |i: usize| only.iter().filter(|(calls, _)| calls.contains(&i)).all(|(_, of)| runs(of));
+        (self.preparing()..plan.calls.len()).filter(|&i| runs(i)).collect()
     }
 
     /// The plan, and which passes run its calls where that is not all of them.
@@ -481,6 +517,23 @@ impl Transformer {
         let cross_kv =
             [p.buffer("cross_kv.video", size(tv, 2 * AUDIO), Kind::Scratch), p.buffer("cross_kv.audio", size(ta, 2 * AUDIO), Kind::Scratch)];
         let cross_out = [p.buffer("cross_out.video", size(tv, AUDIO), Kind::Scratch), p.buffer("cross_out.audio", size(ta, AUDIO), Kind::Scratch)];
+        let spare = self.sparse.filter(|_| self.frames != 0);
+        let spared = spare.map(|_| {
+            let k = diffuse_spirv::sparse::Sparse {
+                heads: HEADS,
+                tokens: tv,
+                dim: VIDEO / HEADS,
+                elem: bf,
+                scale: 0.0,
+                stride: 3 * VIDEO,
+                q_at: 0,
+                k_at: 0,
+                v_at: 0,
+                out_stride: VIDEO,
+                tau: 0.0,
+            };
+            [p.buffer("sparse.means", k.pooled_bytes(), Kind::Scratch), p.buffer("sparse.map", k.map_bytes(), Kind::Scratch)]
+        });
         let rows_of = [tv, ta];
         let width = [VIDEO, AUDIO];
         let dim = [VIDEO / HEADS, AUDIO / HEADS];
@@ -584,6 +637,30 @@ impl Transformer {
                 }
                 let a = attention(d, t, 0, 3 * w, 0, w, 2 * w, w);
                 let count = (counts, 16 * s as u64);
+                if let Some(sparse) = spare.filter(|_| s == 0) {
+                    let k = diffuse_spirv::sparse::Sparse {
+                        heads: HEADS,
+                        tokens: t,
+                        dim: d,
+                        elem: bf,
+                        scale: a.scale,
+                        stride: 3 * w,
+                        q_at: 0,
+                        k_at: w,
+                        v_at: 2 * w,
+                        out_stride: w,
+                        tau: sparse.tau,
+                    };
+                    let [means, map] = spared.expect("the sparse plan has its means and map");
+                    let first = p.calls.len();
+                    p.call(format!("{b} {l}: blocks' means"), k.pool(), k.pool_groups(), &[(qkv[s], 0), (means, 0), count], 0.0);
+                    p.call(format!("{b} {l}: blocks' scores"), k.score(), k.score_groups(), &[(means, 0), (map, 0)], 0.0);
+                    p.call(format!("{b} {l}: blocks chosen"), k.choose(), k.choose_groups(), &[(map, 0), count], 0.0);
+                    let binds = [(qkv[s], 0), (means, 0), (map, 0), count, (attended[s], 0)];
+                    p.call(format!("{b} {l}: sparse attention"), k.attend(), k.attend_groups(), &binds, 0.0);
+                    only.push((first..p.calls.len(), Of::Spare));
+                    only.push((p.calls.len()..p.calls.len() + 1, Of::Whole));
+                }
                 p.call(
                     format!("{b} {l}: attention"),
                     a.kernel(),
@@ -875,6 +952,7 @@ mod tests {
             exact: &[],
             lora: Lora::default(),
             guided: false,
+            sparse: None,
         };
         assert_eq!((t.streams(), t.shifts().names), (1..2, vec!["ada.audio", "ada.audio_out"]));
         let plan = t.plan();
@@ -884,7 +962,20 @@ mod tests {
     }
 
     fn laid(extra: u32, masks: [u32; 2], lora: Lora) -> Transformer {
-        Transformer { frames: 2, rows: 3, cols: 5, extra, masks, audio: 7, steps: 8, group: Transformer::GROUP, exact: &[], lora, guided: false }
+        Transformer {
+            frames: 2,
+            rows: 3,
+            cols: 5,
+            extra,
+            masks,
+            audio: 7,
+            steps: 8,
+            group: Transformer::GROUP,
+            exact: &[],
+            lora,
+            guided: false,
+            sparse: None,
+        }
     }
 
     #[test]
@@ -940,6 +1031,28 @@ mod tests {
         let codes = eight.buffers.iter().filter(|b| b.name.ends_with(".codes")).count();
         // Five a stream in its two attentions, three a crossing, two a feed-forward.
         assert_eq!(codes, 48 * 20);
+    }
+
+    #[test]
+    fn a_sparse_plan_run_whole_is_the_dense_plan() {
+        let sparse = Some(Sparse { tau: 1.3, whole: 2 });
+        for guided in [false, true] {
+            let dense = Transformer { rows: 8, cols: 8, guided, ..laid(0, [1, 1], Lora::default()) };
+            let both = Transformer { sparse, ..dense };
+            let labels = |t: &Transformer, pass: Pass, sparse: bool| -> Vec<String> {
+                let plan = t.plan();
+                t.calls(pass, sparse).into_iter().map(|i| plan.calls[i].label.clone()).collect()
+            };
+            for pass in if guided { vec![Pass::Prompt, Pass::Values, Pass::Apart] } else { vec![Pass::Prompt] } {
+                let whole = labels(&dense, pass, false);
+                assert_eq!(labels(&both, pass, false), whole);
+                // Sparse: four calls in the place of each block's one, but where the block hands on its own values.
+                let blocks = if pass == Pass::Values { 47 } else { 48 };
+                let spared = labels(&both, pass, true);
+                assert_eq!(spared.len(), whole.len() + 3 * blocks);
+                assert!(!spared.iter().any(|l| l.ends_with(" video: attention")) && spared.iter().any(|l| l == "5 audio: attention"));
+            }
+        }
     }
 
     #[test]

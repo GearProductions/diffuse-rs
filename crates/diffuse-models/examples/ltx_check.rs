@@ -161,6 +161,7 @@ fn small() -> diffuse_models::ltx_pipeline::Request {
         retake: None,
         heard: None,
         dev: None,
+        sparse: None,
     }
 }
 

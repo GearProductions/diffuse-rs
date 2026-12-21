@@ -16,6 +16,7 @@ pub mod line;
 pub mod nearby;
 pub mod plan;
 pub mod rows;
+pub mod sparse;
 pub mod video;
 
 pub use build::{Buf, CoopUse, Elem, Kb, Layout, Scope, Var};

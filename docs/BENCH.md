@@ -820,6 +820,91 @@ Rented for about 2.1 dollars in all.
 
 ## Apple M5
 
+### 22 December 2026, LTX attention and decoding
+
+Apple M5, 10 GPU cores and 32 GB unified memory, macOS 26.3 system Metal 4
+driver, Rust 1.100 release on battery. Use the [imported Q4 pack and fox
+prompt](METAL.md#generate) and [optional diffusion decoder](METAL.md#ltx-video-options).
+Each command ran once in a fresh process. Times include loading, prompt
+encoding, sampling, decoding and writing the MP4. Model downloads ran in
+the background. A single pair gives a rough wall time comparison.
+
+```sh
+/usr/bin/time -p scripts/metal/diffuse video "$motion" --size 1024x640 --frames 49 \
+  --stage1-steps 3 --stage2-steps 2 --seed 10 --sparse 1 -o out/fox-sparse.mp4
+/usr/bin/time -p scripts/metal/diffuse video "$motion" --size 1024x640 --frames 49 \
+  --stage1-steps 3 --stage2-steps 2 --seed 10 -o out/fox-dense.mp4
+for decoder in conv diffusion; do
+  /usr/bin/time -p scripts/metal/diffuse video "$motion" --size 384x384 --frames 17 \
+    --stage1-steps 2 --stage2-steps 1 --decoder "$decoder" --seed 10 -o "out/$decoder.mp4"
+done
+```
+
+| 1024 × 640, 49 frames | Refinement steps | Sampling | Wall |
+|---|---:|---:|---:|
+| Dense | 15.672 s and 15.713 s | 51.9 s | 71.38 s |
+| Sparse at 1 | 13.309 s and 13.299 s | 48.2 s | 68.75 s |
+
+Sparse attention saved about 15% of the two refinement steps and 4% of
+the full command. It changed details in the snow and the fox. The RGB
+frames decoded by FFmpeg averaged 27.06 dB PSNR against the dense clip.
+Both outputs have 49 frames and 48 kHz stereo. In `sparse_check 4096`,
+keeping every block reproduced dense attention to the check's four decimal
+places. Against the CPU implementation on 4,001 valid tokens, the relative
+RMS error stayed below 0.002 across all four heads and thresholds.
+
+| 384 × 384, 17 frames | Decode | Wall |
+|---|---:|---:|
+| Convolutional | 2.3 s | 18.80 s |
+| Diffusion | 4.4 s | 21.33 s |
+
+The diffusion decoder produced a similar, softer clip. On 5 × 17 × 23
+queries with four heads, `window_bench` measured 0.00240 relative RMS error
+against CPU softmax for 11 × 11 × 11 windows (0.00231 with `--cut --shifts`).
+The original Metal shader at `4a123f3` compiled but gave 0.19151 on the
+first case. A 16-column tile with masked columns fixes it.
+
+### 22 December 2026, Z-Image step caching
+
+The same M5, driver and build as above. One fresh process per command on
+battery, using the [fox prompt](METAL.md#generate) and seed 1. Both runs
+use the host sampling loop. The very low threshold skipped no calls.
+
+```sh
+for threshold in 0.0001 0.15; do
+  /usr/bin/time -p scripts/metal/diffuse image "$prompt" --model z-image --size 256x256 \
+    --steps 50 --cache "$threshold" -o "out/z-$threshold.png"
+done
+```
+
+| Threshold | Calls skipped | Sampling | Wall |
+|---|---:|---:|---:|
+| 0.0001 | 0 of 50 | 37.83 s | 42.66 s |
+| 0.15 | 21 of 50 | 22.26 s | 26.21 s |
+
+The second PNG had 30.61 dB RGB PSNR against the first. The composition
+stayed similar. Fur, ears and the background changed. The gain depends
+on the schedule. With the same prompt at 512 × 512 and 24 guided steps,
+`--cache 0.1` skipped zero calls. The host loop also rounds differently
+from the default GPU loop, so skipping nothing can still change pixels.
+
+### 22 December 2026, MOSS-Image SFT
+
+On the same M5 and release build, one fresh process with the same fox
+prompt and the [BF16 weights](METAL.md#moss-image) took 25.25 s including
+loading and saving the PNG. Sampling took 18.98 s and skipped 15 of 50
+model calls. This run has no uncached timing for comparison.
+
+```sh
+/usr/bin/time -p scripts/metal/diffuse image "$prompt" --model moss --size 256x256 \
+  --steps 50 --seed 1 --cache 0.1 -o out/moss.png
+```
+
+In the separate `walk_check` comparison, the host and GPU loops agreed
+to six decimal places after steps one and two. A 512 × 512 masked edit
+with `--sampler res-2m` changed the top 192 rows and preserved the RGB
+values of the remaining 320 rows exactly.
+
 ### 21 December 2026, Mac compatibility after #58
 
 Apple M5, 10 GPU cores, 32 GB unified memory, macOS 26.3 system Metal 4

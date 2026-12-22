@@ -306,7 +306,7 @@ impl Gpu {
                 buffers: &bound[i],
                 groups: c.groups,
                 offsets: &offsets[i],
-                beside: c.beside,
+                beside: c.beside && listed.get(i + 1) == Some(&(listed[i] + 1)),
             })
             .collect();
         self.run(&steps, times)
@@ -345,7 +345,7 @@ impl Gpu {
                 buffers: &bound[i],
                 groups: c.groups,
                 offsets: &offsets[i],
-                beside: c.beside,
+                beside: c.beside && listed.get(i + 1) == Some(&(listed[i] + 1)),
             })
             .collect();
         match &loaded.stream {

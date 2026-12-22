@@ -2,6 +2,7 @@
 //! skipped, on the models whose own check does not have it:
 //! `cargo run --release -p diffuse-models --example walk_check -- moss|krea2 <the transformer's weights> <the text encoder's>
 //! [--steps 1,2,5,50] [--side 1024] [--threads 8]`.
+//! MOSS also accepts the makers' `transformer` and `text_encoder` folders.
 //!
 //! Over the first steps of the 50-step schedule, so that a wrong step is told from rounding: the two round the latents
 //! elsewhere, which is next to nothing after a step and grows with each. Beside it, the loop on the card from a noise one
@@ -15,7 +16,6 @@ use diffuse_models::moss::Moss;
 use diffuse_models::sampler::Sampler;
 use diffuse_models::{klein, krea2_pipeline, moss_pipeline};
 use diffuse_vk::Gpu;
-use diffuse_weights::WeightFile;
 
 const PROMPT: &str = "A red fox sitting on a mossy rock in a misty pine forest at dawn, golden light through the trees, 85 mm photo";
 
@@ -32,8 +32,8 @@ fn main() -> Result<()> {
     let counts: Vec<usize> = option("--steps").map_or("1,2,5,50", String::as_str).split(',').map(str::parse).collect::<Result<_, _>>()?;
     let side: u32 = option("--side").map_or(Ok(1024), |v| v.parse())?;
     let threads: usize = option("--threads").map_or(Ok(8), |v| v.parse())?;
-    let open = |path: &String| WeightFile::open(path).with_context(|| format!("{path} cannot be opened"));
-    let (transformer, encoder) = (vec![open(&args[1])?], vec![open(&args[2])?]);
+    let open = |path: &str| diffuse_models::load::opened(path.as_ref()).with_context(|| format!("{path} cannot be opened"));
+    let (transformer, encoder) = (open(&args[1])?, open(&args[2])?);
     let (gpu, rows) = (Gpu::open()?, side / 16);
     println!("{} (driver {}), {}, {side} x {side}", gpu.caps.name, gpu.caps.driver, args[0]);
 
@@ -62,6 +62,7 @@ fn main() -> Result<()> {
             counts.iter().map(made).collect::<Result<_>>()?
         }
         "krea2" => {
+            ensure!(encoder.len() == 1, "Krea 2 needs a single text encoder file");
             let ids = ["", PROMPT].iter().map(|prompt| krea2_pipeline::ids(prompt)).collect::<Result<Vec<_>>>()?;
             let states = {
                 let encoder = krea2_pipeline::text_encoder(&gpu, &encoder[0], ids.iter().map(Vec::len).max().unwrap_or(0), threads)?;

@@ -33,9 +33,15 @@ impl Affine {
         !self.0.is_empty()
     }
 
-    pub fn plan(&self, mut plan: Plan) -> Result<Plan> {
+    pub fn plan(&self, plan: Plan) -> Result<Plan> {
+        Ok(self.plan_with_offsets(plan)?.0)
+    }
+
+    /// Map the original call boundaries to the packed plan. A projection
+    /// can expand to an unpack and a product, or stay a single fused call.
+    pub fn plan_with_offsets(&self, mut plan: Plan) -> Result<(Plan, Vec<usize>)> {
         if !self.used() {
-            return Ok(plan);
+            return Ok((plan, Vec::new()));
         }
         let mut widths = HashMap::new();
         let mut largest = 0;
@@ -61,7 +67,9 @@ impl Affine {
         let mut kernels = HashMap::new();
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let mut fused = HashMap::new();
+        let mut offsets = Vec::with_capacity(plan.calls.len() + 1);
         for mut call in std::mem::take(&mut plan.calls) {
+            offsets.push(plan.calls.len());
             // Short products read a weight tile only once. Unpack directly
             // inside the product, leaving the full scratch matrix untouched.
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -110,7 +118,8 @@ impl Affine {
             }
             plan.calls.push(call);
         }
-        Ok(plan)
+        offsets.push(plan.calls.len());
+        Ok((plan, offsets))
     }
 }
 
@@ -202,7 +211,8 @@ mod tests {
             p.call("read", add.kernel(), add.groups(), &[(x, 0), (weight, 0), (x, 0)], 0.);
         }
         let affine = Affine(["a.weight", "b.weight", "c.weight"].map(String::from).into());
-        let p = affine.plan(p)?;
+        let (p, offsets) = affine.plan_with_offsets(p)?;
+        assert_eq!(offsets, [0, 2, 4, 6]);
         let wide = p.find("affine.wide").unwrap();
         assert_eq!(p.buffers[wide].bytes, 8192);
         assert_eq!(p.buffers[a].bytes, 2048);

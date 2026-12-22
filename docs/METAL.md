@@ -1,7 +1,7 @@
 # Apple Silicon with Metal 4
 
 On arm64 macOS, the Rust CLI and library run their plans directly through Metal.
-The tested paths are FLUX.2 Klein 4B distilled, Z-Image base, Kandinsky
+The tested paths are FLUX.2 Klein 4B distilled, Z-Image base, MOSS-Image SFT, Kandinsky
 ImageSR 2.0 (Flash and 4B) and LTX-2.5 distilled with stereo sound.
 The test machine was a 32 GB M5 on macOS 26.3.
 This backend needs Metal 4 tensor operations. Other Apple chips, smaller
@@ -131,6 +131,75 @@ scripts/metal/diffuse sound "A piano playing a melody" --seconds 2 --seed 10 -o 
 scripts/metal/diffuse video "$motion" --sound out/piano.wav --size 384x384 --frames 17 --seed 10 -o out/music.mp4
 ```
 
+## MOSS-Image
+
+The [MOSS-Image SFT](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT)
+download uses the makers' BF16 files directly (27.2 GB). No conversion
+is needed. The text encoder and transformer load separately.
+
+```sh
+scripts/metal/download.sh moss
+scripts/metal/diffuse image "$prompt" --model moss --size 256x256 --steps 50 --cache 0.1 -o out/moss.png
+scripts/metal/diffuse image "$prompt" --model moss --image out/fox.png --mask mask.png \
+  --strength 0.6 --sampler res-2m -o out/moss-edit.png
+```
+
+Supply a PNG mask the same size as the input picture. White areas change
+and black areas stay fixed. A hard mask edge can leave a visible seam.
+In a 512 × 512 test the unmasked pixels matched the input exactly.
+To compare the host and GPU sampling loops over the first two steps, run
+
+```sh
+m=models/native/MOSS-Image-SFT
+CARGO_TARGET_DIR=target/metal cargo run --release -p diffuse-models --example walk_check -- \
+  moss "$m/transformer" "$m/text_encoder" --side 256 --steps 1,2
+```
+
+## Skipping image steps
+
+`--cache` estimates when another model call would change little and reuses
+earlier predictions. It changes pixels. Use it with at least 12 model calls
+and a deterministic sampler such as Euler. The command reports how many
+calls it skipped. Leave it off for two- or four-step previews.
+
+```sh
+scripts/metal/diffuse image "$prompt" --model z-image --size 256x256 --steps 50 --cache 0.15 -o out/cached.png
+```
+
+In the [M5 test](BENCH.md#apple-m5) this skipped 21 of 50 calls. The
+default threshold of 0.1 skipped none in a shorter 24-step run at 512 × 512.
+
+## LTX video options
+
+For a larger clip, add `--sparse 1` to approximate the full-resolution
+attention. At each step the model evaluates selected blocks exactly and
+replaces the rest with their means. This changes the clip. Stages below
+4,096 tokens still use dense attention. A 49-frame 768 × 512 clip is below
+that threshold, while 49 frames at 1024 × 640 give 4,480 video tokens.
+
+```sh
+scripts/metal/diffuse video "$motion" --size 1024x640 --frames 49 --seed 10 \
+  --stage1-steps 3 --stage2-steps 2 --sparse 1 -o out/sparse.mp4
+```
+
+The optional diffusion decoder changes how LTX turns the latents into frames.
+Keep the convolutional decoder installed. The additional download is 834 MB
+and its converted copy takes about as much space. Use the same Q4 pack as
+above. If `models/ltx/vae_decoder_av.safetensors` is already there, the
+download command checks its hash. The extra import writes only the decoder
+to `ltx-2.5-video-vae-bf16.safetensors` and refuses to replace an existing file.
+
+```sh
+scripts/metal/download.sh diffusion
+CARGO_TARGET_DIR=target/metal cargo run --release -p diffuse-weights --example import_ltx -- models/ltx models/native/ltx --diffusion
+scripts/metal/diffuse video "$motion" --size 384x384 --frames 17 --seed 10 \
+  --stage1-steps 2 --stage2-steps 1 --decoder diffusion -o out/diffusion.mp4
+```
+
+Both examples use fewer steps for a quick check. For regular use omit the
+step overrides. See [the M5 measurements](BENCH.md#apple-m5) for timings
+and output differences.
+
 ## Prompt memory
 
 The CLI keeps the text encoder resident during prompt encoding when it
@@ -180,6 +249,16 @@ CARGO_TARGET_DIR=target/metal cargo run --release -p diffuse-models --example lt
   "$m/ltx-2.5-video-vae-conv-bf16.safetensors" "$m/ltx-2.5-audio-vae-bf16.safetensors"
 ```
 
+To compare Metal with CPU calculations for sparse attention and the
+diffusion decoder's windows, run the following on an idle Mac.
+
+```sh
+export CARGO_TARGET_DIR=target/metal
+cargo run --release -p diffuse-models --example sparse_check -- 4096
+cargo run --release -p diffuse-vk --example window_bench -- --frames 5 --heads 4 --rows 17 --cols 23 --reps 2
+cargo run --release -p diffuse-vk --example window_bench -- --frames 5 --heads 4 --rows 17 --cols 23 --reps 2 --cut --shifts
+```
+
 ## Coverage and limits
 
 The M5 checks include a Klein reference, a Klein edit with the RES-2M sampler,
@@ -188,21 +267,14 @@ sound generation, sound input, extension, retakes and chunking. These are
 short functional checks. The extra modes have no full quality comparison
 against the model authors' implementations here.
 
-- Krea 2, Ideogram, MOSS-Image, Qwen-Image-Edit, ACE and FLUX 3 still need
+- Krea 2, Ideogram, MOSS-Image Base, Qwen-Image-Edit, ACE and FLUX 3 still need
   end-to-end testing on Mac. A passing attention test covers only that operation.
 - LTX dev weights, transformer LoRAs, DFR and HDR were outside the Q4 tests.
   The Q4 pack fixes the group size at 64 for both video and sound.
-- LTX-2.5's sparse attention (`--sparse`, `diffuse_spirv::sparse`) has no
-  Metal form: the translators refuse the blocks' scores and the attention.
-- LTX-2.5's diffusion decoder (`--decoder diffusion`) has a window kernel
-  written for Metal 4 and never compiled there. Run `ltx_check diffusion`
-  before the command; suspect first the products over 12 keys and those that
-  take a threadgroup's tensor with a device's.
-- Metal runs a plan's calls one after another and ignores `Plan::beside`:
-  FLUX 3 Klein is right without it, and slower.
-- Steps skipped (`--cache`) bring no kernel, but their loops on the host's side
-  (`walk`) are untested there: run `cache_check`, and `walk_check` for
-  MOSS-Image and Krea 2. Krea 2's `--image` and `--mask` go through
-  Qwen-Image's encoder, which has not run on Metal.
+- The diffusion decoder ran on a short Q4 clip. Its window math was checked
+  against a CPU implementation. A layer comparison with the makers' diffusion
+  decoder and tests with DFR keyframes remain open.
+- Metal can issue independent calls together. A device test checks that
+  dependent calls wait for both results. FLUX 3 throughput on Mac is unknown.
 - Use BF16 image products. The NVIDIA 8-bit kernels and their exact packing
   steps have no Metal translation. Packing on Mac stays on the CPU.

@@ -199,6 +199,8 @@ impl Gpu {
             Some(Matrix::Attention(a)) => matrix::attention(*a)?,
             Some(Matrix::Window(w)) => matrix::window(w.window)?,
             Some(Matrix::Nearby(a)) => matrix::nearby(*a)?,
+            Some(Matrix::SparseScores(a)) => matrix::sparse_scores(*a)?,
+            Some(Matrix::SparseAttention(a)) => matrix::sparse_attention(*a)?,
             None => scalar::translate(k)?,
         };
         autoreleasepool(|_| {
@@ -248,8 +250,16 @@ impl Gpu {
                         }
                     }
                     let cmd = self.queue.commandBuffer().context("Metal command buffer")?;
-                    let enc = cmd.computeCommandEncoder().context("Metal encoder")?;
-                    for step in chunk {
+                    // A chain of beside flags marks independent dispatches. A
+                    // command buffer boundary already waits for the previous one.
+                    let concurrent = chunk.windows(2).any(|pair| pair[0].beside);
+                    let enc =
+                        if concurrent { cmd.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent) } else { cmd.computeCommandEncoder() }
+                            .context("Metal encoder")?;
+                    for (i, step) in chunk.iter().enumerate() {
+                        if concurrent && i > 0 && !chunk[i - 1].beside {
+                            enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+                        }
                         let p = step.pipeline;
                         ensure!(
                             step.buffers.len() == p.bindings && (step.offsets.is_empty() || step.offsets.len() == p.bindings),
@@ -283,7 +293,7 @@ impl Gpu {
         Ok(total)
     }
 }
-type Recorded = (Pipeline, Vec<Buffer>, [u32; 3], Vec<u64>);
+type Recorded = (Pipeline, Vec<Buffer>, [u32; 3], Vec<u64>, bool);
 pub struct Repeated<'a> {
     gpu: &'a Gpu,
     calls: Vec<Recorded>,
@@ -293,7 +303,10 @@ pub struct Repeated<'a> {
 }
 impl Gpu {
     pub fn repeated<'a>(&'a self, steps: &[Step<'_>], input: &Buffer, output: &Buffer) -> Result<Repeated<'a>> {
-        let calls = steps.iter().map(|s| (s.pipeline.clone(), s.buffers.iter().copied().cloned().collect(), s.groups, s.offsets.to_vec())).collect();
+        let calls = steps
+            .iter()
+            .map(|s| (s.pipeline.clone(), s.buffers.iter().copied().cloned().collect(), s.groups, s.offsets.to_vec(), s.beside))
+            .collect();
         Ok(Repeated { gpu: self, calls, input: input.clone(), output: output.clone(), bytes: Vec::new() })
     }
 }
@@ -304,7 +317,7 @@ impl Repeated<'_> {
             .calls
             .iter()
             .zip(&buffers)
-            .map(|((pipeline, _, groups, offsets), buffers)| Step { pipeline, buffers, groups: *groups, offsets, beside: false })
+            .map(|((pipeline, _, groups, offsets, beside), buffers)| Step { pipeline, buffers, groups: *groups, offsets, beside: *beside })
             .collect();
         self.gpu.upload(&self.input, 0, input)?;
         self.gpu.run(&steps, 1)?;
@@ -614,6 +627,91 @@ mod tests {
         Elem,
         gemm::{Gemm, Tiling},
     };
+    #[test]
+    #[ignore = "requires a Metal 4 GPU"]
+    fn independent_dispatches_then_a_shared_read() -> Result<()> {
+        let gpu = Gpu::open()?;
+        let add = diffuse_spirv::rows::Add { tokens: 128, width: 512, elem: Elem::Bf16 };
+        let pipeline = &gpu.pipeline(&add.kernel())?;
+        let groups = add.groups();
+        let size = u64::from(add.tokens * add.width) * 2;
+        let (a, b, c, d, e) = (gpu.buffer(size)?, gpu.buffer(size)?, gpu.buffer(size)?, gpu.buffer(size)?, gpu.buffer(size)?);
+        let steps = [
+            Step { pipeline, groups, buffers: &[&a, &a, &b], offsets: &[], beside: false },
+            Step { pipeline, groups, buffers: &[&a, &b, &c], offsets: &[], beside: true },
+            Step { pipeline, groups, buffers: &[&b, &b, &d], offsets: &[], beside: false },
+            Step { pipeline, groups, buffers: &[&c, &d, &e], offsets: &[], beside: false },
+        ];
+        let mut repeated = gpu.repeated(&steps, &a, &e)?;
+        let filled = |value| half::bf16::from_f32(value).to_le_bytes().repeat(size as usize / 2);
+        for x in [1., -2., 3., 0.] {
+            assert_eq!(repeated.run(&filled(x))?, filled(7. * x));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a Metal 4 GPU"]
+    fn diffusion_window() -> Result<()> {
+        use diffuse_spirv::window::{DIM, Group, Window, WindowAttention};
+        use half::bf16;
+        // The 2 x 2 queries see up to 12 columns together. A 12-wide
+        // product compiled on the M5 but gave the wrong softmax.
+        let w = Window {
+            groups: 1,
+            entries: 2,
+            rows: 13,
+            cols: 17,
+            heads: 1,
+            kh: 11,
+            kw: 11,
+            shifted: true,
+            q_stride: DIM,
+            q_at: 0,
+            kv_stride: 2 * DIM,
+            k_at: 0,
+            v_at: DIM,
+            out_stride: DIM,
+            out_at: 0,
+            shifts: false,
+            warps: 16,
+            stages: 1,
+        };
+        let a = WindowAttention { window: w, brick: 2 };
+        let gpu = Gpu::open()?;
+        let n = w.rows * w.cols;
+        let (q, qb) = random_bf16(&gpu, &mut 19, n * DIM)?;
+        let (kv, kvb) = random_bf16(&gpu, &mut 73, (n + 16) * 2 * DIM)?;
+        let table = Group { queries: vec![(0, 0)], keys: vec![(0, 1)] }.numbers(w.entries);
+        let tb = gpu.buffer(table.len() as u64 * 4)?;
+        gpu.upload(&tb, 0, bytemuck::cast_slice(&table))?;
+        let out = gpu.buffer(qb.size)?;
+        let p = gpu.pipeline(&a.kernel())?;
+        gpu.run(&[Step { pipeline: &p, groups: a.groups(), buffers: &[&qb, &kvb, &tb, &out], offsets: &[], beside: false }], 1)?;
+        let bytes = gpu.download(&out, 0, out.size)?;
+        for (x, y) in [(0u32, 0u32), (7, 6), (16, 12)] {
+            let at = ((y * w.cols + x) * DIM) as usize;
+            let (left, top) = (x.saturating_sub(5).min(w.cols - 11), y.saturating_sub(5).min(w.rows - 11));
+            let mut sum = 0.;
+            let mut result = [0.; DIM as usize];
+            for v in top..top + 11 {
+                for u in left..left + 11 {
+                    let k = ((v * w.cols + u) * 2 * DIM) as usize;
+                    let weight = (0..DIM as usize).map(|d| q[at + d].to_f32() * kv[k + d].to_f32()).sum::<f32>().exp2();
+                    sum += weight;
+                    for (d, r) in result.iter_mut().enumerate() {
+                        *r += weight * kv[k + DIM as usize + d].to_f32();
+                    }
+                }
+            }
+            for (d, r) in result.iter().enumerate() {
+                let i = 2 * (at + d);
+                let actual = bf16::from_le_bytes([bytes[i], bytes[i + 1]]).to_f32();
+                assert!((actual - r / sum).abs() < 0.01, "({x},{y}) channel {d}");
+            }
+        }
+        Ok(())
+    }
     #[test]
     #[ignore = "requires a Metal 4 GPU"]
     fn addition() -> Result<()> {

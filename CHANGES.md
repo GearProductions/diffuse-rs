@@ -4,6 +4,9 @@
 
 ### Features
 
+- Apple Silicon runs LTX-2.5 with `--sparse` and the optional diffusion decoder from the Q4 pack. The [Metal guide](docs/METAL.md) covers both.
+- Metal can run independent calls marked by `Plan::beside` concurrently.
+- Download MOSS-Image SFT with `scripts/metal/download.sh moss`. The `walk_check` example accepts its sharded weights.
 - LTX-2.5's large stages can attend sparsely (`diffuse video --sparse 1`, `Request::sparse`), off by default: each block of
   64 tokens attends exactly to the blocks whose score stands out and to the others by their means (Sol-Attn,
   arXiv 2607.24027, written from the paper), over an order of tokens that keeps neighbours in space and time together. A
@@ -45,8 +48,8 @@
   submissions to the card or two batches of weights. Either way what the pipeline held of the card's memory is freed, and
   the GPU can be used again (`ltx_check progress`).
 - LTX-2.5's diffusion decoder (`diffuse video --decoder diffusion`), for plain clips and for `--dfr`, whose keyframes it sees.
-  The convolutional decoder stays the default. Underneath, attention inside windows of 11 x 11 x 11 tokens (`window`, in PTX
-  and SPIR-V; written for Metal and not run there), a clip held in chunks of frames that a block walks in time, and tiles for
+  The convolutional decoder stays the default. Underneath, attention inside windows of 11 x 11 x 11 tokens (`window`, in PTX,
+  SPIR-V and Metal), a clip held in chunks of frames that a block walks in time, and tiles for
   a card that cannot hold the clip, on noise that depends on a pixel's place in the clip, so that a tiled decode gives the
   whole one's pictures. Against the makers' code by `ltx_check diffusion`; 1.6 to 4.3 times faster than it on an RTX 4090.
 - LTX-2.5 by DFR (`diffuse video --dfr 1|2|4`), its makers' slower way for more detail: keyframes made with the clip, the
@@ -100,7 +103,7 @@
   LoRAs (`--sigmas` gives the noise levels one was trained at). On an RTX 5090 a 1024 x 1024 picture of 50 guided steps
   takes 27.6 s in bf16 against ComfyUI's 30.4 s, and 4 steps with a LoRA 1.3 s against 1.5 s. In 8 bits it takes 12.7 s,
   behind the 10.6 s of ComfyUI's int8 file; 4 steps take 0.7 s on both. A pass in bf16 is as near the makers' f32 as
-  PyTorch's bf16 pass. The library: `diffuse_models::moss_pipeline`. Not run on Apple Silicon yet.
+  PyTorch's bf16 pass. The library is `diffuse_models::moss_pipeline`. SFT also runs on Apple Silicon.
 - Qwen3.5 9B's text tower as a text encoder, whole or in parts on a card that cannot hold it, and Qwen3.5's tokenizer;
   FLUX.2's small decoder.
 - LoRAs on every image model (`diffuse image --lora file[:strength]`, `diffuse edit --lora`), any number at once: merged

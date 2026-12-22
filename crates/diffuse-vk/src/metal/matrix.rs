@@ -7,6 +7,7 @@ use diffuse_spirv::{
     attention::Attention,
     gemm::{Gemm, Plus},
     nearby::{CELL, Nearby},
+    sparse::{BLOCK, Sparse},
     window::Window,
 };
 use std::fmt::Write;
@@ -239,6 +240,47 @@ pub(super) fn product(g: Gemm, affine: bool) -> Result<Shader> {
     Ok(Shader { source, grid: Some([n.div_ceil(tn * gn) * stripe, m.div_ceil(tm * gm * stripe), 1]), threads: 32 * gm * gn })
 }
 
+// Both attention walks rescale the previous sum and output when a tile
+// raises the row maximum. Keep the two products and the reduction identical.
+const ONLINE_START: &str = r#"
+    constexpr auto dot=matmul2d_descriptor(R,T,D,false,true,false);
+    constexpr auto weighted=matmul2d_descriptor(R,PART,T,false,false,false,matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<dot,execution_simdgroup> qk;
+    matmul2d<weighted,execution_simdgroup> pv;
+    auto query=tensor(q,dextents<int,2>{D,rows},array<int,2>{1,QS});
+    auto values=tensor(v,dextents<int,2>{PART,T},array<int,2>{1,KS});
+    auto result=pv.get_destination_cooperative_tensor<decltype(query),decltype(values),float>();
+    auto high=qk.get_row_reduction_destination_cooperative_tensor<decltype(query),decltype(query),float>();
+    auto sum=qk.get_row_reduction_destination_cooperative_tensor<decltype(query),decltype(query),float>();
+    for(ushort i=0;i<high.get_capacity();i++){high[i]=-1.e30f;sum[i]=0;}
+    for(ushort i=0;i<result.get_capacity();i++)result[i]=0;
+"#;
+
+const ONLINE_UPDATE: &str = r#"
+        auto factor=qk.get_row_reduction_destination_cooperative_tensor<decltype(query),decltype(query),float>();
+        auto next=qk.get_row_reduction_destination_cooperative_tensor<decltype(query),decltype(query),float>();
+        reduce_rows(scores,next,reduction_operation::max,-1.e30f);
+        for(ushort i=0;i<high.get_capacity();i++){
+            next[i]=max(high[i],next[i]);
+            factor[i]=exp(high[i]-next[i]);
+            high[i]=next[i];
+        }
+        for(auto it=scores.begin();it!=scores.end();it++){
+            *it=exp(*it-*high.map_iterator(it));
+        }
+
+        for(ushort i=0;i<scores.get_capacity();i++){
+            auto pos=scores.get_multidimensional_index(i);
+            tile[pos[1]*T+pos[0]]=bfloat(scores[i]);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        auto p=tensor(tile,dextents<int,2>{T,R});
+        auto part=qk.get_row_reduction_destination_cooperative_tensor<decltype(query),decltype(query),float>();
+        reduce_rows(scores,part);
+        for(ushort i=0;i<high.get_capacity();i++)sum[i]=factor[i]*sum[i]+part[i];
+        for(auto it=result.begin();it!=result.end();it++)*it*=*factor.map_iterator(it);
+        pv.run(p,val,result);simdgroup_barrier(mem_flags::mem_threadgroup);"#;
+
 /// Online softmax in a SIMD group. The two products share their tile of
 /// scores through threadgroup memory. No quadratic allocation.
 pub(super) fn attention(a: Attention) -> Result<Shader> {
@@ -264,17 +306,7 @@ kernel void compute(device bfloat* q [[buffer(0)]],device bfloat* k [[buffer(1)]
     out+=qs*OS+h*D+off+{};
     uint end={count};
     if(CAUSAL) end=min(end,qs+R);
-    constexpr auto dot=matmul2d_descriptor(R,T,D,false,true,false);
-    constexpr auto weighted=matmul2d_descriptor(R,PART,T,false,false,false,matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<dot,execution_simdgroup> qk;
-    matmul2d<weighted,execution_simdgroup> pv;
-    auto query=tensor(q,dextents<int,2>{{D,rows}},array<int,2>{{1,QS}});
-    auto values=tensor(v,dextents<int,2>{{PART,T}},array<int,2>{{1,KS}});
-    auto result=pv.get_destination_cooperative_tensor<decltype(query),decltype(values),float>();
-    auto high=qk.get_row_reduction_destination_cooperative_tensor<decltype(query),decltype(query),float>();
-    auto sum=qk.get_row_reduction_destination_cooperative_tensor<decltype(query),decltype(query),float>();
-    for(ushort i=0;i<high.get_capacity();i++){{high[i]=-1.e30f;sum[i]=0;}}
-    for(ushort i=0;i<result.get_capacity();i++)result[i]=0;
+{ONLINE_START}
     threadgroup bfloat scratch[R*T*{groups}]; threadgroup bfloat* tile=scratch+R*T*simd;
     for(uint base=0;base<end;base+=T){{
         auto key=tensor(k+base*KS,dextents<int,2>{{D,T}},array<int,2>{{1,KS}});
@@ -286,29 +318,7 @@ kernel void compute(device bfloat* q [[buffer(0)]],device bfloat* k [[buffer(1)]
             uint col=base+pos[0];
             scores[i]=col<end && (!CAUSAL||col<=qs+pos[1])?scores[i]*SCALE:-1.e30f;
         }}
-        auto factor=qk.get_row_reduction_destination_cooperative_tensor<decltype(query),decltype(query),float>();
-        auto next=qk.get_row_reduction_destination_cooperative_tensor<decltype(query),decltype(query),float>();
-        reduce_rows(scores,next,reduction_operation::max,-1.e30f);
-        for(ushort i=0;i<high.get_capacity();i++){{
-            next[i]=max(high[i],next[i]);
-            factor[i]=exp(high[i]-next[i]);
-            high[i]=next[i];
-        }}
-        for(auto it=scores.begin();it!=scores.end();it++){{
-            *it=exp(*it-*high.map_iterator(it));
-        }}
-
-        for(ushort i=0;i<scores.get_capacity();i++){{
-            auto pos=scores.get_multidimensional_index(i);
-            tile[pos[1]*T+pos[0]]=bfloat(scores[i]);
-        }}
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        auto p=tensor(tile,dextents<int,2>{{T,R}});
-        auto part=qk.get_row_reduction_destination_cooperative_tensor<decltype(query),decltype(query),float>();
-        reduce_rows(scores,part);
-        for(ushort i=0;i<high.get_capacity();i++)sum[i]=factor[i]*sum[i]+part[i];
-        for(auto it=result.begin();it!=result.end();it++)*it*=*factor.map_iterator(it);
-        pv.run(p,val,result);simdgroup_barrier(mem_flags::mem_threadgroup);
+{ONLINE_UPDATE}
     }}
     for(auto it=result.begin();it!=result.end();it++)*it/=*sum.map_iterator(it);
     for(ushort i=0;i<result.get_capacity();i++){{
@@ -335,21 +345,110 @@ kernel void compute(device bfloat* q [[buffer(0)]],device bfloat* k [[buffer(1)]
     Ok(Shader { source, grid: Some([a.tokens.div_ceil(16 * groups), a.heads * a.parts, 1]), threads: 32 * groups })
 }
 
+/// Dot products of each head's block means, left unscaled for the
+/// shared threshold and linked-list pass. Four SIMD groups own 64 rows.
+pub(super) fn sparse_scores(a: Sparse) -> Result<Shader> {
+    ensure!(a.elem == Elem::Bf16, "unsupported Metal sparse scores {a:?}");
+    let source = format!(
+        r#"{HEADER}
+kernel void compute(device bfloat* means [[buffer(0)]],device float* map [[buffer(1)]],
+    uint simd [[simdgroup_index_in_threadgroup]], uint3 group [[threadgroup_position_in_grid]]){{
+    constexpr int R=16,T=32,D={},W={},B={},M={};
+    uint row=group.y*{BLOCK}+simd*R,col=group.x*T,h=group.z;
+    means+=h*D;
+    auto q=tensor(means+row*3*W,dextents<int,2>{{D,R}},array<int,2>{{1,3*W}});
+    auto k=tensor(means+col*3*W+W,dextents<int,2>{{D,T}},array<int,2>{{1,3*W}});
+    auto dest=tensor(map+(h*B+row)*M+col,dextents<int,2>{{T,R}},array<int,2>{{1,M}});
+    constexpr auto dot=matmul2d_descriptor(R,T,D,false,true,false);
+    matmul2d<dot,execution_simdgroup> qk;
+    qk.run(q,k,dest);
+}}"#,
+        a.dim,
+        a.heads * a.dim,
+        a.blocks(),
+        a.map_stride()
+    );
+    Ok(Shader { source, grid: Some([a.blocks() / 32, a.blocks() / BLOCK, a.heads]), threads: 128 })
+}
+
+/// Walk each selected block in two 32-key tiles, then visit the other
+/// blocks' means once. A mean represents as many keys as its block holds.
+pub(super) fn sparse_attention(a: Sparse) -> Result<Shader> {
+    ensure!(a.elem == Elem::Bf16, "unsupported Metal sparse attention {a:?}");
+    let source = format!(
+        r#"{HEADER}
+kernel void compute(device bfloat* input [[buffer(0)]],device bfloat* means [[buffer(1)]],
+    device uint* map [[buffer(2)]],device uint* counts [[buffer(3)]],device bfloat* out [[buffer(4)]],
+    uint simd [[simdgroup_index_in_threadgroup]], uint2 group [[threadgroup_position_in_grid]]){{
+    constexpr int R=16,T=32,D={},PART=D,QS={},KS=QS,OS={},W={},B={},M={},rows=R;
+    constexpr float SCALE={}f;
+    uint end=min(counts[0],{}u), h=group.y, qs=group.x*{BLOCK}+simd*R;
+    if(qs>=end)return;
+    input+=h*D;
+    means+=h*D;
+    out+=qs*OS+h*D;
+    map+=(h*B+group.x)*M;
+    device bfloat *q=input+qs*QS+{}, *k=input+{}, *v=input+{};
+{ONLINE_START}
+    threadgroup bfloat scratch[R*T*4]; threadgroup bfloat* tile=scratch+R*T*simd;
+    uint kept=map[B], block=map[B+1], blocks=(end+{BLOCK}-1)/{BLOCK};
+    for(uint step=0;step<2*kept+(blocks+T-1)/T;step++){{
+        bool pooled=step>=2*kept;
+        uint base=pooled?(step-2*kept)*T:block*{BLOCK}+(step%2)*T;
+        if(!pooled && step%2==1)block=map[block]-1;
+        if(!pooled && base>=end)continue;
+        int stride=pooled?3*W:KS;
+        auto key=tensor((pooled?means+W:k)+base*stride,dextents<int,2>{{D,T}},array<int,2>{{1,stride}});
+        auto val=tensor((pooled?means+2*W:v)+base*stride,dextents<int,2>{{D,T}},array<int,2>{{1,stride}});
+        auto scores=qk.get_destination_cooperative_tensor<decltype(query),decltype(key),float>();
+        qk.run(query,key,scores);
+        for(ushort i=0;i<scores.get_capacity();i++){{
+            auto pos=scores.get_multidimensional_index(i);
+            uint col=base+pos[0];
+            float score=scores[i]*SCALE;
+            if(pooled){{
+                uint n=min({BLOCK}u,end-col*{BLOCK});
+                scores[i]=col<blocks && map[col]==0?score+log(float(n)):-1.e30f;
+            }}else scores[i]=col<end?score:-1.e30f;
+        }}
+{ONLINE_UPDATE}
+    }}
+    for(auto it=result.begin();it!=result.end();it++)*it/=*sum.map_iterator(it);
+    for(ushort i=0;i<result.get_capacity();i++){{
+        auto pos=result.get_multidimensional_index(i);
+        out[pos[1]*OS+pos[0]]=bfloat(result[i]);
+    }}
+}}"#,
+        a.dim,
+        a.stride,
+        a.out_stride,
+        a.heads * a.dim,
+        a.blocks(),
+        a.map_stride(),
+        format_args!("{:.10}", a.scale),
+        a.tokens,
+        a.q_at,
+        a.k_at,
+        a.v_at
+    );
+    Ok(Shader { source, grid: Some(a.attend_groups()), threads: 128 })
+}
+
 /// Attention inside windows (`diffuse_spirv::window`). A SIMD group owns the
 /// queries of a group's four frames at 2 by 2 places, one head. It reads each
 /// key frame its queries see a row of the windows' union at a time; a query
 /// gives the keys outside its own window no weight.
-/// Written without a Mac: neither compiled nor run yet.
 pub(super) fn window(w: Window) -> Result<Shader> {
     let dim = diffuse_spirv::window::DIM;
-    ensure!(w.kv_stride.is_multiple_of(16) && w.kw < 32 && w.kh < 32, "unsupported Metal window attention {w:?}");
+    ensure!(w.kv_stride.is_multiple_of(16) && w.kw < 16 && w.kh < 32, "unsupported Metal window attention {w:?}");
     let (kh, kw) = if w.shifted { (w.kh.min(w.rows), w.kw.min(w.cols)) } else { (w.kh, w.kw) };
     let (shifts, lowered) = match w.shifts {
         true => (", device float* shifts [[buffer(4)]]", "low[i]=shifts[token*HEADS+head];"),
         false => ("", ""),
     };
-    // A row of the union, rounded to four keys; those past it get no weight.
-    let run = (w.kw + 1).next_multiple_of(4);
+    // The plan pads the keys by 16. Use a whole tensor tile even for a
+    // 12-key union and mask the columns beyond each query's window.
+    let run = 16;
     let start = if w.shifted { "clamp(at-full/2,0,len-k)" } else { "at-full/2" };
     let source = format!(
         r#"{HEADER}

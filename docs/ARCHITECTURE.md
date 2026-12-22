@@ -94,12 +94,21 @@ query, multiplying each tile of probabilities by the corresponding values.
 Global attention uses 16 queries by 32 keys per SIMD group. The last
 query tensor and its stores stop at the actual row count. The plan pads
 the keys and values, and the score mask excludes the extra rows.
+LTX sparse attention uses the same running softmax. Metal scores the
+block means, then follows the shared selector's list of 64-token blocks.
+It visits each remaining block once through its mean, adding the logarithm
+of its valid token count to that score. The diffusion decoder uses 16-key
+tiles even when neighbouring queries together see only 12 columns.
 Kandinsky Flash uses a 16 by 64 tile. Each SIMD group walks the 8 × 8
 cells touched by two rows of queries, masks keys outside each query's
 window and sums the bounded weights with the model's softmax shift.
 Short affine Q4 products unpack a 32 × 128 tile into threadgroup memory.
 Four SIMD groups reuse that tile across 128 rows. Taller products unpack
 the weight matrix once and share a BF16 scratch buffer across projections.
+The loader maps the original call boundaries to the packed plan so that a
+selected pass includes each product's unpack when it needs one.
+Metal uses a concurrent compute encoder for batches containing independent
+calls marked by `Plan::beside`, with buffer barriers between dependent groups.
 The driver compiles independent shaders concurrently. LTX prepares the
 upsampler during coarse sampling and the sound decoder during video decoding.
 [Metal setup](METAL.md) lists the tested paths and hardware limitations.

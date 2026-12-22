@@ -172,6 +172,8 @@ pub struct Transformer<'a> {
     /// Where the 8-bit weights' load went.
     pub packed: Packed,
     affine: crate::affine::Affine,
+    /// Boundaries of the BF16 layout's calls after Q4 unpacking is inserted.
+    offsets: Vec<usize>,
     /// The stage's tokens and tiles, and the tile whose places are on the card.
     pub scene: Scene,
     tile: std::cell::Cell<Option<usize>>,
@@ -254,7 +256,8 @@ impl<'a> Transformer<'a> {
         // Metal keeps a single copy of each block. No staging slots to size.
         let later = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { &[][..] } else { later };
         let later = later.iter().map(|&l| affine.plan(laid(l).plan())).collect::<Result<Vec<_>>>()?;
-        let held = Held::streamed_for(gpu, affine.plan(laid(model).plan())?, "transformer_blocks.", &later)?;
+        let (plan, offsets) = affine.plan_with_offsets(laid(model).plan())?;
+        let held = Held::streamed_for(gpu, plan, "transformer_blocks.", &later)?;
         let filled = load::weights(gpu, &held, file, threads)?;
         let mut weights = filled.bytes;
         // The 8-bit products: each buffer's tensors packed one after another, rows by rows.
@@ -276,6 +279,7 @@ impl<'a> Transformer<'a> {
             keyframe,
             packed,
             affine,
+            offsets,
             scene,
             tile: std::cell::Cell::new(None),
             calls: Default::default(),
@@ -366,7 +370,9 @@ impl<'a> Transformer<'a> {
         let (new, old) = (model.lora, self.model.lora);
         ensure!(new.rank == 0 || old.rank == 0 || new.layers == old.layers, "a stage with a LoRA follows one with the same LoRA");
         let layout = if self.affine.used() { Layout { group: 0, ..model } } else { model };
-        self.held.replan(self.affine.plan(layout.plan())?, keep)?;
+        let (plan, offsets) = self.affine.plan_with_offsets(layout.plan())?;
+        self.held.replan(plan, keep)?;
+        self.offsets = offsets;
         (self.model, self.scene) = (model, scene);
         self.tile.set(None);
         self.calls.borrow_mut().clear();
@@ -650,7 +656,15 @@ impl<'a> Transformer<'a> {
             let kind = (pass, m.sparse.is_some_and(|s| step >= s.whole as usize));
             let calls = self.calls.borrow().iter().find(|(k, _)| *k == kind).map(|(_, calls)| calls.clone());
             let calls = calls.unwrap_or_else(|| {
-                let calls = std::rc::Rc::new(m.calls(kind.0, kind.1));
+                let selected = if self.affine.used() {
+                    // Sparse and dense passes select calls in the unpacked layout.
+                    // Include the unpack before each selected product.
+                    let layout = Layout { group: 0, ..m };
+                    layout.calls(kind.0, kind.1).into_iter().flat_map(|i| self.offsets[i]..self.offsets[i + 1]).collect()
+                } else {
+                    m.calls(kind.0, kind.1)
+                };
+                let calls = std::rc::Rc::new(selected);
                 self.calls.borrow_mut().push((kind, calls.clone()));
                 calls
             });

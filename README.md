@@ -6,7 +6,7 @@ No Python, no PyTorch, no CUDA toolkit: one binary and the display driver. The e
 in Rust and runs them through Vulkan or Metal. It works as a command and as a library.
 
 **On a Mac?** Start with the [Apple Silicon quick start](#apple-silicon) for FLUX.2 Klein, Z-Image,
-Kandinsky ImageSR and LTX-2.5 with stereo sound. The comparisons below use NVIDIA GPUs.
+MOSS-Image, Kandinsky ImageSR and LTX-2.5 with stereo sound. The comparisons below use NVIDIA GPUs.
 [Mac benchmarks](docs/BENCH.md#apple-m5) report end-to-end times and prompt memory separately.
 
 ## Against the official code
@@ -111,8 +111,13 @@ scripts/metal/diffuse image "A red fox asleep on a mossy stone wall at dawn" -o 
 |---|---|
 | FLUX.2 Klein 4B | Defaults to 1024 × 1024 and four steps. Add `--size 512x512 --steps 2` for a quick preview. Use `--reference` for a guide or `--image` to edit. |
 | Z-Image | Add `--model z-image` for 50 guided steps. Supports `--image` and LoRAs. The optional adapters give approximate previews with `--distill 2` or `--distill 4`. |
+| MOSS-Image SFT | [Download the BF16 files](docs/METAL.md#moss-image) with `scripts/metal/download.sh moss`. Use `--model moss` for generation or masked edits. |
 | Kandinsky ImageSR 2.0 | Enlarge a PNG with `upscale --model flash` or `--model 4b`. Each has a separate download. |
 | LTX-2.5 with stereo sound | Use the [4-bit pack](docs/METAL.md#import-tested-snapshots) for approximate video or standalone sound. MP4 needs FFmpeg. Use `.avi` for Rust-only output. |
+
+For longer image runs, [step caching](docs/METAL.md#skipping-image-steps) can save time
+at the cost of changed details. In a 50-step Z-Image test at 256 × 256 on the M5,
+`--cache 0.15` skipped 21 calls and cut wall time from 42.66 to 26.21 seconds.
 
 To enlarge `fox.png`, download Flash once (4.24 GB). It runs directly from those files.
 
@@ -126,6 +131,11 @@ After importing the LTX-2.5 weights, try a 49-frame clip.
 ```sh
 scripts/metal/diffuse video "A fox running through snow" --size 768x512 --frames 49 -o fox.mp4
 ```
+
+For larger clips, try `--sparse 1` to trade some detail for faster sampling.
+It starts at 4,096 tokens. Try `--size 1024x640` for the 49-frame example.
+The [optional diffusion decoder](docs/METAL.md#ltx-video-options) needs one more
+download. The default convolutional decoder was faster in our M5 test.
 
 See the [Mac examples](docs/METAL.md#editing-upscaling-and-sound) for editing, starting
 a clip from a picture, extending a video and generating a WAV.

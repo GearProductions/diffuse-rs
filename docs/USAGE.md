@@ -459,7 +459,8 @@ It needs one more file, `vae/ltx-2.5-video-vae-bf16.safetensors` (`Lightricks/LT
 19.3 GB. A card that cannot hold the clip decodes it in tiles, chosen by the memory it has; each tile starts from the noise its
 place in the clip has, so the tiles agree with each other.
 
-`diffuse hdr` always uses the convolutional decoder. On a Mac this decoder has not been run yet.
+`diffuse hdr` always uses the convolutional decoder. On Apple Silicon both video decoders have run with the
+[Q4 pack](METAL.md#ltx-video-options).
 ### Large and long clips faster: sparse attention
 
 ```

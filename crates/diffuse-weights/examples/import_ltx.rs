@@ -18,7 +18,7 @@ fn name(part: &str, s: &str) -> String {
         "spatial_upscaler_x2_v1_0" => s.trim_start_matches("spatial_upscaler_x2_v1_0.").into(),
         "audio_vae" => s.replace("._mean_of_means", ".mean-of-means").replace("._std_of_means", ".std-of-means"),
         "vocoder" if !s.starts_with("vocoder.bwe_generator.") && !s.starts_with("vocoder.mel_stft.") => s.replacen("vocoder.", "vocoder.vocoder.", 1),
-        "vae_decoder_conv" | "vae_encoder_conv" if s.contains(".per_channel_statistics.") => {
+        "vae_decoder_conv" | "vae_encoder_conv" | "vae_decoder_av" if s.contains(".per_channel_statistics.") => {
             if s.ends_with(".std") {
                 "per_channel_statistics.std-of-means".into()
             } else {
@@ -26,6 +26,7 @@ fn name(part: &str, s: &str) -> String {
             }
         }
         "vae_decoder_conv" => s.replacen("vae_decoder_conv.", "decoder.", 1),
+        "vae_decoder_av" => s.replacen("vae_decoder_av.", "decoder.", 1),
         "vae_encoder_conv" => s.replacen("vae_encoder_conv.", "encoder.", 1),
         _ => s.into(),
     }
@@ -90,8 +91,13 @@ fn convert(root: &Path, out: &Path, parts: &[&str], target: &str) -> Result<()> 
 }
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
-    ensure!(args.len() == 3, "import_ltx <Q4 pack> <new output folder>");
+    let diffusion = args.len() == 4 && args[3] == "--diffusion";
+    ensure!(args.len() == 3 || diffusion, "import_ltx <Q4 pack> <output folder> [--diffusion]");
     let root = Path::new(&args[1]);
+    // This optional decoder has BF16 linear layers in the engine's layout already.
+    if diffusion {
+        return convert(root, Path::new(&args[2]), &["vae_decoder_av"], "ltx-2.5-video-vae-bf16.safetensors");
+    }
     let config: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("quantize_config.json"))?)?;
     let quant = &config["quantization"];
     ensure!(quant["bits"] == 4 && quant["group_size"] == 64, "expected affine Q4 weights in groups of 64");

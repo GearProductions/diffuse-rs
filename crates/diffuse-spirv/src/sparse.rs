@@ -61,7 +61,7 @@ impl Sparse {
 
     /// Words of a row of the map: a word a block of keys, then the row's count of kept blocks and the first of them. (To a
     /// multiple of 16 bytes.)
-    fn map_stride(&self) -> u32 {
+    pub fn map_stride(&self) -> u32 {
         self.blocks() + 4
     }
 
@@ -168,7 +168,10 @@ impl Sparse {
             let to = kb.add(to, k0);
             kb.coop_store(scores, map, to, map_stride, Layout::RowMajor);
         });
-        kb.finish()
+        let kernel = kb.finish();
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let kernel = Kernel { matrix: Some(Box::new(crate::Matrix::SparseScores(a))), ..kernel };
+        kernel
     }
 
     pub fn choose_groups(&self) -> [u32; 3] {
@@ -438,7 +441,10 @@ impl Sparse {
         let to = kb.mul(q0, stride);
         let to = kb.add(to, head_at);
         kb.coop_store(s, out, to, stride, Layout::RowMajor);
-        kb.finish()
+        let kernel = kb.finish();
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let kernel = Kernel { matrix: Some(Box::new(crate::Matrix::SparseAttention(a))), ..kernel };
+        kernel
     }
 }
 

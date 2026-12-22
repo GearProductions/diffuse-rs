@@ -83,4 +83,6 @@ pub enum Matrix {
     Attention(attention::Attention),
     Window(window::WindowAttention),
     Nearby(nearby::Nearby),
+    SparseScores(sparse::Sparse),
+    SparseAttention(sparse::Sparse),
 }

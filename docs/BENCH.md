@@ -985,7 +985,7 @@ Rust files with both the default and reduced budgets.
 
 19 December 2026, 10 GPU cores, 32 GB unified memory, macOS 26.3 system
 Metal 4 driver, Rust 1.100 release. [Commands, prompts and weight revisions](METAL.md).
-The reference is the [MLX experiment](https://github.com/GearProductions/diffuse-rs/pull/39)
+The reference is an earlier experiment with MLX
 on the same Mac that day (MLX 0.32.5, MFLUX or ltx-2-mlx).
 
 Each row starts a fresh process. Times are single observations during normal

@@ -16,6 +16,7 @@ The adapters, shorter schedules and prepacked Q4 weights are approximate.
 ```
 diffuse image "A red fox asleep on a mossy stone wall at dawn" -o fox.png --models <folder>
 diffuse models --models <folder>     # which of the model's files are in the folder
+diffuse models --models <folder> --format json   # the same, for a program to read
 diffuse gpu                          # the card the engine would run on
 ```
 

@@ -101,7 +101,8 @@
 //!                                          source is read by ffmpeg at its size (padded to multiples of 32 and to
 //!                                          8k+1 frames, as the makers pad it, and cropped back); `--tile` and
 //!                                          `--tile-frames` sample it in windows fused at every step
-//!   diffuse models [--models <folder>]     which of each model's files are in the folder
+//!   diffuse models [--models <folder>] [--format text|json]
+//!                                          which of each model's files are in the folder (json: for a program)
 //!   diffuse gpu                            the card the engine would run on
 //!
 //! The models' files are looked for by name under `--models` (or the `DIFFUSE_MODELS` variable: one folder, or
@@ -136,6 +137,7 @@ use diffuse_models::step_cache::StepCache;
 use diffuse_models::zimage_pipeline;
 use diffuse_vk::Gpu;
 use diffuse_weights::WeightFile;
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 mod avi;
@@ -359,7 +361,7 @@ diffuse video \"a prompt\" -o clip.avi|clip.mp4 [--size 768x512] [--frames 121] 
 diffuse sound \"a prompt\" -o sound.wav [--seconds 5] [--seed 1] [--lora file.safetensors[:STRENGTH]]... [--group 128|32] [--models <folder>]
 diffuse hdr clip.mp4 -o clip_hdr.mp4 [--input-colorspace srgb_gamma|srgb] [--exr-colorspace acescg|acescct|srgb_linear] [--exr-depth 16|32] [--frames 385] [--seed 10]
             [--group 128|32] [--tile 1024x576] [--tile-overlap 512x288] [--tile-frames 49] [--frame-overlap 24] [--models <folder>]
-diffuse models [--models <folder>]
+diffuse models [--models <folder>] [--format text|json]
 diffuse gpu
 
 Music by ACE Music V1 Flash: \"ACE Music\", https://acemusic.ai (the ACE Music v1 Flash Community License Agreement).
@@ -2517,8 +2519,18 @@ fn wav(sound: &Stereo) -> Vec<u8> {
 }
 
 fn models(words: &Words) -> Result<()> {
-    words.only(&["--models"])?;
+    words.only(&["--models", "--format"])?;
     let folders = words.models()?;
+    match words.option(&["--format"]) {
+        None | Some("text") => {}
+        Some("json") => {
+            let mut all = catalogue(&folders);
+            all["folders"] = serde_json::json!(folders.iter().map(|f| f.display().to_string()).collect::<Vec<_>>());
+            println!("{all}");
+            return Ok(());
+        }
+        Some(other) => bail!("--format is text or json, not {other}"),
+    }
     println!("under {}:", shown(&folders));
     for model in &MODELS {
         let sampling = model.guidance.map_or("no guidance".to_string(), |g| format!("guidance {g}"));
@@ -2565,6 +2577,73 @@ fn models(words: &Words) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Which of every command's models are whole under `folders`, and what each misses (`diffuse models --format json`, what a
+/// program reads: each command's models by name, their title, `whole`, the files `missing`, and their sampling's defaults).
+fn catalogue(folders: &[PathBuf]) -> Value {
+    let missing = |files: &[(&str, &str)]| -> Vec<String> {
+        files.iter().filter(|(_, name)| find_in(folders, name).is_none()).map(|(what, name)| format!("{what}: {}", either(name))).collect()
+    };
+    let entry = |name: &str, title: &str, missing: Vec<String>, extra: Value| {
+        let mut value = json!({ "name": name, "title": title, "whole": missing.is_empty(), "missing": missing });
+        if let (Some(value), Some(extra)) = (value.as_object_mut(), extra.as_object()) {
+            value.extend(extra.clone());
+        }
+        value
+    };
+    let image: Vec<Value> = MODELS
+        .iter()
+        .map(|m| entry(m.name, m.title, missing(&m.files), json!({ "steps": m.steps, "guidance": m.guidance, "family": format!("{:?}", m.family) })))
+        .collect();
+    let flux3: Vec<Value> = MODELS
+        .iter()
+        .filter(|m| m.name.starts_with("flux3"))
+        .map(|m| entry(m.name, &format!("{} (edit)", m.title), missing(&m.files), json!({ "steps": m.steps, "guidance": m.guidance })))
+        .collect();
+    let mut edit: Vec<Value> = QWEN_EDIT
+        .iter()
+        .map(|name| {
+            let lacks = if find_in(folders, &format!("{name}/transformer")).is_some() { vec![] } else { vec![format!("{name}/transformer")] };
+            entry(name.trim_start_matches("Qwen-Image-Edit-"), name, lacks, json!({ "steps": 40, "cfg": 4 }))
+        })
+        .collect();
+    edit.extend(flux3);
+    let upscale: Vec<Value> = [("4b", "Kandinsky ImageSR 2.0", UPSCALER), ("flash", "Kandinsky ImageSR 2.0 Flash", FLASH)]
+        .into_iter()
+        .map(|(name, title, files)| {
+            let lacks = files.iter().filter(|(_, f)| upscaler_file(folders, f).is_none()).map(|(what, f)| format!("{what}: {f}")).collect();
+            entry(name, title, lacks, json!({}))
+        })
+        .collect();
+    let ltx = video_files(folders);
+    let video = entry(
+        "ltx-2.5",
+        "LTX-2.5 distilled",
+        missing(&ltx),
+        json!({
+            "dev": missing(&LTX_DEV).is_empty(),
+            "dfr": missing(&LTX_DFR).is_empty(),
+            "diffusion": missing(&[LTX_DIFFUSION]).is_empty(),
+        }),
+    );
+    let sound = entry("ltx-2.5", "LTX-2.5's sound", missing(&[ltx[0], ltx[1], ltx[4]]), json!({}));
+    let music = entry(
+        "ace-music",
+        "ACE Music V1 Flash",
+        if ace_music_folder(folders).is_some() { vec![] } else { vec![format!("{ACE_MUSIC}/lm")] },
+        json!({}),
+    );
+    let hdr = entry("ltx-2.5-hdr", "LTX-2.5 SDR-to-HDR", missing(&HDR), json!({}));
+    json!({
+        "image": image,
+        "edit": edit,
+        "upscale": upscale,
+        "video": [video],
+        "sound": [sound],
+        "music": [music],
+        "hdr": [hdr],
+    })
 }
 
 fn gpu(words: &Words) -> Result<()> {
@@ -2708,6 +2787,13 @@ mod tests {
         let (model, paths) = Model::chosen(None, &folders).unwrap();
         assert_eq!((model.name, paths.len(), model.guidance), ("klein", 3, None));
         assert_eq!(Model::chosen(Some("klein-base"), &folders).unwrap().0.steps, 50);
+        // What a program reads of it: Klein whole, the video model not, and what it misses.
+        let all = catalogue(&folders);
+        assert_eq!(
+            (all["image"][0]["name"].as_str(), all["image"][0]["whole"].as_bool(), all["image"][0]["steps"].as_u64()),
+            (Some("klein"), Some(true), Some(4))
+        );
+        assert_eq!((all["video"][0]["whole"].as_bool(), all["video"][0]["missing"].as_array().map(Vec::len)), (Some(false), Some(5)));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

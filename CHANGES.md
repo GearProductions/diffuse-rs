@@ -4,6 +4,8 @@
 
 ### Features
 
+- `diffuse models --format json` prints which of each command's models are whole under the models folder, what each misses and
+  its sampling's defaults, for a program to read.
 - Apple Silicon runs LTX-2.5 with `--sparse` and the optional diffusion decoder from the Q4 pack. The [Metal guide](docs/METAL.md) covers both.
 - Metal can run independent calls marked by `Plan::beside` concurrently.
 - Download MOSS-Image SFT with `scripts/metal/download.sh moss`. The `walk_check` example accepts its sharded weights.

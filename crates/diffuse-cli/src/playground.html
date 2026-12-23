@@ -1,0 +1,759 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>diffuse playground</title>
+<style>
+:root {
+  --bg: #0d0e10; --panel: #15171a; --panel2: #1b1e22; --line: #272b31; --text: #e7e9ec; --muted: #8d949e;
+  --accent: #8fb3ff; --accent2: #5d86e8; --good: #6fd39b; --bad: #ff7b7b; --warn: #f0c060;
+  --radius: 10px; --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; display: flex; flex-direction: column; }
+button, input, select, textarea { font: inherit; color: inherit; }
+header { display: flex; align-items: center; gap: 16px; padding: 10px 18px; border-bottom: 1px solid var(--line); background: var(--panel); }
+header .logo { font-weight: 700; letter-spacing: .02em; font-size: 16px; }
+header .logo span { color: var(--accent); }
+header .sp { flex: 1; }
+header .info { color: var(--muted); font-size: 12px; max-width: 46vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 99px; background: var(--panel2); border: 1px solid var(--line); font-size: 12px; color: var(--muted); }
+.pill.on { color: var(--text); border-color: var(--accent2); }
+main { flex: 1; display: grid; grid-template-columns: 148px minmax(360px, 440px) 1fr; min-height: 0; }
+nav { border-right: 1px solid var(--line); padding: 12px 8px; display: flex; flex-direction: column; gap: 4px; background: var(--panel); }
+nav button { text-align: left; background: none; border: 0; padding: 9px 12px; border-radius: 8px; cursor: pointer; color: var(--muted); display: flex; gap: 10px; align-items: center; }
+nav button:hover { background: var(--panel2); color: var(--text); }
+nav button.sel { background: var(--panel2); color: var(--text); box-shadow: inset 3px 0 0 var(--accent); }
+nav .ico { width: 18px; text-align: center; opacity: .9; }
+#form { border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+#form .scroll { overflow: auto; padding: 16px 18px 8px; flex: 1; }
+#form h2 { margin: 0 0 2px; font-size: 17px; }
+#form .sub { color: var(--muted); font-size: 12px; margin-bottom: 14px; }
+.field { margin-bottom: 12px; }
+.field > label { display: flex; justify-content: space-between; align-items: baseline; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+.field > label .flag { font-family: var(--mono); font-size: 11px; opacity: .6; }
+.row { display: flex; gap: 8px; align-items: center; }
+.row > * { min-width: 0; }
+.grow { flex: 1; }
+input[type=text], input[type=number], select, textarea { width: 100%; background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px; outline: none; }
+input:focus, select:focus, textarea:focus { border-color: var(--accent2); }
+textarea { resize: vertical; min-height: 74px; }
+textarea.prompt { min-height: 96px; font-size: 15px; }
+input[type=range] { width: 100%; accent-color: var(--accent); }
+input[type=checkbox] { accent-color: var(--accent); width: 15px; height: 15px; }
+.btn { background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 6px 11px; cursor: pointer; white-space: nowrap; }
+.btn:hover { border-color: var(--accent2); }
+.btn.small { padding: 3px 8px; font-size: 12px; }
+.btn.primary { background: var(--accent2); border-color: var(--accent2); color: #fff; font-weight: 600; }
+.btn.primary:hover { background: #6d94f4; }
+.btn.danger:hover { border-color: var(--bad); color: var(--bad); }
+.btn:disabled { opacity: .45; cursor: default; }
+.help { color: var(--muted); font-size: 11.5px; margin-top: 3px; }
+.warn { color: var(--warn); font-size: 12px; margin-top: 4px; }
+.warn ul { margin: 2px 0 0 16px; padding: 0; }
+details.group { border: 1px solid var(--line); border-radius: var(--radius); margin: 14px 0 12px; background: #121417; }
+details.group > summary { cursor: pointer; padding: 9px 12px; font-size: 12.5px; color: var(--muted); list-style: none; user-select: none; }
+details.group > summary::before { content: "▸ "; }
+details.group[open] > summary::before { content: "▾ "; }
+details.group[open] > summary { color: var(--text); border-bottom: 1px solid var(--line); }
+details.group > .inner { padding: 12px 12px 2px; }
+.list-item { display: flex; gap: 6px; align-items: center; margin-bottom: 6px; }
+.thumb-in { width: 42px; height: 42px; border-radius: 6px; object-fit: cover; background: var(--panel2); border: 1px solid var(--line); flex: none; }
+.drop { outline: 2px dashed var(--accent); outline-offset: 2px; }
+#form .foot { border-top: 1px solid var(--line); padding: 12px 18px; background: var(--panel); }
+.cmdline { display: flex; gap: 6px; align-items: flex-start; margin-bottom: 10px; }
+.cmdline code { flex: 1; font-family: var(--mono); font-size: 11.5px; color: var(--muted); background: #101215; border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px; max-height: 76px; overflow: auto; white-space: pre-wrap; word-break: break-all; }
+.go { display: flex; gap: 8px; align-items: center; }
+.go .btn.primary { flex: 1; padding: 9px; font-size: 15px; }
+.go label { color: var(--muted); font-size: 12px; display: flex; align-items: center; gap: 5px; }
+.go input[type=number] { width: 58px; }
+#view { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+#stage { flex: 1; min-height: 0; overflow: auto; padding: 16px 20px; display: flex; flex-direction: column; gap: 12px; }
+.empty { margin: auto; text-align: center; color: var(--muted); max-width: 460px; }
+.empty h3 { color: var(--text); font-weight: 600; margin: 0 0 6px; }
+.media { display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; align-items: flex-start; }
+.media img, .media video { max-width: 100%; max-height: 62vh; border-radius: 8px; background: #000; display: block; }
+.media.many img { max-width: calc(50% - 5px); }
+.media audio { width: min(640px, 100%); }
+.media .noplay { padding: 18px; border: 1px dashed var(--line); border-radius: 8px; color: var(--muted); font-size: 13px; }
+.meta { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.meta .prompt { width: 100%; font-size: 14px; color: var(--text); }
+.status { font-weight: 600; font-size: 12px; padding: 2px 9px; border-radius: 99px; border: 1px solid var(--line); }
+.status.running { color: var(--accent); border-color: var(--accent2); }
+.status.queued { color: var(--warn); }
+.status.done { color: var(--good); }
+.status.failed { color: var(--bad); }
+.status.cancelled { color: var(--muted); }
+.bar { height: 4px; background: var(--panel2); border-radius: 4px; overflow: hidden; }
+.bar > div { height: 100%; background: linear-gradient(90deg, var(--accent2), var(--accent)); transition: width .3s; }
+.bar.indef > div { width: 30% !important; animation: slide 1.4s infinite ease-in-out; }
+@keyframes slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(340%); } }
+.actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.log { font-family: var(--mono); font-size: 11.5px; background: #0a0b0d; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; max-height: 240px; overflow: auto; white-space: pre-wrap; color: #b9c0ca; }
+.log .err { color: var(--bad); }
+#gallery { border-top: 1px solid var(--line); background: var(--panel); padding: 10px 14px; display: flex; gap: 8px; overflow-x: auto; min-height: 112px; flex: none; }
+.card { flex: none; width: 92px; cursor: pointer; border-radius: 8px; border: 1px solid var(--line); background: var(--panel2); overflow: hidden; position: relative; }
+.card:hover { border-color: var(--accent2); }
+.card.sel { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.card .pic { width: 92px; height: 70px; object-fit: cover; display: block; background: #0a0b0d; }
+.card .ph { width: 92px; height: 70px; display: grid; place-items: center; color: var(--muted); font-size: 22px; background: #0a0b0d; }
+.card .cap { font-size: 10.5px; padding: 3px 6px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card .dot { position: absolute; top: 5px; right: 5px; width: 8px; height: 8px; border-radius: 50%; }
+.dot.running { background: var(--accent); animation: pulse 1s infinite alternate; }
+.dot.queued { background: var(--warn); }
+.dot.failed { background: var(--bad); }
+.dot.cancelled { background: var(--muted); }
+@keyframes pulse { to { opacity: .3; } }
+.menu { position: relative; display: inline-block; }
+.menu .items { display: none; position: absolute; bottom: 100%; left: 0; background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 4px; z-index: 5; min-width: 180px; }
+.menu.open .items { display: block; }
+.menu .items button { display: block; width: 100%; text-align: left; background: none; border: 0; padding: 6px 9px; border-radius: 6px; cursor: pointer; }
+.menu .items button:hover { background: var(--line); }
+.banner { background: #2a2416; border: 1px solid #5a4a1c; color: var(--warn); padding: 8px 12px; border-radius: 8px; font-size: 12.5px; margin-bottom: 12px; }
+.toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); background: var(--panel2); border: 1px solid var(--line); padding: 8px 14px; border-radius: 8px; z-index: 10; }
+.toast.bad { border-color: var(--bad); color: var(--bad); }
+.kbd { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+@media (max-width: 1000px) { main { grid-template-columns: 1fr; } nav { flex-direction: row; overflow-x: auto; } #form { border-right: 0; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">diffuse<span>·</span>playground</div>
+  <span class="pill" id="queue">idle</span>
+  <div class="sp"></div>
+  <div class="info" id="where"></div>
+  <button class="btn small" id="rescan" title="Look for the models' files again">Rescan models</button>
+  <button class="btn small" id="gpu" title="Which card the runs use">GPU</button>
+</header>
+<main>
+  <nav id="tabs"></nav>
+  <section id="form">
+    <div class="scroll" id="fields"></div>
+    <div class="foot">
+      <div class="cmdline"><code id="cmd"></code><button class="btn small" id="copy" title="Copy the command">Copy</button></div>
+      <div class="go">
+        <button class="btn primary" id="run">Run</button>
+        <label title="Runs queued one after the other, each with a new seed when the seed is random">× <input type="number" id="times" min="1" max="50" value="1"></label>
+      </div>
+      <div class="help" style="margin-top:6px"><span class="kbd">Ctrl+Enter</span> runs. Runs wait their turn: the card makes one at a time.</div>
+    </div>
+  </section>
+  <section id="view">
+    <div id="stage"></div>
+    <div id="gallery"></div>
+  </section>
+</main>
+<script>
+"use strict";
+// ---- What each command takes. A field is an option (`k`, its flag) or one of the command's words (`pos`, their
+// order). `when` shows it only for some models; `more` puts it under "More options".
+const SAMPLERS = [["", "euler (default)"], ["euler-ancestral"], ["lcm"], ["er-sde"], ["res-2s"], ["res-2m"]];
+const PRODUCTS = [["", "bf16 (exact)"], ["i8", "i8 (approximate, faster)"], ["f8", "f8 (approximate)"]];
+const SIZES = ["1024x1024", "1152x896", "896x1152", "1216x832", "832x1216", "1344x768", "768x1344", "1536x640", "512x512", "768x512", "1280x720", "1920x1088"];
+const fam = (...names) => c => names.some(n => c.model === n || (n.endsWith("*") && c.model.startsWith(n.slice(0, -1))));
+const notFam = (...names) => { const f = fam(...names); return c => !f(c); };
+const SEED = { k: "--seed", t: "seed", label: "Seed" };
+const LORAS = { k: "--lora", t: "loras", label: "LoRAs", help: "file.safetensors and a strength; on this machine or uploaded" };
+const CACHE = { k: "--cache", t: "cache", label: "Step cache", help: "Skips the steps expected to change little (12 steps or more): faster, approximate" };
+const THREADS = { k: "--threads", t: "num", label: "Threads", ph: "8", more: true };
+const TILES = [
+  { k: "--tile", t: "size", label: "Tile (pixels)", ph: "e.g. 768x512", more: true, help: "Samples in windows of so many pixels, fused at every step" },
+  { k: "--tile-overlap", t: "size", label: "Tile overlap", ph: "e.g. 384x256", more: true },
+  { k: "--tile-frames", t: "num", label: "Tile frames", ph: "e.g. 49", more: true },
+  { k: "--frame-overlap", t: "num", label: "Frame overlap", ph: "e.g. 24", more: true },
+];
+const GROUP = { k: "--group", t: "sel", label: "Weight groups", opts: [["", "128 (default)"], ["64"], ["32"]], more: true };
+
+const COMMANDS = {
+  image: {
+    title: "Image", ico: "▣", ext: () => "png", sub: "A picture from a prompt",
+    fields: [
+      { pos: 1, t: "prompt", label: "Prompt", ph: "a red fox in the snow, morning light" },
+      { k: "--model", t: "model", label: "Model" },
+      { k: "--size", t: "size", label: "Size", ph: "1024x1024" },
+      { k: "--steps", t: "num", label: "Steps", ph: c => c.entry?.steps, when: c => !c.vals["--distill"] },
+      { k: "--guidance", t: "num", label: "Guidance", step: 0.1, ph: c => c.entry?.guidance, when: c => c.entry?.guidance != null && !c.vals["--distill"] },
+      SEED,
+      { k: "--count", t: "num", label: "Pictures", ph: "1", min: 1, help: "Seeds one after the other, the model loaded once" },
+      { k: "--negative", t: "text", label: "Negative prompt", when: fam("moss*") },
+      { k: "--distill", t: "sel", label: "Distillation adapter", opts: [["", "none (exact)"], ["4", "4 steps (approximate)"], ["2", "2 steps (approximate)"]], when: fam("z-image") },
+      { k: "--products", t: "sel", label: "Products", opts: PRODUCTS, more: true },
+      { k: "--sampler", t: "sel", label: "Sampler", opts: SAMPLERS, more: true },
+      { ...CACHE, more: true },
+      { k: "--sigmas", t: "text", label: "Noise levels", ph: "1,0.91", more: true, when: fam("moss*") },
+      { ...LORAS, more: true },
+      { k: "--reference", t: "files", label: "References (up to 4)", accept: "image/*", when: fam("klein*"), more: true },
+      { k: "--image", t: "file", label: "Start from a picture", accept: "image/*", more: true },
+      { k: "--strength", t: "num", label: "Strength", step: 0.05, ph: "0.6", when: c => !!c.vals["--image"], more: true },
+      { k: "--mask", t: "file", label: "Mask (white: made anew)", accept: "image/*", when: c => !!c.vals["--image"], more: true },
+      { k: "--control", t: "file", label: "Control picture (pose, depth, edges)", accept: "image/*", when: fam("z-image"), more: true },
+      { k: "--control-strength", t: "num", label: "Control strength", step: 0.05, ph: "1", when: c => c.model === "z-image" && !!c.vals["--control"], more: true },
+      { k: "--control-model", t: "text", label: "Control model file", when: fam("z-image"), more: true },
+      THREADS,
+    ],
+  },
+  edit: {
+    title: "Edit", ico: "✎", ext: () => "png", sub: "A picture changed by an instruction",
+    fields: [
+      { pos: 1, t: "file", label: "Picture", accept: "image/*", required: true },
+      { pos: 2, k: c => c.model.startsWith("flux3") ? null : "--reference", t: "files", label: "More pictures", accept: "image/*" },
+      { pos: 3, t: "prompt", label: "Instruction", ph: "make it night, with the windows lit" },
+      { k: "--model", t: "model", label: "Model" },
+      { k: "--size", t: "size", label: "Size", ph: "from the picture" },
+      { k: "--steps", t: "num", label: "Steps", ph: c => c.entry?.steps },
+      { k: "--cfg", t: "num", label: "True CFG", step: 0.1, ph: "4", when: notFam("flux3*") },
+      { k: "--guidance", t: "num", label: "Guidance", step: 0.1, ph: c => c.entry?.guidance, when: c => c.model === "flux3-base" },
+      SEED,
+      { k: "--count", t: "num", label: "Pictures", ph: "1", when: fam("flux3*") },
+      { k: "--negative", t: "text", label: "Negative prompt", ph: " ", when: notFam("flux3*") },
+      { k: "--mask", t: "file", label: "Mask (white: changed)", accept: "image/*", more: true },
+      { k: "--products", t: "sel", label: "Products", opts: PRODUCTS, when: fam("flux3*"), more: true },
+      { k: "--shift", t: "num", label: "Shift", step: 0.1, ph: "3", when: notFam("flux3*"), more: true },
+      { k: "--sampler", t: "sel", label: "Sampler", opts: SAMPLERS, more: true },
+      { ...CACHE, more: true },
+      { ...LORAS, more: true },
+      { ...GROUP, when: notFam("flux3*") },
+      THREADS,
+    ],
+  },
+  upscale: {
+    title: "Upscale", ico: "⤢", ext: () => "png", sub: "A picture made larger, or corrected (Kandinsky ImageSR 2.0)",
+    fields: [
+      { pos: 1, t: "file", label: "Picture", accept: "image/*", required: true },
+      { k: "--model", t: "model", label: "Model" },
+      { k: "--scale", t: "sel", label: "Scale", opts: [["", "4x (default)"], ["2", "2x"], ["1", "1x (correct only)"]] },
+      { k: "--creativity", t: "range", label: "Creativity", min: 0, max: 8, def: 4 },
+      THREADS,
+    ],
+  },
+  video: {
+    title: "Video", ico: "▶", ext: s => s.ffmpeg ? "mp4" : "avi", sub: "A clip and its sound (LTX-2.5)",
+    fields: [
+      { pos: 1, t: "prompt", label: "Prompt", ph: "a slow dolly shot through a rainy neon street at night, puddles reflecting signs" },
+      { t: "status", label: "Model" },
+      { k: "--size", t: "size", label: "Size", ph: "768x512" },
+      { k: "--frames", t: "num", label: "Frames", ph: "121", help: "8k+1 frames (121 is 5 s at 24 fps)" },
+      { k: "--fps", t: "num", label: "Frames a second", ph: "24" },
+      SEED,
+      { k: "--image", t: "frames", label: "Pictures in the clip", help: "At frame 0 it is the first frame; elsewhere (a frame, 2.5s, last) it guides the clip there; before 0 (-1s) a reference" },
+      { k: "--negative", t: "text", label: "Negative prompt", more: true, when: c => !!c.vals["--dev"] },
+      { k: "--guide", t: "file", label: "Guide video (IC-LoRA: the first LoRA)", accept: "video/*", more: true },
+      { k: "--guide-strength", t: "num", label: "Guide strength", step: 0.05, ph: "1", when: c => !!c.vals["--guide"], more: true },
+      { ...LORAS, more: true },
+      { k: "--stages", t: "sel", label: "Stages", opts: [["", "2 (default)"], ["1", "1: once at the size"], ["3", "3 (with DFR: doubles the size)"]], more: true },
+      { k: "--stage1-steps", t: "num", label: "Stage 1 steps", ph: "8", more: true },
+      { k: "--stage2-steps", t: "num", label: "Stage 2 steps", ph: "3", more: true },
+      { k: "--dev", t: "sel", label: "Dev model", opts: [["", "off (distilled)"], ["plain"], ["fine"]], more: true, help: "The undistilled model, guided" },
+      { k: "--steps", t: "num", label: "Dev steps", ph: "30", when: c => !!c.vals["--dev"], more: true },
+      { k: "--guidance", t: "num", label: "Guidance", step: 0.1, ph: "3", when: c => !!c.vals["--dev"], more: true },
+      { k: "--sound-guidance", t: "num", label: "Sound guidance", step: 0.1, ph: "7", when: c => !!c.vals["--dev"], more: true },
+      { ...CACHE, when: c => !!c.vals["--dev"], more: true },
+      { k: "--sparse", t: "check", value: "1", label: "Sparse attention (faster, another clip)", more: true },
+      { k: "--dfr", t: "sel", label: "DFR (more detail, slower)", opts: [["", "off"], ["1"], ["2"], ["4"]], more: true },
+      { k: "--decoder", t: "sel", label: "Decoder", opts: [["", "conv (default)"], ["diffusion"]], more: true },
+      { k: "--chunk", t: "num", label: "Chunk frames (long clips)", ph: "97", more: true },
+      { k: "--carry", t: "num", label: "Carried frames", ph: "25", when: c => !!c.vals["--chunk"], more: true },
+      { k: "--extend", t: "file", label: "Extend a clip", accept: "video/*", more: true, help: "Frames: how many are added" },
+      { k: "--sound", t: "file", label: "Go with a sound", accept: "audio/*", more: true },
+      { k: "--retake", t: "file", label: "Retake a part of a clip", accept: "video/*", more: true },
+      { k: "--from", t: "num", label: "From (s)", step: 0.1, when: c => !!c.vals["--retake"], more: true },
+      { k: "--to", t: "num", label: "To (s)", step: 0.1, when: c => !!c.vals["--retake"], more: true },
+      { k: "--keep", t: "sel", label: "Keep", opts: [["", "neither"], ["picture"], ["sound"]], when: c => !!c.vals["--retake"], more: true },
+      { k: "--image-crf", t: "num", label: "Pictures' CRF", ph: "18", more: true },
+      ...TILES, GROUP, THREADS,
+    ],
+  },
+  sound: {
+    title: "Sound", ico: "♪", ext: () => "wav", sub: "A sound without a video (LTX-2.5's audio)",
+    fields: [
+      { pos: 1, t: "prompt", label: "Prompt", ph: "rain on a tin roof, distant thunder" },
+      { t: "status", label: "Model" },
+      { k: "--seconds", t: "num", label: "Seconds", step: 0.5, ph: "5" },
+      SEED,
+      { ...LORAS, more: true }, GROUP, THREADS,
+    ],
+  },
+  music: {
+    title: "Music", ico: "♫", ext: () => "wav", sub: "A song (ACE Music V1 Flash, \"ACE Music\", acemusic.ai)",
+    fields: [
+      { pos: 1, t: "prompt", label: "Caption", ph: "upbeat synth-pop, female vocals, 80s drum machine" },
+      { t: "status", label: "Model" },
+      { k: "--lyrics", t: "area", label: "Lyrics", ph: "[verse]\n...\n[chorus]\n..." },
+      { k: "--seconds", t: "num", label: "Seconds", ph: "60" },
+      { k: "--bpm", t: "num", label: "BPM" },
+      { k: "--key", t: "text", label: "Key", ph: "C major" },
+      { k: "--time-signature", t: "num", label: "Beats a bar", ph: "4" },
+      { k: "--language", t: "text", label: "Language", ph: "en" },
+      SEED,
+      { k: "--lm-bits", t: "sel", label: "Language model", opts: [["", "4 bits (default)"], ["16", "16 bits"]], more: true },
+      THREADS,
+    ],
+  },
+  hdr: {
+    title: "HDR", ico: "☀", ext: () => "mp4", sub: "An SDR clip's HDR master and EXR frames (LTX-2.5 SDR-to-HDR)",
+    fields: [
+      { pos: 1, t: "file", label: "SDR clip", accept: "video/*", required: true },
+      { t: "status", label: "Model" },
+      { k: "--input-colorspace", t: "sel", label: "Input", opts: [["", "srgb_gamma (default)"], ["srgb", "srgb (linear)"]] },
+      { k: "--exr-colorspace", t: "sel", label: "EXR frames", opts: [["", "acescg (default)"], ["acescct"], ["srgb_linear"]] },
+      { k: "--exr-depth", t: "sel", label: "EXR depth", opts: [["", "16 (half)"], ["32"]] },
+      { k: "--frames", t: "num", label: "Frames at most" },
+      { k: "--seed", t: "num", label: "Seed", ph: "10" },
+      ...TILES, GROUP, THREADS,
+    ],
+  },
+};
+
+// ---- State.
+let S = { runs: [], models: {}, ffmpeg: false, queue: [] };
+let cmd = localStorage.getItem("dp.cmd") || "image";
+let vals = {};          // the form's values, per command
+let selected = null;    // the run shown
+let picked = 0;         // which of its pictures "Use as" takes
+let lines = { id: null, list: [] };
+try { vals = JSON.parse(localStorage.getItem("dp.vals") || "{}"); } catch { vals = {}; }
+const $ = s => document.querySelector(s);
+const el = (tag, props = {}, ...kids) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === "class") e.className = v; else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k === "html") e.innerHTML = v; else if (v !== undefined && v !== null && v !== false) e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const kid of kids.flat()) if (kid !== null && kid !== undefined && kid !== false) e.append(kid.nodeType ? kid : String(kid));
+  return e;
+};
+const V = () => (vals[cmd] ??= {});
+const save = () => { localStorage.setItem("dp.vals", JSON.stringify(vals)); localStorage.setItem("dp.cmd", cmd); };
+function toast(text, bad) {
+  const t = el("div", { class: "toast" + (bad ? " bad" : "") }, text);
+  document.body.append(t); setTimeout(() => t.remove(), bad ? 6000 : 2200);
+}
+async function api(path, opts = {}) {
+  const r = await fetch(path, opts);
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body.error || r.statusText);
+  return body;
+}
+const randomSeed = () => Math.floor(Math.random() * 2 ** 31);
+
+// ---- The context a field is shown in: the command's chosen model and its values.
+function context() {
+  const v = V(), list = S.models[cmd] || [];
+  let model = v["--model"];
+  if (!model || !list.some(m => m.name === model)) model = (list.find(m => m.whole) || list[0] || {}).name || "";
+  return { model, entry: list.find(m => m.name === model), vals: v, list };
+}
+const shown = (f, c) => !f.when || f.when(c);
+const flagOf = (f, c) => typeof f.k === "function" ? f.k(c) : f.k;
+
+// ---- The form.
+function renderTabs() {
+  const tabs = $("#tabs"); tabs.innerHTML = "";
+  for (const [name, c] of Object.entries(COMMANDS)) {
+    const list = S.models[name] || [], whole = list.some(m => m.whole);
+    tabs.append(el("button", { class: name === cmd ? "sel" : "", title: whole ? c.sub : c.sub + " (its files are not all here)", onclick: () => { cmd = name; save(); renderTabs(); renderForm(); } },
+      el("span", { class: "ico" }, c.ico), el("span", { style: whole || !S.loaded ? "" : "opacity:.5" }, c.title)));
+  }
+}
+
+function renderForm() {
+  const box = $("#fields"), def = COMMANDS[cmd], c = context();
+  box.innerHTML = "";
+  if (S.loaded && !S.folders) box.append(el("div", { class: "banner" }, "No models folder: start the server with --models <folder> (or set DIFFUSE_MODELS)."));
+  box.append(el("h2", {}, def.title), el("div", { class: "sub" }, def.sub));
+  let more = null;
+  for (const f of def.fields) {
+    if (!shown(f, c)) continue;
+    const node = field(f, c);
+    if (!node) continue;
+    if (f.more) {
+      if (!more) { more = el("details", { class: "group" }, el("summary", {}, "More options"), el("div", { class: "inner" })); more.open = localStorage.getItem("dp.more") === "1"; more.addEventListener("toggle", () => localStorage.setItem("dp.more", more.open ? "1" : "0")); }
+      more.querySelector(".inner").append(node);
+    } else box.append(node);
+  }
+  if (more) box.append(more);
+  renderCmd();
+}
+
+function label(f, c) {
+  const flag = f.pos ? "" : flagOf(f, c) || "";
+  return el("label", {}, el("span", {}, f.label), el("span", { class: "flag" }, flag));
+}
+function set(key, value, rerender) {
+  const v = V();
+  if (value === "" || value === null || value === undefined || (Array.isArray(value) && !value.length)) delete v[key]; else v[key] = value;
+  save();
+  if (rerender) renderForm(); else renderCmd();
+}
+const keyOf = f => f.pos ? "#" + f.pos : (typeof f.k === "function" ? "#more" : f.k);
+// A change that shows or hides other fields redraws the form; typing does not.
+const shapes = new Set(["--model", "--distill", "--image", "--control", "--dev", "--guide", "--chunk", "--retake"]);
+
+function field(f, c) {
+  const key = keyOf(f), v = c.vals[key], redraw = shapes.has(key);
+  const ph = typeof f.ph === "function" ? f.ph(c) : f.ph;
+  const wrap = el("div", { class: "field" }, label(f, c));
+  const onv = e => set(key, e.target.value, redraw && e.type === "change");
+  switch (f.t) {
+    case "prompt":
+      wrap.append(el("textarea", { class: "prompt", placeholder: ph || "", oninput: onv }, v || ""));
+      break;
+    case "area":
+      wrap.append(el("textarea", { placeholder: ph || "", oninput: onv }, v || ""));
+      break;
+    case "text":
+      wrap.append(el("input", { type: "text", value: v ?? "", placeholder: ph ?? "", oninput: onv }));
+      break;
+    case "num":
+      wrap.append(el("input", { type: "number", value: v ?? "", placeholder: ph ?? "", step: f.step || 1, min: f.min, oninput: onv }));
+      break;
+    case "size": {
+      const id = "sizes-" + key.replace(/\W/g, "");
+      wrap.append(el("input", { type: "text", value: v ?? "", placeholder: ph ?? "", list: id, oninput: onv }), el("datalist", { id }, SIZES.map(s => el("option", { value: s }))));
+      break;
+    }
+    case "sel": {
+      const s = el("select", { onchange: e => set(key, e.target.value, redraw) }, f.opts.map(([val, text]) => el("option", { value: val }, text || val)));
+      s.value = v ?? ""; wrap.append(s);
+      break;
+    }
+    case "range": {
+      const out = el("span", { class: "pill" }, v ?? f.def);
+      wrap.append(el("div", { class: "row" }, el("input", { type: "range", min: f.min, max: f.max, value: v ?? f.def, class: "grow", oninput: e => { out.textContent = e.target.value; set(key, e.target.value == f.def ? "" : e.target.value); } }), out));
+      break;
+    }
+    case "check":
+      wrap.querySelector("label").remove();
+      wrap.append(el("label", { class: "row", style: "font-size:13px;color:var(--text);cursor:pointer" }, el("input", { type: "checkbox", checked: v === f.value, onchange: e => set(key, e.target.checked ? f.value : "") }), f.label, el("span", { class: "flag grow", style: "text-align:right" }, f.k)));
+      break;
+    case "cache": {
+      const on = v !== undefined;
+      const num = el("input", { type: "number", step: 0.01, placeholder: "0.1", value: on && v !== "" && v !== true ? v : "", disabled: !on, style: "width:90px", oninput: e => set(key, e.target.value || true) });
+      wrap.append(el("div", { class: "row" }, el("label", { class: "row grow", style: "font-size:13px;cursor:pointer;color:var(--text)" }, el("input", { type: "checkbox", checked: on, onchange: e => { num.disabled = !e.target.checked; set(key, e.target.checked ? (num.value || true) : ""); } }), "Skip steps"), el("span", { class: "help" }, "threshold"), num));
+      break;
+    }
+    case "seed": {
+      const random = v === undefined || v === "random";
+      const num = el("input", { type: "number", value: random ? "" : v, placeholder: random ? "random each run" : "", disabled: random, class: "grow", oninput: e => set(key, e.target.value) });
+      wrap.append(el("div", { class: "row" }, num,
+        el("label", { class: "row", style: "font-size:12px;color:var(--muted);cursor:pointer" }, el("input", { type: "checkbox", checked: random, onchange: e => { set(key, e.target.checked ? "random" : String(lastSeed() ?? randomSeed()), true); } }), "random"),
+        el("button", { class: "btn small", title: "A new seed", onclick: () => set(key, String(randomSeed()), true) }, "⚄")));
+      break;
+    }
+    case "model": {
+      const s = el("select", { onchange: e => set(key, e.target.value, true) }, c.list.map(m => el("option", { value: m.name }, m.title + (m.whole ? "" : "  (missing)"))));
+      s.value = c.model; wrap.append(s);
+      if (c.entry && !c.entry.whole) wrap.append(missing(c.entry));
+      break;
+    }
+    case "status": {
+      const m = c.list[0];
+      if (!m) return null;
+      wrap.append(el("div", { class: "row" }, el("span", { class: "pill" + (m.whole ? " on" : "") }, m.title), el("span", { class: m.whole ? "help" : "warn" }, m.whole ? "ready" : "files missing")));
+      if (!m.whole) wrap.append(missing(m));
+      break;
+    }
+    case "file":
+      wrap.append(fileRow(f, v || "", p => set(key, p, redraw)));
+      break;
+    case "files": {
+      const list = Array.isArray(v) ? v : [];
+      list.forEach((p, i) => wrap.append(fileRow(f, p, np => { const l = [...list]; if (np) l[i] = np; else l.splice(i, 1); set(key, l, true); }, true)));
+      wrap.append(fileRow(f, "", np => np && set(key, [...list, np], true), false, "add a picture"));
+      break;
+    }
+    case "loras": {
+      const list = Array.isArray(v) ? v : [];
+      list.forEach((item, i) => {
+        const [p, s] = splitStrength(item);
+        const st = el("input", { type: "number", step: 0.05, value: s, placeholder: "1", style: "width:72px", title: "strength", oninput: e => { const l = [...list]; l[i] = p + (e.target.value ? ":" + e.target.value : ""); set(key, l); } });
+        wrap.append(el("div", { class: "list-item" }, fileRow({ accept: ".safetensors" }, p, np => { const l = [...list]; if (np) l[i] = np + (s ? ":" + s : ""); else l.splice(i, 1); set(key, l, true); }, true), st));
+      });
+      wrap.append(fileRow({ accept: ".safetensors" }, "", np => np && set(key, [...list, np], true), false, "add a LoRA (path or upload)"));
+      break;
+    }
+    case "frames": {
+      const list = Array.isArray(v) ? v : [];
+      list.forEach((item, i) => {
+        const m = item.match(/^(.*?)(?:@([^:@]+)(?::([\d.]+))?(?::(replace|guide))?)?$/) || [];
+        const parts = { path: m[1] || item, at: m[2] || "0", strength: m[3] || "", mode: m[4] || "" };
+        const write = () => { const l = [...list]; l[i] = parts.path + "@" + (parts.at || "0") + (parts.strength ? ":" + parts.strength : "") + (parts.mode ? ":" + parts.mode : ""); set(key, l); };
+        const box = el("div", { style: "border:1px solid var(--line);border-radius:8px;padding:6px;margin-bottom:6px" },
+          fileRow({ accept: "image/*" }, parts.path, np => { if (np) { parts.path = np; write(); renderForm(); } else { const l = [...list]; l.splice(i, 1); set(key, l, true); } }, true),
+          el("div", { class: "row", style: "margin-top:5px" },
+            el("input", { type: "text", value: parts.at, title: "at: a frame (60), a time (2.5s), last, or before the start (-1s)", placeholder: "at", style: "width:80px", oninput: e => { parts.at = e.target.value; write(); } }),
+            el("input", { type: "number", step: 0.05, value: parts.strength, placeholder: "strength 1", title: "strength", class: "grow", oninput: e => { parts.strength = e.target.value; write(); } }),
+            (() => { const s = el("select", { style: "width:110px", onchange: e => { parts.mode = e.target.value; write(); } }, el("option", { value: "" }, "default"), el("option", { value: "replace" }, "replace"), el("option", { value: "guide" }, "guide")); s.value = parts.mode; return s; })()));
+        wrap.append(box);
+      });
+      wrap.append(fileRow({ accept: "image/*" }, "", np => np && set(key, [...list, np + "@" + (list.length ? "last" : "0")], true), false, "add a picture (first one: the first frame)"));
+      break;
+    }
+  }
+  if (f.help) wrap.append(el("div", { class: "help" }, f.help));
+  return wrap;
+}
+
+function missing(m) {
+  return el("div", { class: "warn" }, "Not found under the models folder:", el("ul", {}, m.missing.map(x => el("li", {}, x))));
+}
+function splitStrength(item) {
+  const m = item.match(/^(.*):([\d.]+)$/);
+  return m && !/^[A-Za-z]$/.test(m[1]) ? [m[1], m[2]] : [item, ""];
+}
+function lastSeed() {
+  const run = selected && S.runs.find(r => r.id === selected);
+  if (!run) return null;
+  const i = run.args.indexOf("--seed");
+  return i >= 0 ? run.args[i + 1] : null;
+}
+
+// A file named by its path on the server's machine, uploaded from this one, or dropped from the gallery.
+function fileRow(f, path, done, removable, ph) {
+  const isPic = /\.(png|jpe?g|webp)$/i.test(path);
+  const input = el("input", { type: "text", value: path, placeholder: ph || "a path on the server, or upload / drop", class: "grow", onchange: e => done(e.target.value.trim()) });
+  const picker = el("input", { type: "file", accept: f.accept || "", style: "display:none", onchange: async e => { const file = e.target.files[0]; if (file) done(await upload(file)); } });
+  const row = el("div", { class: "row", style: "flex:1" },
+    isPic ? el("img", { class: "thumb-in", src: "/api/look?path=" + encodeURIComponent(path), onerror: e => e.target.remove() }) : null,
+    input, picker,
+    el("button", { class: "btn small", title: "Upload a file from this computer", onclick: () => picker.click() }, "Upload"),
+    removable ? el("button", { class: "btn small danger", title: "Remove", onclick: () => done("") }, "✕") : null);
+  row.addEventListener("dragover", e => { e.preventDefault(); row.classList.add("drop"); });
+  row.addEventListener("dragleave", () => row.classList.remove("drop"));
+  row.addEventListener("drop", async e => {
+    e.preventDefault(); row.classList.remove("drop");
+    const made = e.dataTransfer.getData("text/x-diffuse-path");
+    if (made) return done(made);
+    const file = e.dataTransfer.files[0];
+    if (file) done(await upload(file));
+  });
+  return row;
+}
+async function upload(file) {
+  toast("Uploading " + file.name + "…");
+  try {
+    const r = await api("/api/upload?name=" + encodeURIComponent(file.name), { method: "POST", body: file });
+    return r.path;
+  } catch (e) { toast("Upload failed: " + e.message, true); return ""; }
+}
+
+// ---- The command's words, from the form; and the form, from a run's words.
+function words(forRun) {
+  const def = COMMANDS[cmd], c = context(), args = [], pos = [];
+  for (const f of def.fields) {
+    if (!shown(f, c) || f.t === "status") continue;
+    const key = keyOf(f), flag = flagOf(f, c);
+    let v = c.vals[key];
+    if (f.t === "model") v = c.model;
+    if (f.t === "seed") v = v === undefined || v === "random" ? (forRun ? String(randomSeed()) : "random") : v;
+    if (v === undefined || v === "" || (Array.isArray(v) && !v.length)) continue;
+    const list = Array.isArray(v) ? v : [v];
+    if (!flag) { pos.push(...list.map(x => [f.pos, x])); continue; }
+    for (const x of list) {
+      if (f.t === "cache") args.push(flag, ...(x === true ? [] : [String(x)]));
+      else args.push(flag, String(x));
+    }
+  }
+  pos.sort((a, b) => a[0] - b[0]);
+  // (The model is said first, then the rest: the words read as a person writes them.)
+  return [...pos.map(p => p[1]), ...args];
+}
+function quote(w) { return /^[\w@%+=:,./\\-]+$/.test(w) ? w : '"' + w.replace(/(["\\$`])/g, "\\$1") + '"'; }
+function renderCmd() {
+  const w = words(false).map(x => x === "random" ? "<random>" : quote(x));
+  $("#cmd").textContent = "diffuse " + cmd + " " + w.join(" ") + " -o " + cmd + "." + COMMANDS[cmd].ext(S);
+}
+function fill(command, args) {
+  const def = COMMANDS[command];
+  if (!def) return;
+  // Read as the command reads them: an option takes the word after it, but for --cache, whose number may be left out.
+  const pos = [], opts = {};
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--cache" && (i + 1 >= args.length || isNaN(parseFloat(args[i + 1])))) { (opts[a] ??= []).push(true); }
+    else if (a.startsWith("-") && a.length > 1) { (opts[a] ??= []).push(args[++i]); }
+    else pos.push(a);
+  }
+  const v = vals[command] = {};
+  const model = opts["--model"]?.[0] || "";
+  const c = { model, vals: v };
+  const positional = def.fields.filter(f => f.pos && !flagOf(f, c)).sort((a, b) => a.pos - b.pos);
+  const many = positional.find(f => f.t === "files" && flagOf(f, c) === null);
+  const before = many ? positional.slice(0, positional.indexOf(many)) : positional;
+  const after = many ? positional.slice(positional.indexOf(many) + 1) : [];
+  before.forEach((f, i) => { if (pos[i] !== undefined) v[keyOf(f)] = pos[i]; });
+  after.forEach((f, i) => { const at = pos.length - after.length + i; if (at >= before.length) v[keyOf(f)] = pos[at]; });
+  if (many) v[keyOf(many)] = pos.slice(before.length, pos.length - after.length);
+  for (const f of def.fields) {
+    if (f.pos && flagOf(f, c) === null) continue;
+    const flag = flagOf(f, c);
+    if (!flag || !(flag in opts)) continue;
+    const list = opts[flag];
+    v[f.pos ? keyOf(f) : flag] = ["files", "loras", "frames"].includes(f.t) ? list : list[0];
+  }
+  cmd = command; save(); renderTabs(); renderForm();
+}
+
+// ---- Runs.
+async function run() {
+  const c = context(), def = COMMANDS[cmd];
+  const prompt = def.fields.find(f => f.t === "prompt");
+  if (prompt && !(c.vals[keyOf(prompt)] || "").trim()) return toast("Write a " + prompt.label.toLowerCase() + " first", true);
+  for (const f of def.fields) if (f.required && !c.vals[keyOf(f)]) return toast("Give a " + f.label.toLowerCase(), true);
+  const times = Math.max(1, Math.min(50, parseInt($("#times").value) || 1));
+  try {
+    let first = null;
+    for (let i = 0; i < times; i++) {
+      const r = await api("/api/run", { method: "POST", body: JSON.stringify({ command: cmd, args: words(true), ext: def.ext(S) }) });
+      first ??= r.id;
+    }
+    select(first); await refresh();
+  } catch (e) { toast(e.message, true); }
+}
+function select(id) { if (id !== selected) picked = 0; selected = id; if (lines.id !== id) lines = { id, list: [] }; renderStage(); renderGallery(); }
+
+const media = name => /\.(png|jpe?g|webp)$/i.test(name) ? "img" : /\.(mp4|webm|mov|m4v)$/i.test(name) ? "video" : /\.(wav|mp3|flac)$/i.test(name) ? "audio" : /\.avi$/i.test(name) ? "avi" : "other";
+const promptOf = run => {
+  const def = COMMANDS[run.command], pos = [];
+  for (let i = 0; i < run.args.length; i++) { const a = run.args[i]; if (a === "--cache") { if (!isNaN(parseFloat(run.args[i + 1]))) i++; } else if (a.startsWith("-") && a.length > 1) i++; else pos.push(a); }
+  return pos[pos.length - 1] || "";
+};
+const optOf = (run, flag) => { const i = run.args.indexOf(flag); return i >= 0 ? run.args[i + 1] : null; };
+const dur = s => s == null ? "" : s < 60 ? s.toFixed(1) + " s" : Math.floor(s / 60) + " min " + Math.round(s % 60) + " s";
+
+// How far a run is, read from its lines: the steps of a clip, the pictures of a batch.
+function progress(run, list) {
+  let frac = null, what = list.length ? list[list.length - 1] : (run.status === "queued" ? "waiting for the card" : "starting");
+  for (let i = list.length - 1; i >= 0 && frac === null; i--) {
+    const step = list[i].match(/^step (\d+)\/(\d+)/);
+    if (step) { frac = +step[1] / +step[2]; break; }
+  }
+  if (frac === null && run.command !== "video") {
+    const count = parseInt(optOf(run, "--count") || "1");
+    const done = list.filter(l => /^seed \d+: \d+ .*steps? in/.test(l)).length;
+    if (done) frac = Math.min(1, done / count);
+  }
+  return { frac, what };
+}
+
+function renderStage() {
+  const stage = $("#stage");
+  const run = S.runs.find(r => r.id === selected);
+  stage.innerHTML = "";
+  if (!run) {
+    const any = S.runs.length;
+    stage.append(el("div", { class: "empty" }, el("h3", {}, any ? "Pick a run below" : "Nothing made yet"),
+      el("div", {}, "Choose a command on the left, write a prompt and press Run. Each run is the same ", el("code", {}, "diffuse"), " command a terminal would run: the line under the form is it.")));
+    return;
+  }
+  const made = run.made.filter(m => media(m.name) !== "other");
+  const box = el("div", { class: "media" + (made.filter(m => media(m.name) === "img").length > 1 ? " many" : "") });
+  const pics = made.filter(m => media(m.name) === "img");
+  for (const m of made) {
+    const kind = media(m.name), at = pics.indexOf(m);
+    const node = kind === "img" ? el("img", { src: m.url + "?t=" + run.took, title: m.path + (pics.length > 1 ? "\nclick: use this one; double-click: full size" : "\ndouble-click: full size"), draggable: true,
+        style: pics.length > 1 && at === picked ? "outline:2px solid var(--accent);outline-offset:2px" : "",
+        ondragstart: e => e.dataTransfer.setData("text/x-diffuse-path", m.path), onclick: () => { picked = at; renderStage(); }, ondblclick: () => window.open(m.url, "_blank") })
+      : kind === "video" ? el("video", { src: m.url, controls: true, loop: true, autoplay: true, muted: true, playsinline: true })
+      : kind === "audio" ? el("audio", { src: m.url, controls: true })
+      : el("div", { class: "noplay" }, "A browser does not play AVI. ", el("a", { href: m.url, download: m.name, style: "color:var(--accent)" }, "Download " + m.name), el("div", { class: "help" }, m.path), el("div", { class: "help" }, "Put ffmpeg on the server's PATH to get MP4s."));
+    box.append(node);
+  }
+  const others = run.made.filter(m => media(m.name) === "other");
+  if (made.length) stage.append(box);
+  const prog = progress(run, lines.list);
+  const meta = el("div", { class: "meta" },
+    el("span", { class: "status " + run.status }, run.status),
+    el("span", { class: "pill" }, COMMANDS[run.command]?.title || run.command),
+    optOf(run, "--model") ? el("span", { class: "pill" }, optOf(run, "--model")) : null,
+    optOf(run, "--size") ? el("span", { class: "pill" }, optOf(run, "--size")) : null,
+    optOf(run, "--seed") ? el("span", { class: "pill", title: "seed" }, "seed " + optOf(run, "--seed")) : null,
+    run.took != null ? el("span", { class: "pill", title: "how long it took" }, dur(run.took)) : null,
+    el("span", { class: "pill", title: "run number" }, "#" + run.id),
+    el("div", { class: "prompt" }, promptOf(run)));
+  stage.append(meta);
+  if (run.status === "running" || run.status === "queued") {
+    const bar = el("div", { class: "bar" + (prog.frac === null ? " indef" : "") }, el("div", { style: "width:" + Math.round((prog.frac || 0) * 100) + "%" }));
+    stage.append(bar, el("div", { class: "help" }, prog.what));
+  }
+  if (others.length) stage.append(el("div", { class: "help" }, "Also written: ", others.map(m => m.path).join(", ")));
+  const useAs = el("div", { class: "menu" });
+  const pic = pics[picked] || pics[0], clip = made.find(m => media(m.name) === "video");
+  const uses = [];
+  if (pic) uses.push(["Edit it", () => { cmd = "edit"; V()["#1"] = pic.path; finishUse(); }], ["Upscale it", () => { cmd = "upscale"; V()["#1"] = pic.path; finishUse(); }],
+    ["A clip from it (first frame)", () => { cmd = "video"; V()["--image"] = [pic.path + "@0"]; finishUse(); }], ["Start a picture from it", () => { cmd = "image"; V()["--image"] = pic.path; finishUse(); }]);
+  if (clip) uses.push(["Extend the clip", () => { cmd = "video"; V()["--extend"] = clip.path; finishUse(); }], ["Retake a part", () => { cmd = "video"; V()["--retake"] = clip.path; finishUse(); }],
+    ["Its HDR", () => { cmd = "hdr"; V()["#1"] = clip.path; finishUse(); }]);
+  useAs.append(el("button", { class: "btn", onclick: e => { e.stopPropagation(); useAs.classList.toggle("open"); } }, "Use as… ▴"), el("div", { class: "items" }, uses.map(([t, fn]) => el("button", { onclick: fn }, t))));
+  const actions = el("div", { class: "actions" },
+    el("button", { class: "btn", title: "Put its words back in the form", onclick: () => fill(run.command, run.args) }, "Remix"),
+    el("button", { class: "btn", title: "The same words, another seed", onclick: async () => { const a = [...run.args]; const i = a.indexOf("--seed"); if (i >= 0) a[i + 1] = String(randomSeed()); else a.push("--seed", String(randomSeed())); try { const r = await api("/api/run", { method: "POST", body: JSON.stringify({ command: run.command, args: a, ext: run.ext }) }); select(r.id); refresh(); } catch (e) { toast(e.message, true); } } }, "Again, new seed"),
+    uses.length ? useAs : null,
+    el("button", { class: "btn", onclick: () => { navigator.clipboard.writeText("diffuse " + run.command + " " + run.args.map(quote).join(" ") + " -o " + run.command + "." + run.ext); toast("Copied"); } }, "Copy command"),
+    run.status === "running" || run.status === "queued" ? el("button", { class: "btn danger", onclick: () => api("/api/stop?id=" + run.id, { method: "POST" }).then(refresh) }, "Stop") : null,
+    run.status !== "running" && run.status !== "queued" ? el("button", { class: "btn danger", title: "Moved to the forgotten folder, not deleted", onclick: async () => { await api("/api/forget?id=" + run.id, { method: "POST" }); selected = null; refresh(); } }, "Put away") : null);
+  stage.append(actions);
+  const log = el("div", { class: "log", id: "log" }, lines.list.map(l => el("div", { class: /error|cannot|not a|missing|panicked|refused/i.test(l) && run.status === "failed" ? "err" : "" }, l)));
+  const det = el("details", { open: run.status !== "done" || localStorage.getItem("dp.log") === "1" }, el("summary", { style: "cursor:pointer;color:var(--muted);font-size:12px" }, "Lines (" + lines.list.length + ")"), log);
+  det.addEventListener("toggle", () => { if (run.status === "done") localStorage.setItem("dp.log", det.open ? "1" : "0"); });
+  stage.append(det);
+  log.scrollTop = log.scrollHeight;
+}
+function finishUse() { save(); renderTabs(); renderForm(); toast("Put in " + COMMANDS[cmd].title); }
+
+function renderGallery() {
+  const g = $("#gallery"); g.innerHTML = "";
+  const runs = [...S.runs].reverse();
+  if (!runs.length) { g.append(el("div", { class: "help", style: "margin:auto" }, "Runs appear here.")); return; }
+  for (const run of runs) {
+    const m = run.made.find(m => media(m.name) === "img") || run.made.find(m => media(m.name) === "video");
+    const pic = !m ? el("div", { class: "ph" }, COMMANDS[run.command]?.ico || "?")
+      : media(m.name) === "img" ? el("img", { class: "pic", src: m.url, loading: "lazy", draggable: true, ondragstart: e => e.dataTransfer.setData("text/x-diffuse-path", m.path) })
+      : el("video", { class: "pic", src: m.url + "#t=0.5", preload: "metadata", muted: true });
+    g.append(el("div", { class: "card" + (run.id === selected ? " sel" : ""), title: promptOf(run), onclick: () => select(run.id) },
+      pic, run.status !== "done" ? el("span", { class: "dot " + run.status }) : null,
+      el("div", { class: "cap" }, "#" + run.id + " " + (optOf(run, "--model") || run.command))));
+  }
+}
+
+// ---- Keeping up with the server.
+let shownRuns = "";
+async function refresh() {
+  try { S = { ...(await api("/api/state")), loaded: true }; } catch (e) { $("#queue").textContent = "server not answering"; return; }
+  const running = S.runs.find(r => r.status === "running");
+  const waiting = S.runs.filter(r => r.status === "queued").length;
+  $("#queue").textContent = running ? "running #" + running.id + (waiting ? ", " + waiting + " waiting" : "") : waiting ? waiting + " waiting" : "idle";
+  $("#queue").className = "pill" + (running ? " on" : "");
+  $("#where").textContent = (S.folders ? "models: " + S.folders : "no models folder") + "  ·  runs: " + S.out;
+  $("#where").title = $("#where").textContent;
+  if (selected === null && S.runs.length) selected = S.runs[S.runs.length - 1].id;
+  const run = S.runs.find(r => r.id === selected);
+  if (run && (run.lines > lines.list.length || lines.id !== run.id)) {
+    if (lines.id !== run.id) lines = { id: run.id, list: [] };
+    try { const r = await api("/api/lines?id=" + run.id + "&from=" + lines.list.length); lines.list.push(...r.lines); } catch {}
+  }
+  const key = JSON.stringify(S.runs.map(r => [r.id, r.status, r.made.length, r.lines, r.took != null && r.status !== "running" ? r.took : 0]));
+  if (key !== shownRuns || run?.status === "running") { shownRuns = key; renderStage(); renderGallery(); }
+  if (!renderTabs.done) { renderTabs.done = true; renderTabs(); renderForm(); }
+}
+let lastStateFingerprint = "";
+async function loop() {
+  await refresh();
+  const busy = S.runs?.some(r => r.status === "running" || r.status === "queued");
+  const fp = JSON.stringify(S.models);
+  if (fp !== lastStateFingerprint) { lastStateFingerprint = fp; renderTabs(); renderForm(); }
+  setTimeout(loop, busy ? 700 : 2500);
+}
+
+$("#run").onclick = run;
+$("#copy").onclick = () => { navigator.clipboard.writeText($("#cmd").textContent); toast("Copied"); };
+$("#rescan").onclick = async () => { await api("/api/rescan", { method: "POST" }); await refresh(); renderTabs(); renderForm(); toast("Models looked for again"); };
+$("#gpu").onclick = async () => { toast("Asking the card…"); try { toast((await api("/api/gpu")).gpu); } catch (e) { toast(e.message, true); } };
+document.addEventListener("keydown", e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); run(); } });
+document.addEventListener("click", () => document.querySelectorAll(".menu.open").forEach(m => m.classList.remove("open")));
+renderTabs(); renderForm(); loop();
+</script>
+</body>
+</html>

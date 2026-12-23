@@ -88,6 +88,7 @@ dependencies = [
  "diffuse-vk",
  "diffuse-weights",
  "png",
+ "serde_json",
  "zune-jpeg",
 ]
 

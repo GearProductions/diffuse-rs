@@ -102,6 +102,10 @@
 //!                                          8k+1 frames, as the makers pad it, and cropped back); `--tile` and
 //!                                          `--tile-frames` sample it in windows fused at every step
 //!   diffuse models [--models <folder>]     which of each model's files are in the folder
+//!   diffuse serve [--port 7860] [--listen 127.0.0.1] [--out playground] [--models <folder>]
+//!                                          the playground: every command's options in a page in the browser,
+//!                                          runs queued one at a time, their lines and what they made shown as
+//!                                          they come, and kept (in `--out`) from one start to the next
 //!   diffuse gpu                            the card the engine would run on
 //!
 //! The models' files are looked for by name under `--models` (or the `DIFFUSE_MODELS` variable: one folder, or
@@ -139,6 +143,7 @@ use diffuse_weights::WeightFile;
 use std::path::{Path, PathBuf};
 
 mod avi;
+mod serve;
 use std::time::Instant;
 
 /// A model the command runs: its name here and its makers', its files (what each is, and its name as its
@@ -360,6 +365,7 @@ diffuse sound \"a prompt\" -o sound.wav [--seconds 5] [--seed 1] [--lora file.sa
 diffuse hdr clip.mp4 -o clip_hdr.mp4 [--input-colorspace srgb_gamma|srgb] [--exr-colorspace acescg|acescct|srgb_linear] [--exr-depth 16|32] [--frames 385] [--seed 10]
             [--group 128|32] [--tile 1024x576] [--tile-overlap 512x288] [--tile-frames 49] [--frame-overlap 24] [--models <folder>]
 diffuse models [--models <folder>]
+diffuse serve [--port 7860] [--listen 127.0.0.1] [--out playground] [--models <folder>]
 diffuse gpu
 
 Music by ACE Music V1 Flash: \"ACE Music\", https://acemusic.ai (the ACE Music v1 Flash Community License Agreement).
@@ -2597,6 +2603,7 @@ fn main() -> Result<()> {
         }
         Some("models") => models(&words),
         Some("gpu") => gpu(&words),
+        Some("serve") => serve::serve(&words),
         _ => bail!("{USAGE}"),
     }
 }

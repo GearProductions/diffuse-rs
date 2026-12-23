@@ -4,6 +4,10 @@
 
 ### Features
 
+- `diffuse serve` opens the playground, a page in the browser for every command and its options (image, edit, upscale, video,
+  sound, music, HDR). Runs are queued one at a time and show their lines as they come and what they made. Their results can
+  be passed to the next command, and runs are kept from one start to the next. Each run is the `diffuse` command it
+  shows, so it loads its models again. The page is served to the machine itself unless `--listen` says otherwise.
 - Apple Silicon runs LTX-2.5 with `--sparse` and the optional diffusion decoder from the Q4 pack. The [Metal guide](docs/METAL.md) covers both.
 - Metal can run independent calls marked by `Plan::beside` concurrently.
 - Download MOSS-Image SFT with `scripts/metal/download.sh moss`. The `walk_check` example accepts its sharded weights.

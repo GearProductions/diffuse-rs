@@ -545,6 +545,31 @@ A long clip goes through windows of frames fused at every step (`--tile-frames`)
 their exposure as the whole clip does (docs/BENCH.md). The seam keyframes of their default recipe, and this
 pipeline's decode by the diffusion decoder that reads them, are not done yet.
 
+## The playground
+
+```
+diffuse serve --models <folder>
+```
+
+Open http://127.0.0.1:7860/ in a browser. Each command has a tab with its options. Options that only apply to some
+models appear only for those models, and models whose files are missing say which files. **Run** queues the run. Runs
+go one at a time, since there is one card; their lines appear as they come, then the pictures, clips or sounds they
+made. Pictures and clips to start from are either uploaded or named by their path on the server's machine.
+**Use as** passes a result to another command: a picture to **Edit**, **Upscale** or as a clip's first frame, a clip
+to **Extend** or **HDR**. **Remix** puts a run's options back in the form.
+
+Each run is the `diffuse` command shown under the form, started as a separate process. So every run loads its models
+again: two 4-step Klein pictures of 1024 x 768 took 29 s from the playground on an RTX PRO 6000 Blackwell, of
+which 1.2 s was sampling. A stopped run ends its
+process, which frees the card. Runs are kept in `--out` (default `playground`), one folder each with `run.json`
+beside what it made, and the page finds them again after a restart. **Put away** moves a run's folder to
+`forgotten/`; nothing is deleted. Without ffmpeg on the `PATH`, clips are written as AVI, which a browser does not
+play.
+
+The page is served to the machine it runs on only. Use `--listen 0.0.0.0` (and `--port`) to reach it from other
+machines; then anyone who can reach that port can run commands and read what they made. An ssh tunnel
+(`ssh -L 7860:127.0.0.1:7860 <machine>`) reaches a GPU machine's playground without opening the port.
+
 ## Linux
 
 The same `cargo build --release` builds it on Linux (checked on Ubuntu 22.04: the binaries need glibc and the

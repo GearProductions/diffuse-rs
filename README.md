@@ -164,6 +164,12 @@ These platforms need a Vulkan 1.3 GPU with cooperative matrices, such as an NVID
 The engine has run on Turing, Ampere (RTX 3090, A100), Ada (RTX 4090), Hopper (H100) and Blackwell
 (RTX 5090, RTX PRO 6000). On Linux without a display, see [`docs/USAGE.md`](docs/USAGE.md#linux).
 
+### The playground
+
+`diffuse serve --models <folder>` serves a page at http://127.0.0.1:7860/ with every command's options. It
+queues runs on the card, shows their progress and results, and passes one run's picture or clip to the next command.
+See [the playground](docs/USAGE.md#the-playground).
+
 ## No regressions
 
 `python scripts/regress.py <machine> --build` reruns every model's accuracy check, its speed and the command's

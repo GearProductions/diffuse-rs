@@ -11,6 +11,9 @@ The transformer stays in unified memory and the image products use BF16.
 For video, `--stage1-steps` accepts 1 through 8 and `--stage2-steps` accepts 1 through 3.
 The adapters, shorter schedules and prepacked Q4 weights are approximate.
 
+Run `diffuse --help` or `diffuse -h` for usage, and `diffuse --version` for the version and model notices.
+These commands do not need a device or a models folder.
+
 ## A picture from a prompt
 
 ```

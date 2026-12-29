@@ -386,6 +386,7 @@
 
 ### Fixes
 
+- `diffuse --help` and `-h` show the commands. `--version` now works, and piping a model listing to a short reader exits cleanly.
 - Z-Image edits read the encoder in earlier Mac imports. New imports use the standard tensor names.
 - Metal counts live engine buffers separately from driver allocations so cancelled jobs report released memory correctly.
 - LTX sound reports prepacked Q4 weights and rejects a conflicting `--group` just as video does.

@@ -139,6 +139,7 @@ use diffuse_models::zimage_pipeline;
 use diffuse_vk::Gpu;
 use diffuse_weights::WeightFile;
 use serde_json::{Value, json};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 mod avi;
@@ -448,6 +449,11 @@ struct Words {
 
 impl Words {
     fn read(args: &[String]) -> Result<Words> {
+        if let [flag] = args
+            && matches!(flag.as_str(), "--version" | "--help" | "-h")
+        {
+            return Ok(Self { plain: vec![flag.clone()], options: Vec::new() });
+        }
         let (mut plain, mut options, mut i) = (Vec::new(), Vec::new(), 0);
         while i < args.len() {
             // (The one option whose value may be left out: what follows it is one when it is a number.)
@@ -2565,7 +2571,7 @@ fn wav(sound: &Stereo) -> Vec<u8> {
     out
 }
 
-fn models(words: &Words) -> Result<()> {
+fn models(words: &Words, out: &mut dyn Write) -> Result<()> {
     words.only(&["--models", "--format"])?;
     let folders = words.models()?;
     match words.option(&["--format"]) {
@@ -2573,53 +2579,53 @@ fn models(words: &Words) -> Result<()> {
         Some("json") => {
             let mut all = catalogue(&folders);
             all["folders"] = serde_json::json!(folders.iter().map(|f| f.display().to_string()).collect::<Vec<_>>());
-            println!("{all}");
+            writeln!(out, "{all}")?;
             return Ok(());
         }
         Some(other) => bail!("--format is text or json, not {other}"),
     }
-    println!("under {}:", shown(&folders));
+    writeln!(out, "under {}:", shown(&folders))?;
     for model in &MODELS {
         let sampling = model.guidance.map_or("no guidance".to_string(), |g| format!("guidance {g}"));
-        println!("{} ({}): {} steps, {sampling}", model.name, model.title, model.steps);
+        writeln!(out, "{} ({}): {} steps, {sampling}", model.name, model.title, model.steps)?;
         for (what, name) in model.files {
             match find_in(&folders, name) {
-                Some(path) => println!("  {what:<13} {}", path.display()),
-                None => println!("  {what:<13} missing: {}", either(name)),
+                Some(path) => writeln!(out, "  {what:<13} {}", path.display())?,
+                None => writeln!(out, "  {what:<13} missing: {}", either(name))?,
             }
         }
     }
     match ace_music_folder(&folders) {
-        Some(path) => println!("music (ACE Music V1 Flash, \"ACE Music\", https://acemusic.ai): {}", path.display()),
-        None => println!("music (ACE Music V1 Flash, \"ACE Music\", https://acemusic.ai): missing: {ACE_MUSIC}"),
+        Some(path) => writeln!(out, "music (ACE Music V1 Flash, \"ACE Music\", https://acemusic.ai): {}", path.display())?,
+        None => writeln!(out, "music (ACE Music V1 Flash, \"ACE Music\", https://acemusic.ai): missing: {ACE_MUSIC}")?,
     }
-    println!("video (LTX-2.5 distilled, the LTX-2 Community License)");
+    writeln!(out, "video (LTX-2.5 distilled, the LTX-2 Community License)")?;
     for (what, name) in video_files(&folders) {
         match find_in(&folders, name) {
-            Some(path) => println!("  {what:<13} {}", path.display()),
-            None => println!("  {what:<13} missing: {name}"),
+            Some(path) => writeln!(out, "  {what:<13} {}", path.display())?,
+            None => writeln!(out, "  {what:<13} missing: {name}")?,
         }
     }
-    println!("hdr (LTX-2.5 SDR-to-HDR IC-LoRA, the LTX-2 Community License)");
+    writeln!(out, "hdr (LTX-2.5 SDR-to-HDR IC-LoRA, the LTX-2 Community License)")?;
     for (what, name) in HDR {
         match find_in(&folders, name) {
-            Some(path) => println!("  {what:<13} {}", path.display()),
-            None => println!("  {what:<13} missing: {name}"),
+            Some(path) => writeln!(out, "  {what:<13} {}", path.display())?,
+            None => writeln!(out, "  {what:<13} missing: {name}")?,
         }
     }
-    println!("edit (Qwen-Image-Edit 2511 and 2509, Apache-2.0; or FLUX 3 Image Klein above)");
+    writeln!(out, "edit (Qwen-Image-Edit 2511 and 2509, Apache-2.0; or FLUX 3 Image Klein above)")?;
     for name in QWEN_EDIT {
         match find_in(&folders, &format!("{name}/transformer")) {
-            Some(path) => println!("  {name:<21} {}", path.display()),
-            None => println!("  {name:<21} missing: {name}/transformer"),
+            Some(path) => writeln!(out, "  {name:<21} {}", path.display())?,
+            None => writeln!(out, "  {name:<21} missing: {name}/transformer")?,
         }
     }
     for (variant, files) in [("", UPSCALER), (" Flash", FLASH)] {
-        println!("upscale (Kandinsky ImageSR 2.0{variant}): x1, x2 or x4, creativity 0 to 8");
+        writeln!(out, "upscale (Kandinsky ImageSR 2.0{variant}): x1, x2 or x4, creativity 0 to 8")?;
         for (what, name) in files {
             match upscaler_file(&folders, name) {
-                Some(path) => println!("  {what:<13} {}", path.display()),
-                None => println!("  {what:<13} missing: {name}"),
+                Some(path) => writeln!(out, "  {what:<13} {}", path.display())?,
+                None => writeln!(out, "  {what:<13} missing: {name}")?,
             }
         }
     }
@@ -2693,13 +2699,13 @@ fn catalogue(folders: &[PathBuf]) -> Value {
     })
 }
 
-fn gpu(words: &Words) -> Result<()> {
+fn gpu(words: &Words, out: &mut dyn Write) -> Result<()> {
     words.only(&[])?;
     let gpu = Gpu::open()?;
     let c = &gpu.caps;
     let memory = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { "GiB recommended working set" } else { "GB of its own" };
-    println!("{} (driver {}), {:.1} {memory}", c.name, c.driver, c.vram as f64 / (1u64 << 30) as f64);
-    println!("matrix units: {}; bf16 on them: {}", if c.coop { "yes" } else { "no" }, if c.coop_bf16 { "yes" } else { "no" });
+    writeln!(out, "{} (driver {}), {:.1} {memory}", c.name, c.driver, c.vram as f64 / (1u64 << 30) as f64)?;
+    writeln!(out, "matrix units: {}; bf16 on them: {}", if c.coop { "yes" } else { "no" }, if c.coop_bf16 { "yes" } else { "no" })?;
     Ok(())
 }
 
@@ -2714,22 +2720,68 @@ fn main() -> Result<()> {
         Some("video") => video(&words),
         Some("sound") => sound(&words),
         Some("hdr") => hdr(&words),
-        Some("--version" | "version") => {
-            println!(
-                "diffuse {}\nMusic by ACE Music V1 Flash: \"ACE Music\", https://acemusic.ai\nIdeogram 4.6 dev's weights: the Ideogram Non-Commercial Model Agreement, Copyright (c) Ideogram, Inc.\nLTX-2.5's weights: the LTX-2 Community License, Lightricks Ltd.",
-                env!("CARGO_PKG_VERSION")
-            );
-            Ok(())
-        }
-        Some("models") => models(&words),
-        Some("gpu") => gpu(&words),
+        _ => report(&words, &mut io::stdout().lock()),
+    }
+}
+
+/// A reader can finish after the first few lines of a model listing. Limit broken-pipe
+/// handling to these reports so a failure writing a generated file is never hidden.
+fn report(words: &Words, out: &mut dyn Write) -> Result<()> {
+    let result = match words.plain.first().map(String::as_str) {
+        Some("--version" | "version") => writeln!(
+            out,
+            "diffuse {}\nMusic by ACE Music V1 Flash: \"ACE Music\", https://acemusic.ai\nIdeogram 4.6 dev's weights: the Ideogram Non-Commercial Model Agreement, Copyright (c) Ideogram, Inc.\nLTX-2.5's weights: the LTX-2 Community License, Lightricks Ltd.",
+            env!("CARGO_PKG_VERSION")
+        ).map_err(Into::into),
+        Some("--help" | "-h") => writeln!(out, "{USAGE}").map_err(Into::into),
+        Some("models") => models(words, out),
+        Some("gpu") => gpu(words, out),
         _ => bail!("{USAGE}"),
+    };
+    match result {
+        Err(err) if err.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) => Ok(()),
+        other => other,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_and_usage_flags_are_whole_commands() {
+        let read = |command: &str| {
+            let words = Words::read(&[command.into()]).unwrap();
+            let mut out = Vec::new();
+            report(&words, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let version = read("--version");
+        assert!(version.starts_with(&format!("diffuse {}\n", env!("CARGO_PKG_VERSION"))));
+        assert_eq!(version, read("version"));
+        assert_eq!(read("--help"), format!("{USAGE}\n"));
+        assert_eq!(read("-h"), read("--help"));
+        assert!(Words::read(&["image".into(), "--version".into()]).is_err());
+        let words = Words::read(&["image".into(), "--negative".into(), "--help".into()]).unwrap();
+        assert_eq!(words.option(&["--negative"]), Some("--help"));
+    }
+
+    #[test]
+    fn an_early_reader_exit_is_ok_but_other_output_errors_are_reported() {
+        struct Fail(io::ErrorKind);
+        impl Write for Fail {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(self.0.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let words = Words::read(&["models", "--models", "."].map(String::from)).unwrap();
+        assert!(report(&words, &mut Fail(io::ErrorKind::BrokenPipe)).is_ok());
+        let err = report(&words, &mut Fail(io::ErrorKind::PermissionDenied)).unwrap_err();
+        assert_eq!(err.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::PermissionDenied);
+    }
 
     #[test]
     fn a_picture_s_place_in_a_clip_is_a_frame_a_time_or_the_end() {

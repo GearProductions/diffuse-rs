@@ -1,7 +1,7 @@
 //! `diffuse`, the command.
 //!
 //!   diffuse image "a prompt" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram|krea2-turbo|krea2|flux3|flux3-base|moss|moss-base]
-//!                 [--size 1024x1024] [--steps 4] [--guidance 4] [--distill 2|4] [--seed 1] [--count 1]
+//!                 [--also-prompt "another prompt"]... [--size 1024x1024] [--steps 4] [--guidance 4] [--distill 2|4] [--seed 1] [--count 1]
 //!                 [--products bf16|i8|f8] [--negative "a prompt"] [--sigmas 1,0.91] [--cache [0.1]] [--threads 8]
 //!
 //! `--products i8` (FLUX.2 Klein, Z-Image, Ideogram, Krea 2, FLUX 3 Klein and MOSS-Image, on NVIDIA's cards from Ampere on) runs the transformer's large products in 8-bit
@@ -43,6 +43,7 @@
 //! levels instead of the makers' schedule, for a LoRA trained at its own (the 2-step one: `--sigmas 1,0.91`).
 //! `--negative` is the prompt the guidance leads away from.
 //!
+//! With `--also-prompt` Klein repeats the same seeds for another prompt, still loading each model once.
 //! With `--count 4` the pictures are of seeds 1 to 4, written as picture-1.png to picture-4.png: each model is
 //! loaded once for all of them.
 //!   diffuse upscale picture.png -o larger.png [--model 4b|flash] [--scale 4] [--creativity 4] [--models <folder>] [--threads 8]
@@ -340,7 +341,7 @@ const FLASH: [(&str, &str); 2] = [
     ("autoencoder", "Kandinsky-ImageSR-2.0-Flash/vae/diffusion_pytorch_model.safetensors"),
 ];
 
-const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--models <folder>] [--model klein|klein-base|z-image|ideogram|krea2-turbo|krea2|flux3|flux3-base|moss|moss-base] [--size 1024x1024] [--steps 4] [--guidance 4] [--distill 2|4] [--seed 1] [--count 1] [--products bf16|i8|f8]
+const USAGE: &str = "diffuse image \"a prompt\" -o picture.png [--also-prompt \"another prompt\"]... [--models <folder>] [--model klein|klein-base|z-image|ideogram|krea2-turbo|krea2|flux3|flux3-base|moss|moss-base] [--size 1024x1024] [--steps 4] [--guidance 4] [--distill 2|4] [--seed 1] [--count 1] [--products bf16|i8|f8]
               [--lora style.safetensors[:0.8]]... [--sampler euler|euler-ancestral|lcm|er-sde|res-2s|res-2m] [--negative \"a prompt\"] [--sigmas 1,0.91] [--cache [0.1]]
               [--reference picture.png]... [--image picture.png [--strength 0.6] [--mask mask.png]]
               [--control pose.png [--control-strength 1] [--control-model <file>]]
@@ -564,6 +565,41 @@ fn numbered(out: &str, count: u32) -> Vec<PathBuf> {
     (1..=count).map(|i| path.with_file_name(name(i))).collect()
 }
 
+/// Variants share a size and sampling settings. Keep the existing seeds for every prompt, so
+/// adding a prompt does not change any earlier picture. The output number is one-based.
+struct ImageList<'a> {
+    prompts: Vec<&'a str>,
+    count: u32,
+}
+
+impl<'a> ImageList<'a> {
+    fn new(words: &'a Words, family: Family, count: u32, seed: u64, size: (u32, u32)) -> Result<Self> {
+        ensure!(count > 0 && seed.checked_add(u64::from(count) - 1).is_some(), "choose a positive --count and a seed range that fits in u64");
+        let mut prompts = vec![words.plain[1].as_str()];
+        prompts.extend(words.options.iter().filter(|(k, _)| k == "--also-prompt").map(|(_, v)| v.as_str()));
+        if prompts.len() > 1 {
+            ensure!(family == Family::Klein, "--also-prompt is for klein and klein-base");
+            // At most 16 guided contexts of 15 MiB and 256 MiB of sampled latents before decoding.
+            ensure!(prompts.len() <= 16, "give up to 16 prompts in one call");
+            ensure!(count <= 64 / prompts.len() as u32, "reduce --count to request at most 64 pictures across prompts");
+            let pixels = u64::from(size.0) * u64::from(size.1);
+            ensure!(
+                pixels <= (128 << 20) / prompts.len() as u64 / u64::from(count),
+                "reduce --size, --count or the number of prompts to fit 256 MiB of latents"
+            );
+        }
+        Ok(Self { prompts, count })
+    }
+
+    fn total(&self) -> u32 {
+        self.count * self.prompts.len() as u32
+    }
+
+    fn picture(&self, index: u32) -> (usize, u64) {
+        ((index / self.count) as usize, u64::from(index % self.count))
+    }
+}
+
 fn image(words: &Words) -> Result<()> {
     words.only(&[
         "-o",
@@ -575,6 +611,7 @@ fn image(words: &Words) -> Result<()> {
         "--guidance",
         "--seed",
         "--count",
+        "--also-prompt",
         "--products",
         "--threads",
         "--distill",
@@ -617,6 +654,7 @@ fn image(words: &Words) -> Result<()> {
     let sampler = words.sampler()?;
     let count: u32 = words.number("--count", 1)?;
     ensure!(steps >= 1 && count >= 1, "at least one step and one picture");
+    let list = ImageList::new(words, model.family, count, seed, (width, height))?;
     let products = words.products()?;
     let f8 = products.f8();
     ensure!(
@@ -650,7 +688,7 @@ fn image(words: &Words) -> Result<()> {
     ensure!(loras.is_empty() || adapter.is_none(), "--distill is a LoRA of its own: give it as one of the --lora instead");
     said(&loras, &lora::merge(&mut files[1], &loras)?);
     // (The pictures' files are opened before anything is computed: a path that cannot be written is said now.)
-    let outs = numbered(out, count).iter().map(|path| Output::begin(path)).collect::<Result<Vec<_>>>()?;
+    let outs = numbered(out, list.total()).iter().map(|path| Output::begin(path)).collect::<Result<Vec<_>>>()?;
 
     let (rows, cols) = (height / 16, width / 16);
     if model.family == Family::ZImage {
@@ -686,18 +724,22 @@ fn image(words: &Words) -> Result<()> {
     if model.family == Family::ZImage {
         return z_image(&gpu, &files, adapter.as_ref(), prompt, (rows, cols), guidance.unwrap_or(zimage_pipeline::GUIDANCE), how, &from, outs, start);
     }
-    // A guided step's two passes: the empty prompt's states first, then the prompt's.
-    let prompts: &[&str] = if guidance.is_some() { &["", prompt] } else { &[prompt] };
-    // Each model is on the card once for all the pictures, and freed before the next is loaded: the most held at
-    // once is the transformer.
-    let context = {
+    // Keep prompt states on the host. Release the encoder before loading the transformer.
+    let contexts = {
         let encoder = klein::TextEncoder::load(&gpu, &files[0][0], threads)?;
         if encoder.parts() > 1 {
             eprintln!("Qwen3 loaded in {} parts per prompt", encoder.parts());
         }
-        encoder.states(prompts)?
+        // The empty guidance pass is shared. Each sampling sees the same sequence of states as a single call.
+        let empty = if guidance.is_some() { encoder.states(&[""])? } else { Vec::new() };
+        let mut contexts = Vec::new();
+        for prompt in &list.prompts {
+            let states = encoder.states(&[prompt])?;
+            contexts.push(if empty.is_empty() { states } else { [empty.as_slice(), states.as_slice()].concat() });
+        }
+        contexts
     };
-    eprintln!("the prompt read: {:.1} s", start.elapsed().as_secs_f64());
+    eprintln!("{} prompt(s) read: {:.1} s", list.prompts.len(), start.elapsed().as_secs_f64());
     let mut latents = Vec::new();
     {
         let (file, calls, grids) = (&files[1][0], sampler.calls(steps), &from.references.1);
@@ -706,15 +748,20 @@ fn image(words: &Words) -> Result<()> {
             transformer.references(&from.references.0)?;
         }
         let schedule = from.levels(steps, |steps| Klein::schedule(steps, rows * cols))?;
-        for picture in 0..count as u64 {
+        for index in 0..list.total() {
+            let (variant, picture) = list.picture(index);
+            if list.prompts.len() > 1 && picture == 0 {
+                eprintln!("prompt {} of {}", variant + 1, list.prompts.len());
+            }
+            let context = &contexts[variant];
             let noise = klein::noise(seed + picture, (rows * cols * Klein::LATENT) as usize);
             let moves = sampler.moves(&schedule);
             let mut cache = how.cache(&moves)?;
             let sampled = if how.plain(&from) {
-                transformer.sample(&context, &noise, &schedule, guidance)?
+                transformer.sample(context, &noise, &schedule, guidance)?
             } else {
                 let (x, kept) = from.begun(schedule[0], &noise);
-                transformer.walk(&context, &x, &moves, guidance, kept.as_ref(), cache.as_mut(), how.fresh(picture, noise.len()))?
+                transformer.walk(context, &x, &moves, guidance, kept.as_ref(), cache.as_mut(), how.fresh(picture, noise.len()))?
             };
             eprintln!("seed {}: {steps} steps in {:.2} s{}", seed + picture, sampled.took.as_secs_f64(), skipped(&cache));
             latents.push(sampled.latents);
@@ -2729,6 +2776,32 @@ mod tests {
         let bytes = wav(&[vec![0.0, 1.0], vec![-1.0, 0.5]]);
         assert_eq!((bytes.len(), &bytes[..4], &bytes[36..40], bytes[40]), (56, b"RIFF".as_slice(), b"data".as_slice(), 12));
         assert_eq!((&bytes[44..47], &bytes[47..50], &bytes[50..53]), ([0u8; 3].as_slice(), [1, 0, 0x80].as_slice(), [0xff, 0xff, 0x7f].as_slice()));
+    }
+
+    #[test]
+    fn variants_hold_seed_order_and_limit_host_memory_before_sampling() {
+        let words = Words::read(&["image", "a hill", "--also-prompt", "clouds above the hill", "--also-prompt", "a hill"].map(String::from)).unwrap();
+        let list = ImageList::new(&words, Family::Klein, 2, 41, (1024, 1024)).unwrap();
+        assert_eq!(list.prompts, ["a hill", "clouds above the hill", "a hill"]);
+        assert_eq!(list.total(), 6);
+        assert_eq!((0..6).map(|i| list.picture(i)).collect::<Vec<_>>(), [(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1)]);
+        assert!(ImageList::new(&words, Family::ZImage, 2, 41, (1024, 1024)).is_err());
+        assert!(ImageList::new(&words, Family::Klein, 2, u64::MAX, (1024, 1024)).is_err());
+        assert!(ImageList::new(&words, Family::Klein, 1, u64::MAX, (1024, 1024)).is_ok());
+        assert!(ImageList::new(&words, Family::Klein, 22, 41, (1024, 1024)).is_err());
+        assert!(ImageList::new(&words, Family::Klein, 1, 41, (8192, 8192)).is_err());
+        assert!(ImageList::new(&words, Family::Klein, 0, 41, (1024, 1024)).is_err());
+
+        let mut full = Words { plain: vec!["image".into(), "plain".into()], options: vec![("--also-prompt".into(), "bright".into()); 15] };
+        let list = ImageList::new(&full, Family::Klein, 4, 41, (2048, 1024)).unwrap();
+        assert_eq!((list.total(), list.picture(63)), (64, (15, 3)));
+        assert!(ImageList::new(&full, Family::Klein, 4, 41, (2048, 1040)).is_err());
+        full.options.push(("--also-prompt".into(), "dark".into()));
+        assert!(ImageList::new(&full, Family::Klein, 1, 41, (256, 256)).is_err());
+
+        let ordinary = Words::read(&["image", "one prompt"].map(String::from)).unwrap();
+        let list = ImageList::new(&ordinary, Family::Moss, 3, 7, (1024, 1024)).unwrap();
+        assert_eq!((list.total(), list.picture(2)), (3, (0, 2)));
     }
 
     #[test]

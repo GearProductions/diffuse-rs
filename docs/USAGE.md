@@ -30,6 +30,18 @@ first whose files are there is run, or the one `--model` names. `--size 1024x768
 options. The same steps are a library (`diffuse_models::klein`: `TextEncoder`, `Transformer`, `Decoder`, each
 loaded once, run as often as wanted and freed when dropped).
 
+For `klein` and `klein-base`, repeat `--also-prompt` to compare prompts at the same size, settings and seeds.
+
+```
+diffuse image "a fox at dawn" --also-prompt "a fox at dusk" --model klein --seed 41 --count 2 -o fox.png --models <folder>
+```
+
+This writes dawn at seeds 41 and 42 as `fox-1.png` and `fox-2.png`, then dusk at seeds 41 and 42 as `fox-3.png`
+and `fox-4.png`. The encoder reads the prompts before the transformer runs. The decoder runs after all the pictures
+have been sampled. The three models load once each when the encoder fits in memory. A split encoder still loads
+its parts per prompt. For several prompts, give up to 16 including the first, up to 64 pictures in all and
+at most 134,217,728 pixels across them (256 MiB of sampled latents).
+
 `--products i8` (Klein, NVIDIA's cards from Ampere on) runs the transformer's large layers in 8-bit integers, a
 scale for each row of weights and each token, packed as they load, and its attentions' scores from queries and
 keys in bytes, a scale for each token's head: 2.1 to 2.5 times as fast as bf16 on GeForce cards (they multiply

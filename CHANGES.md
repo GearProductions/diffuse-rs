@@ -4,6 +4,7 @@
 
 ### Features
 
+- `diffuse image --also-prompt` compares prompts at the same seeds with one model load on Klein and Klein Base.
 - `diffuse models --format json` prints which of each command's models are whole under the models folder, what each misses and
   its sampling's defaults, for a program to read.
 - Apple Silicon runs LTX-2.5 with `--sparse` and the optional diffusion decoder from the Q4 pack. The [Metal guide](docs/METAL.md) covers both.

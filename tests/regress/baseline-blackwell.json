@@ -245,5 +245,14 @@
   "error 5": 0.18708,
   "error 6": 0.16798,
   "time euler call ms": 158.7
+ },
+ "worker-klein": {
+  "sha256 again-1.png": "2f6333a331c647d240c1a600471d4fc1f92695b77fda8145f58e2150ba06f495",
+  "sha256 again-2.png": "b57335f33eef2ca43bf40a7ecbcbf715bbf48cdcceae912424b5a934cb2a1ae6",
+  "sha256 again-3.png": "d1f7b8cb9c0915846b1380d92646559666ab6b1f1687d2d89f8fcb648c348110",
+  "sha256 klein-1.png": "2f6333a331c647d240c1a600471d4fc1f92695b77fda8145f58e2150ba06f495",
+  "sha256 klein-2.png": "b57335f33eef2ca43bf40a7ecbcbf715bbf48cdcceae912424b5a934cb2a1ae6",
+  "sha256 klein-3.png": "d1f7b8cb9c0915846b1380d92646559666ab6b1f1687d2d89f8fcb648c348110",
+  "time kept request s": 3.45
  }
 }

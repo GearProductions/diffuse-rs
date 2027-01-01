@@ -105,6 +105,8 @@
 //!   diffuse models [--models <folder>] [--format text|json]
 //!                                          which of each model's files are in the folder (json: for a program)
 //!   diffuse gpu                            the card the engine would run on
+//!   diffuse worker [--keep 8]              commands read as lines of JSON on its input, one after another, the
+//!                                          card opened once and models kept on it between them (`worker.rs`)
 //!
 //! The models' files are looked for by name under `--models` (or the `DIFFUSE_MODELS` variable: one folder, or
 //! several written as a `PATH` is), in each folder and the folders inside it: a ComfyUI `models` folder is laid
@@ -143,7 +145,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 mod avi;
+mod worker;
 use std::time::Instant;
+use worker::Resident;
 
 /// A model the command runs: its name here and its makers', its files (what each is, and its name as its
 /// makers ship it: a file, or a folder of a file's shards; other names it goes by after a `|`), and its makers' sampling: the steps, and the guidance,
@@ -365,6 +369,7 @@ diffuse hdr clip.mp4 -o clip_hdr.mp4 [--input-colorspace srgb_gamma|srgb] [--exr
             [--group 128|32] [--tile 1024x576] [--tile-overlap 512x288] [--tile-frames 49] [--frame-overlap 24] [--models <folder>]
 diffuse models [--models <folder>] [--format text|json]
 diffuse gpu
+diffuse worker [--keep 8]   (reads {\"id\": 1, \"args\": [\"image\", ...]} a line on its input; models stay loaded between them)
 
 Music by ACE Music V1 Flash: \"ACE Music\", https://acemusic.ai (the ACE Music v1 Flash Community License Agreement).
 Ideogram 4.6 dev's weights are under the Ideogram Non-Commercial Model Agreement, Copyright (c) Ideogram, Inc.
@@ -606,7 +611,7 @@ impl<'a> ImageList<'a> {
     }
 }
 
-fn image(words: &Words) -> Result<()> {
+fn image(words: &Words, mut resident: Option<&mut Resident>) -> Result<()> {
     words.only(&[
         "-o",
         "--out",
@@ -703,19 +708,33 @@ fn image(words: &Words) -> Result<()> {
     if model.family == Family::Ideogram {
         ideogram_pipeline::check_size(width, height)?;
     }
-    let (start, gpu) = (Instant::now(), Gpu::open()?);
+    let start = Instant::now();
+    let own_gpu;
+    let gpu: &Gpu = match resident.as_deref_mut() {
+        // (Only Klein's models are kept: the others have the card to themselves.)
+        Some(resident) => {
+            if model.family != Family::Klein {
+                resident.clear();
+            }
+            resident.gpu
+        }
+        None => {
+            own_gpu = Gpu::open()?;
+            &own_gpu
+        }
+    };
     let by = if sampler == Sampler::Euler { String::new() } else { format!(" by {}", sampler.name()) };
     eprintln!("{}{by}, on {} (driver {})", model.title, gpu.caps.name, gpu.caps.driver);
     let how = Sampling { steps, sampler, seed, threads, products, cache };
-    let from = given.encoded(&gpu, &mut files, model.family, (width, height))?;
+    let from = given.encoded(gpu, &mut files, model.family, (width, height))?;
     if model.family == Family::Ideogram {
-        return ideogram(&gpu, &files, prompt, (rows, cols), how, &from, outs, start);
+        return ideogram(gpu, &files, prompt, (rows, cols), how, &from, outs, start);
     }
     if let Family::Krea2(kind) = model.family {
-        return krea2(&gpu, &files, kind, prompt, (rows, cols), guidance, how, &from, outs, start);
+        return krea2(gpu, &files, kind, prompt, (rows, cols), guidance, how, &from, outs, start);
     }
     if model.family == Family::Flux3 {
-        return flux3(&gpu, &files, prompt, &[], Some((rows, cols)), guidance, how, from, outs, start);
+        return flux3(gpu, &files, prompt, &[], Some((rows, cols)), guidance, how, from, outs, start);
     }
     if model.family == Family::Moss {
         let floats = |sigmas: Vec<f32>| -> Vec<f64> { sigmas.iter().map(|s| *s as f64).collect() };
@@ -725,14 +744,26 @@ fn image(words: &Words) -> Result<()> {
         };
         let prompts = [words.option(&["--negative"]).unwrap_or(""), prompt];
         let guidance = guidance.filter(|g| *g != 1.0);
-        return moss(&gpu, &files, prompts, (rows, cols), schedule, guidance, how, &from, outs, start);
+        return moss(gpu, &files, prompts, (rows, cols), schedule, guidance, how, &from, outs, start);
     }
     if model.family == Family::ZImage {
-        return z_image(&gpu, &files, adapter.as_ref(), prompt, (rows, cols), guidance.unwrap_or(zimage_pipeline::GUIDANCE), how, &from, outs, start);
+        return z_image(gpu, &files, adapter.as_ref(), prompt, (rows, cols), guidance.unwrap_or(zimage_pipeline::GUIDANCE), how, &from, outs, start);
     }
-    // Keep prompt states on the host. Release the encoder before loading the transformer.
+    // Keep prompt states on the host. Alone, the encoder is released before the transformer loads; a worker keeps
+    // each on the card while there is room.
     let contexts = {
-        let encoder = klein::TextEncoder::load(&gpu, &files[0][0], threads)?;
+        let own_encoder;
+        let encoder: &klein::TextEncoder = match resident.as_deref_mut() {
+            Some(resident) => {
+                let file = &resident.files(&paths[0])?[0];
+                let key = format!("Qwen3 for Klein, {}", paths[0].display());
+                resident.model(key, |encoder: &klein::TextEncoder| encoder.parts() == 1, |gpu| klein::TextEncoder::load(gpu, file, threads))?
+            }
+            None => {
+                own_encoder = klein::TextEncoder::load(gpu, &files[0][0], threads)?;
+                &own_encoder
+            }
+        };
         if encoder.parts() > 1 {
             eprintln!("Qwen3 loaded in {} parts per prompt", encoder.parts());
         }
@@ -749,7 +780,24 @@ fn image(words: &Words) -> Result<()> {
     let mut latents = Vec::new();
     {
         let (file, calls, grids) = (&files[1][0], sampler.calls(steps), &from.references.1);
-        let transformer = klein::Transformer::with_references(&gpu, file, rows, cols, grids, calls, guidance.is_some(), products, threads)?;
+        let guided = guidance.is_some();
+        let load = |gpu| klein::Transformer::with_references(gpu, file, rows, cols, grids, calls, guided, products, threads);
+        let own_transformer;
+        // (Merged with LoRAs, the transformer is this request's alone.)
+        let transformer: &klein::Transformer = match (resident.as_deref_mut(), loras.is_empty()) {
+            (Some(resident), true) => {
+                let key = format!("{} at {width}x{height}, {calls} calls, guided {guided}, {products:?}, references {grids:?}", paths[1].display());
+                resident.model(key, |_| true, load)?
+            }
+            (Some(resident), false) => {
+                own_transformer = resident.loaded(|_| true, load)?;
+                &own_transformer
+            }
+            (None, _) => {
+                own_transformer = klein::Transformer::with_references(gpu, file, rows, cols, grids, calls, guided, products, threads)?;
+                &own_transformer
+            }
+        };
         if !grids.is_empty() {
             transformer.references(&from.references.0)?;
         }
@@ -773,7 +821,17 @@ fn image(words: &Words) -> Result<()> {
             latents.push(sampled.latents);
         }
     }
-    let decoder = klein::Decoder::load(&gpu, &files[2][0], rows, cols)?;
+    let own_decoder;
+    let decoder: &klein::Decoder = match resident {
+        Some(resident) => {
+            let key = format!("{} at {width}x{height}", paths[2].display());
+            resident.model(key, |_| true, |gpu| klein::Decoder::load(gpu, &files[2][0], rows, cols))?
+        }
+        None => {
+            own_decoder = klein::Decoder::load(gpu, &files[2][0], rows, cols)?;
+            &own_decoder
+        }
+    };
     for (latents, out) in latents.iter().zip(outs) {
         written(from.finished(decoder.decode(latents)?), out)?;
     }
@@ -1542,7 +1600,7 @@ fn upscaler_file(folders: &[PathBuf], name: &str) -> Option<PathBuf> {
     find_in(folders, name).or_else(|| if name == FLASH[1].1 { find_in(folders, UPSCALER[1].1) } else { None })
 }
 
-fn upscale(words: &Words) -> Result<()> {
+fn upscale(words: &Words, mut resident: Option<&mut Resident>) -> Result<()> {
     words.only(&["-o", "--out", "--model", "--models", "--scale", "--creativity", "--threads"])?;
     ensure!(words.plain.len() == 2, "one picture to upscale\n{USAGE}");
     let out = words.option(&["-o", "--out"]).context("say where to write the picture: -o larger.png")?;
@@ -1562,21 +1620,53 @@ fn upscale(words: &Words) -> Result<()> {
     let (rgb, width, height) = picture(Path::new(&words.plain[1]))?;
     let file = Output::begin(Path::new(out))?;
     let (model, vae) = (WeightFile::open(&paths[0])?, WeightFile::open(&paths[1])?);
-    let (start, gpu) = (Instant::now(), Gpu::open()?);
+    let start = Instant::now();
+    let own_gpu;
+    let gpu: &Gpu = match resident.as_deref_mut() {
+        Some(resident) => resident.gpu,
+        None => {
+            own_gpu = Gpu::open()?;
+            &own_gpu
+        }
+    };
     eprintln!(
         "Kandinsky ImageSR 2.0{}, x{factor} at creativity {level} (t = {t}), on {} (driver {})",
         if flash { " Flash" } else { "" },
         gpu.caps.name,
         gpu.caps.driver
     );
-    let ready = |loading: &klein::Loading| eprintln!("ready: {:.1} s", loading.ready.as_secs_f64());
+    // (A worker says when the upscaler was on the card already, in place of its loading time again.)
+    let ready = |loading: &klein::Loading, reused: bool| {
+        if !reused {
+            eprintln!("ready: {:.1} s", loading.ready.as_secs_f64())
+        }
+    };
     let up = if flash {
-        let upscaler = kandinsky_flash::Upscaler::load(&gpu, &model, &vae, t, (width * factor, height * factor), threads)?;
-        ready(&upscaler.loading);
+        let size = (width * factor, height * factor);
+        let key = format!("{} at t = {t} to {}x{}", paths[0].display(), size.0, size.1);
+        let reused = resident.as_ref().is_some_and(|r| r.has(&key));
+        let own;
+        let upscaler: &kandinsky_flash::Upscaler = match resident.as_deref_mut() {
+            Some(resident) => resident.model(key, |_| true, |gpu| kandinsky_flash::Upscaler::load(gpu, &model, &vae, t, size, threads))?,
+            None => {
+                own = kandinsky_flash::Upscaler::load(gpu, &model, &vae, t, size, threads)?;
+                &own
+            }
+        };
+        ready(&upscaler.loading, reused);
         upscaler.upscale(&rgb, width, height, factor)?
     } else {
-        let upscaler = Upscaler::load(&gpu, &model, &vae, t, threads)?;
-        ready(&upscaler.loading);
+        let key = format!("{} at t = {t}", paths[0].display());
+        let reused = resident.as_ref().is_some_and(|r| r.has(&key));
+        let own;
+        let upscaler: &Upscaler = match resident {
+            Some(resident) => resident.model(key, |_| true, |gpu| Upscaler::load(gpu, &model, &vae, t, threads))?,
+            None => {
+                own = Upscaler::load(gpu, &model, &vae, t, threads)?;
+                &own
+            }
+        };
+        ready(&upscaler.loading, reused);
         upscaler.upscale(&rgb, width, height, factor)?
     };
     let p = up.on_card;
@@ -2713,14 +2803,28 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let words = Words::read(&args)?;
     match words.plain.first().map(String::as_str) {
-        Some("image") => image(&words),
-        Some("upscale") => upscale(&words),
-        Some("edit") => edit(&words),
-        Some("music") => music(&words),
-        Some("video") => video(&words),
-        Some("sound") => sound(&words),
-        Some("hdr") => hdr(&words),
-        _ => report(&words, &mut io::stdout().lock()),
+        Some("worker") => worker::worker(&words),
+        _ => command(&words, None, &mut io::stdout().lock()),
+    }
+}
+
+/// A command, alone or one of a worker's requests (the models it keeps on the card between them). A command that
+/// keeps none has the card to itself.
+fn command(words: &Words, mut resident: Option<&mut Resident>, out: &mut dyn Write) -> Result<()> {
+    let name = words.plain.first().map(String::as_str);
+    if let (Some(resident), Some("edit" | "music" | "video" | "sound" | "hdr")) = (resident.as_deref_mut(), name) {
+        resident.clear();
+    }
+    match name {
+        Some("image") => image(words, resident),
+        Some("upscale") => upscale(words, resident),
+        Some("edit") => edit(words),
+        Some("music") => music(words),
+        Some("video") => video(words),
+        Some("sound") => sound(words),
+        Some("hdr") => hdr(words),
+        Some("worker") => bail!("a worker runs commands, not another worker"),
+        _ => report(words, out),
     }
 }
 

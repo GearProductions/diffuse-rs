@@ -561,6 +561,31 @@ A long clip goes through windows of frames fused at every step (`--tile-frames`)
 their exposure as the whole clip does (docs/BENCH.md). The seam keyframes of their default recipe, and this
 pipeline's decode by the diffusion decoder that reads them, are not done yet.
 
+## Many commands in one process: the worker
+
+`diffuse worker` runs commands one after another, each read as a line of JSON on its input. It opens the card once
+and keeps models on it between them: a program that makes pictures one after another pays for loading them once.
+
+```
+{"id": 1, "args": ["image", "a fox at dawn", "--model", "klein", "-o", "fox.png", "--models", "<folder>"]}
+{"id": 2, "args": ["upscale", "fox.png", "-o", "fox-2x.png", "--model", "flash", "--scale", "2", "--models", "<folder>"]}
+```
+
+`args` are the words that would follow `diffuse`; `id` is any JSON value, given back. A command's lines go to the
+error stream as they do alone, and its end follows there on a line of its own: `{"done": 1, "ok": true, "seconds":
+1.4}`, or `{"done": 1, "ok": false, "error": "..."}`, with `"output"` for `models`, `gpu` and `version`. Everything is
+on that one stream, in order: a request's lines all come before its end. The first line is `{"ready": true, "gpu":
+"...", "driver": "..."}`. The worker ends when its input does. To stop a request, end the process: that frees the card.
+
+FLUX.2 Klein (`klein`, `klein-base`: the text encoder, the transformer at each size and setting, the decoder) and both
+upscalers stay on the card. When it runs short, the model used longest ago goes first; a model that does not load
+beside the others is loaded again once they are gone. A Klein request with `--lora` gets a transformer of its own and
+leaves the kept one as it was. The other commands drop what is kept and run as they do alone. `diffuse worker
+--keep 2` keeps at most two models, to leave the card to other programs. The pictures are the
+same, byte for byte, as the commands' alone. On an RTX PRO 6000 Blackwell, a 1024 x 1024 Klein picture takes 1.2 to
+1.4 s once its models are on the card, against 12.8 s alone; a Flash upscale x2 of it, 3.1 s against 31.6 s. A model's
+file is read once: after changing one, start a new worker.
+
 ## Linux
 
 The same `cargo build --release` builds it on Linux (checked on Ubuntu 22.04: the binaries need glibc and the

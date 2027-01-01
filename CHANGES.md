@@ -4,6 +4,8 @@
 
 ### Features
 
+- `diffuse worker` runs commands read as lines of JSON on its input, the card opened once. Klein's models and both upscalers
+  stay on it between requests: a 1024 x 1024 Klein picture in 1.2 to 1.4 s instead of 12.8 s, the same bytes.
 - `diffuse image --also-prompt` compares prompts at the same seeds with one model load on Klein and Klein Base.
 - `diffuse models --format json` prints which of each command's models are whole under the models folder, what each misses and
   its sampling's defaults, for a program to read.

@@ -191,6 +191,21 @@
    "slower": 0.08
   },
   {
+   "name": "worker-klein",
+   "machines": [
+    "blackwell",
+    "turing"
+   ],
+   "needs": [
+    "MODELS"
+   ],
+   "run": "rm -rf regress/out && mkdir -p regress/out\nprintf '%s\\n' \"{\\\"id\\\": 1, \\\"args\\\": [\\\"image\\\", \\\"A red fox asleep on a mossy stone wall at dawn, mist in the valley behind, 85 mm photograph\\\", \\\"--model\\\", \\\"klein\\\", \\\"--count\\\", \\\"3\\\", \\\"-o\\\", \\\"regress/out/klein.png\\\"]}\" \"{\\\"id\\\": 2, \\\"args\\\": [\\\"image\\\", \\\"A red fox asleep on a mossy stone wall at dawn, mist in the valley behind, 85 mm photograph\\\", \\\"--model\\\", \\\"klein\\\", \\\"--count\\\", \\\"3\\\", \\\"-o\\\", \\\"regress/out/again.png\\\"]}\" |\n  DIFFUSE_MODELS=\"$MODELS\" $BIN/diffuse.exe worker 2>&1 | grep '\"done\"'\ncd regress/out && sha256sum *.png | awk '{print \"sha256\", $1, $2}'",
+   "times": {
+    "kept request s": "\"done\":2,\"ok\":true,\"seconds\":([\\d.]+)"
+   },
+   "slower": 0.15
+  },
+  {
    "name": "klein-image-f8",
    "machines": [
     "blackwell"
